@@ -1,0 +1,76 @@
+//! Element kernel interface.
+//!
+//! An element kernel is a small piece of WGSL that defines
+//!
+//! ```wgsl
+//! fn element_kernel(e: u32) { ... }
+//! ```
+//!
+//! The framework prepends a generated prelude that gives it:
+//!
+//! | WGSL symbol                         | meaning                                          |
+//! |-------------------------------------|--------------------------------------------------|
+//! | `DIM`, `NDOF_PER_NODE`              | spatial dimension, dofs per node                 |
+//! | `NUM_NODES`, `NUM_ELEMS`            | mesh sizes                                       |
+//! | `nodes_per_elem(e)`, `node_of(e,a)` | element connectivity                             |
+//! | `<field>_get(i, c)`                 | read component `c` of entity `i` of any field    |
+//! | `<field>_set(i, c, v)`              | write it (e.g. elemental stress)                 |
+//! | `add_r(e, i, v)`                    | `R[global dof of local dof i] += v`              |
+//! | `add_k(e, i, j, v)`                 | `K[global(i), global(j)] += v`                   |
+//!
+//! Local dof numbering is `i = a * NDOF_PER_NODE + c` for element node `a`.
+//! `add_r` / `add_k` are race-free because the scheduler only runs elements
+//! of one color (no shared nodes) per dispatch.
+
+use crate::data::GlobalData;
+use crate::field::FieldSpec;
+
+/// When a kernel runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// Contributes to the global residual / stiffness. Run by
+    /// [`GpuAssembler::assemble`](crate::gpu::GpuAssembler::assemble).
+    Assemble,
+    /// Element-local update after a solve (stress recovery, state update, ...).
+    PostProcess,
+    /// Any user-defined stage, run with `run_stage(Stage::Custom("name"))`.
+    Custom(&'static str),
+}
+
+/// One element formulation, provided by a [`Plugin`](crate::plugin::Plugin).
+pub trait ElementKernel: Send + Sync {
+    /// Unique name; element blocks refer to kernels by this name.
+    fn name(&self) -> &str;
+    /// Node count this kernel expects (checked against the block); `None` = any.
+    fn nodes_per_element(&self) -> Option<usize>;
+    /// Spatial dimension this kernel expects; `None` = any.
+    fn dim(&self) -> Option<usize>;
+    fn stage(&self) -> Stage {
+        Stage::Assemble
+    }
+    /// Fields the kernel reads or writes. They are registered automatically
+    /// (shared with any other plugin that registers the same name).
+    fn fields(&self) -> Vec<FieldSpec>;
+    /// WGSL source defining `fn element_kernel(e: u32)`.
+    fn wgsl(&self) -> String;
+    /// Optional host implementation, used for verification and CPU fallback.
+    fn cpu(&self) -> Option<&dyn CpuElementKernel> {
+        None
+    }
+}
+
+/// Element-local outputs of a host kernel evaluation.
+#[derive(Clone, Debug, Default)]
+pub struct ElementOutput {
+    /// Dense `nd x nd` row-major element matrix (`nd = nen * ndof_per_node`).
+    pub ke: Vec<f64>,
+    /// Element residual contribution, length `nd`.
+    pub re: Vec<f64>,
+    /// Writes to elemental fields: `(field name, values for this element)`.
+    pub field_writes: Vec<(String, Vec<f64>)>,
+}
+
+/// Host (f64) reference implementation of an element kernel.
+pub trait CpuElementKernel: Send + Sync {
+    fn compute(&self, data: &GlobalData, e: usize, out: &mut ElementOutput);
+}

@@ -1,0 +1,245 @@
+//! Steel cantilever under self-weight, assembled on the GPU.
+//!
+//! Shows a *user-defined plugin* (`BodyForcePlugin`) that
+//!   * adds a global field `gravity` and an elemental field `density`, and
+//!   * contributes a second assembly kernel on the same element block,
+//!
+//! without touching the core library.
+//!
+//! Run: `cargo run --release --example cantilever [nx ny nz] [--f64]`
+
+use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::*;
+use std::sync::Arc;
+use std::time::Instant;
+
+// ------------------------------------------------------------ user plugin ---
+struct BodyForce;
+
+impl ElementKernel for BodyForce {
+    fn name(&self) -> &str {
+        "hex8_body_force"
+    }
+    fn nodes_per_element(&self) -> Option<usize> {
+        Some(8)
+    }
+    fn dim(&self) -> Option<usize> {
+        Some(3)
+    }
+    fn fields(&self) -> Vec<FieldSpec> {
+        vec![
+            FieldSpec::element("density", 1),
+            FieldSpec::global("gravity", 3),
+        ]
+    }
+    fn wgsl(&self) -> String {
+        // consistent body load  f_a = integral(N_a rho g) dV  (external, so subtracted from R)
+        r#"
+fn bf_sign(a: u32) -> vec3<real> {
+    return vec3<real>(select(real(-1.0), real(1.0), ((a + 1u) & 2u) != 0u),
+                     select(real(-1.0), real(1.0), (a & 2u) != 0u),
+                     select(real(-1.0), real(1.0), a >= 4u));
+}
+fn element_kernel(e: u32) {
+    let rho = density_get(e, 0u);
+    let g = vec3<real>(gravity_get(0u, 0u), gravity_get(0u, 1u), gravity_get(0u, 2u));
+    var x: array<vec3<real>, 8>;
+    for (var a = 0u; a < 8u; a++) {
+        let n = node_of(e, a);
+        x[a] = vec3<real>(coords_get(n, 0u), coords_get(n, 1u), coords_get(n, 2u));
+    }
+    var wn: array<real, 8>;
+    for (var q = 0u; q < 8u; q++) {
+        let xi = bf_sign(q) * 0.5773502691896258;
+        var c0 = vec3<real>(0.0); var c1 = vec3<real>(0.0); var c2 = vec3<real>(0.0);
+        for (var a = 0u; a < 8u; a++) {
+            let s = bf_sign(a);
+            c0 += x[a] * (0.125 * s.x * (1.0 + s.y * xi.y) * (1.0 + s.z * xi.z));
+            c1 += x[a] * (0.125 * s.y * (1.0 + s.x * xi.x) * (1.0 + s.z * xi.z));
+            c2 += x[a] * (0.125 * s.z * (1.0 + s.x * xi.x) * (1.0 + s.y * xi.y));
+        }
+        let detj = dot(c0, cross(c1, c2));
+        for (var a = 0u; a < 8u; a++) {
+            let s = bf_sign(a);
+            wn[a] += 0.125 * (1.0 + s.x * xi.x) * (1.0 + s.y * xi.y) * (1.0 + s.z * xi.z) * detj;
+        }
+    }
+    for (var a = 0u; a < 8u; a++) {
+        for (var i = 0u; i < 3u; i++) { add_r(e, 3u * a + i, -rho * g[i] * wn[a]); }
+    }
+}
+"#
+        .into()
+    }
+}
+
+struct BodyForcePlugin;
+impl Plugin for BodyForcePlugin {
+    fn name(&self) -> &str {
+        "body-force"
+    }
+    fn kernels(&self) -> Vec<Arc<dyn ElementKernel>> {
+        vec![Arc::new(BodyForce)]
+    }
+}
+
+// ------------------------------------------------------------------- main ---
+fn main() -> Result<()> {
+    let f64_mode = std::env::args().any(|a| a == "--f64");
+    let args: Vec<usize> = std::env::args()
+        .skip(1)
+        .filter_map(|a| a.parse().ok())
+        .collect();
+    let (nx, ny, nz) = if args.len() == 3 {
+        (args[0], args[1], args[2])
+    } else {
+        (80, 6, 6)
+    };
+    let (len, b, h) = (10.0, 1.0, 1.0);
+    let (young, nu, rho, grav) = (210e9, 0.3, 7850.0, 9.81);
+
+    // global data
+    let (coords, conn) = mesh_gen::box_hex8(nx, ny, nz, len, b, h);
+    let mut data = GlobalData::new(3, 3, coords)?;
+    data.add_block(
+        "beam",
+        8,
+        &conn,
+        &["hex8_elastic", "hex8_body_force", "von_mises"],
+    )?;
+
+    let mut plugins = PluginManager::new();
+    plugins
+        .add(elements::ElasticityPlugin)?
+        .add(plugins::VonMisesPlugin)?
+        .add(BodyForcePlugin)?;
+    plugins.setup(&mut data)?;
+    data.field_mut("youngs_modulus")?.fill(young);
+    data.field_mut("poisson_ratio")?.fill(nu);
+    data.field_mut("density")?.fill(rho);
+    data.field_mut("gravity")?
+        .data
+        .copy_from_slice(&[0.0, 0.0, -grav]);
+
+    let names: Vec<_> = data
+        .fields
+        .iter()
+        .map(|(_, f)| format!("{}({:?}x{})", f.spec.name, f.spec.location, f.ncomp()))
+        .collect();
+    println!("plugins : {:?}", plugins.plugin_names());
+    println!("fields  : {}", names.join(", "));
+
+    // GPU setup
+    let ctx = GpuContext::new()?;
+    let precision = if f64_mode {
+        Precision::F64
+    } else {
+        Precision::F32
+    };
+    println!(
+        "device  : {}  [{precision:?}, f64 supported: {}]",
+        ctx.describe(),
+        ctx.supports_f64()
+    );
+    let t = Instant::now();
+    let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, precision)?;
+    println!(
+        "mesh    : {} elems, {} dofs, nnz(K) = {}, {} colors  (setup {:.0} ms)",
+        data.num_elements(),
+        data.num_dofs(),
+        asm.pattern().nnz(),
+        asm.colors_per_block[0],
+        t.elapsed().as_secs_f64() * 1e3
+    );
+
+    // assemble on GPU
+    asm.assemble();
+    asm.sync()?;
+    let t = Instant::now();
+    const REPS: usize = 5;
+    for _ in 0..REPS {
+        asm.assemble();
+    }
+    asm.sync()?;
+    println!(
+        "assembly: {:.2} ms per K+R assembly on GPU",
+        t.elapsed().as_secs_f64() * 1e3 / REPS as f64
+    );
+
+    // one Newton step (exact for linear elasticity): K du = -R, du = 0 on x = 0
+    let mut k = asm.download_stiffness()?;
+    let mut rhs: Vec<f64> = asm.download_residual()?.iter().map(|r| -r).collect();
+    let mut bc = Vec::new();
+    for n in 0..data.num_nodes() {
+        if data.coords().get(n, 0) < 1e-12 {
+            bc.extend((0..3).map(|c| (data.dof(n, c), 0.0)));
+        }
+    }
+    solver::apply_dirichlet(&mut k, &mut rhs, &bc);
+    let mut du = vec![0.0; data.num_dofs()];
+    let t = Instant::now();
+    let st = solver::pcg(&k, &rhs, &mut du, 1e-10, 20_000)?;
+    println!(
+        "solve   : PCG {} its in {:.0} ms",
+        st.iterations,
+        t.elapsed().as_secs_f64() * 1e3
+    );
+    for (u, d) in data
+        .field_mut(names::DISPLACEMENT)?
+        .data
+        .iter_mut()
+        .zip(&du)
+    {
+        *u += d;
+    }
+
+    // re-assemble at the new state (residual check + stresses), post-process
+    asm.upload_field(&data, names::DISPLACEMENT)?;
+    asm.assemble();
+    asm.run_stage(Stage::PostProcess);
+    let r = asm.download_residual()?;
+    for f in ["stress", "von_mises"] {
+        asm.download_field(&mut data, f)?;
+    }
+    let free_res = (0..data.num_dofs())
+        .filter(|d| !bc.iter().any(|(b, _)| b == d))
+        .map(|d| r[d].abs())
+        .fold(0.0, f64::max);
+    let reaction_z: f64 = bc
+        .iter()
+        .filter(|(d, _)| d % 3 == 2)
+        .map(|(d, _)| r[*d])
+        .sum();
+
+    let tip = (0..data.num_nodes())
+        .filter(|&n| (data.coords().get(n, 0) - len).abs() < 1e-9)
+        .map(|n| data.field(names::DISPLACEMENT).unwrap().get(n, 2))
+        .sum::<f64>()
+        / ((ny + 1) * (nz + 1)) as f64;
+    let q = rho * grav * b * h;
+    let inertia = b * h.powi(3) / 12.0;
+    let tip_beam = -q * len.powi(4) / (8.0 * young * inertia);
+    let vm_max = data
+        .field("von_mises")?
+        .data
+        .iter()
+        .cloned()
+        .fold(0.0, f64::max);
+
+    println!(
+        "check   : max |R| at free dofs = {free_res:.2e} N, reaction Fz = {reaction_z:.4e} N (weight {:.4e} N)",
+        q * len
+    );
+    println!(
+        "result  : tip deflection {tip:.4e} m (Euler-Bernoulli {tip_beam:.4e} m, ratio {:.3})",
+        tip / tip_beam
+    );
+    println!(
+        "          max von Mises (element average) {:.3e} Pa",
+        vm_max
+    );
+
+    io::write_vtk(&data, "cantilever.vtk").map_err(|e| Error::Mesh(e.to_string()))?;
+    println!("wrote cantilever.vtk");
+    Ok(())
+}

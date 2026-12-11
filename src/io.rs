@@ -1,0 +1,62 @@
+//! Legacy-VTK export of the mesh and *every* registered field, including
+//! fields added by plugins (open with ParaView / VisIt).
+
+use crate::data::GlobalData;
+use crate::field::Location;
+use std::io::{BufWriter, Write};
+
+pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+    let mut w = BufWriter::new(std::fs::File::create(path)?);
+    writeln!(
+        w,
+        "# vtk DataFile Version 3.0\nprisma\nASCII\nDATASET UNSTRUCTURED_GRID"
+    )?;
+    writeln!(w, "POINTS {} double", data.num_nodes())?;
+    for n in 0..data.num_nodes() {
+        let p = data.coords().entity(n);
+        let z = if data.dim > 2 { p[2] } else { 0.0 };
+        writeln!(w, "{} {} {}", p[0], p.get(1).copied().unwrap_or(0.0), z)?;
+    }
+    let ne = data.num_elements();
+    writeln!(w, "CELLS {ne} {}", ne + data.connectivity.len())?;
+    for e in 0..ne {
+        let nodes = data.element_nodes(e);
+        write!(w, "{}", nodes.len())?;
+        for n in nodes {
+            write!(w, " {n}")?;
+        }
+        writeln!(w)?;
+    }
+    writeln!(w, "CELL_TYPES {ne}")?;
+    for e in 0..ne {
+        let t = match (data.dim, data.element_nodes(e).len()) {
+            (3, 8) => 12, // hexahedron
+            (3, 4) => 10, // tetra
+            (2, 4) => 9,  // quad
+            (2, 3) => 5,  // triangle
+            _ => 2,       // poly-vertex fallback
+        };
+        writeln!(w, "{t}")?;
+    }
+    for (loc, header) in [
+        (Location::Node, "POINT_DATA"),
+        (Location::Element, "CELL_DATA"),
+    ] {
+        writeln!(w, "{header} {}", data.count(loc))?;
+        for (_, f) in data.fields.iter().filter(|(_, f)| f.spec.location == loc) {
+            writeln!(
+                w,
+                "FIELD {} 1\n{} {} {} double",
+                f.spec.name,
+                f.spec.name,
+                f.ncomp(),
+                f.len_entities()
+            )?;
+            for chunk in f.data.chunks(f.ncomp()) {
+                let s: Vec<String> = chunk.iter().map(|v| format!("{v:e}")).collect();
+                writeln!(w, "{}", s.join(" "))?;
+            }
+        }
+    }
+    Ok(())
+}

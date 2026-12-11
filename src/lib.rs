@@ -1,0 +1,62 @@
+//! # Prisma — parallel finite element kernel
+//!
+//! * **Global data** ([`GlobalData`]): nodal coordinates, element connectivity
+//!   (flat CSR vector), displacement and every other nodal / elemental /
+//!   global quantity live in flat global arrays. Plugins extend the set of
+//!   arrays at run time through [`GlobalData::register_field`].
+//! * **Element kernels** ([`ElementKernel`]): WGSL compute code (plus an
+//!   optional f64 host twin) provided by [`Plugin`]s.
+//! * **GPU assembly** ([`gpu::GpuAssembler`]): element residuals and
+//!   stiffness matrices are scattered into the global CSR matrix and residual
+//!   vector on any GPU supported by `wgpu` (Vulkan, Metal, DX12, GL, WebGPU),
+//!   race-free via element coloring.
+//!
+//! ```no_run
+//! use prisma::*;
+//! let (coords, conn) = mesh_gen::box_hex8(10, 2, 2, 10.0, 1.0, 1.0);
+//! let mut data = GlobalData::new(3, 3, coords)?;
+//! data.add_block("solid", 8, &conn, &["hex8_elastic", "von_mises"])?;
+//!
+//! let mut plugins = PluginManager::new();
+//! plugins.add(elements::ElasticityPlugin)?.add(plugins::VonMisesPlugin)?;
+//! plugins.setup(&mut data)?;                       // registers all plugin fields
+//!
+//! let gpu = gpu::GpuContext::new()?;
+//! let asm = gpu::GpuAssembler::new(&gpu, &data, &plugins)?;
+//! asm.assemble();                                   // K and R on the GPU
+//! let k = asm.download_stiffness()?;
+//! let r = asm.download_residual()?;
+//! # Ok::<(), prisma::Error>(())
+//! ```
+
+#![allow(clippy::needless_range_loop)] // index loops read best in tensor code
+
+pub mod coloring;
+pub mod cpu;
+pub mod data;
+pub mod error;
+pub mod field;
+pub mod gpu;
+pub mod io;
+pub mod kernel;
+pub mod mesh_gen;
+pub mod plugin;
+pub mod solver;
+pub mod sparsity;
+
+pub mod elements {
+    pub mod hex8_elastic;
+    pub use hex8_elastic::{ElasticityPlugin, Hex8Elastic};
+}
+
+pub mod plugins {
+    pub mod von_mises;
+    pub use von_mises::VonMisesPlugin;
+}
+
+pub use data::{ElementBlock, GlobalData, names};
+pub use error::{Error, Result};
+pub use field::{Field, FieldId, FieldSpec, Location};
+pub use kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
+pub use plugin::{Plugin, PluginManager};
+pub use sparsity::{CsrMatrix, CsrPattern};
