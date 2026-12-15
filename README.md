@@ -12,7 +12,8 @@ src/
   plugin.rs       Plugin, PluginManager              – registers fields and kernels
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
   cpu.rs          host reference assembler
-  solver.rs       Dirichlet elimination, Jacobi-PCG (f64)
+  solver.rs       Dirichlet elimination, PCG with pluggable preconditioner (f64)
+  amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
   elements/       hex8_elastic  (8-node hex, small-strain isotropic elasticity, 2×2×2 Gauss)
   plugins/        von_mises     (post-processing kernel)
   io.rs           legacy VTK export of every field
@@ -84,7 +85,7 @@ let ctx = gpu::GpuContext::new()?;                   // honours WGPU_BACKEND / W
 let asm = gpu::GpuAssembler::new(&ctx, &data, &plugins)?;
 asm.assemble();
 let (k, r) = (asm.download_stiffness()?, asm.download_residual()?);
-// ... solve, update `displacement`, then:
+// ... apply Dirichlet conditions, solve (see "Linear solver"), update `displacement`, then:
 asm.upload_field(&data, names::DISPLACEMENT)?;
 asm.run_stage(Stage::PostProcess);
 asm.download_field(&mut data, "von_mises")?;
@@ -94,7 +95,46 @@ asm.download_field(&mut data, "von_mises")?;
 cargo test --release
 cargo run --release --example cantilever            # 80x6x6 steel cantilever under self-weight
 cargo run --release --example cantilever -- --f64   # f64 device precision
+cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 ```
+
+## Linear solver
+
+The system is solved on the host with preconditioned conjugate gradients in f64. `solver::pcg_with` takes any `solver::Preconditioner`. Two are included:
+
+* `solver::Jacobi`: point Jacobi. `solver::pcg` uses it and keeps its old signature.
+* `amg::Amg`: smoothed-aggregation algebraic multigrid (Vaněk, Mandel & Brezina 1996), written in Rust with `rayon` as its only dependency.
+
+```rust
+solver::apply_dirichlet(&mut k, &mut rhs, &bc);
+let mut amg = amg::Amg::for_model(&k, &data, &amg::AmgOptions::default())?;  // reuse across solves
+let stats = solver::pcg_with(&k, &rhs, &mut du, &mut amg, 1e-10, 1000)?;
+// one-shot: solver::amg_pcg(&k, &data, &rhs, &mut du, 1e-10, 1000)?
+```
+
+How the AMG works:
+
+* **Coarsening.** All dofs of a mesh node are aggregated together. The near-nullspace is the rigid-body modes from `coords` when `ndof_per_node == dim`, and one constant per component otherwise.
+* **Prolongator.** A local QR of the near-nullspace on each aggregate gives the tentative prolongator; dependent columns are dropped. It is then smoothed with `ω = 4/(3 λ_max(D⁻¹A))`, where λ is estimated by Lanczos.
+* **Coarse levels.** Coarse operators are Galerkin products `PᵀAP`, and the coarsest level is solved with dense LDLᵀ.
+* **Cycle.** The preconditioner is one symmetric V-cycle with a Jacobi-Chebyshev smoother of degree 2. Damped Jacobi and symmetric Gauss–Seidel are available through `AmgOptions`.
+* **Dirichlet rows.** Rows left by `apply_dirichlet`, with only their unit diagonal, are detected and kept out of coarsening.
+* **Reduced systems.** `Amg::new` also accepts a reduced system with the eliminated dofs removed, given `DofBlocks` and a `NearNullspace`.
+* **Memory.** The fine matrix is borrowed, not copied. `amg.report()` prints the levels, operator complexity and a setup-time breakdown, and `amg.memory_report()` gives a `MemoryReport`.
+* **Reproducibility.** SpMV, SpGEMM and the vector kernels run in parallel. Dot products are reduced over fixed-size chunks, so a solve is bit-identical for any number of threads.
+
+Steel Hex8, clamped at x = 0, CPU with 2 threads. PCG time includes the AMG setup. The cantilever rows come from `examples/cantilever.rs`. The cube rows use the same element, assembled on the host by the standalone harness the module was developed in:
+
+| Problem | dofs | Jacobi-PCG | SA-AMG-PCG |
+|---|---|---|---|
+| `cantilever` 80×6×6, rtol 1e-10 | 11,907 | 317 it, 0.13 s | 21 it, 0.13 s |
+| `cantilever` 160×12×12, rtol 1e-10 | 81,627 | 760 it, 1.71 s | 22 it, 0.98 s |
+| cube 40³, rtol 1e-8 | 201,720 | 356 it, 4.5 s | 17 it, 3.0 s |
+| cube 30³, ν = 0.49, 30 % distortion, rtol 1e-8 | 86,490 | 1884 it, 4.6 s | 53 it, 1.8 s |
+
+AMG iterations stay nearly flat under refinement: 19, 21 and 23 on a beam refined ×4, and 15, 16 and 16 on 3-D Poisson. Jacobi iterations grow like 1/h, so the speed-up grows with the mesh. The hierarchy costs about as much host memory as `K` (operator complexity ≈ 1.17). Setup is about half of the one-shot solve time, so keep the `Amg` across load cases, or across Newton steps while `K` changes little.
+
+`AmgOptions` defaults suit elasticity. Raise `strength_threshold` to 0.02–0.1 for strongly anisotropic or stretched meshes. `Smoother::Chebyshev { degree: 1, .. }` is about 20 % cheaper on easy problems but much weaker on hard ones.
 
 ## Verification (run on Mesa lavapipe, Vulkan)
 
@@ -105,6 +145,7 @@ cargo run --release --example cantilever -- --f64   # f64 device precision
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
+| SA-AMG (`tests/amg_tests.rs`) | rigid-body modes in ker K; `P_tent B_c = B` with orthonormal columns; symmetric SPD V-cycle for all smoothers; same solution as Jacobi-PCG and as the eliminated system; bit-identical on 1 and 3 threads |
 
 ## Memory footprint
 
@@ -119,15 +160,17 @@ The cantilever example prints all of these at the end. For its 80×6×6 Hex8 mes
 
 | | f32 device | f64 device |
 |---|---|---|
-| Host total (data + pattern + K + PCG) | 13.3 MiB | 13.3 MiB |
+| Host total (data + pattern + K + SA-AMG-PCG) | 22.4 MiB | 22.4 MiB |
+| Host total with `--jacobi` | 13.3 MiB | 13.3 MiB |
 | GPU persistent buffers | 9.7 MiB | 13.0 MiB |
 | GPU peak incl. readback staging | 12.7 MiB | 19.0 MiB |
 | GPU per element | 4.5 KiB | 6.8 KiB |
 
-The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate device memory. On the host, the downloaded `K` in f64 dominates.
+The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate device memory. On the host, the downloaded `K` in f64 dominates, followed by the AMG hierarchy (9.1 MiB here, listed per level).
 
 ## Current limits and natural next steps
 
-* The linear solve runs on the host (Jacobi-PCG). `device_buffers()` exposes the device `K` and `R` so a GPU Krylov solver can be chained without a round trip.
+* The linear solve runs on the host (SA-AMG-PCG or Jacobi-PCG). `device_buffers()` exposes the device `K` and `R` so a GPU Krylov solver can be chained without a round trip. The Chebyshev V-cycle needs only SpMV and axpy, so it maps directly onto WGSL, while the AMG setup can stay on the host.
+* AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler.
 * Only one element formulation is included (Hex8 elasticity). Tet4, Hex20, 2-D elements and nonlinear materials go in as further plugins without core changes.

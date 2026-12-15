@@ -1,0 +1,508 @@
+//! Smoothed-aggregation algebraic multigrid (SA-AMG) preconditioner.
+//!
+//! Pure Rust; the kernels are parallelised with rayon. The method follows
+//! Vaněk, Mandel & Brezina, *Computing* 56 (1996):
+//!
+//! 1. strength graph on mesh nodes (all dofs of a node coarsen together),
+//! 2. three-phase standard aggregation,
+//! 3. tentative prolongator from a local QR of the near-nullspace — rigid
+//!    body modes for elasticity, constants for scalar problems,
+//! 4. prolongator smoothing `P = (I − ω D⁻¹A) P_tent`, `ω = 4/(3 λ_max(D⁻¹A))`,
+//! 5. Galerkin coarse operators `A_c = Pᵀ A P`, recursively,
+//! 6. symmetric V-cycle (Chebyshev, Jacobi or symmetric Gauss–Seidel) with a
+//!    dense LDLᵀ solve on the coarsest level.
+//!
+//! The V-cycle is symmetric positive definite, so [`Amg`] is a
+//! [`Preconditioner`] for
+//! [`pcg_with`](crate::solver::pcg_with). The fine matrix is borrowed, not copied.
+//!
+//! ```no_run
+//! # use prisma::*;
+//! # fn f(k: &CsrMatrix, data: &GlobalData, rhs: &[f64], du: &mut [f64]) -> Result<()> {
+//! use prisma::amg::{Amg, AmgOptions};
+//! let mut amg = Amg::for_model(k, data, &AmgOptions::default())?;
+//! println!("{}", amg.report());
+//! let stats = solver::pcg_with(k, rhs, du, &mut amg, 1e-10, 500)?;
+//! # Ok(()) }
+//! ```
+
+pub mod aggregate;
+pub mod dense;
+pub mod nullspace;
+pub mod smoother;
+pub mod sparse;
+
+pub use aggregate::DofBlocks;
+pub use nullspace::NearNullspace;
+pub use smoother::Smoother;
+pub use sparse::{CsrRef, SpMat};
+
+use crate::data::GlobalData;
+use crate::error::{Error, Result};
+use crate::memory::{MemSpace, MemoryReport};
+use crate::solver::Preconditioner;
+use crate::sparsity::CsrMatrix;
+use dense::DenseLdl;
+use rayon::prelude::*;
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub struct AmgOptions {
+    /// Strength threshold θ. 0 = every nonzero block is strong (standard for
+    /// elasticity); 0.02–0.1 helps with strong anisotropy or stretched elements.
+    pub strength_threshold: f64,
+    /// Stop coarsening when a level has at most this many dofs.
+    pub max_coarse: usize,
+    pub max_levels: usize,
+    pub smoother: Smoother,
+    pub pre_sweeps: usize,
+    pub post_sweeps: usize,
+    /// ω·λ_max of the prolongator smoother (4/3 is the classical choice).
+    pub prolongator_damping: f64,
+    /// `false` = plain (unsmoothed) aggregation: cheaper setup, more iterations.
+    pub smooth_prolongator: bool,
+    /// A coarsest level larger than this is relaxed with Chebyshev instead of
+    /// factorised densely (guards against stalled coarsening).
+    pub max_direct: usize,
+    /// Lanczos steps for estimating λ_max(D⁻¹A).
+    pub eig_steps: usize,
+}
+
+impl Default for AmgOptions {
+    fn default() -> Self {
+        AmgOptions {
+            strength_threshold: 0.0,
+            max_coarse: 500,
+            max_levels: 15,
+            smoother: Smoother::default(),
+            pre_sweeps: 1,
+            post_sweeps: 1,
+            prolongator_damping: 4.0 / 3.0,
+            smooth_prolongator: true,
+            max_direct: 6000,
+            eig_steps: 12,
+        }
+    }
+}
+
+/// Fine level borrows the caller's matrix; coarse levels own theirs.
+enum LevelMat<'a> {
+    Fine(CsrRef<'a>),
+    Coarse(SpMat),
+}
+
+impl LevelMat<'_> {
+    fn view(&self) -> CsrRef<'_> {
+        match self {
+            LevelMat::Fine(a) => *a,
+            LevelMat::Coarse(a) => a.view(),
+        }
+    }
+}
+
+struct Level<'a> {
+    a: LevelMat<'a>,
+    p: SpMat,
+    r: SpMat, // Pᵀ
+    dinv: Vec<f64>,
+    lmax: f64,
+}
+
+enum Coarse {
+    Direct(DenseLdl),
+    Relax { a: SpMat, dinv: Vec<f64>, lmax: f64 },
+}
+
+/// Size of one level of the hierarchy.
+#[derive(Clone, Debug)]
+pub struct LevelInfo {
+    pub rows: usize,
+    pub nnz: usize,
+    pub nodes: usize,
+}
+
+pub struct Amg<'a> {
+    levels: Vec<Level<'a>>,
+    coarse: Coarse,
+    opts: AmgOptions,
+    info: Vec<LevelInfo>,
+    timings: Vec<(&'static str, f64)>,
+    setup_seconds: f64,
+    // work vectors per level (index L = coarsest)
+    x: Vec<Vec<f64>>,
+    b: Vec<Vec<f64>>,
+    r: Vec<Vec<f64>>,
+    d: Vec<Vec<f64>>,
+}
+
+impl<'a> Amg<'a> {
+    /// Hierarchy for the stiffness of `data`'s model, with the near-nullspace
+    /// chosen from the problem: rigid body modes when `ndof_per_node == dim`
+    /// (2-D/3-D elasticity), otherwise one constant per dof component.
+    ///
+    /// Works on the full dof numbering as produced by
+    /// [`apply_dirichlet`](crate::solver::apply_dirichlet): constrained rows,
+    /// which only have their unit diagonal left, are detected and kept out of
+    /// coarsening.
+    pub fn for_model(k: &'a CsrMatrix, data: &GlobalData, opts: &AmgOptions) -> Result<Self> {
+        let n = data.num_dofs();
+        let ndof = data.ndof_per_node;
+        let ns = if ndof == data.dim && (ndof == 2 || ndof == 3) {
+            NearNullspace::rigid_body_modes(&data.coords().data, data.dim)
+        } else {
+            NearNullspace::constant(n, ndof)
+        };
+        Self::new(k, &DofBlocks::uniform(n, ndof), &ns, opts)
+    }
+
+    /// Hierarchy for the SPD matrix `a`. `blocks` groups dofs into mesh nodes;
+    /// `ns` is the near-nullspace on the same dofs.
+    pub fn new(
+        a: impl Into<CsrRef<'a>>,
+        blocks: &DofBlocks,
+        ns: &NearNullspace,
+        opts: &AmgOptions,
+    ) -> Result<Self> {
+        let a: CsrRef<'a> = a.into();
+        let t0 = Instant::now();
+        let n = a.nrows;
+        let err = |m: String| Err(Error::Solver(format!("AMG: {m}")));
+        if a.ncols != n {
+            return err(format!("matrix is {}×{}, must be square", a.nrows, a.ncols));
+        }
+        if blocks.ndofs() != n {
+            return err(format!(
+                "dof blocks cover {} dofs, matrix has {n}",
+                blocks.ndofs()
+            ));
+        }
+        if ns.ndofs() != n {
+            return err(format!(
+                "near-nullspace has {} rows, matrix has {n}",
+                ns.ndofs()
+            ));
+        }
+
+        // Zero the near-nullspace on decoupled rows (only a diagonal entry left).
+        let k = ns.k;
+        let mut bns = ns.data.clone();
+        let decoupled: Vec<bool> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let (c, v) = a.row(i);
+                c.iter().zip(v).all(|(&j, &x)| j as usize == i || x == 0.0)
+            })
+            .collect();
+        for i in (0..n).filter(|&i| decoupled[i]) {
+            bns[i * k..(i + 1) * k].fill(0.0);
+        }
+
+        let mut tm: Vec<(&'static str, f64)> = Vec::new();
+        let mut tick = Instant::now();
+        let mut lap = |tm: &mut Vec<(&'static str, f64)>, name: &'static str| {
+            let e = tick.elapsed().as_secs_f64();
+            tick = Instant::now();
+            match tm.iter_mut().find(|x| x.0 == name) {
+                Some(x) => x.1 += e,
+                None => tm.push((name, e)),
+            }
+        };
+
+        let mut levels: Vec<Level<'a>> = Vec::new();
+        let mut info = Vec::new();
+        let mut cur = LevelMat::Fine(a);
+        let mut cur_blocks = blocks.clone();
+        let mut cur_b = bns;
+        loop {
+            let av = cur.view();
+            let diag = av.diagonal();
+            if levels.is_empty()
+                && let Some((row, d)) = diag
+                    .iter()
+                    .enumerate()
+                    .find(|(_, d)| d.is_nan() || **d <= 0.0)
+            {
+                return err(format!("matrix is not SPD: diagonal[{row}] = {d:e}"));
+            }
+            let dinv: Vec<f64> = diag
+                .iter()
+                .map(|&d| if d > 0.0 { 1.0 / d } else { 0.0 })
+                .collect();
+            let lmax = smoother::lambda_max_dinv_a(av, &dinv, opts.eig_steps);
+            lap(&mut tm, "diagonal + λmax");
+            info.push(LevelInfo {
+                rows: av.nrows,
+                nnz: av.nnz(),
+                nodes: cur_blocks.nnodes(),
+            });
+
+            if av.nrows <= opts.max_coarse || levels.len() + 1 >= opts.max_levels {
+                break;
+            }
+            let (sp, si, sw) = aggregate::strength_graph(av, &cur_blocks, opts.strength_threshold);
+            lap(&mut tm, "strength graph");
+            let (agg, nagg) = aggregate::standard_aggregation(&sp, &si, &sw);
+            lap(&mut tm, "aggregation");
+            let (pt, bc, cblocks) =
+                aggregate::tentative_prolongator(&cur_blocks, &agg, nagg, &cur_b, k);
+            lap(&mut tm, "tentative prolongator");
+            if pt.ncols == 0 || pt.ncols as f64 > 0.85 * av.nrows as f64 {
+                break; // coarsening stalled
+            }
+            let p = if opts.smooth_prolongator {
+                let ap = av.matmul(pt.view());
+                pt.view().add_scaled(
+                    1.0,
+                    ap.view(),
+                    -opts.prolongator_damping / lmax,
+                    Some(&dinv),
+                )
+            } else {
+                pt
+            };
+            lap(&mut tm, "prolongator smoothing");
+            let r = p.view().transpose();
+            let ap = av.matmul(p.view());
+            lap(&mut tm, "A·P");
+            let ac = r.view().matmul(ap.view());
+            drop(ap);
+            lap(&mut tm, "Pᵀ·(AP)");
+            let fine = std::mem::replace(&mut cur, LevelMat::Coarse(ac));
+            levels.push(Level {
+                a: fine,
+                p,
+                r,
+                dinv,
+                lmax,
+            });
+            cur_blocks = cblocks;
+            cur_b = bc;
+        }
+
+        // Coarsest level.
+        let av = cur.view();
+        let nc = av.nrows;
+        let coarse = if nc <= opts.max_direct {
+            Coarse::Direct(DenseLdl::new(av.to_dense(), nc))
+        } else {
+            let dg = av.diagonal();
+            let dinv: Vec<f64> = dg
+                .iter()
+                .map(|&d| if d > 0.0 { 1.0 / d } else { 0.0 })
+                .collect();
+            let lmax = smoother::lambda_max_dinv_a(av, &dinv, opts.eig_steps);
+            let a = match cur {
+                LevelMat::Coarse(m) => m,
+                LevelMat::Fine(f) => SpMat {
+                    nrows: f.nrows,
+                    ncols: f.ncols,
+                    ptr: f.ptr.to_vec(),
+                    idx: f.idx.to_vec(),
+                    val: f.val.to_vec(),
+                },
+            };
+            Coarse::Relax { a, dinv, lmax }
+        };
+        lap(&mut tm, "coarse solver");
+
+        let mk = || info.iter().map(|l| vec![0.0; l.rows]).collect::<Vec<_>>();
+        Ok(Amg {
+            levels,
+            coarse,
+            opts: opts.clone(),
+            timings: tm,
+            setup_seconds: t0.elapsed().as_secs_f64(),
+            x: mk(),
+            b: mk(),
+            r: mk(),
+            d: mk(),
+            info,
+        })
+    }
+
+    pub fn num_levels(&self) -> usize {
+        self.info.len()
+    }
+    pub fn levels(&self) -> &[LevelInfo] {
+        &self.info
+    }
+    pub fn setup_seconds(&self) -> f64 {
+        self.setup_seconds
+    }
+    /// Σ nnz(A_l) / nnz(A_0)
+    pub fn operator_complexity(&self) -> f64 {
+        self.info.iter().map(|l| l.nnz).sum::<usize>() as f64 / self.info[0].nnz.max(1) as f64
+    }
+    /// Σ rows(A_l) / rows(A_0)
+    pub fn grid_complexity(&self) -> f64 {
+        self.info.iter().map(|l| l.rows).sum::<usize>() as f64 / self.info[0].rows.max(1) as f64
+    }
+
+    /// Host memory of the hierarchy, one line per level. The borrowed fine
+    /// matrix is not included.
+    pub fn memory_report(&self) -> MemoryReport {
+        let mut rep = MemoryReport::new("SA-AMG hierarchy");
+        for (l, lev) in self.levels.iter().enumerate() {
+            if let LevelMat::Coarse(a) = &lev.a {
+                rep.add(
+                    format!("A{l}"),
+                    MemSpace::Host,
+                    a.memory_bytes(),
+                    format!("{}×{}, nnz {}", a.nrows, a.ncols, a.nnz()),
+                );
+            }
+            rep.add(
+                format!("P{l}, R{l} = P{l}ᵀ"),
+                MemSpace::Host,
+                lev.p.memory_bytes() + lev.r.memory_bytes(),
+                format!("{}×{}, nnz {} (×2)", lev.p.nrows, lev.p.ncols, lev.p.nnz()),
+            );
+            rep.add(
+                format!("D{l}⁻¹"),
+                MemSpace::Host,
+                lev.dinv.capacity() * 8,
+                format!("f64 × {}", lev.dinv.len()),
+            );
+        }
+        let lc = self.levels.len();
+        match &self.coarse {
+            Coarse::Direct(f) => {
+                let n = self.info[lc].rows;
+                rep.add(
+                    format!("A{lc} LDLᵀ"),
+                    MemSpace::Host,
+                    f.memory_bytes(),
+                    format!("dense {n}×{n}"),
+                )
+            }
+            Coarse::Relax { a, dinv, .. } => rep.add(
+                format!("A{lc} + D⁻¹"),
+                MemSpace::Host,
+                a.memory_bytes() + dinv.capacity() * 8,
+                format!("{}×{}, nnz {}", a.nrows, a.ncols, a.nnz()),
+            ),
+        }
+        let work: usize = [&self.x, &self.b, &self.r, &self.d]
+            .iter()
+            .map(|v| v.iter().map(|x| x.capacity() * 8).sum::<usize>())
+            .sum();
+        rep.add(
+            "V-cycle work vectors",
+            MemSpace::Host,
+            work,
+            "f64: x, b, r, d per level",
+        );
+        rep
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.memory_report().total(MemSpace::Host)
+    }
+
+    /// One symmetric V-cycle with zero initial guess: `z = M⁻¹ rhs`.
+    pub fn vcycle(&mut self, rhs: &[f64], z: &mut [f64]) {
+        let nl = self.levels.len();
+        let o = &self.opts;
+        self.b[0].copy_from_slice(rhs);
+        for l in 0..nl {
+            let lev = &self.levels[l];
+            let a = lev.a.view();
+            smoother::smooth(
+                o.smoother,
+                o.pre_sweeps,
+                a,
+                &lev.dinv,
+                lev.lmax,
+                &self.b[l],
+                &mut self.x[l],
+                &mut self.r[l],
+                &mut self.d[l],
+                true,
+            );
+            a.residual(&self.b[l], &self.x[l], &mut self.r[l]);
+            let (_, bn) = self.b.split_at_mut(l + 1);
+            lev.r.view().spmv(&self.r[l], &mut bn[0]);
+        }
+        match &self.coarse {
+            Coarse::Direct(f) => f.solve(&self.b[nl], &mut self.x[nl]),
+            Coarse::Relax { a, dinv, lmax } => smoother::smooth(
+                Smoother::Chebyshev {
+                    degree: 8,
+                    ratio: 100.0,
+                },
+                4,
+                a.view(),
+                dinv,
+                *lmax,
+                &self.b[nl],
+                &mut self.x[nl],
+                &mut self.r[nl],
+                &mut self.d[nl],
+                true,
+            ),
+        }
+        for l in (0..nl).rev() {
+            let lev = &self.levels[l];
+            let (xl, xn) = self.x.split_at_mut(l + 1);
+            lev.p.view().spmv_add(&xn[0], &mut xl[l]);
+            smoother::smooth(
+                o.smoother,
+                o.post_sweeps,
+                lev.a.view(),
+                &lev.dinv,
+                lev.lmax,
+                &self.b[l],
+                &mut xl[l],
+                &mut self.r[l],
+                &mut self.d[l],
+                false,
+            );
+        }
+        z.copy_from_slice(&self.x[0]);
+    }
+
+    /// Level table, complexities and setup-time breakdown.
+    pub fn report(&self) -> String {
+        let mut s = format!(
+            "SA-AMG: {} levels, operator complexity {:.3}, grid complexity {:.3}, setup {:.3} s, {:.1} MiB\n",
+            self.num_levels(),
+            self.operator_complexity(),
+            self.grid_complexity(),
+            self.setup_seconds,
+            self.memory_bytes() as f64 / (1 << 20) as f64
+        );
+        s += "  level       rows      nodes          nnz   nnz/row\n";
+        for (i, l) in self.info.iter().enumerate() {
+            s += &format!(
+                "  {:>5} {:>10} {:>10} {:>12} {:>9.1}\n",
+                i,
+                l.rows,
+                l.nodes,
+                l.nnz,
+                l.nnz as f64 / l.rows.max(1) as f64
+            );
+        }
+        s += "  setup:";
+        for (n, t) in &self.timings {
+            s += &format!(" {n} {t:.3} s;");
+        }
+        let coarse = match &self.coarse {
+            Coarse::Direct(f) if f.dropped > 0 => {
+                format!("dense LDLᵀ ({} singular pivots dropped)", f.dropped)
+            }
+            Coarse::Direct(_) => "dense LDLᵀ".into(),
+            Coarse::Relax { .. } => "Chebyshev relaxation (coarsest level above max_direct)".into(),
+        };
+        s += &format!(
+            "\n  smoother {:?}, coarse solve: {coarse}\n",
+            self.opts.smoother
+        );
+        s
+    }
+}
+
+impl Preconditioner for Amg<'_> {
+    fn apply(&mut self, r: &[f64], z: &mut [f64]) {
+        self.vcycle(r, z);
+    }
+}

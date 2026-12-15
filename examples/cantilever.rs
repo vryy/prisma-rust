@@ -6,8 +6,12 @@
 //!
 //! without touching the core library.
 //!
-//! Run: `cargo run --release --example cantilever [nx ny nz] [--f64]`
+//! The linear system is solved with SA-AMG-preconditioned CG (`--jacobi` for
+//! the point-Jacobi preconditioner instead).
+//!
+//! Run: `cargo run --release --example cantilever [nx ny nz] [--f64] [--jacobi]`
 
+use prisma::amg::{Amg, AmgOptions};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::*;
 use std::sync::Arc;
@@ -86,6 +90,7 @@ impl Plugin for BodyForcePlugin {
 // ------------------------------------------------------------------- main ---
 fn main() -> Result<()> {
     let f64_mode = std::env::args().any(|a| a == "--f64");
+    let jacobi = std::env::args().any(|a| a == "--jacobi");
     let args: Vec<usize> = std::env::args()
         .skip(1)
         .filter_map(|a| a.parse().ok())
@@ -178,12 +183,26 @@ fn main() -> Result<()> {
     solver::apply_dirichlet(&mut k, &mut rhs, &bc);
     let mut du = vec![0.0; data.num_dofs()];
     let t = Instant::now();
-    let st = solver::pcg(&k, &rhs, &mut du, 1e-10, 20_000)?;
+    let (st, amg) = if jacobi {
+        (solver::pcg(&k, &rhs, &mut du, 1e-10, 20_000)?, None)
+    } else {
+        let mut m = Amg::for_model(&k, &data, &AmgOptions::default())?;
+        (
+            solver::pcg_with(&k, &rhs, &mut du, &mut m, 1e-10, 1_000)?,
+            Some(m),
+        )
+    };
     println!(
-        "solve   : PCG {} its in {:.0} ms",
+        "solve   : {}-PCG {} its in {:.0} ms",
+        if jacobi { "Jacobi" } else { "SA-AMG" },
         st.iterations,
         t.elapsed().as_secs_f64() * 1e3
     );
+    if let Some(m) = &amg {
+        for line in m.report().lines() {
+            println!("          {line}");
+        }
+    }
     for (u, d) in data
         .field_mut(names::DISPLACEMENT)?
         .data
@@ -255,12 +274,22 @@ fn main() -> Result<()> {
         2 * n * 8,
         format!("f64: 2 x {n}"),
     );
-    sys.add(
-        "PCG work vectors",
-        MemSpace::Host,
-        5 * n * 8,
-        format!("f64: r, z, p, Ap, diag^-1 (5 x {n})"),
-    );
+    if let Some(m) = &amg {
+        sys.add(
+            "PCG work vectors",
+            MemSpace::Host,
+            4 * n * 8,
+            format!("f64: r, z, p, Ap (4 x {n})"),
+        );
+        sys.extend(m.memory_report());
+    } else {
+        sys.add(
+            "PCG work vectors",
+            MemSpace::Host,
+            5 * n * 8,
+            format!("f64: r, z, p, Ap, diag^-1 (5 x {n})"),
+        );
+    }
     sys.add(
         "Dirichlet list",
         MemSpace::Host,

@@ -10,6 +10,8 @@
 //!   stiffness matrices are scattered into the global CSR matrix and residual
 //!   vector on any GPU supported by `wgpu` (Vulkan, Metal, DX12, GL, WebGPU),
 //!   race-free via element coloring.
+//! * **Linear solver** ([`solver`]): preconditioned CG on the host, with
+//!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]).
 //!
 //! ```no_run
 //! use prisma::*;
@@ -31,6 +33,7 @@
 
 #![allow(clippy::needless_range_loop)] // index loops read best in tensor code
 
+pub mod amg;
 pub mod coloring;
 pub mod cpu;
 pub mod data;
