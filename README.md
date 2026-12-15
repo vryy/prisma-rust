@@ -106,6 +106,26 @@ cargo run --release --example cantilever -- --f64   # f64 device precision
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
 
+## Memory footprint
+
+Every major container reports its own allocation as a `MemoryReport`, which prints as a table:
+
+* `data.memory_report()`: connectivity and every field, including plugin fields (host, f64, allocated capacity).
+* `asm.memory_report()`: every GPU buffer, with one line per field in the field arena, the transient readback staging buffer and the assembler's host copy of the CSR pattern. `asm.device_bytes()` gives persistent device memory.
+* `k.memory_report("K")`: the downloaded CSR matrix.
+* `memory::process_rss()`: current and peak resident memory of the process (Linux).
+
+The cantilever example prints all of these at the end. For its 80×6×6 Hex8 mesh (11,907 dofs):
+
+| | f32 device | f64 device |
+|---|---|---|
+| Host total (data + pattern + K + PCG) | 13.3 MiB | 13.3 MiB |
+| GPU persistent buffers | 9.7 MiB | 13.0 MiB |
+| GPU peak incl. readback staging | 12.7 MiB | 19.0 MiB |
+| GPU per element | 4.5 KiB | 6.8 KiB |
+
+The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate device memory. On the host, the downloaded `K` in f64 dominates.
+
 ## Current limits and natural next steps
 
 * The linear solve runs on the host (Jacobi-PCG). `device_buffers()` exposes the device `K` and `R` so a GPU Krylov solver can be chained without a round trip.

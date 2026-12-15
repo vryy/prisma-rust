@@ -331,3 +331,41 @@ fn gpu_multi_block_equals_single_block() {
         .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
     assert!(err < 1e-6 * kmax, "rel err {}", err / kmax);
 }
+
+#[test]
+fn memory_report_matches_layout() {
+    let Some(ctx) = gpu() else { return };
+    let (data, plugins, _) = model(3, 2, 2);
+    for (prec, pb) in [(gpu::Precision::F32, 4usize), (gpu::Precision::F64, 8)] {
+        if prec == gpu::Precision::F64 && !ctx.supports_f64() {
+            continue;
+        }
+        let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, prec).unwrap();
+        let rep = asm.memory_report();
+        let get = |n: &str| rep.items.iter().find(|i| i.name == n).unwrap().bytes;
+        let nnz = asm.pattern().nnz();
+        assert_eq!(get("K values"), nnz * pb);
+        assert_eq!(get("residual R"), data.num_dofs() * pb);
+        assert_eq!(get("scatter map"), data.num_elements() * 24 * 24 * 4);
+        let fields: usize = data.fields.iter().map(|(_, f)| f.data.len() * pb).sum();
+        let listed: usize = rep
+            .items
+            .iter()
+            .filter(|i| i.name.starts_with("field "))
+            .map(|i| i.bytes)
+            .sum();
+        assert_eq!(listed, fields);
+        let staging = get("readback staging");
+        assert_eq!(rep.total(MemSpace::Device), asm.device_bytes() + staging);
+        println!("{rep}");
+    }
+    let host = data.memory_report();
+    assert!(
+        host.total(MemSpace::Host)
+            >= data
+                .fields
+                .iter()
+                .map(|(_, f)| f.data.len() * 8)
+                .sum::<usize>()
+    );
+}

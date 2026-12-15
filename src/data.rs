@@ -3,6 +3,7 @@
 
 use crate::error::{Error, Result};
 use crate::field::{Field, FieldId, FieldRegistry, FieldSpec, Location};
+use crate::memory::{MemSpace, MemoryReport, vec_bytes};
 use std::ops::Range;
 
 /// Names of the fields every model owns.
@@ -150,6 +151,33 @@ impl GlobalData {
     pub fn field_mut(&mut self, name: &str) -> Result<&mut Field> {
         self.fields.get_mut(name)
     }
+    /// Host memory of the global arrays: connectivity plus every registered
+    /// field (allocated capacity).
+    pub fn memory_report(&self) -> MemoryReport {
+        let mut m = MemoryReport::new("Global data (host, f64 fields)");
+        m.add(
+            "connectivity",
+            MemSpace::Host,
+            vec_bytes(&self.connectivity),
+            format!("u32: {} entries", self.connectivity.len()),
+        );
+        m.add(
+            "elem_ptr",
+            MemSpace::Host,
+            vec_bytes(&self.elem_ptr),
+            format!("u32: {} elements + 1", self.num_elements()),
+        );
+        for (_, f) in self.fields.iter() {
+            m.add(
+                format!("field {}", f.spec.name),
+                MemSpace::Host,
+                vec_bytes(&f.data),
+                format!("f64: {:?} x {} comp", f.spec.location, f.ncomp()),
+            );
+        }
+        m
+    }
+
     pub fn coords(&self) -> &Field {
         self.fields
             .get(names::COORDS)

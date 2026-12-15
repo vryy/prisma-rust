@@ -3,6 +3,7 @@
 //! the global CSR value array without any searching on the device.
 
 use crate::data::GlobalData;
+use crate::memory::{MemSpace, MemoryReport, vec_bytes};
 
 /// Compressed-sparse-row pattern (structure only).
 #[derive(Clone, Debug)]
@@ -128,6 +129,32 @@ impl CsrMatrix {
                 .sum();
         }
     }
+    /// Host bytes held by this matrix (pattern + values).
+    pub fn memory_bytes(&self) -> usize {
+        vec_bytes(&self.pattern.row_ptr)
+            + vec_bytes(&self.pattern.col_idx)
+            + vec_bytes(&self.values)
+    }
+
+    pub fn memory_report(&self, name: &str) -> MemoryReport {
+        let mut m = MemoryReport::new(format!("{name} (host CSR)"));
+        let p = &self.pattern;
+        m.add(
+            "row_ptr",
+            MemSpace::Host,
+            vec_bytes(&p.row_ptr),
+            format!("u32: {} rows + 1", p.nrows),
+        );
+        m.add(
+            "col_idx",
+            MemSpace::Host,
+            vec_bytes(&p.col_idx),
+            format!("u32: nnz = {}", p.nnz()),
+        );
+        m.add("values", MemSpace::Host, vec_bytes(&self.values), "f64");
+        m
+    }
+
     pub fn diagonal(&self) -> Vec<f64> {
         (0..self.nrows()).map(|i| self.get(i, i)).collect()
     }

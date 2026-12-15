@@ -241,5 +241,82 @@ fn main() -> Result<()> {
 
     io::write_vtk(&data, "cantilever.vtk").map_err(|e| Error::Mesh(e.to_string()))?;
     println!("wrote cantilever.vtk");
+
+    // ------------------------------------------------------ memory report ---
+    use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
+    println!("\n================ memory footprint ================\n");
+    let host_data = data.memory_report();
+    let gpu_mem = asm.memory_report();
+    let mut sys = k.memory_report("Global stiffness K + solver");
+    let n = data.num_dofs();
+    sys.add(
+        "rhs, du",
+        MemSpace::Host,
+        2 * n * 8,
+        format!("f64: 2 x {n}"),
+    );
+    sys.add(
+        "PCG work vectors",
+        MemSpace::Host,
+        5 * n * 8,
+        format!("f64: r, z, p, Ap, diag^-1 (5 x {n})"),
+    );
+    sys.add(
+        "Dirichlet list",
+        MemSpace::Host,
+        bc.capacity() * std::mem::size_of::<(usize, f64)>(),
+        format!("{} dofs", bc.len()),
+    );
+    println!("{host_data}\n{gpu_mem}\n{sys}");
+
+    let mut all = MemoryReport::new("Summary");
+    all.add(
+        "global data",
+        MemSpace::Host,
+        host_data.total(MemSpace::Host),
+        "",
+    );
+    all.add(
+        "assembler (host side)",
+        MemSpace::Host,
+        gpu_mem.total(MemSpace::Host),
+        "",
+    );
+    all.add(
+        "linear system + solver",
+        MemSpace::Host,
+        sys.total(MemSpace::Host),
+        "",
+    );
+    all.add(
+        "persistent GPU buffers",
+        MemSpace::Device,
+        asm.device_bytes(),
+        "",
+    );
+    let gpu_peak = gpu_mem.total(MemSpace::Device);
+    all.add(
+        "transient staging (peak)",
+        MemSpace::Device,
+        gpu_peak - asm.device_bytes(),
+        "",
+    );
+    print!("{all}");
+    let ne = data.num_elements();
+    println!(
+        "  per element: host {} | GPU {}    per dof: host {} | GPU {}",
+        fmt_bytes(all.total(MemSpace::Host) / ne),
+        fmt_bytes(gpu_peak / ne),
+        fmt_bytes(all.total(MemSpace::Host) / n),
+        fmt_bytes(gpu_peak / n)
+    );
+    if let Some((rss, peak)) = process_rss() {
+        println!(
+            "  process RSS: current {}, peak {}  (includes GPU driver; a software",
+            fmt_bytes(rss),
+            fmt_bytes(peak)
+        );
+        println!("               driver such as lavapipe keeps \"GPU\" buffers in host RAM)");
+    }
     Ok(())
 }

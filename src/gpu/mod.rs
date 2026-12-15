@@ -12,6 +12,7 @@ use crate::coloring::ColorPlan;
 use crate::data::GlobalData;
 use crate::error::{Error, Result};
 use crate::kernel::Stage;
+use crate::memory::{MemSpace, MemoryReport};
 use crate::plugin::PluginManager;
 use crate::sparsity::{CsrMatrix, CsrPattern};
 use codegen::{FieldArenaLayout, IndexArenaLayout, WORKGROUP_SIZE};
@@ -173,6 +174,19 @@ pub struct GpuAssembler<'c> {
     cmds: Vec<DispatchCmd>,
     /// Number of colors used per block (diagnostics).
     pub colors_per_block: Vec<usize>,
+    sizes: DeviceSizes,
+}
+
+/// Byte sizes of the device buffers (recorded at construction).
+#[derive(Clone, Copy, Debug)]
+struct DeviceSizes {
+    index: u64,
+    index_layout: IndexArenaLayout,
+    map: u64,
+    field: u64,
+    k: u64,
+    r: u64,
+    uniform: u64,
 }
 
 fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
@@ -433,10 +447,20 @@ impl<'c> GpuAssembler<'c> {
             pipelines.push(pipeline);
         }
 
+        let sizes = DeviceSizes {
+            index: index_buf.size(),
+            index_layout: idx,
+            map: map_buf.size(),
+            field: field_buf.size(),
+            k: k_buf.size(),
+            r: r_buf.size(),
+            uniform: uniform_buf.size(),
+        };
         Ok(Self {
             ctx,
             precision,
             pattern,
+            sizes,
             fields,
             num_dofs: data.num_dofs(),
             field_buf,
@@ -554,6 +578,97 @@ impl<'c> GpuAssembler<'c> {
             .poll(wgpu::PollType::wait_indefinitely())
             .map(|_| ())
             .map_err(|e| Error::Gpu(format!("poll: {e}")))
+    }
+
+    /// Memory owned by this assembler: every GPU buffer (with a per-field
+    /// breakdown of the field arena), the host copy of the sparsity pattern,
+    /// and the transient staging buffer used by the largest download.
+    pub fn memory_report(&self) -> MemoryReport {
+        let s = &self.sizes;
+        let l = &s.index_layout;
+        let pb = self.precision.bytes();
+        let real = format!("{:?}", self.precision).to_lowercase();
+        let mut m = MemoryReport::new(format!("GPU assembler memory ({real} device data)"));
+        m.add(
+            "index arena",
+            MemSpace::Device,
+            s.index as usize,
+            format!(
+                "u32: elem_ptr {} + connectivity {} + color list {} + map_ptr {}",
+                l.conn - l.elem_ptr,
+                l.color - l.conn,
+                l.map_ptr - l.color,
+                l.total - l.map_ptr
+            ),
+        );
+        m.add(
+            "scatter map",
+            MemSpace::Device,
+            s.map as usize,
+            "u32: element dof pair -> CSR slot",
+        );
+        let mut in_fields = 0;
+        for f in &self.fields.slots {
+            let bytes = f.len * pb;
+            in_fields += bytes;
+            let loc = match f.len / f.ncomp.max(1) {
+                1 => "global".to_string(),
+                n => format!("{n} entities"),
+            };
+            m.add(
+                format!("field {}", f.name),
+                MemSpace::Device,
+                bytes,
+                format!("{real}: {loc} x {} comp", f.ncomp),
+            );
+        }
+        if (s.field as usize) > in_fields {
+            m.add(
+                "field arena padding",
+                MemSpace::Device,
+                s.field as usize - in_fields,
+                "",
+            );
+        }
+        m.add(
+            "K values",
+            MemSpace::Device,
+            s.k as usize,
+            format!("{real}: nnz = {}", self.pattern.nnz()),
+        );
+        m.add(
+            "residual R",
+            MemSpace::Device,
+            s.r as usize,
+            format!("{real}: {} dofs", self.num_dofs),
+        );
+        m.add(
+            "dispatch table",
+            MemSpace::Device,
+            s.uniform as usize,
+            format!("uniform: {} dispatches", self.cmds.len() + 1),
+        );
+        let staging = (s.k.max(s.r).max(s.field)) as usize;
+        m.add(
+            "readback staging",
+            MemSpace::Device,
+            staging,
+            "transient, freed after each download (peak)",
+        );
+        m.add(
+            "CSR pattern (host copy)",
+            MemSpace::Host,
+            crate::memory::vec_bytes(&self.pattern.row_ptr)
+                + crate::memory::vec_bytes(&self.pattern.col_idx),
+            "u32 row_ptr + col_idx (download_stiffness clones it)",
+        );
+        m
+    }
+
+    /// Persistent device memory in bytes (excludes the transient staging buffer).
+    pub fn device_bytes(&self) -> usize {
+        let s = &self.sizes;
+        (s.index + s.map + s.field + s.k + s.r + s.uniform) as usize
     }
 
     pub fn pattern(&self) -> &CsrPattern {
