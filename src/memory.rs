@@ -122,7 +122,7 @@ impl fmt::Display for MemoryReport {
 }
 
 /// Process memory as seen by the OS: `(current RSS, peak RSS)` in bytes.
-/// Linux only (reads `/proc/self/status`); `None` elsewhere.
+/// Linux and Android (reads `/proc/self/status`); `None` elsewhere.
 pub fn process_rss() -> Option<(usize, usize)> {
     let s = std::fs::read_to_string("/proc/self/status").ok()?;
     let kb = |key: &str| -> Option<usize> {
