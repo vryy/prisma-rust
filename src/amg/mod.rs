@@ -110,7 +110,42 @@ struct Level<'a> {
 
 enum Coarse {
     Direct(DenseLdl),
-    Relax { a: SpMat, dinv: Vec<f64>, lmax: f64 },
+    Relax { dinv: Vec<f64>, lmax: f64 },
+}
+
+/// Settings of the relaxation used when the coarsest level is too large to factorise.
+pub const COARSE_RELAX: (Smoother, usize) = (
+    Smoother::Chebyshev {
+        degree: 8,
+        ratio: 100.0,
+    },
+    4,
+);
+
+/// One level of a built hierarchy, as seen by [`Amg::hierarchy`].
+pub struct HierarchyLevel<'s> {
+    pub a: CsrRef<'s>,
+    pub p: CsrRef<'s>,
+    /// `Pᵀ`
+    pub r: CsrRef<'s>,
+    pub dinv: &'s [f64],
+    /// Estimate of λ_max(D⁻¹A)
+    pub lmax: f64,
+}
+
+/// Coarsest-level solver of a built hierarchy.
+pub enum CoarseSolve<'s> {
+    /// Dense pseudo-inverse (row-major `n × n`), applied as a matrix–vector product.
+    Inverse(Vec<f64>),
+    /// [`COARSE_RELAX`] sweeps on the coarsest matrix.
+    Relax { dinv: &'s [f64], lmax: f64 },
+}
+
+/// Read-only view of a built hierarchy, e.g. for uploading it to a GPU.
+pub struct Hierarchy<'s> {
+    pub levels: Vec<HierarchyLevel<'s>>,
+    pub coarse: CsrRef<'s>,
+    pub options: &'s AmgOptions,
 }
 
 /// Size of one level of the hierarchy.
@@ -123,6 +158,7 @@ pub struct LevelInfo {
 
 pub struct Amg<'a> {
     levels: Vec<Level<'a>>,
+    coarse_a: LevelMat<'a>,
     coarse: Coarse,
     opts: AmgOptions,
     info: Vec<LevelInfo>,
@@ -291,23 +327,14 @@ impl<'a> Amg<'a> {
                 .map(|&d| if d > 0.0 { 1.0 / d } else { 0.0 })
                 .collect();
             let lmax = smoother::lambda_max_dinv_a(av, &dinv, opts.eig_steps);
-            let a = match cur {
-                LevelMat::Coarse(m) => m,
-                LevelMat::Fine(f) => SpMat {
-                    nrows: f.nrows,
-                    ncols: f.ncols,
-                    ptr: f.ptr.to_vec(),
-                    idx: f.idx.to_vec(),
-                    val: f.val.to_vec(),
-                },
-            };
-            Coarse::Relax { a, dinv, lmax }
+            Coarse::Relax { dinv, lmax }
         };
         lap(&mut tm, "coarse solver");
 
         let mk = || info.iter().map(|l| vec![0.0; l.rows]).collect::<Vec<_>>();
         Ok(Amg {
             levels,
+            coarse_a: cur,
             coarse,
             opts: opts.clone(),
             timings: tm,
@@ -318,6 +345,34 @@ impl<'a> Amg<'a> {
             d: mk(),
             info,
         })
+    }
+
+    /// Read-only view of the levels, for uploading the hierarchy to a device.
+    pub fn hierarchy(&self) -> Hierarchy<'_> {
+        Hierarchy {
+            levels: self
+                .levels
+                .iter()
+                .map(|l| HierarchyLevel {
+                    a: l.a.view(),
+                    p: l.p.view(),
+                    r: l.r.view(),
+                    dinv: &l.dinv,
+                    lmax: l.lmax,
+                })
+                .collect(),
+            coarse: self.coarse_a.view(),
+            options: &self.opts,
+        }
+    }
+
+    /// The coarsest-level solver: a dense pseudo-inverse (computed here, so
+    /// call it once) or relaxation settings.
+    pub fn coarse_solve(&self) -> CoarseSolve<'_> {
+        match &self.coarse {
+            Coarse::Direct(f) => CoarseSolve::Inverse(f.inverse()),
+            Coarse::Relax { dinv, lmax } => CoarseSolve::Relax { dinv, lmax: *lmax },
+        }
     }
 
     pub fn num_levels(&self) -> usize {
@@ -365,6 +420,14 @@ impl<'a> Amg<'a> {
             );
         }
         let lc = self.levels.len();
+        if let LevelMat::Coarse(a) = &self.coarse_a {
+            rep.add(
+                format!("A{lc}"),
+                MemSpace::Host,
+                a.memory_bytes(),
+                format!("{}×{}, nnz {}", a.nrows, a.ncols, a.nnz()),
+            );
+        }
         match &self.coarse {
             Coarse::Direct(f) => {
                 let n = self.info[lc].rows;
@@ -375,11 +438,11 @@ impl<'a> Amg<'a> {
                     format!("dense {n}×{n}"),
                 )
             }
-            Coarse::Relax { a, dinv, .. } => rep.add(
-                format!("A{lc} + D⁻¹"),
+            Coarse::Relax { dinv, .. } => rep.add(
+                format!("D{lc}⁻¹"),
                 MemSpace::Host,
-                a.memory_bytes() + dinv.capacity() * 8,
-                format!("{}×{}, nnz {}", a.nrows, a.ncols, a.nnz()),
+                dinv.capacity() * 8,
+                format!("f64 × {}", dinv.len()),
             ),
         }
         let work: usize = [&self.x, &self.b, &self.r, &self.d]
@@ -425,13 +488,10 @@ impl<'a> Amg<'a> {
         }
         match &self.coarse {
             Coarse::Direct(f) => f.solve(&self.b[nl], &mut self.x[nl]),
-            Coarse::Relax { a, dinv, lmax } => smoother::smooth(
-                Smoother::Chebyshev {
-                    degree: 8,
-                    ratio: 100.0,
-                },
-                4,
-                a.view(),
+            Coarse::Relax { dinv, lmax } => smoother::smooth(
+                COARSE_RELAX.0,
+                COARSE_RELAX.1,
+                self.coarse_a.view(),
                 dinv,
                 *lmax,
                 &self.b[nl],

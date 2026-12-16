@@ -1,0 +1,1293 @@
+//! Preconditioned conjugate gradients on the GPU, with point-Jacobi or
+//! smoothed-aggregation AMG preconditioning.
+//!
+//! The AMG hierarchy is built on the host ([`Amg`]) and uploaded once; every
+//! PCG iteration then runs on the device: SpMV, the Chebyshev / Jacobi V-cycle,
+//! dot products and even the CG scalars `α`, `β`. Iterations are submitted in
+//! batches; the host only reads back a few scalars per batch to test
+//! convergence.
+//!
+//! Device layout (one bind group, every dispatch selects its operands through a
+//! dynamic-offset uniform):
+//!
+//! ```text
+//! @binding(0) uniform  Params        offsets/sizes of one dispatch
+//! @binding(1) storage  index arena   u32: row pointers + column indices of every matrix
+//! @binding(2) storage  value arena   real: matrix values, D⁻¹ per level, smoother
+//!                                    coefficients, dense coarse inverse
+//! @binding(3) storage  vector arena  real: PCG vectors and V-cycle work vectors
+//! @binding(4) storage  scalars       real: rz, pᵀAp, rᵀr, α, β, tolerance, status
+//! @binding(5) storage  partial sums  real: per-workgroup dot-product partials
+//! ```
+//!
+//! Dot products use a fixed reduction tree (1024 entries per workgroup, then one
+//! workgroup over the partials), so results do not depend on scheduling.
+//!
+//! **Precision.** With [`Precision::F64`] the device solve reaches any tolerance
+//! directly. With [`Precision::F32`], [`GpuPcg::solve`] wraps the device solve
+//! in f64 iterative refinement on the host (`r = b − K x` in f64, correction
+//! solved on the GPU to ~1e-5), so f64 accuracy is still reached on devices
+//! without `SHADER_F64` (Metal, WebGPU, most mobile GPUs).
+
+use super::{GpuContext, Precision, bytes_or_pad};
+use crate::amg::smoother::chebyshev_coefficients;
+use crate::amg::{Amg, COARSE_RELAX, CoarseSolve, CsrRef, Smoother};
+use crate::error::{Error, Result};
+use crate::memory::{MemSpace, MemoryReport};
+use crate::sparsity::CsrMatrix;
+use std::time::Instant;
+use wgpu::util::DeviceExt;
+
+const WG: u32 = 256;
+/// Threads per row in the vectorised SpMV (rows with many nonzeros).
+const LANES: u32 = 8;
+/// Vector entries reduced by one workgroup in the first dot-product pass.
+const DOT_CHUNK: u32 = 1024;
+/// Rows with at least this many nonzeros on average use the vectorised SpMV.
+const VEC_SPMV_MIN_NNZ_PER_ROW: f64 = 12.0;
+/// Largest coarse level applied as a dense inverse on the device.
+const MAX_DENSE_COARSE: usize = 2048;
+/// Default relative tolerance of each device solve inside f32 iterative refinement.
+/// With `K` rounded to f32 one device solve improves the true f64 residual by
+/// only ~30× on stiff elasticity, whatever its own tolerance, so solving each
+/// correction more accurately than this just costs iterations.
+const F32_INNER_RTOL: f64 = 3e-2;
+
+// Scalar slots.
+const S_RZ: u32 = 0;
+const S_PAP: u32 = 1;
+const S_RR: u32 = 2;
+const S_RZ_NEW: u32 = 3;
+const S_DONE: usize = 7;
+const S_ITER: usize = 8;
+const S_BB: u32 = 9;
+const S_RTOL2: usize = 10;
+const N_SCALARS: usize = 16;
+
+/// Uniform block of one dispatch.
+#[repr(C)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    n: u32,
+    threads_x: u32,
+    a_ptr: u32,
+    a_idx: u32,
+    a_val: u32,
+    v0: u32,
+    v1: u32,
+    v2: u32,
+    v3: u32,
+    dinv: u32,
+    c_off: u32,
+    mode: u32,
+    s0: u32,
+    _pad: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kernel {
+    SpmvRow,
+    SpmvVec,
+    DenseMv,
+    SmoothFirst,
+    SmoothStep,
+    Scale,
+    Copy,
+    DotPartial,
+    DotFinal,
+    CgInit,
+    CgAlpha,
+    CgUpdateXr,
+    CgBeta,
+    CgUpdateP,
+}
+
+const KERNELS: [(Kernel, &str); 14] = [
+    (Kernel::SpmvRow, "spmv_row"),
+    (Kernel::SpmvVec, "spmv_vec"),
+    (Kernel::DenseMv, "dense_mv"),
+    (Kernel::SmoothFirst, "smooth_first"),
+    (Kernel::SmoothStep, "smooth_step"),
+    (Kernel::Scale, "scale"),
+    (Kernel::Copy, "copy"),
+    (Kernel::DotPartial, "dot_partial"),
+    (Kernel::DotFinal, "dot_final"),
+    (Kernel::CgInit, "cg_init"),
+    (Kernel::CgAlpha, "cg_alpha"),
+    (Kernel::CgUpdateXr, "cg_update_xr"),
+    (Kernel::CgBeta, "cg_beta"),
+    (Kernel::CgUpdateP, "cg_update_p"),
+];
+
+const SHADER: &str = r#"
+struct Params {
+    n: u32, threads_x: u32, a_ptr: u32, a_idx: u32, a_val: u32,
+    v0: u32, v1: u32, v2: u32, v3: u32, dinv: u32, c_off: u32, mode: u32, s0: u32,
+    pad0: u32, pad1: u32, pad2: u32,
+};
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> ia: array<u32>;
+@group(0) @binding(2) var<storage, read> va: array<real>;
+@group(0) @binding(3) var<storage, read_write> vv: array<real>;
+@group(0) @binding(4) var<storage, read_write> sc: array<real>;
+@group(0) @binding(5) var<storage, read_write> part: array<real>;
+
+var<workgroup> sh: array<real, 256>;
+
+fn tid(gid: vec3<u32>) -> u32 { return gid.x + gid.y * p.threads_x; }
+fn group_index(wg: vec3<u32>, nw: vec3<u32>) -> u32 { return wg.x + wg.y * nw.x; }
+
+// mode 0: y = A x   1: y += A x   2: y = b - A x      (x = v0, y = v1, b = v2)
+fn write_y(i: u32, acc: real) {
+    if (p.mode == 0u) {
+        vv[p.v1 + i] = acc;
+    } else if (p.mode == 1u) {
+        vv[p.v1 + i] = vv[p.v1 + i] + acc;
+    } else {
+        vv[p.v1 + i] = vv[p.v2 + i] - acc;
+    }
+}
+
+@compute @workgroup_size(256)
+fn spmv_row(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    let s = ia[p.a_ptr + i];
+    let e = ia[p.a_ptr + i + 1u];
+    var acc = real(0.0);
+    for (var k = s; k < e; k = k + 1u) {
+        acc = acc + va[p.a_val + k] * vv[p.v0 + ia[p.a_idx + k]];
+    }
+    write_y(i, acc);
+}
+
+// 8 threads per row, fixed-order reduction in workgroup memory.
+@compute @workgroup_size(256)
+fn spmv_vec(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+            @builtin(local_invocation_index) l: u32) {
+    let i = group_index(wg, nw) * 32u + l / 8u;
+    let lane = l % 8u;
+    var acc = real(0.0);
+    if (i < p.n) {
+        let s = ia[p.a_ptr + i];
+        let e = ia[p.a_ptr + i + 1u];
+        for (var k = s + lane; k < e; k = k + 8u) {
+            acc = acc + va[p.a_val + k] * vv[p.v0 + ia[p.a_idx + k]];
+        }
+    }
+    sh[l] = acc;
+    workgroupBarrier();
+    if (lane < 4u) { sh[l] = sh[l] + sh[l + 4u]; }
+    workgroupBarrier();
+    if (lane < 2u) { sh[l] = sh[l] + sh[l + 2u]; }
+    workgroupBarrier();
+    if (lane == 0u && i < p.n) { write_y(i, sh[l] + sh[l + 1u]); }
+}
+
+// y = M x, M dense column-major n×n at va[a_val] (coalesced reads)   (x = v0, y = v1)
+@compute @workgroup_size(256)
+fn dense_mv(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    var acc = real(0.0);
+    for (var j = 0u; j < p.n; j = j + 1u) {
+        acc = acc + va[p.a_val + j * p.n + i] * vv[p.v0 + j];
+    }
+    vv[p.v1 + i] = acc;
+}
+
+// d = c0·D⁻¹·in ; x = d (mode 0) or x += d (mode 1)     (in = v0, d = v1, x = v2)
+@compute @workgroup_size(256)
+fn smooth_first(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    let d = va[p.c_off] * va[p.dinv + i] * vv[p.v0 + i];
+    vv[p.v1 + i] = d;
+    if (p.mode == 0u) {
+        vv[p.v2 + i] = d;
+    } else {
+        vv[p.v2 + i] = vv[p.v2 + i] + d;
+    }
+}
+
+// d = c1·d + c2·D⁻¹·r ; x += d      (r = v0, d = v1, x = v2)
+@compute @workgroup_size(256)
+fn smooth_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    let d = va[p.c_off] * vv[p.v1 + i] + va[p.c_off + 1u] * va[p.dinv + i] * vv[p.v0 + i];
+    vv[p.v1 + i] = d;
+    vv[p.v2 + i] = vv[p.v2 + i] + d;
+}
+
+// y = D⁻¹ x     (x = v0, y = v1)
+@compute @workgroup_size(256)
+fn scale(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    vv[p.v1 + i] = va[p.dinv + i] * vv[p.v0 + i];
+}
+
+@compute @workgroup_size(256)
+fn copy(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    vv[p.v1 + i] = vv[p.v0 + i];
+}
+
+fn tree_reduce(l: u32) {
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        workgroupBarrier();
+        if (l < s) { sh[l] = sh[l] + sh[l + s]; }
+    }
+}
+
+@compute @workgroup_size(256)
+fn dot_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+               @builtin(local_invocation_index) l: u32) {
+    let g = group_index(wg, nw);
+    let base = g * 1024u;
+    var acc = real(0.0);
+    for (var j = 0u; j < 4u; j = j + 1u) {
+        let i = base + j * 256u + l;
+        if (i < p.n) { acc = acc + vv[p.v0 + i] * vv[p.v1 + i]; }
+    }
+    sh[l] = acc;
+    tree_reduce(l);
+    if (l == 0u) { part[g] = sh[0]; }
+}
+
+@compute @workgroup_size(256)
+fn dot_final(@builtin(local_invocation_index) l: u32) {
+    var acc = real(0.0);
+    for (var i = l; i < p.n; i = i + 256u) { acc = acc + part[i]; }
+    sh[l] = acc;
+    tree_reduce(l);
+    if (l == 0u) { sc[p.s0] = sh[0]; }
+}
+
+// scalars: 0 rz, 1 pAp, 2 rr, 3 rz_new, 4 alpha, 5 beta, 6 tol², 7 status, 8 iterations, 9 bb, 10 rtol²
+// status: 0 running, 1 converged, 2 breakdown
+@compute @workgroup_size(1)
+fn cg_init() {
+    sc[6] = sc[10] * sc[9];
+    sc[7] = select(real(0.0), real(1.0), sc[2] <= sc[6]);
+    sc[8] = real(0.0);
+}
+
+@compute @workgroup_size(1)
+fn cg_alpha() {
+    if (sc[7] != real(0.0)) { sc[4] = real(0.0); return; }
+    let pap = sc[1];
+    if (!(pap > real(0.0))) { sc[7] = real(2.0); sc[4] = real(0.0); return; }
+    sc[4] = sc[0] / pap;
+}
+
+// x += α p ; r -= α Ap      (x = v0, r = v1, p = v2, Ap = v3)
+@compute @workgroup_size(256)
+fn cg_update_xr(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    let a = sc[4];
+    vv[p.v0 + i] = vv[p.v0 + i] + a * vv[p.v2 + i];
+    vv[p.v1 + i] = vv[p.v1 + i] - a * vv[p.v3 + i];
+}
+
+@compute @workgroup_size(1)
+fn cg_beta() {
+    if (sc[7] != real(0.0)) { sc[5] = real(0.0); return; }
+    sc[8] = sc[8] + real(1.0);
+    if (sc[2] <= sc[6]) { sc[7] = real(1.0); sc[5] = real(0.0); return; }
+    sc[5] = sc[3] / sc[0];
+    sc[0] = sc[3];
+}
+
+// p = z + β p      (z = v0, p = v1)
+@compute @workgroup_size(256)
+fn cg_update_p(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    vv[p.v1 + i] = vv[p.v0 + i] + sc[5] * vv[p.v1 + i];
+}
+"#;
+
+/// Preconditioner applied on the device.
+pub enum GpuPreconditioner<'h> {
+    /// Point Jacobi, `z = D⁻¹ r`.
+    Jacobi,
+    /// V-cycle of a host-built SA-AMG hierarchy (uploaded once). The smoother
+    /// must be Chebyshev or Jacobi; symmetric Gauss–Seidel is sequential.
+    Amg(&'h Amg<'h>),
+}
+
+/// Result of one device PCG run.
+#[derive(Clone, Copy, Debug)]
+pub struct GpuCgStats {
+    pub iterations: usize,
+    /// Recursively updated residual ‖r‖/‖b‖ (in device precision).
+    pub rel_residual: f64,
+    pub converged: bool,
+}
+
+/// Result of [`GpuPcg::solve`].
+#[derive(Clone, Copy, Debug)]
+pub struct GpuSolveStats {
+    /// PCG iterations on the device, summed over all refinement steps.
+    pub iterations: usize,
+    /// Device solves (1 in f64; usually 2–3 in f32).
+    pub refinements: usize,
+    /// True residual ‖b − K x‖/‖b‖, computed in f64 on the host.
+    pub rel_residual: f64,
+    /// `false` if refinement stagnated above `rtol`: the f64 round-off floor
+    /// of `b − K x` was reached (stiff problems with a very tight `rtol`).
+    pub converged: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Cmd {
+    kernel: Kernel,
+    offset: u32,
+    groups: (u32, u32),
+}
+
+#[derive(Clone, Copy)]
+struct DevMat {
+    n: u32,
+    ptr: u32,
+    idx: u32,
+    val: u32,
+    vectorised: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DevSmoother {
+    /// offset of [c0, (c1, c2)…] in the value arena
+    coef: u32,
+    steps: u32,
+    sweeps: u32,
+}
+
+struct DevLevel {
+    n: u32,
+    a: DevMat,
+    dinv: u32,
+    x: u32,
+    b: u32,
+    r: u32,
+    d: u32,
+}
+
+/// Host-side recorder of arenas and dispatches.
+struct Builder {
+    idx: Vec<u32>,
+    val: Vec<f64>,
+    vec_len: usize,
+    uniforms: Vec<u8>,
+    align: usize,
+    max_groups: u32,
+    part_len: usize,
+    val_items: Vec<(String, usize, String)>,
+}
+
+impl Builder {
+    fn matrix(&mut self, a: CsrRef<'_>, name: &str) -> DevMat {
+        let ptr = self.idx.len() as u32;
+        self.idx.extend_from_slice(a.ptr);
+        let idx = self.idx.len() as u32;
+        self.idx.extend_from_slice(a.idx);
+        let val = self.values(
+            a.val,
+            name,
+            format!("{}×{}, nnz {}", a.nrows, a.ncols, a.nnz()),
+        );
+        DevMat {
+            n: a.nrows as u32,
+            ptr,
+            idx,
+            val,
+            vectorised: a.nnz() as f64 >= VEC_SPMV_MIN_NNZ_PER_ROW * a.nrows.max(1) as f64,
+        }
+    }
+
+    fn values(&mut self, v: &[f64], name: &str, detail: String) -> u32 {
+        let off = self.val.len();
+        self.val.extend_from_slice(v);
+        self.val_items.push((name.to_string(), v.len(), detail));
+        off as u32
+    }
+
+    fn vector(&mut self, n: usize) -> u32 {
+        let off = self.vec_len;
+        self.vec_len += n;
+        off as u32
+    }
+
+    fn smoother(
+        &mut self,
+        kind: Smoother,
+        sweeps: usize,
+        lmax: f64,
+        level: usize,
+    ) -> Result<DevSmoother> {
+        let coef: Vec<f64> = match kind {
+            Smoother::Jacobi => vec![4.0 / (3.0 * lmax)],
+            Smoother::Chebyshev { degree, ratio } => {
+                let (c0, steps) = chebyshev_coefficients(lmax, ratio, degree);
+                std::iter::once(c0)
+                    .chain(steps.iter().flat_map(|&(a, b)| [a, b]))
+                    .collect()
+            }
+            Smoother::SymGaussSeidel => {
+                return Err(Error::Gpu(
+                    "the GPU V-cycle needs a parallel smoother (Chebyshev or Jacobi), not SymGaussSeidel"
+                        .into(),
+                ));
+            }
+        };
+        let steps = (coef.len() - 1) / 2;
+        let n = coef.len();
+        let off = self.values(
+            &coef,
+            &format!("smoother coefficients L{level}"),
+            format!("{n} values"),
+        );
+        Ok(DevSmoother {
+            coef: off,
+            steps: steps as u32,
+            sweeps: sweeps as u32,
+        })
+    }
+
+    fn push(&mut self, list: &mut Vec<Cmd>, kernel: Kernel, mut p: Params, groups: u32) {
+        let groups = groups.max(1);
+        let gx = groups.min(self.max_groups);
+        let gy = groups.div_ceil(gx);
+        p.threads_x = gx * WG;
+        let offset = self.uniforms.len() as u32;
+        self.uniforms.extend_from_slice(bytemuck::bytes_of(&p));
+        self.uniforms
+            .resize(self.uniforms.len().next_multiple_of(self.align), 0);
+        list.push(Cmd {
+            kernel,
+            offset,
+            groups: (gx, gy),
+        });
+    }
+
+    fn rows(n: u32) -> u32 {
+        n.div_ceil(WG)
+    }
+
+    /// mode 0: y = A x, 1: y += A x, 2: y = b − A x
+    fn spmv(&mut self, list: &mut Vec<Cmd>, a: &DevMat, x: u32, y: u32, b: u32, mode: u32) {
+        let p = Params {
+            n: a.n,
+            a_ptr: a.ptr,
+            a_idx: a.idx,
+            a_val: a.val,
+            v0: x,
+            v1: y,
+            v2: b,
+            mode,
+            ..Default::default()
+        };
+        if a.vectorised {
+            self.push(list, Kernel::SpmvVec, p, (a.n * LANES).div_ceil(WG));
+        } else {
+            self.push(list, Kernel::SpmvRow, p, Self::rows(a.n));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vec_op(
+        &mut self,
+        list: &mut Vec<Cmd>,
+        kernel: Kernel,
+        n: u32,
+        v: [u32; 4],
+        dinv: u32,
+        c_off: u32,
+        mode: u32,
+    ) {
+        let p = Params {
+            n,
+            v0: v[0],
+            v1: v[1],
+            v2: v[2],
+            v3: v[3],
+            dinv,
+            c_off,
+            mode,
+            ..Default::default()
+        };
+        self.push(list, kernel, p, Self::rows(n));
+    }
+
+    fn dot(&mut self, list: &mut Vec<Cmd>, n: u32, a: u32, b: u32, slot: u32) {
+        let groups = n.div_ceil(DOT_CHUNK).max(1);
+        let p = Params {
+            n,
+            v0: a,
+            v1: b,
+            ..Default::default()
+        };
+        self.push(list, Kernel::DotPartial, p, groups);
+        let gx = groups.min(self.max_groups);
+        self.part_len = self.part_len.max((gx * groups.div_ceil(gx)) as usize);
+        let p = Params {
+            n: groups,
+            s0: slot,
+            ..Default::default()
+        };
+        self.push(list, Kernel::DotFinal, p, 1);
+    }
+
+    fn scalar(&mut self, list: &mut Vec<Cmd>, kernel: Kernel) {
+        self.push(list, kernel, Params::default(), 1);
+    }
+
+    /// `sweeps` smoother sweeps on level `lv`; the first starts from x = 0 if `x_zero`.
+    fn smooth(&mut self, list: &mut Vec<Cmd>, lv: &DevLevel, sm: DevSmoother, x_zero: bool) {
+        for s in 0..sm.sweeps {
+            if x_zero && s == 0 {
+                self.vec_op(
+                    list,
+                    Kernel::SmoothFirst,
+                    lv.n,
+                    [lv.b, lv.d, lv.x, 0],
+                    lv.dinv,
+                    sm.coef,
+                    0,
+                );
+            } else {
+                self.spmv(list, &lv.a, lv.x, lv.r, lv.b, 2);
+                self.vec_op(
+                    list,
+                    Kernel::SmoothFirst,
+                    lv.n,
+                    [lv.r, lv.d, lv.x, 0],
+                    lv.dinv,
+                    sm.coef,
+                    1,
+                );
+            }
+            for k in 0..sm.steps {
+                self.spmv(list, &lv.a, lv.x, lv.r, lv.b, 2);
+                let c = sm.coef + 1 + 2 * k;
+                self.vec_op(
+                    list,
+                    Kernel::SmoothStep,
+                    lv.n,
+                    [lv.r, lv.d, lv.x, 0],
+                    lv.dinv,
+                    c,
+                    0,
+                );
+            }
+        }
+    }
+}
+
+struct DevAmgLevel {
+    lv: DevLevel,
+    p: DevMat,
+    r: DevMat,
+    pre: DevSmoother,
+    post: DevSmoother,
+}
+
+/// Everything recorded for the preconditioner.
+enum DevPrecond {
+    Jacobi {
+        dinv: u32,
+    },
+    Amg {
+        levels: Vec<DevAmgLevel>,
+        coarse: DevLevel,
+        coarse_solve: DevCoarse,
+    },
+}
+
+enum DevCoarse {
+    Dense { inv: u32 },
+    Relax(DevSmoother),
+}
+
+/// PCG on the GPU. Build once per matrix (and hierarchy), solve many times.
+pub struct GpuPcg<'c> {
+    ctx: &'c GpuContext,
+    precision: Precision,
+    n: usize,
+    vec_buf: wgpu::Buffer,
+    scal_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    pipelines: Vec<wgpu::ComputePipeline>,
+    init: Vec<Cmd>,
+    iter: Vec<Cmd>,
+    x_off: u32,
+    b_off: u32,
+    batch: usize,
+    inner_rtol: f64,
+    setup_seconds: f64,
+    description: String,
+    report: MemoryReport,
+    device_bytes: usize,
+}
+
+impl<'c> GpuPcg<'c> {
+    /// Upload `k` (and the AMG hierarchy) and record the PCG iteration.
+    /// `k` must be the matrix the hierarchy was built from.
+    pub fn new(
+        ctx: &'c GpuContext,
+        k: &CsrMatrix,
+        pre: GpuPreconditioner<'_>,
+        precision: Precision,
+    ) -> Result<Self> {
+        if precision == Precision::F64 && !ctx.supports_f64() {
+            return Err(Error::Gpu(format!(
+                "{} does not support SHADER_F64",
+                ctx.describe()
+            )));
+        }
+        let t0 = Instant::now();
+        let dev = &ctx.device;
+        let limits = dev.limits();
+        let n = k.nrows();
+        let mut bld = Builder {
+            idx: Vec::new(),
+            val: Vec::new(),
+            vec_len: 0,
+            uniforms: Vec::new(),
+            align: limits.min_uniform_buffer_offset_alignment.max(16) as usize,
+            max_groups: limits.max_compute_workgroups_per_dimension,
+            part_len: 1,
+            val_items: Vec::new(),
+        };
+        let kmat = bld.matrix(CsrRef::from(k), "K");
+        let [x, b, r, z, pv, ap] = std::array::from_fn(|_| bld.vector(n));
+        let nu = n as u32;
+
+        // ---- preconditioner data ----
+        let (prec, description) = match pre {
+            GpuPreconditioner::Jacobi => {
+                let d: Vec<f64> = CsrRef::from(k)
+                    .diagonal()
+                    .iter()
+                    .map(|&d| if d != 0.0 { 1.0 / d } else { 1.0 })
+                    .collect();
+                let dinv = bld.values(&d, "D⁻¹ (Jacobi)", format!("{n} values"));
+                (DevPrecond::Jacobi { dinv }, "Jacobi".to_string())
+            }
+            GpuPreconditioner::Amg(amg) => {
+                let h = amg.hierarchy();
+                let o = h.options;
+                if h.levels.first().map_or(h.coarse.nrows, |l| l.a.nrows) != n {
+                    return Err(Error::Gpu(
+                        "AMG hierarchy was built for a different matrix size".into(),
+                    ));
+                }
+                let mut levels = Vec::new();
+                for (l, lev) in h.levels.iter().enumerate() {
+                    let a = if l == 0 {
+                        kmat
+                    } else {
+                        bld.matrix(lev.a, &format!("A{l}"))
+                    };
+                    let p = bld.matrix(lev.p, &format!("P{l}"));
+                    let rm = bld.matrix(lev.r, &format!("R{l}"));
+                    let dinv = bld.values(
+                        lev.dinv,
+                        &format!("D{l}⁻¹"),
+                        format!("{} values", lev.dinv.len()),
+                    );
+                    let pre = bld.smoother(o.smoother, o.pre_sweeps, lev.lmax, l)?;
+                    let post = DevSmoother {
+                        sweeps: o.post_sweeps as u32,
+                        ..pre
+                    };
+                    let ln = lev.a.nrows;
+                    let (lx, lb) = if l == 0 {
+                        (z, r)
+                    } else {
+                        (bld.vector(ln), bld.vector(ln))
+                    };
+                    let level = DevLevel {
+                        n: ln as u32,
+                        a,
+                        dinv,
+                        x: lx,
+                        b: lb,
+                        r: bld.vector(ln),
+                        d: bld.vector(ln),
+                    };
+                    levels.push(DevAmgLevel {
+                        lv: level,
+                        p,
+                        r: rm,
+                        pre,
+                        post,
+                    });
+                }
+                let nl = levels.len();
+                let nc = h.coarse.nrows;
+                let cs = amg.coarse_solve();
+                let dense = matches!(cs, CoarseSolve::Inverse(_)) && nc <= MAX_DENSE_COARSE;
+                let ca = if nl == 0 {
+                    kmat
+                } else if dense {
+                    // applied through its dense inverse only
+                    DevMat {
+                        n: nc as u32,
+                        ptr: 0,
+                        idx: 0,
+                        val: 0,
+                        vectorised: false,
+                    }
+                } else {
+                    bld.matrix(h.coarse, &format!("A{nl}"))
+                };
+                let (cx, cb) = if nl == 0 {
+                    (z, r)
+                } else {
+                    (bld.vector(nc), bld.vector(nc))
+                };
+                let mut coarse = DevLevel {
+                    n: nc as u32,
+                    a: ca,
+                    dinv: 0,
+                    x: cx,
+                    b: cb,
+                    r: 0,
+                    d: 0,
+                };
+                let coarse_solve = match cs {
+                    CoarseSolve::Inverse(inv) if nc <= MAX_DENSE_COARSE => {
+                        let mut col_major = vec![0.0; nc * nc];
+                        for i in 0..nc {
+                            for j in 0..nc {
+                                col_major[j * nc + i] = inv[i * nc + j];
+                            }
+                        }
+                        let off = bld.values(
+                            &col_major,
+                            &format!("A{nl}⁻¹ (dense)"),
+                            format!("{nc}×{nc}"),
+                        );
+                        DevCoarse::Dense { inv: off }
+                    }
+                    other => {
+                        // relax with Chebyshev: needs D⁻¹ and λ_max of the coarse matrix
+                        let (d, lmax) = match other {
+                            CoarseSolve::Relax { dinv, lmax } => (dinv.to_vec(), lmax),
+                            CoarseSolve::Inverse(_) => {
+                                let d: Vec<f64> = h
+                                    .coarse
+                                    .diagonal()
+                                    .iter()
+                                    .map(|&d| if d > 0.0 { 1.0 / d } else { 0.0 })
+                                    .collect();
+                                let l = crate::amg::smoother::lambda_max_dinv_a(
+                                    h.coarse,
+                                    &d,
+                                    o.eig_steps,
+                                );
+                                (d, l)
+                            }
+                        };
+                        coarse.dinv = bld.values(&d, &format!("D{nl}⁻¹"), format!("{nc} values"));
+                        coarse.r = bld.vector(nc);
+                        coarse.d = bld.vector(nc);
+                        DevCoarse::Relax(bld.smoother(COARSE_RELAX.0, COARSE_RELAX.1, lmax, nl)?)
+                    }
+                };
+                let desc = format!(
+                    "SA-AMG V-cycle ({} levels, {:?}, coarse {})",
+                    nl + 1,
+                    o.smoother,
+                    match coarse_solve {
+                        DevCoarse::Dense { .. } => format!("dense inverse {nc}×{nc}"),
+                        DevCoarse::Relax(_) => format!("Chebyshev relaxation, {nc} dofs"),
+                    }
+                );
+                (
+                    DevPrecond::Amg {
+                        levels,
+                        coarse,
+                        coarse_solve,
+                    },
+                    desc,
+                )
+            }
+        };
+
+        // ---- record: initialisation and one iteration ----
+        let mut init = Vec::new();
+        let mut iter = Vec::new();
+        bld.spmv(&mut init, &kmat, x, r, b, 2);
+        Self::record_precond(&mut bld, &mut init, &prec, r, z, nu)?;
+        bld.vec_op(&mut init, Kernel::Copy, nu, [z, pv, 0, 0], 0, 0, 0);
+        bld.dot(&mut init, nu, r, z, S_RZ);
+        bld.dot(&mut init, nu, b, b, S_BB);
+        bld.dot(&mut init, nu, r, r, S_RR);
+        bld.scalar(&mut init, Kernel::CgInit);
+
+        bld.spmv(&mut iter, &kmat, pv, ap, 0, 0);
+        bld.dot(&mut iter, nu, pv, ap, S_PAP);
+        bld.scalar(&mut iter, Kernel::CgAlpha);
+        bld.vec_op(&mut iter, Kernel::CgUpdateXr, nu, [x, r, pv, ap], 0, 0, 0);
+        bld.dot(&mut iter, nu, r, r, S_RR);
+        Self::record_precond(&mut bld, &mut iter, &prec, r, z, nu)?;
+        bld.dot(&mut iter, nu, r, z, S_RZ_NEW);
+        bld.scalar(&mut iter, Kernel::CgBeta);
+        bld.vec_op(&mut iter, Kernel::CgUpdateP, nu, [z, pv, 0, 0], 0, 0, 0);
+
+        // ---- buffers ----
+        let pb = precision.bytes();
+        let max_binding = limits.max_storage_buffer_binding_size as usize;
+        let check = |what: &str, bytes: usize| -> Result<()> {
+            if bytes > max_binding {
+                Err(Error::Gpu(format!(
+                    "GPU solver {what} needs {bytes} bytes, above the device's storage binding limit of {max_binding}"
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        check("index arena", bld.idx.len() * 4)?;
+        check("value arena", bld.val.len() * pb)?;
+        check("vector arena", bld.vec_len * pb)?;
+        if bld.idx.len() > u32::MAX as usize || bld.val.len() > u32::MAX as usize {
+            return Err(Error::Gpu("GPU solver arenas exceed u32 indexing".into()));
+        }
+        let storage = wgpu::BufferUsages::STORAGE;
+        let rw = storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
+        let idx_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("solver_index_arena"),
+            contents: &bytes_or_pad(&bld.idx),
+            usage: storage,
+        });
+        let val_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("solver_value_arena"),
+            contents: &precision.encode(bld.val.iter().copied()),
+            usage: storage,
+        });
+        let vec_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("solver_vector_arena"),
+            size: (bld.vec_len.max(1) * pb) as u64,
+            usage: rw,
+            mapped_at_creation: false,
+        });
+        let scal_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("solver_scalars"),
+            size: (N_SCALARS * pb) as u64,
+            usage: rw,
+            mapped_at_creation: false,
+        });
+        let part_buf = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("solver_partials"),
+            size: (bld.part_len.max(1) * pb) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let uni_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("solver_dispatch_table"),
+            contents: &bld.uniforms,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        // ---- pipelines ----
+        let psize = std::mem::size_of::<Params>() as u64;
+        let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("solver"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(psize),
+                    },
+                    count: None,
+                },
+                super::storage_entry(1, true),
+                super::storage_entry(2, true),
+                super::storage_entry(3, false),
+                super::storage_entry(4, false),
+                super::storage_entry(5, false),
+            ],
+        });
+        let bind_group = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("solver"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uni_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(psize),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: idx_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: val_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: vec_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: scal_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: part_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("solver"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let src = match precision {
+            Precision::F32 => format!("alias real = f32;\n{SHADER}"),
+            Precision::F64 => format!("enable wgpu_f64;\nalias real = f64;\n{SHADER}"),
+        };
+        let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("solver"),
+            source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
+        });
+        let pipelines: Vec<wgpu::ComputePipeline> = KERNELS
+            .iter()
+            .map(|(_, entry)| {
+                dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+            .collect();
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            let info = pollster::block_on(module.get_compilation_info());
+            let mut msg = format!("compiling GPU solver: {err}");
+            for m in info.messages {
+                let line = m.location.map(|l| l.line_number).unwrap_or(0);
+                let src_line = src
+                    .lines()
+                    .nth(line.saturating_sub(1) as usize)
+                    .unwrap_or("");
+                msg += &format!("\n  line {line}: {}\n    | {}", m.message, src_line.trim());
+            }
+            return Err(Error::Gpu(msg));
+        }
+
+        // ---- memory report ----
+        let real = format!("{precision:?}").to_lowercase();
+        let mut report = MemoryReport::new(format!(
+            "GPU solver memory ({real} device data, {description})"
+        ));
+        report.add(
+            "index arena",
+            MemSpace::Device,
+            idx_buf.size() as usize,
+            "u32: row pointers + column indices of every matrix",
+        );
+        for (name, len, detail) in &bld.val_items {
+            report.add(
+                format!("values {name}"),
+                MemSpace::Device,
+                len * pb,
+                format!("{real}: {detail}"),
+            );
+        }
+        report.add(
+            "vector arena",
+            MemSpace::Device,
+            vec_buf.size() as usize,
+            format!(
+                "{real}: PCG x, b, r, z, p, Ap + V-cycle work vectors ({} entries)",
+                bld.vec_len
+            ),
+        );
+        report.add(
+            "scalars, partial sums",
+            MemSpace::Device,
+            (scal_buf.size() + part_buf.size()) as usize,
+            format!("{real}: {N_SCALARS} + {}", bld.part_len),
+        );
+        report.add(
+            "dispatch table",
+            MemSpace::Device,
+            uni_buf.size() as usize,
+            format!(
+                "uniform: {} init + {} per iteration dispatches",
+                init.len(),
+                iter.len()
+            ),
+        );
+        let device_bytes = (idx_buf.size()
+            + val_buf.size()
+            + vec_buf.size()
+            + scal_buf.size()
+            + part_buf.size()
+            + uni_buf.size()) as usize;
+
+        Ok(Self {
+            ctx,
+            precision,
+            n,
+            vec_buf,
+            scal_buf,
+            bind_group,
+            pipelines,
+            init,
+            iter,
+            x_off: x,
+            b_off: b,
+            batch: 10,
+            inner_rtol: F32_INNER_RTOL,
+            setup_seconds: t0.elapsed().as_secs_f64(),
+            description,
+            report,
+            device_bytes,
+        })
+    }
+
+    /// Record `z = M r` on the fine level.
+    fn record_precond(
+        bld: &mut Builder,
+        list: &mut Vec<Cmd>,
+        prec: &DevPrecond,
+        r: u32,
+        z: u32,
+        n: u32,
+    ) -> Result<()> {
+        match prec {
+            DevPrecond::Jacobi { dinv } => {
+                bld.vec_op(list, Kernel::Scale, n, [r, z, 0, 0], *dinv, 0, 0)
+            }
+            DevPrecond::Amg {
+                levels,
+                coarse,
+                coarse_solve,
+                ..
+            } => {
+                // level 0 reads r and writes z directly (its b and x vectors)
+                debug_assert!(
+                    levels
+                        .first()
+                        .is_none_or(|f| f.lv.b == r && f.lv.x == z && f.lv.n == n)
+                );
+                for (l, al) in levels.iter().enumerate() {
+                    let lv = &al.lv;
+                    bld.smooth(list, lv, al.pre, true);
+                    bld.spmv(list, &lv.a, lv.x, lv.r, lv.b, 2);
+                    let next_b = levels.get(l + 1).map_or(coarse.b, |n| n.lv.b);
+                    bld.spmv(list, &al.r, lv.r, next_b, 0, 0);
+                }
+                match coarse_solve {
+                    DevCoarse::Dense { inv } => {
+                        let p = Params {
+                            n: coarse.n,
+                            a_val: *inv,
+                            v0: coarse.b,
+                            v1: coarse.x,
+                            ..Default::default()
+                        };
+                        bld.push(list, Kernel::DenseMv, p, Builder::rows(coarse.n));
+                    }
+                    DevCoarse::Relax(s) => bld.smooth(list, coarse, *s, true),
+                }
+                for (l, al) in levels.iter().enumerate().rev() {
+                    let next_x = levels.get(l + 1).map_or(coarse.x, |n| n.lv.x);
+                    bld.spmv(list, &al.p, next_x, al.lv.x, 0, 1);
+                    bld.smooth(list, &al.lv, al.post, false);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Iterations recorded per GPU submission (default 10). Larger batches
+    /// mean fewer host round trips but up to `batch − 1` wasted iterations
+    /// after convergence (they leave `x` unchanged).
+    pub fn set_batch(&mut self, iterations: usize) {
+        self.batch = iterations.max(1);
+    }
+
+    /// Relative tolerance of each device solve inside the f32 iterative
+    /// refinement of [`solve`](Self::solve) (no effect in f64).
+    pub fn set_f32_inner_rtol(&mut self, rtol: f64) {
+        self.inner_rtol = rtol.clamp(1e-7, 0.5);
+    }
+
+    pub fn precision(&self) -> Precision {
+        self.precision
+    }
+    pub fn setup_seconds(&self) -> f64 {
+        self.setup_seconds
+    }
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+    pub fn memory_report(&self) -> MemoryReport {
+        self.report.clone()
+    }
+    /// Persistent device memory of the solver in bytes.
+    pub fn device_bytes(&self) -> usize {
+        self.device_bytes
+    }
+
+    fn encode_pass(&self, enc: &mut wgpu::CommandEncoder, cmds: &[Cmd], repeat: usize) {
+        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("pcg"),
+            timestamp_writes: None,
+        });
+        for _ in 0..repeat {
+            for c in cmds {
+                pass.set_pipeline(&self.pipelines[c.kernel as usize]);
+                pass.set_bind_group(0, &self.bind_group, &[c.offset]);
+                pass.dispatch_workgroups(c.groups.0, c.groups.1, 1);
+            }
+        }
+    }
+
+    /// One PCG solve entirely on the device, from the initial guess in `x`,
+    /// to `‖r‖ ≤ rtol‖b‖` with the recursively updated residual.
+    pub fn solve_device(
+        &self,
+        b: &[f64],
+        x: &mut [f64],
+        rtol: f64,
+        max_iter: usize,
+    ) -> Result<GpuCgStats> {
+        if b.len() != self.n || x.len() != self.n {
+            return Err(Error::Gpu(format!("vector length must be {}", self.n)));
+        }
+        let pb = self.precision.bytes() as u64;
+        let q = &self.ctx.queue;
+        q.write_buffer(
+            &self.vec_buf,
+            self.b_off as u64 * pb,
+            &self.precision.encode(b.iter().copied()),
+        );
+        q.write_buffer(
+            &self.vec_buf,
+            self.x_off as u64 * pb,
+            &self.precision.encode(x.iter().copied()),
+        );
+        let mut sc = [0.0; N_SCALARS];
+        sc[S_RTOL2] = rtol * rtol;
+        q.write_buffer(
+            &self.scal_buf,
+            0,
+            &self.precision.encode(sc.iter().copied()),
+        );
+
+        let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+        self.encode_pass(&mut enc, &self.init, 1);
+        q.submit([enc.finish()]);
+        let mut status;
+        let mut iters;
+        let mut sc_now;
+        loop {
+            sc_now = self.read_scalars()?;
+            status = sc_now[S_DONE];
+            iters = sc_now[S_ITER] as usize;
+            if status != 0.0 || iters >= max_iter {
+                break;
+            }
+            let reps = self.batch.min(max_iter - iters);
+            let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+            self.encode_pass(&mut enc, &self.iter, reps);
+            q.submit([enc.finish()]);
+        }
+        if status == 2.0 {
+            return Err(Error::Solver(format!(
+                "GPU PCG breakdown after {iters} iterations (pᵀAp ≤ 0: matrix or preconditioner not SPD)"
+            )));
+        }
+        let raw =
+            self.ctx
+                .read_buffer(&self.vec_buf, self.x_off as u64 * pb, self.n as u64 * pb)?;
+        x.copy_from_slice(&self.precision.decode(&raw));
+        let bb = sc_now[S_BB as usize].max(f64::MIN_POSITIVE);
+        Ok(GpuCgStats {
+            iterations: iters,
+            rel_residual: (sc_now[S_RR as usize] / bb).sqrt(),
+            converged: status == 1.0,
+        })
+    }
+
+    fn read_scalars(&self) -> Result<Vec<f64>> {
+        let raw = self.ctx.read_buffer(
+            &self.scal_buf,
+            0,
+            (N_SCALARS * self.precision.bytes()) as u64,
+        )?;
+        Ok(self.precision.decode(&raw))
+    }
+
+    /// Solve `k x = b` to `‖b − k x‖ ≤ rtol‖b‖`, measured in f64 on the host.
+    /// The device solves the correction equation `k c = b − k x`; in f32 this
+    /// repeats (iterative refinement) until the f64 tolerance is met.
+    pub fn solve(
+        &self,
+        k: &CsrMatrix,
+        b: &[f64],
+        x: &mut [f64],
+        rtol: f64,
+        max_iter: usize,
+    ) -> Result<GpuSolveStats> {
+        let a = CsrRef::from(k);
+        let bnorm = crate::amg::sparse::dot(b, b).sqrt().max(f64::MIN_POSITIVE);
+        let mut r = vec![0.0; self.n];
+        let mut c = vec![0.0; self.n];
+        let mut total = 0;
+        let mut solves = 0;
+        let (mut best, mut stalled) = (f64::INFINITY, 0);
+        loop {
+            a.residual(b, x, &mut r);
+            let rel = crate::amg::sparse::dot(&r, &r).sqrt() / bnorm;
+            if rel < 0.5 * best {
+                stalled = 0;
+            } else {
+                stalled += 1;
+            }
+            best = best.min(rel);
+            if rel <= rtol || stalled >= 3 {
+                return Ok(GpuSolveStats {
+                    iterations: total,
+                    refinements: solves,
+                    rel_residual: rel,
+                    converged: rel <= rtol,
+                });
+            }
+            if total >= max_iter || solves >= 100 {
+                return Err(Error::Solver(format!(
+                    "GPU PCG did not converge: ‖r‖/‖b‖ = {rel:.2e} after {total} iterations, {solves} device solves"
+                )));
+            }
+            let inner = match self.precision {
+                Precision::F64 => 0.5 * rtol / rel,
+                Precision::F32 => (rtol / rel).max(self.inner_rtol),
+            };
+            c.fill(0.0);
+            let st = self.solve_device(&r, &mut c, inner.min(0.5), max_iter - total)?;
+            total += st.iterations;
+            solves += 1;
+            crate::amg::sparse::axpy(1.0, &c, x);
+        }
+    }
+}

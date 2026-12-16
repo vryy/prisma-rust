@@ -11,6 +11,7 @@ src/
   kernel.rs       ElementKernel, CpuElementKernel    – element interface (WGSL + optional f64 host twin)
   plugin.rs       Plugin, PluginManager              – registers fields and kernels
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
+                  GpuPcg (gpu/solver.rs)             – PCG + AMG V-cycle on the device
   cpu.rs          host reference assembler
   solver.rs       Dirichlet elimination, PCG with pluggable preconditioner (f64)
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
@@ -96,6 +97,8 @@ cargo test --release
 cargo run --release --example cantilever            # 80x6x6 steel cantilever under self-weight
 cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
+cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
+cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
 ```
 
 ## Linear solver
@@ -136,6 +139,27 @@ AMG iterations stay nearly flat under refinement: 19, 21 and 23 on a beam refine
 
 `AmgOptions` defaults suit elasticity. Raise `strength_threshold` to 0.02–0.1 for strongly anisotropic or stretched meshes. `Smoother::Chebyshev { degree: 1, .. }` is about 20 % cheaper on easy problems but much weaker on hard ones.
 
+### PCG on the GPU
+
+`gpu::GpuPcg` runs the PCG iteration on the device, with either preconditioner:
+
+```rust
+let amg = amg::Amg::for_model(&k, &data, &amg::AmgOptions::default())?;              // setup: CPU
+let g = gpu::GpuPcg::new(&ctx, &k, gpu::GpuPreconditioner::Amg(&amg), Precision::F64)?; // upload once
+let stats = g.solve(&k, &rhs, &mut du, 1e-8, 1000)?;          // iteration: GPU
+```
+
+* **Split.** The AMG setup (aggregation, QR, sparse products) stays on the CPU. `GpuPcg::new` uploads K, every level's A, P, `R = Pᵀ` and D⁻¹, the Chebyshev coefficients and a dense inverse of the coarsest level (column-major, up to 2048 dofs; above that, Chebyshev relaxation). It then records the dispatch lists for initialisation and for one iteration.
+* **Iteration.** Everything in an iteration runs in WGSL: SpMV (8 threads per row for K, P and R), the Chebyshev or Jacobi V-cycle, dot products, and the CG scalars α and β. Iterations are submitted in batches of 10, and the host reads back only a few scalars per batch. After convergence a batch's remaining iterations leave x unchanged. The layout follows the assembler: arenas plus one dynamic-offset uniform table, with six bindings.
+* **Reproducibility.** Dot products use a fixed reduction tree (1024 entries per workgroup, then one workgroup over the partial sums), so device solves are bit-reproducible.
+* **Precision.** With `Precision::F64` the device solve matches the host iteration for iteration. With `Precision::F32` (Metal, WebGPU and most mobile GPUs), `solve` wraps the device solve in f64 iterative refinement: the host computes `r = b − K x` in f64, and the GPU solves for the correction to 3e-2. K rounded to f32 limits each correction to about a 30× gain, so reaching 1e-8 takes about 6 device solves and 2–3× the iterations of f64. The result has f64 accuracy.
+* **Tolerance floor.** `solve` measures the true residual `‖b − K x‖/‖b‖` in f64. On these steel beams it has a round-off floor of about 1.5e-10, while the CPU solver checks the recursively updated residual. If refinement stagnates above `rtol`, `solve` stops at the floor and returns `converged = false`.
+* **Smoothers.** Chebyshev (default) and Jacobi run on the device. Symmetric Gauss–Seidel is sequential and is rejected.
+
+**Performance.** One AMG-PCG iteration moves K about five times (four smoother/residual SpMVs plus the CG SpMV), plus P, R and the coarse levels. It is memory-bandwidth bound, so the device solve should scale with GPU versus CPU memory bandwidth. The CPU AMG setup is unchanged and becomes the dominant cost once the solve is fast, so build the `Amg` once and reuse it across load cases and Newton steps. Per-iteration overhead is about 30 dispatches, which matters for small meshes.
+
+`examples/solver_bench.rs` compares, on the same K, CPU Jacobi-PCG, CPU SA-AMG-PCG and GPU Jacobi/SA-AMG-PCG in f32 and f64. For each it reports setup and median solve times, iterations, true residual and the deviation from the CPU AMG solution. The GPU solver was developed and verified on Mesa lavapipe, which runs "GPU" kernels on the CPU, so the timings there say nothing about real hardware. Run the benchmark on your GPU to measure.
+
 ## Verification (run on Mesa lavapipe, Vulkan)
 
 | Test | Result |
@@ -145,6 +169,7 @@ AMG iterations stay nearly flat under refinement: 19, 21 and 23 on a beam refine
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
+| GPU PCG (`tests/gpu_solver_tests.rs`) | f64 device AMG-PCG matches the host iteration count (±1) and solution (1e-8); f32 + refinement and Jacobi reach 1e-10 true residual; Chebyshev-relaxed coarse level and Jacobi smoother; bit-identical repeat solves |
 | SA-AMG (`tests/amg_tests.rs`) | rigid-body modes in ker K; `P_tent B_c = B` with orthonormal columns; symmetric SPD V-cycle for all smoothers; same solution as Jacobi-PCG and as the eliminated system; bit-identical on 1 and 3 threads |
 
 ## Memory footprint
@@ -170,7 +195,8 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 
 ## Current limits and natural next steps
 
-* The linear solve runs on the host (SA-AMG-PCG or Jacobi-PCG). `device_buffers()` exposes the device `K` and `R` so a GPU Krylov solver can be chained without a round trip. The Chebyshev V-cycle needs only SpMV and axpy, so it maps directly onto WGSL, while the AMG setup can stay on the host.
+* The PCG solve runs on the CPU or the GPU (`GpuPcg`), but the AMG setup and `apply_dirichlet` run on the host. `GpuPcg` therefore uploads K from the host instead of binding the assembler's device K. Applying Dirichlet conditions on the device would remove that round trip for Newton loops.
+* `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler.
 * Only one element formulation is included (Hex8 elasticity). Tet4, Hex20, 2-D elements and nonlinear materials go in as further plugins without core changes.

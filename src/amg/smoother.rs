@@ -102,12 +102,7 @@ fn chebyshev(
     d: &mut [f64],
     x_is_zero: bool,
 ) {
-    let lmax = 1.1 * lmax_est;
-    let lmin = lmax_est / ratio;
-    let theta = 0.5 * (lmax + lmin);
-    let delta = 0.5 * (lmax - lmin);
-    let sigma = theta / delta;
-    let mut rho = 1.0 / sigma;
+    let (inv_theta, steps) = chebyshev_coefficients(lmax_est, ratio, degree);
     if x_is_zero {
         r.copy_from_slice(b);
     } else {
@@ -116,15 +111,12 @@ fn chebyshev(
     d.par_iter_mut()
         .zip(&*r)
         .zip(dinv)
-        .for_each(|((d, r), di)| *d = di * r / theta);
+        .for_each(|((d, r), di)| *d = di * r * inv_theta);
     x.par_iter_mut()
         .zip(&*d)
         .for_each(|(x, d)| *x = if x_is_zero { *d } else { *x + d });
-    for _ in 1..degree {
+    for &(c1, c2) in &steps {
         a.residual(b, x, r);
-        let rho_new = 1.0 / (2.0 * sigma - rho);
-        let c1 = rho_new * rho;
-        let c2 = 2.0 * rho_new / delta;
         d.par_iter_mut()
             .zip(x.par_iter_mut())
             .zip(&*r)
@@ -133,8 +125,27 @@ fn chebyshev(
                 *d = c1 * *d + c2 * di * r;
                 *x += *d;
             });
+    }
+}
+
+/// Coefficients of the Jacobi-Chebyshev smoother on `[λ/ratio, 1.1·λ]`:
+/// the first step is `d = D⁻¹r / θ` (returned as `1/θ`), then for each further
+/// step `d = c1·d + c2·D⁻¹r` with the returned `(c1, c2)` pairs. Shared by the
+/// host and GPU V-cycles.
+pub fn chebyshev_coefficients(lmax_est: f64, ratio: f64, degree: usize) -> (f64, Vec<(f64, f64)>) {
+    let lmax = 1.1 * lmax_est;
+    let lmin = lmax_est / ratio;
+    let theta = 0.5 * (lmax + lmin);
+    let delta = 0.5 * (lmax - lmin);
+    let sigma = theta / delta;
+    let mut rho = 1.0 / sigma;
+    let mut steps = Vec::new();
+    for _ in 1..degree.max(1) {
+        let rho_new = 1.0 / (2.0 * sigma - rho);
+        steps.push((rho_new * rho, 2.0 * rho_new / delta));
         rho = rho_new;
     }
+    (1.0 / theta, steps)
 }
 
 /// Largest eigenvalue of D⁻¹A (A SPD), by Lanczos on D^{-1/2} A D^{-1/2}.

@@ -70,6 +70,33 @@ impl DenseLdl {
         }
     }
 
+    /// Dense (pseudo-)inverse, row-major `n × n`, one solve per column (parallel).
+    pub fn inverse(&self) -> Vec<f64> {
+        use rayon::prelude::*;
+        let n = self.n;
+        let cols: Vec<Vec<f64>> = (0..n)
+            .into_par_iter()
+            .map(|j| {
+                let mut e = vec![0.0; n];
+                e[j] = 1.0;
+                let mut x = vec![0.0; n];
+                self.solve(&e, &mut x);
+                x
+            })
+            .collect();
+        let mut inv = vec![0.0; n * n];
+        for (j, c) in cols.iter().enumerate() {
+            for i in 0..n {
+                inv[i * n + j] = c[i];
+            }
+        }
+        inv
+    }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
     pub fn memory_bytes(&self) -> usize {
         (self.l.capacity() + self.dinv.capacity()) * 8
     }

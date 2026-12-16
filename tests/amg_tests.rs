@@ -436,8 +436,9 @@ fn memory_report_lists_every_level() {
     let rep = m.memory_report();
     let nl = m.num_levels();
     assert!(nl >= 3);
-    // per non-coarsest level: P/R and D⁻¹ (+ A for coarse levels); coarse factor; work vectors
-    assert_eq!(rep.items.len(), 2 * (nl - 1) + (nl - 2) + 2);
+    // per non-coarsest level: P/R and D⁻¹ (+ A for owned levels); coarsest A and its
+    // factor; work vectors
+    assert_eq!(rep.items.len(), 2 * (nl - 1) + (nl - 2) + 3);
     assert_eq!(rep.total(memory::MemSpace::Host), m.memory_bytes());
     assert!(m.report().contains("operator complexity"));
 }
