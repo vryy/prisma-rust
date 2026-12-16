@@ -1,0 +1,230 @@
+//! Linear-solver benchmark on a steel cantilever (Hex8, clamped at x = 0,
+//! uniform nodal load): Jacobi-PCG and SA-AMG-PCG on the CPU and on the GPU.
+//!
+//! K is assembled on the GPU (f64 if the device supports it). Every solver
+//! solves the same K; GPU solves are timed as the median of `--reps` runs after
+//! one warm-up. Accuracy is reported as the true residual ‖b − K u‖/‖b‖ in f64.
+//!
+//! Run: `cargo run --release --example solver_bench -- [nx ny nz] [--rtol 1e-8] [--reps 3] [--skip-jacobi]`
+//!
+//! Note: with a very tight `--rtol` on stiff problems the true residual has an
+//! f64 round-off floor (about 1e-10 on these beams); GPU solves then report
+//! `converged = false` at that floor.
+
+use prisma::amg::{Amg, AmgOptions};
+use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
+use prisma::*;
+use std::time::Instant;
+
+struct Row {
+    name: String,
+    setup: f64,
+    solve: f64,
+    iterations: usize,
+    refinements: usize,
+    res: f64,
+    diff: f64,
+}
+
+fn true_res(k: &CsrMatrix, b: &[f64], u: &[f64]) -> f64 {
+    let mut r = vec![0.0; b.len()];
+    k.spmv(u, &mut r);
+    let rr: f64 = r.iter().zip(b).map(|(r, b)| (b - r) * (b - r)).sum();
+    let bb: f64 = b.iter().map(|b| b * b).sum();
+    (rr / bb).sqrt()
+}
+
+fn rel_diff(a: &[f64], reference: &[f64]) -> f64 {
+    let m = reference.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    a.iter()
+        .zip(reference)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
+        / m
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v[v.len() / 2]
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let opt = |name: &str, d: f64| -> f64 {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .map_or(d, |v| v.parse().expect("numeric option"))
+    };
+    let rtol = opt("--rtol", 1e-8);
+    let reps = opt("--reps", 3.0) as usize;
+    let skip_jacobi = args.iter().any(|a| a == "--skip-jacobi");
+    let sizes: Vec<usize> = args
+        .iter()
+        .take_while(|a| !a.starts_with("--"))
+        .filter_map(|a| a.parse().ok())
+        .collect();
+    let (nx, ny, nz) = if sizes.len() == 3 {
+        (sizes[0], sizes[1], sizes[2])
+    } else {
+        (120, 12, 12)
+    };
+
+    // ---- model and GPU assembly ----
+    let (coords, conn) = mesh_gen::box_hex8(nx, ny, nz, 10.0, 1.0, 1.0);
+    let mut data = GlobalData::new(3, 3, coords)?;
+    data.add_block("beam", 8, &conn, &["hex8_elastic"])?;
+    let mut plugins = PluginManager::new();
+    plugins.add(elements::ElasticityPlugin)?;
+    plugins.setup(&mut data)?;
+    data.field_mut("youngs_modulus")?.fill(210e9);
+    data.field_mut("poisson_ratio")?.fill(0.3);
+    let w = 7850.0 * 9.81 * 10.0 / data.num_nodes() as f64;
+    for n in 0..data.num_nodes() {
+        data.field_mut(names::EXTERNAL_FORCE)?.entity_mut(n)[2] = -w;
+    }
+    let ctx = GpuContext::new()?;
+    let asm_prec = if ctx.supports_f64() {
+        Precision::F64
+    } else {
+        Precision::F32
+    };
+    let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, asm_prec)?;
+    asm.assemble();
+    let mut k = asm.download_stiffness()?;
+    let mut rhs: Vec<f64> = asm.download_residual()?.iter().map(|r| -r).collect();
+    drop(asm);
+    let bc: Vec<(usize, f64)> = (0..data.num_nodes())
+        .filter(|&n| data.coords().get(n, 0) < 1e-12)
+        .flat_map(|n| (0..3).map(move |c| (3 * n + c, 0.0)))
+        .collect();
+    solver::apply_dirichlet(&mut k, &mut rhs, &bc);
+    let n = k.nrows();
+    println!("device : {}  (f64: {})", ctx.describe(), ctx.supports_f64());
+    println!("host   : {} rayon threads", rayon::current_num_threads());
+    println!(
+        "problem: {nx}×{ny}×{nz} Hex8 cantilever, {n} dofs, nnz(K) = {}, K assembled on GPU in {asm_prec:?}, rtol {rtol:e}\n",
+        k.pattern.nnz()
+    );
+
+    let mut rows = Vec::new();
+    // ---- CPU ----
+    let t = Instant::now();
+    let amg = Amg::for_model(&k, &data, &AmgOptions::default())?;
+    let amg_setup = t.elapsed().as_secs_f64();
+    print!("{}", amg.report());
+    let mut amg_cpu = Amg::for_model(&k, &data, &AmgOptions::default())?;
+    let mut u_ref = vec![0.0; n];
+    let t = Instant::now();
+    let st = solver::pcg_with(&k, &rhs, &mut u_ref, &mut amg_cpu, rtol, 2000)?;
+    rows.push(Row {
+        name: "CPU  SA-AMG-PCG f64".into(),
+        setup: amg_setup,
+        solve: t.elapsed().as_secs_f64(),
+        iterations: st.iterations,
+        refinements: 1,
+        res: true_res(&k, &rhs, &u_ref),
+        diff: 0.0,
+    });
+    if !skip_jacobi {
+        let mut u = vec![0.0; n];
+        let t = Instant::now();
+        let st = solver::pcg(&k, &rhs, &mut u, rtol, 200_000)?;
+        rows.push(Row {
+            name: "CPU  Jacobi-PCG f64".into(),
+            setup: 0.0,
+            solve: t.elapsed().as_secs_f64(),
+            iterations: st.iterations,
+            refinements: 1,
+            res: true_res(&k, &rhs, &u),
+            diff: rel_diff(&u, &u_ref),
+        });
+    }
+
+    // ---- GPU ----
+    let mut precs = vec![Precision::F32];
+    if ctx.supports_f64() {
+        precs.push(Precision::F64);
+    }
+    let mut gpu_report = None;
+    for prec in precs {
+        for use_amg in [true, false] {
+            if !use_amg && skip_jacobi {
+                continue;
+            }
+            let pre = if use_amg {
+                GpuPreconditioner::Amg(&amg)
+            } else {
+                GpuPreconditioner::Jacobi
+            };
+            let g = GpuPcg::new(&ctx, &k, pre, prec)?;
+            let mut u = vec![0.0; n];
+            let mut st = g.solve(&k, &rhs, &mut u, rtol, 200_000)?; // warm-up
+            let mut times = Vec::new();
+            for _ in 0..reps.max(1) {
+                u.fill(0.0);
+                let t = Instant::now();
+                st = g.solve(&k, &rhs, &mut u, rtol, 200_000)?;
+                times.push(t.elapsed().as_secs_f64());
+            }
+            let p = format!("{prec:?}").to_lowercase();
+            rows.push(Row {
+                name: format!(
+                    "GPU  {}-PCG {p}{}",
+                    if use_amg { "SA-AMG" } else { "Jacobi" },
+                    if st.converged { "" } else { " (floor)" }
+                ),
+                setup: g.setup_seconds() + if use_amg { amg_setup } else { 0.0 },
+                solve: median(times),
+                iterations: st.iterations,
+                refinements: st.refinements,
+                res: st.rel_residual,
+                diff: rel_diff(&u, &u_ref),
+            });
+            if use_amg && gpu_report.is_none() {
+                gpu_report = Some(g.memory_report());
+            }
+        }
+    }
+
+    // ---- table ----
+    let base = rows[0].solve;
+    println!(
+        "\n{:<30} {:>9} {:>9} {:>9} {:>7} {:>6} {:>10} {:>10} {:>9} {:>11}",
+        "solver",
+        "setup s",
+        "solve s",
+        "total s",
+        "its",
+        "dev.",
+        "‖r‖/‖b‖",
+        "Δu/u_ref",
+        "ms/it",
+        "vs CPU AMG"
+    );
+    for r in &rows {
+        println!(
+            "{:<30} {:>9.3} {:>9.3} {:>9.3} {:>7} {:>6} {:>10.1e} {:>10.1e} {:>9.3} {:>10.2}×",
+            r.name,
+            r.setup,
+            r.solve,
+            r.setup + r.solve,
+            r.iterations,
+            r.refinements,
+            r.res,
+            r.diff,
+            1e3 * r.solve / r.iterations.max(1) as f64,
+            base / r.solve
+        );
+    }
+    println!(
+        "\nsetup = AMG hierarchy on the CPU (+ upload and recording for GPU solvers); `dev.` = device solves (f32 refinement passes)"
+    );
+    println!(
+        "speed-up column compares solve times only; the AMG setup is shared and reusable across solves"
+    );
+    if let Some(r) = gpu_report {
+        println!("\n{r}");
+    }
+    Ok(())
+}

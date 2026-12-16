@@ -7,12 +7,14 @@
 //! without touching the core library.
 //!
 //! The linear system is solved with SA-AMG-preconditioned CG (`--jacobi` for
-//! the point-Jacobi preconditioner instead).
+//! the point-Jacobi preconditioner instead), on the CPU or, with `--gpu-solve`,
+//! on the GPU (AMG setup stays on the CPU; the iteration runs on the device in
+//! the assembly precision, with f64 iterative refinement in f32 mode).
 //!
-//! Run: `cargo run --release --example cantilever [nx ny nz] [--f64] [--jacobi]`
+//! Run: `cargo run --release --example cantilever [nx ny nz] [--f64] [--jacobi] [--gpu-solve]`
 
 use prisma::amg::{Amg, AmgOptions};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
 use prisma::*;
 use std::sync::Arc;
 use std::time::Instant;
@@ -91,6 +93,7 @@ impl Plugin for BodyForcePlugin {
 fn main() -> Result<()> {
     let f64_mode = std::env::args().any(|a| a == "--f64");
     let jacobi = std::env::args().any(|a| a == "--jacobi");
+    let gpu_solve = std::env::args().any(|a| a == "--gpu-solve");
     let args: Vec<usize> = std::env::args()
         .skip(1)
         .filter_map(|a| a.parse().ok())
@@ -183,19 +186,41 @@ fn main() -> Result<()> {
     solver::apply_dirichlet(&mut k, &mut rhs, &bc);
     let mut du = vec![0.0; data.num_dofs()];
     let t = Instant::now();
-    let (st, amg) = if jacobi {
-        (solver::pcg(&k, &rhs, &mut du, 1e-10, 20_000)?, None)
+    let mut amg = if jacobi {
+        None
     } else {
-        let mut m = Amg::for_model(&k, &data, &AmgOptions::default())?;
-        (
-            solver::pcg_with(&k, &rhs, &mut du, &mut m, 1e-10, 1_000)?,
-            Some(m),
-        )
+        Some(Amg::for_model(&k, &data, &AmgOptions::default())?)
+    };
+    let mut gpu_solver_mem = None;
+    let (where_, its, note) = if gpu_solve {
+        let pre = match &amg {
+            Some(m) => GpuPreconditioner::Amg(m),
+            None => GpuPreconditioner::Jacobi,
+        };
+        let g = GpuPcg::new(&ctx, &k, pre, precision)?;
+        let st = g.solve(&k, &rhs, &mut du, 1e-10, 20_000)?;
+        gpu_solver_mem = Some(g.memory_report());
+        let note = format!(
+            ", {} device solve(s), true ‖r‖/‖b‖ = {:.1e}{}",
+            st.refinements,
+            st.rel_residual,
+            if st.converged {
+                ""
+            } else {
+                " (f64 round-off floor)"
+            }
+        );
+        ("GPU", st.iterations, note)
+    } else {
+        let st = match &mut amg {
+            Some(m) => solver::pcg_with(&k, &rhs, &mut du, m, 1e-10, 1_000)?,
+            None => solver::pcg(&k, &rhs, &mut du, 1e-10, 20_000)?,
+        };
+        ("CPU", st.iterations, String::new())
     };
     println!(
-        "solve   : {}-PCG {} its in {:.0} ms",
+        "solve   : {where_} {}-PCG {its} its in {:.0} ms (incl. setup){note}",
         if jacobi { "Jacobi" } else { "SA-AMG" },
-        st.iterations,
         t.elapsed().as_secs_f64() * 1e3
     );
     if let Some(m) = &amg {
@@ -297,6 +322,12 @@ fn main() -> Result<()> {
         format!("{} dofs", bc.len()),
     );
     println!("{host_data}\n{gpu_mem}\n{sys}");
+    let solver_dev = gpu_solver_mem
+        .as_ref()
+        .map_or(0, |r| r.total(MemSpace::Device));
+    if let Some(r) = &gpu_solver_mem {
+        println!("{r}");
+    }
 
     let mut all = MemoryReport::new("Summary");
     all.add(
@@ -323,11 +354,14 @@ fn main() -> Result<()> {
         asm.device_bytes(),
         "",
     );
-    let gpu_peak = gpu_mem.total(MemSpace::Device);
+    if solver_dev > 0 {
+        all.add("GPU solver buffers", MemSpace::Device, solver_dev, "");
+    }
+    let gpu_peak = gpu_mem.total(MemSpace::Device) + solver_dev;
     all.add(
         "transient staging (peak)",
         MemSpace::Device,
-        gpu_peak - asm.device_bytes(),
+        gpu_peak - asm.device_bytes() - solver_dev,
         "",
     );
     print!("{all}");

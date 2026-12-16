@@ -7,6 +7,9 @@
 //! `SHADER_F64` (most desktop Vulkan / DX12 GPUs; not Metal or WebGPU).
 
 pub mod codegen;
+pub mod solver;
+
+pub use solver::{GpuCgStats, GpuPcg, GpuPreconditioner, GpuSolveStats};
 
 use crate::coloring::ColorPlan;
 use crate::data::GlobalData;
