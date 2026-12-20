@@ -205,6 +205,21 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// Error if a storage buffer of `bytes` would exceed the device's binding or
+/// buffer-size limit.
+pub(crate) fn check_storage_binding(limits: &wgpu::Limits, what: &str, bytes: usize) -> Result<()> {
+    let max = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    if bytes as u64 > max {
+        return Err(Error::Gpu(format!(
+            "{what} needs {bytes} bytes, above this device's storage buffer limit of {max} bytes; \
+             use a smaller mesh or split it across several assemblers"
+        )));
+    }
+    Ok(())
+}
+
 /// Non-empty byte view (zero-sized storage buffers are invalid).
 fn bytes_or_pad<T: bytemuck::Pod>(v: &[T]) -> Vec<u8> {
     let mut b = bytemuck::cast_slice(v).to_vec();
@@ -260,6 +275,20 @@ impl<'c> GpuAssembler<'c> {
         let fields = FieldArenaLayout::new(data);
         let prelude = codegen::prelude(data, &fields, &idx, precision)?;
 
+        // Mobile GPUs often allow only ~128 MiB per storage binding; fail with a
+        // clear error instead of a wgpu validation panic.
+        let field_bytes = Self::pack_fields(data, precision);
+        let limits = dev.limits();
+        check_storage_binding(&limits, "index arena", index.len() * 4)?;
+        check_storage_binding(&limits, "scatter map", scatter.len() * 4)?;
+        check_storage_binding(&limits, "field arena", field_bytes.len())?;
+        check_storage_binding(
+            &limits,
+            "stiffness values",
+            pattern.nnz() * precision.bytes(),
+        )?;
+        check_storage_binding(&limits, "residual", data.num_dofs() * precision.bytes())?;
+
         let usage_rw = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
@@ -275,7 +304,7 @@ impl<'c> GpuAssembler<'c> {
         });
         let field_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("field_arena"),
-            contents: &Self::pack_fields(data, precision),
+            contents: &field_bytes,
             usage: usage_rw,
         });
         let mk = |label, n: usize| {
@@ -704,5 +733,22 @@ impl<'c> GpuAssembler<'c> {
     /// Raw device buffers, for chaining a GPU linear solver without a round trip.
     pub fn device_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) {
         (&self.k_buf, &self.r_buf, &self.field_buf)
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::check_storage_binding;
+
+    #[test]
+    fn storage_binding_limit() {
+        // WebGPU / typical mobile defaults: 128 MiB binding, 256 MiB buffer.
+        let limits = wgpu::Limits::downlevel_defaults();
+        let max = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size) as usize;
+        assert!(check_storage_binding(&limits, "x", max).is_ok());
+        let err = check_storage_binding(&limits, "scatter map", max + 1).unwrap_err();
+        assert!(err.to_string().contains("scatter map"));
     }
 }

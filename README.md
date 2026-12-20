@@ -160,6 +160,44 @@ let stats = g.solve(&k, &rhs, &mut du, 1e-8, 1000)?;          // iteration: GPU
 
 `examples/solver_bench.rs` compares, on the same K, CPU Jacobi-PCG, CPU SA-AMG-PCG and GPU Jacobi/SA-AMG-PCG in f32 and f64. For each it reports setup and median solve times, iterations, true residual and the deviation from the CPU AMG solution. The GPU solver was developed and verified on Mesa lavapipe, which runs "GPU" kernels on the CPU, so the timings there say nothing about real hardware. Run the benchmark on your GPU to measure.
 
+## Running on Android
+
+The library has no desktop-only dependencies. wgpu uses the phone's Vulkan driver, and rayon and `memory::process_rss` work as on Linux. The examples run as command-line programs on the phone over `adb`: the phone's CPU and GPU do the work, output prints in your computer's terminal, and files such as `cantilever.vtk` are written on the phone.
+
+One-time setup on your computer:
+
+```
+rustup target add aarch64-linux-android
+cargo install cargo-ndk
+export ANDROID_NDK_HOME=/path/to/android-ndk     # from Android Studio's SDK Manager or developer.android.com/ndk
+```
+
+On Windows, set the NDK path in PowerShell instead, and make sure `adb.exe` (Android SDK *platform-tools*) is on `PATH`:
+
+```powershell
+$env:ANDROID_NDK_HOME = "$env:LOCALAPPDATA\Android\Sdk\ndk\<version>"   # Android Studio's default location
+```
+
+On the phone, enable Developer options (tap *Build number* seven times) and *USB debugging*, then connect it and check `adb devices`. No root is needed. Then, on Linux or macOS:
+
+```
+scripts/android-run.sh cantilever --gpu-solve          # build, push to /data/local/tmp/prisma, run
+scripts/android-run.sh solver_bench 80 8 8
+adb pull /data/local/tmp/prisma/cantilever.vtk .
+```
+
+or on Windows (PowerShell; `-ExecutionPolicy Bypass` is only needed if script execution is disabled):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\android-run.ps1 cantilever --gpu-solve
+powershell -ExecutionPolicy Bypass -File scripts\android-run.ps1 solver_bench 80 8 8
+adb pull /data/local/tmp/prisma/cantilever.vtk .
+```
+
+For 32-bit devices, set `ANDROID_ABI=armeabi-v7a` and `ANDROID_TRIPLE=armv7-linux-androideabi` (in PowerShell: `$env:ANDROID_ABI = 'armeabi-v7a'`, `$env:ANDROID_TRIPLE = 'armv7-linux-androideabi'`).
+
+Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` then applies f64 iterative refinement automatically. Phones typically allow about 128 MiB per storage buffer. `GpuAssembler::new` checks every buffer against the device limit and returns `Error::Gpu` naming the buffer that is too large. The scatter map (2.25 KiB per Hex8) usually hits the limit first, at about 58 k Hex8 elements per assembler with a 128 MiB limit. Long runs heat the phone, and it lowers its clocks, so repeat benchmark timings and expect drift.
+
 ## Verification (run on Mesa lavapipe, Vulkan)
 
 | Test | Result |
