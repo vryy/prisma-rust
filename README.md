@@ -9,13 +9,16 @@ src/
   sparsity.rs     CsrPattern, CsrMatrix              – global K pattern + element→CSR scatter map
   coloring.rs     ColorPlan                          – element coloring for race-free assembly
   kernel.rs       ElementKernel, CpuElementKernel    – element interface (WGSL + optional f64 host twin)
+  kinematics/     Kinematics, SmallStrain            – strain measure and configuration of the formulation
+  constitutive.rs ConstitutiveLaw, MaterialPoint     – material interface (WGSL + optional f64 host twin)
   plugin.rs       Plugin, PluginManager              – registers fields and kernels
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
                   GpuPcg (gpu/solver.rs)             – PCG + AMG V-cycle on the device
   cpu.rs          host reference assembler
   solver.rs       Dirichlet elimination, PCG with pluggable preconditioner (f64)
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
-  elements/       hex8_elastic  (8-node hex, small-strain isotropic elasticity, 2×2×2 Gauss)
+  elements/       hex8          (8-node hex, 2×2×2 Gauss, any kinematics and constitutive law)
+  materials/      linear_elastic (isotropic)
   plugins/        von_mises     (post-processing kernel)
   io.rs           legacy VTK export of every field
 ```
@@ -71,6 +74,55 @@ impl Plugin for BodyForcePlugin {
 ```
 
 The full version is in `examples/cantilever.rs`. Several kernels can run on the same block, for example `&["hex8_elastic", "hex8_body_force", "von_mises"]`. WGSL compile errors are reported with the offending source line.
+
+## Writing a constitutive law
+
+The Hex8 element works with any law. The element integrates and assembles, the kinematics (small strain by default) computes the strain, and the law maps strain and history to stress and tangent at one Gauss point:
+
+```rust
+struct MyLaw;
+impl ConstitutiveLaw for MyLaw {
+    fn name(&self) -> &str { "mylaw" }                 // element kernel: "hex8_mylaw"
+    fn fields(&self) -> Vec<FieldSpec> { vec![FieldSpec::element("my_modulus", 1)] }
+    fn num_state(&self) -> usize { 0 }                 // history variables per Gauss point
+    fn wgsl(&self) -> String { r#"
+        fn constitutive_law(mp: ptr<function, MaterialPoint>) {
+            let m = my_modulus_get((*mp).elem, 0u);
+            for (var i = 0u; i < 6u; i++) {
+                (*mp).stress[i] = m * (*mp).strain[i];
+                (*mp).tangent[7u * i] = m;             // d stress_i / d strain_j at [6 * i + j]
+            }
+        }"#.into() }
+}
+plugins.add(elements::Hex8Plugin::new(MyLaw))?;
+```
+
+* **Voigt order** is xx, yy, zz, xy, yz, xz with engineering shear strains.
+* **Tangent.** All 36 entries are used, so it may be anisotropic or unsymmetric. The included solvers are conjugate gradients and need a symmetric positive definite `K`.
+* **History.** With `num_state() > 0`, `(*mp).state` holds the last committed history on entry and the updated history on exit. Put both `hex8_mylaw` and `hex8_mylaw_commit` on the block (`setup` checks this). After Newton has converged, assemble at the solution and call `asm.run_stage(COMMIT_STATE)`. Newton iterates always restart from the committed state.
+* **Host version.** Implement `CpuConstitutiveLaw` and return it from `cpu()` to use the host assembler.
+
+`tests/constitutive_tests.rs` has two complete laws: general anisotropy, and J2 plasticity with a consistent tangent.
+
+## Kinematics
+
+`Hex8Plugin::new(law)` uses small strain. `Hex8Plugin::with_kinematics(kin, law)?` takes any `Kinematics`, and its kernel is named `hex8_<kinematics>_<law>`. At each Gauss point the kinematics turns `grad u` into a strain for the law, and says how to form the weak form through two maps and a volume factor. With `g_a = P ∇₀N_a` and `w = vol · dV`, the element assembles
+
+```
+R_a  = Σ w A σ g_a
+K_ab = Σ w [ A B(g_a)ᵀ C B(g_b) Aᵀ + (g_a·σ g_b) I ]
+```
+
+| | strain, law's stress | P (`grad_map`) | A (`disp_map`) | `vol` | geometric term |
+|---|---|---|---|---|---|
+| small strain (built in) | sym(∇u), Cauchy | I | I | 1 | no |
+| total Lagrangian | Green–Lagrange, 2nd Piola–Kirchhoff | I | F | 1 | yes |
+| updated Lagrangian | spatial, Cauchy | F⁻ᵀ | I | det F | yes |
+
+* **Only small strain is in the library.** `tests/kinematics_tests.rs` has working total and updated Lagrangian versions with neo-Hookean material, which check the interface and serve as templates.
+* **Matching law.** Each kinematics declares its `StrainMeasure`, and a law lists the ones it is written for in `accepts()` (default: small strain only). A mismatch is an error when the element is built. Laws also receive the deformation gradient, `(*mp).def_grad`.
+* **Incremental formulations** keep the last converged `grad_u` in the kinematics' own history (`num_state()`), committed together with the law's.
+* **Not covered:** formulations that average over the element, such as B-bar and F-bar.
 
 ## Usage
 
@@ -204,6 +256,8 @@ Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` t
 |---|---|
 | GPU vs f64 CPU reference, distorted mesh, heterogeneous material | rel. error 1.5e-7 (f32), 3e-16 (f64) |
 | Displacement patch test (arbitrary linear field, distorted hexes) | nodal error < 1e-4 · u_max, uniform stress, interior R ≈ 0 |
+| Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
+| Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian: K matches finite differences of R, both give the same K and R (1e-12), rigid rotation is stress free, incremental update converges to the log strain, GPU matches CPU |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -237,4 +291,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler.
-* Only one element formulation is included (Hex8 elasticity). Tet4, Hex20, 2-D elements and nonlinear materials go in as further plugins without core changes.
+* Only one element formulation is included (Hex8), with one built-in kinematics (small strain) and one built-in material (isotropic elasticity). Tet4, Hex20 and 2-D elements go in as further plugins without core changes and can reuse any `Kinematics` and `ConstitutiveLaw`.

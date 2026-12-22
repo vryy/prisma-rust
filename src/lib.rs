@@ -6,6 +6,10 @@
 //!   arrays at run time through [`GlobalData::register_field`].
 //! * **Element kernels** ([`ElementKernel`]): WGSL compute code (plus an
 //!   optional f64 host twin) provided by [`Plugin`]s.
+//! * **Constitutive laws** ([`ConstitutiveLaw`]): the material model an
+//!   element such as [`elements::Hex8`] evaluates at its quadrature points.
+//! * **Kinematics** ([`Kinematics`]): the strain measure and configuration of
+//!   the formulation. Small strain is built in.
 //! * **GPU assembly** ([`gpu::GpuAssembler`]): element residuals and
 //!   stiffness matrices are scattered into the global CSR matrix and residual
 //!   vector on any GPU supported by `wgpu` (Vulkan, Metal, DX12, GL, WebGPU),
@@ -35,6 +39,7 @@
 
 pub mod amg;
 pub mod coloring;
+pub mod constitutive;
 pub mod cpu;
 pub mod data;
 pub mod error;
@@ -42,6 +47,7 @@ pub mod field;
 pub mod gpu;
 pub mod io;
 pub mod kernel;
+pub mod kinematics;
 pub mod memory;
 pub mod mesh_gen;
 pub mod plugin;
@@ -49,8 +55,13 @@ pub mod solver;
 pub mod sparsity;
 
 pub mod elements {
-    pub mod hex8_elastic;
-    pub use hex8_elastic::{ElasticityPlugin, Hex8Elastic};
+    pub mod hex8;
+    pub use hex8::{ElasticityPlugin, Hex8, Hex8Plugin};
+}
+
+pub mod materials {
+    pub mod linear_elastic;
+    pub use linear_elastic::LinearElastic;
 }
 
 pub mod plugins {
@@ -58,10 +69,14 @@ pub mod plugins {
     pub use von_mises::VonMisesPlugin;
 }
 
+pub use constitutive::{COMMIT_STATE, ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
 pub use data::{ElementBlock, GlobalData, names};
 pub use error::{Error, Result};
 pub use field::{Field, FieldId, FieldSpec, Location};
 pub use kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
+pub use kinematics::{
+    CpuKinematics, KinematicPoint, KinematicTerms, Kinematics, SmallStrain, StrainMeasure,
+};
 pub use memory::{MemSpace, MemoryReport};
 pub use plugin::{Plugin, PluginManager};
 pub use sparsity::{CsrMatrix, CsrPattern};
