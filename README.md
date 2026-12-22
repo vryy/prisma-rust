@@ -134,7 +134,7 @@ plugins.add(Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?
 
 The two are the same model and give the same `K` and `R`; pick by the stress you want. `NeoHookean` reads `youngs_modulus` and `poisson_ratio` like `LinearElastic`, and reduces to it at small strain.
 
-* **Solving.** The problem is nonlinear: apply the load in steps, and in each step repeat assemble, `apply_dirichlet`, solve `K du = −R`, `displacement += du` until `R` vanishes. `large_deflection_matches_elastica` in `tests/kinematics_tests.rs` is a complete loop. `coords` stays the undeformed mesh throughout.
+* **Solving.** The problem is nonlinear: apply the load in steps, and in each step repeat assemble, `apply_dirichlet`, solve `K du = −R`, `displacement += du` until `R` vanishes. `examples/cantilever_finite_strain.rs` is a complete loop with adaptive load steps. `coords` stays the undeformed mesh throughout.
 * **`stress` output** is the second Piola–Kirchhoff stress with `TotalLagrangian` and the Cauchy stress with `UpdatedLagrangian`. Use `UpdatedLagrangian` if you want a meaningful `von_mises`.
 * **Inverted elements** (`det F ≤ 0`) make `R` and `K` non-finite with `NeoHookean`. Check for that in the Newton loop and retry with a smaller step.
 * **Loads** in `external_force` are dead loads. Follower loads such as pressure need their own kernel.
@@ -166,6 +166,7 @@ cargo run --release --example cantilever            # 80x6x6 steel cantilever un
 cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
+cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps (--f64, --tl)
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
 ```
 
@@ -272,6 +273,7 @@ Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` t
 |---|---|
 | GPU vs f64 CPU reference, distorted mesh, heterogeneous material | rel. error 1.5e-7 (f32), 3e-16 (f64) |
 | Displacement patch test (arbitrary linear field, distorted hexes) | nodal error < 1e-4 · u_max, uniform stress, interior R ≈ 0 |
+| Large bending (`examples/cantilever_finite_strain.rs`, 80×4×4, PL²/EI = 10) | tip deflection 0.8221 L; beam theory with axial stretch and shear 0.8225 L, elastica 0.8106 L |
 | Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
