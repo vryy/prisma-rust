@@ -9,7 +9,8 @@ src/
   sparsity.rs     CsrPattern, CsrMatrix              – global K pattern + element→CSR scatter map
   coloring.rs     ColorPlan                          – element coloring for race-free assembly
   kernel.rs       ElementKernel, CpuElementKernel    – element interface (WGSL + optional f64 host twin)
-  kinematics/     Kinematics, SmallStrain            – strain measure and configuration of the formulation
+  kinematics/     Kinematics                         – strain measure and configuration of the formulation:
+                  SmallStrain, TotalLagrangian, UpdatedLagrangian
   constitutive.rs ConstitutiveLaw, MaterialPoint     – material interface (WGSL + optional f64 host twin)
   plugin.rs       Plugin, PluginManager              – registers fields and kernels
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
@@ -18,7 +19,7 @@ src/
   solver.rs       Dirichlet elimination, PCG with pluggable preconditioner (f64)
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
   elements/       hex8          (8-node hex, 2×2×2 Gauss, any kinematics and constitutive law)
-  materials/      linear_elastic (isotropic)
+  materials/      linear_elastic (isotropic, small strain), neo_hookean (finite strain)
   plugins/        von_mises     (post-processing kernel)
   io.rs           legacy VTK export of every field
 ```
@@ -115,14 +116,29 @@ K_ab = Σ w [ A B(g_a)ᵀ C B(g_b) Aᵀ + (g_a·σ g_b) I ]
 
 | | strain, law's stress | P (`grad_map`) | A (`disp_map`) | `vol` | geometric term |
 |---|---|---|---|---|---|
-| small strain (built in) | sym(∇u), Cauchy | I | I | 1 | no |
-| total Lagrangian | Green–Lagrange, 2nd Piola–Kirchhoff | I | F | 1 | yes |
-| updated Lagrangian | spatial, Cauchy | F⁻ᵀ | I | det F | yes |
+| `SmallStrain` (default) | sym(∇u), Cauchy | I | I | 1 | no |
+| `TotalLagrangian` | Green–Lagrange, 2nd Piola–Kirchhoff | I | F | 1 | yes |
+| `UpdatedLagrangian` | Euler–Almansi, Cauchy | F⁻ᵀ | I | det F | yes |
 
-* **Only small strain is in the library.** `tests/kinematics_tests.rs` has working total and updated Lagrangian versions with neo-Hookean material, which check the interface and serve as templates.
 * **Matching law.** Each kinematics declares its `StrainMeasure`, and a law lists the ones it is written for in `accepts()` (default: small strain only). A mismatch is an error when the element is built. Laws also receive the deformation gradient, `(*mp).def_grad`.
-* **Incremental formulations** keep the last converged `grad_u` in the kinematics' own history (`num_state()`), committed together with the law's.
-* **Not covered:** formulations that average over the element, such as B-bar and F-bar.
+* **Incremental formulations**, for rate-form laws, are not built in. They keep the last converged `grad_u` in the kinematics' own history (`num_state()`), committed together with the law's. `tests/kinematics_tests.rs` has a working example.
+* **Not covered:** formulations that average over the element, such as B-bar and F-bar. Expect volumetric locking near incompressibility.
+
+### Finite strain
+
+```rust
+use prisma::{elements::Hex8Plugin, materials::NeoHookean, TotalLagrangian, UpdatedLagrangian};
+plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, NeoHookean::Material)?)?;   // "hex8_tl_neo_hooke"
+plugins.add(Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?)?;  // "hex8_ul_neo_hooke"
+```
+
+The two are the same model and give the same `K` and `R`; pick by the stress you want. `NeoHookean` reads `youngs_modulus` and `poisson_ratio` like `LinearElastic`, and reduces to it at small strain.
+
+* **Solving.** The problem is nonlinear: apply the load in steps, and in each step repeat assemble, `apply_dirichlet`, solve `K du = −R`, `displacement += du` until `R` vanishes. `large_deflection_matches_elastica` in `tests/kinematics_tests.rs` is a complete loop. `coords` stays the undeformed mesh throughout.
+* **`stress` output** is the second Piola–Kirchhoff stress with `TotalLagrangian` and the Cauchy stress with `UpdatedLagrangian`. Use `UpdatedLagrangian` if you want a meaningful `von_mises`.
+* **Inverted elements** (`det F ≤ 0`) make `R` and `K` non-finite with `NeoHookean`. Check for that in the Newton loop and retry with a smaller step.
+* **Loads** in `external_force` are dead loads. Follower loads such as pressure need their own kernel.
+* **Buckling.** Past a limit or bifurcation point `K` is no longer positive definite and PCG stops with an error.
 
 ## Usage
 
@@ -256,8 +272,9 @@ Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` t
 |---|---|
 | GPU vs f64 CPU reference, distorted mesh, heterogeneous material | rel. error 1.5e-7 (f32), 3e-16 (f64) |
 | Displacement patch test (arbitrary linear field, distorted hexes) | nodal error < 1e-4 · u_max, uniform stress, interior R ≈ 0 |
+| Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
-| Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian: K matches finite differences of R, both give the same K and R (1e-12), rigid rotation is stress free, incremental update converges to the log strain, GPU matches CPU |
+| Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -291,4 +308,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler.
-* Only one element formulation is included (Hex8), with one built-in kinematics (small strain) and one built-in material (isotropic elasticity). Tet4, Hex20 and 2-D elements go in as further plugins without core changes and can reuse any `Kinematics` and `ConstitutiveLaw`.
+* Only one element formulation is included (Hex8), with three built-in kinematics (small strain, total and updated Lagrangian) and two built-in materials (isotropic linear elasticity, neo-Hookean). Tet4, Hex20 and 2-D elements go in as further plugins without core changes and can reuse any `Kinematics` and `ConstitutiveLaw`.

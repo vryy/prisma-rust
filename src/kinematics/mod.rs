@@ -28,6 +28,7 @@
 //! | total Lagrangian | Green-Lagrange, 2nd Piola-Kirchhoff | I | F | 1 | yes |
 //! | updated Lagrangian | spatial, Cauchy | F^-T | I | det F | yes |
 //!
+//! These are [`SmallStrain`], [`TotalLagrangian`] and [`UpdatedLagrangian`].
 //! Maps left at the identity are skipped; [`KinematicTerms`] says which ones
 //! are used.
 //!
@@ -65,7 +66,11 @@
 //! functions a distinctive prefix.
 
 mod small_strain;
+mod total_lagrangian;
+mod updated_lagrangian;
 pub use small_strain::SmallStrain;
+pub use total_lagrangian::TotalLagrangian;
+pub use updated_lagrangian::UpdatedLagrangian;
 
 use crate::data::GlobalData;
 use crate::field::FieldSpec;

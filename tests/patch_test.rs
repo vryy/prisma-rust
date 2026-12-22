@@ -131,3 +131,163 @@ fn cpu_patch_test() {
         }
     }
 }
+
+/// Finite strain patch test: with the boundary of a distorted mesh on a large
+/// affine deformation `x -> F x` (stretch, shear and rotation), Newton's method
+/// must bring perturbed interior nodes back onto it, with uniform stress.
+#[test]
+fn finite_strain_patch_test() {
+    use prisma::elements::Hex8Plugin;
+    use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+    use prisma::materials::NeoHookean;
+
+    let f = [[1.3, 0.4, 0.0], [-0.3, 0.9, 0.2], [0.1, 0.0, 1.1]];
+    let (em, nu) = (1000.0, 0.3);
+    let (n, h) = (4, 0.25);
+    let (mut coords, conn) = mesh_gen::box_hex8(n, n, n, 1.0, 1.0, 1.0);
+    let mut boundary = Vec::new();
+    for (a, p) in coords.chunks_mut(3).enumerate() {
+        let on_b = p.iter().any(|&x| x < 1e-12 || x > 1.0 - 1e-12);
+        boundary.push(on_b);
+        if !on_b {
+            for c in 0..3 {
+                p[c] += 0.2 * h * rnd(3 * a + c);
+            }
+        }
+    }
+
+    // Exact Cauchy stress, sigma = (mu (F F^T - I) + lam ln J I) / J
+    let lam = em * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    let mu = em / (2.0 * (1.0 + nu));
+    let j = (0..3)
+        .map(|i| {
+            let (k, l) = ((i + 1) % 3, (i + 2) % 3);
+            f[0][i] * (f[1][k] * f[2][l] - f[1][l] * f[2][k])
+        })
+        .sum::<f64>();
+    let cauchy: [[f64; 3]; 3] = [0, 1, 2].map(|i| {
+        [0, 1, 2].map(|k| {
+            let b: f64 = (0..3).map(|l| f[i][l] * f[k][l]).sum();
+            (mu * b + if i == k { lam * j.ln() - mu } else { 0.0 }) / j
+        })
+    });
+
+    let ctx = GpuContext::new()
+        .map_err(|e| eprintln!("skipping the GPU part: {e}"))
+        .ok();
+    // None = host assembler; tolerance relative to the size of the patch
+    let mut runs = vec![(None, 1e-10)];
+    if let Some(ctx) = &ctx {
+        runs.push((Some(Precision::F32), 1e-5));
+        if ctx.supports_f64() {
+            runs.push((Some(Precision::F64), 1e-10));
+        }
+    }
+
+    for (device, tol) in runs {
+        for total in [true, false] {
+            let plugin = if total {
+                Hex8Plugin::with_kinematics(TotalLagrangian, NeoHookean::Material)
+            } else {
+                Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)
+            }
+            .unwrap();
+            let name = plugin.name().to_string();
+            let mut data = GlobalData::new(3, 3, coords.clone()).unwrap();
+            data.add_block("solid", 8, &conn, &[&name]).unwrap();
+            let mut plugins = PluginManager::new();
+            plugins.add(plugin).unwrap();
+            plugins.setup(&mut data).unwrap();
+            data.field_mut("youngs_modulus").unwrap().fill(em);
+            data.field_mut("poisson_ratio").unwrap().fill(nu);
+
+            let exact: Vec<f64> = coords
+                .chunks(3)
+                .flat_map(|x| {
+                    [0, 1, 2].map(|i| (0..3).map(|k| f[i][k] * x[k]).sum::<f64>() - x[i])
+                })
+                .collect();
+            let fixed: Vec<(usize, f64)> = (0..exact.len())
+                .filter(|d| boundary[d / 3])
+                .map(|d| (d, 0.0))
+                .collect();
+            let mut u = exact.clone();
+            for d in (0..u.len()).filter(|d| !boundary[d / 3]) {
+                u[d] += 0.1 * h * rnd(d + 1000);
+            }
+            data.field_mut(names::DISPLACEMENT).unwrap().data = u;
+
+            let asm = device.map(|p| {
+                GpuAssembler::with_precision(ctx.as_ref().unwrap(), &data, &plugins, p).unwrap()
+            });
+            let assemble = |data: &mut GlobalData| match &asm {
+                None => cpu::assemble(data, &plugins).unwrap(),
+                Some(asm) => {
+                    asm.upload_field(data, names::DISPLACEMENT).unwrap();
+                    asm.assemble();
+                    asm.download_field(data, "stress").unwrap();
+                    (
+                        asm.download_stiffness().unwrap(),
+                        asm.download_residual().unwrap(),
+                    )
+                }
+            };
+
+            let mut its = 0;
+            loop {
+                let (mut k, r) = assemble(&mut data);
+                let mut rhs: Vec<f64> = r.iter().map(|v| -v).collect();
+                solver::apply_dirichlet(&mut k, &mut rhs, &fixed);
+                let mut du = vec![0.0; rhs.len()];
+                solver::pcg(&k, &rhs, &mut du, 1e-10, 5000).unwrap();
+                let u = &mut data.field_mut(names::DISPLACEMENT).unwrap().data;
+                u.iter_mut().zip(&du).for_each(|(u, d)| *u += d);
+                its += 1;
+                if du.iter().all(|d| d.abs() < tol) {
+                    break;
+                }
+                assert!(its < 12, "{name} {device:?}: Newton did not converge");
+            }
+            assert!(its > 2, "{name}: the perturbation should need iterations");
+
+            let u = &data.field(names::DISPLACEMENT).unwrap().data;
+            let err = u
+                .iter()
+                .zip(&exact)
+                .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+            eprintln!("{name} {device:?}: {its} Newton iterations, |u - u_exact| {err:.1e}");
+            assert!(err < tol, "{name} {device:?}: {err:e}");
+
+            // interior equilibrium and uniform stress at the solution
+            let (_, r) = assemble(&mut data);
+            let max = |inside: bool| {
+                (0..r.len())
+                    .filter(|d| boundary[d / 3] != inside)
+                    .fold(0.0f64, |m, d| m.max(r[d].abs()))
+            };
+            assert!(max(true) < 10.0 * tol * max(false), "{:e}", max(true));
+
+            let s = data.field("stress").unwrap();
+            for e in 0..data.num_elements() {
+                let v = s.entity(e);
+                let s = [[v[0], v[3], v[5]], [v[3], v[1], v[4]], [v[5], v[4], v[2]]];
+                for i in 0..3 {
+                    for k in 0..3 {
+                        // Cauchy stress, from sigma = F S F^T / J for the total form
+                        let mut sig = s[i][k];
+                        if total {
+                            sig = 0.0;
+                            for m in 0..3 {
+                                for n in 0..3 {
+                                    sig += f[i][m] * s[m][n] * f[k][n] / j;
+                                }
+                            }
+                        }
+                        let d = (sig - cauchy[i][k]).abs();
+                        assert!(d < 10.0 * tol * em, "{name} elem {e}: {d:e}");
+                    }
+                }
+            }
+        }
+    }
+}
