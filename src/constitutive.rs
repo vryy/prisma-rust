@@ -2,8 +2,9 @@
 //!
 //! A [`ConstitutiveLaw`] is what an element evaluates at each quadrature
 //! point: strain and history in, stress and tangent out. The element owns the
-//! kinematics, the quadrature and the assembly, so one element formulation
-//! works with any small-strain law, and a law can be used by any element.
+//! quadrature and the assembly, and a [`Kinematics`](crate::Kinematics)
+//! computes the strain, so one element formulation works with any law, and a
+//! law can be used by any element.
 //!
 //! Like an [`ElementKernel`](crate::ElementKernel), a law is a piece of WGSL
 //! plus an optional f64 host twin. The WGSL defines
@@ -18,7 +19,8 @@
 //! struct MaterialPoint {
 //!     elem: u32,                  // in:     global element id
 //!     qp: u32,                    // in:     quadrature point within the element
-//!     strain: array<real, 6>,     // in:     total strain
+//!     strain: array<real, 6>,     // in:     strain, in the measure of the kinematics
+//!     def_grad: mat3x3<real>,     // in:     deformation gradient F, WGSL order [column][row]
 //!     stress: array<real, 6>,     // out:    zero on entry
 //!     tangent: array<real, 36>,   // out:    d stress_i / d strain_j at [6 * i + j], zero on entry
 //!     state: array<real, N>,      // in/out: committed history on entry, updated history on exit
@@ -30,6 +32,10 @@
 //! with the generated accessors, e.g. `youngs_modulus_get((*mp).elem, 0u)`.
 //!
 //! # Conventions
+//!
+//! The kinematics' [`StrainMeasure`] fixes which stress and tangent to return.
+//! A law lists the measures it is written for in [`ConstitutiveLaw::accepts`];
+//! the default is small strain only.
 //!
 //! Voigt order is xx, yy, zz, xy, yz, xz with **engineering** shear strains
 //! (`strain[3] = 2 eps_xy`). The tangent need not be symmetric, but the
@@ -51,14 +57,20 @@
 use crate::data::GlobalData;
 use crate::field::FieldSpec;
 use crate::kernel::Stage;
+use crate::kinematics::StrainMeasure;
 
 /// Stage that accepts the history of the last assembly as the start of the next step.
 pub const COMMIT_STATE: Stage = Stage::Custom("commit_state");
 
-/// A small-strain material model.
+/// A material model.
 pub trait ConstitutiveLaw: Send + Sync {
     /// Identifier; elements derive their kernel name from it (`hex8_<name>`).
     fn name(&self) -> &str;
+    /// Whether the law is written for this strain measure, i.e. returns the
+    /// stress and tangent that belong to it.
+    fn accepts(&self, measure: StrainMeasure) -> bool {
+        measure == StrainMeasure::Small
+    }
     /// Material parameter fields, registered automatically.
     fn fields(&self) -> Vec<FieldSpec>;
     /// History variables per quadrature point.
@@ -84,6 +96,8 @@ pub struct MaterialPoint {
     pub elem: usize,
     pub qp: usize,
     pub strain: [f64; 6],
+    /// Deformation gradient, `[row][column]`.
+    pub def_grad: [[f64; 3]; 3],
     pub stress: [f64; 6],
     /// `tangent[i][j] = d stress_i / d strain_j`.
     pub tangent: [[f64; 6]; 6],
@@ -99,6 +113,7 @@ struct MaterialPoint {{
     elem: u32,
     qp: u32,
     strain: array<real, 6>,
+    def_grad: mat3x3<real>,
     stress: array<real, 6>,
     tangent: array<real, 36>,
     state: array<real, {len}>,

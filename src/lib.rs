@@ -8,6 +8,8 @@
 //!   optional f64 host twin) provided by [`Plugin`]s.
 //! * **Constitutive laws** ([`ConstitutiveLaw`]): the material model an
 //!   element such as [`elements::Hex8`] evaluates at its quadrature points.
+//! * **Kinematics** ([`Kinematics`]): the strain measure and configuration of
+//!   the formulation. Small strain is built in.
 //! * **GPU assembly** ([`gpu::GpuAssembler`]): element residuals and
 //!   stiffness matrices are scattered into the global CSR matrix and residual
 //!   vector on any GPU supported by `wgpu` (Vulkan, Metal, DX12, GL, WebGPU),
@@ -45,6 +47,7 @@ pub mod field;
 pub mod gpu;
 pub mod io;
 pub mod kernel;
+pub mod kinematics;
 pub mod memory;
 pub mod mesh_gen;
 pub mod plugin;
@@ -71,6 +74,9 @@ pub use data::{ElementBlock, GlobalData, names};
 pub use error::{Error, Result};
 pub use field::{Field, FieldId, FieldSpec, Location};
 pub use kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
+pub use kinematics::{
+    CpuKinematics, KinematicPoint, KinematicTerms, Kinematics, SmallStrain, StrainMeasure,
+};
 pub use memory::{MemSpace, MemoryReport};
 pub use plugin::{Plugin, PluginManager};
 pub use sparsity::{CsrMatrix, CsrPattern};

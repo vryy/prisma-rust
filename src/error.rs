@@ -14,6 +14,8 @@ pub enum Error {
     Mesh(String),
     /// An element block references a kernel that no plugin provides.
     UnknownKernel(String),
+    /// A constitutive law is not written for the kinematics' strain measure.
+    Kinematics(String),
     /// GPU adapter / device / shader / buffer problem.
     Gpu(String),
     /// Linear solver failed to converge.
@@ -28,6 +30,7 @@ impl fmt::Display for Error {
             Error::InvalidName(n) => write!(f, "invalid identifier '{n}'"),
             Error::Mesh(m) => write!(f, "mesh error: {m}"),
             Error::UnknownKernel(n) => write!(f, "no plugin provides element kernel '{n}'"),
+            Error::Kinematics(m) => write!(f, "kinematics error: {m}"),
             Error::Gpu(m) => write!(f, "GPU error: {m}"),
             Error::Solver(m) => write!(f, "solver error: {m}"),
         }
