@@ -81,6 +81,14 @@ impl PluginManager {
                         b.nodes_per_element
                     )));
                 }
+                for req in k.required_kernels() {
+                    if !b.kernels.contains(&req) {
+                        return Err(Error::Mesh(format!(
+                            "kernel '{kn}' on block '{}' also needs kernel '{req}' on that block",
+                            b.name
+                        )));
+                    }
+                }
             }
         }
         Ok(())

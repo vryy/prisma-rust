@@ -51,6 +51,11 @@ pub trait ElementKernel: Send + Sync {
     /// Fields the kernel reads or writes. They are registered automatically
     /// (shared with any other plugin that registers the same name).
     fn fields(&self) -> Vec<FieldSpec>;
+    /// Kernels that must run on the same block for this one to work, checked by
+    /// [`PluginManager::setup`](crate::plugin::PluginManager::setup).
+    fn required_kernels(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// WGSL source defining `fn element_kernel(e: u32)`.
     fn wgsl(&self) -> String;
     /// Optional host implementation, used for verification and CPU fallback.
