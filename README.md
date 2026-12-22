@@ -292,7 +292,7 @@ Every major container reports its own allocation as a `MemoryReport`, which prin
 * `k.memory_report("K")`: the downloaded CSR matrix.
 * `memory::process_rss()`: current and peak resident memory of the process (Linux).
 
-The cantilever example prints all of these at the end. For its 80×6×6 Hex8 mesh (11,907 dofs):
+Both cantilever examples print all of these at the end. For the 80×6×6 Hex8 mesh of `cantilever` (11,907 dofs):
 
 | | f32 device | f64 device |
 |---|---|---|

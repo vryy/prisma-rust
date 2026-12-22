@@ -1,6 +1,8 @@
 //! Large bending of a soft cantilever under a dead tip load, with finite
 //! strain kinematics and the neo-Hookean material, assembled on the GPU.
 //!
+//! The linear systems are solved on the CPU with SA-AMG-preconditioned CG.
+//!
 //! Shows the nonlinear solution loop: load steps, Newton's method with a new
 //! `K` in every iteration, and load steps that grow while Newton converges fast
 //! and are halved when an iterate is invalid (inverted element, indefinite `K`)
@@ -16,9 +18,11 @@
 //! results are the same, but `stress` is then the second Piola-Kirchhoff
 //! stress, so von Mises is left out.
 
+use prisma::amg::{Amg, AmgOptions};
 use prisma::elements::Hex8Plugin;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::NeoHookean;
+use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::*;
 use std::time::Instant;
 
@@ -72,6 +76,11 @@ struct Model<'a> {
     bc: Vec<(usize, f64)>,
     /// Largest displacement correction accepted as converged.
     tol: f64,
+    /// AMG hierarchy and memory of the most recent linear solve.
+    amg_report: String,
+    solver_mem: MemoryReport,
+    /// Linear solves, CG iterations and seconds, failed load steps included.
+    totals: (usize, usize, f64),
 }
 
 impl Model<'_> {
@@ -92,9 +101,17 @@ impl Model<'_> {
             let mut rhs: Vec<f64> = r.iter().map(|v| -v).collect();
             solver::apply_dirichlet(&mut k, &mut rhs, &self.bc);
             let mut du = vec![0.0; rhs.len()];
-            // fails if K is not positive definite
-            let st = solver::amg_pcg(&k, &self.data, &rhs, &mut du, 1e-8, 2000)
+            let t = Instant::now();
+            let mut amg = Amg::for_model(&k, &self.data, &AmgOptions::default())
                 .map_err(|e| e.to_string())?;
+            // fails if K is not positive definite
+            let st = solver::pcg_with(&k, &rhs, &mut du, &mut amg, 1e-8, 2000);
+            self.totals.0 += 1;
+            self.totals.2 += t.elapsed().as_secs_f64();
+            self.amg_report = amg.report().to_string();
+            self.solver_mem = solver_memory(&k, &amg, self.bc.capacity());
+            let st = st.map_err(|e| e.to_string())?;
+            self.totals.1 += st.iterations;
             cg += st.iterations;
             let u = &mut self.data.field_mut(names::DISPLACEMENT).unwrap().data;
             u.iter_mut().zip(&du).for_each(|(u, d)| *u += d);
@@ -103,6 +120,74 @@ impl Model<'_> {
             }
         }
         Err(format!("no convergence in {MAX_NEWTON} iterations"))
+    }
+}
+
+/// Host memory of one Newton iteration's linear system and its solver.
+fn solver_memory(k: &CsrMatrix, amg: &Amg, num_bc: usize) -> MemoryReport {
+    let n = k.nrows();
+    let mut m = k.memory_report("Global stiffness K + solver");
+    let vectors = [
+        ("R, rhs, du", 3, "f64"),
+        ("PCG work vectors", 4, "f64: r, z, p, Ap"),
+    ];
+    for (name, count, what) in vectors {
+        let note = format!("{what} ({count} x {n})");
+        m.add(name, MemSpace::Host, count * n * 8, note);
+    }
+    let bytes = num_bc * std::mem::size_of::<(usize, f64)>();
+    m.add("Dirichlet list", MemSpace::Host, bytes, "");
+    m.extend(amg.memory_report());
+    m
+}
+
+/// Prints where the host and device memory goes.
+fn print_memory(data: &GlobalData, asm: &GpuAssembler, solver: &MemoryReport) {
+    println!("\n================ memory footprint ================\n");
+    let host = data.memory_report();
+    let gpu = asm.memory_report();
+    println!("{host}\n{gpu}\n{solver}");
+
+    let mut all = MemoryReport::new("Summary");
+    let persistent = asm.device_bytes();
+    let peak = gpu.total(MemSpace::Device);
+    for (name, space, bytes) in [
+        ("global data", MemSpace::Host, host.total(MemSpace::Host)),
+        (
+            "assembler (host side)",
+            MemSpace::Host,
+            gpu.total(MemSpace::Host),
+        ),
+        (
+            "linear system + solver",
+            MemSpace::Host,
+            solver.total(MemSpace::Host),
+        ),
+        ("persistent GPU buffers", MemSpace::Device, persistent),
+        (
+            "transient staging (peak)",
+            MemSpace::Device,
+            peak - persistent,
+        ),
+    ] {
+        all.add(name, space, bytes, "");
+    }
+    print!("{all}");
+    let (ne, n) = (data.num_elements(), data.num_dofs());
+    let total = all.total(MemSpace::Host);
+    println!(
+        "  per element: host {} | GPU {}    per dof: host {} | GPU {}",
+        fmt_bytes(total / ne),
+        fmt_bytes(peak / ne),
+        fmt_bytes(total / n),
+        fmt_bytes(peak / n)
+    );
+    if let Some((rss, peak)) = process_rss() {
+        println!(
+            "  process RSS: current {}, peak {}  (includes the GPU driver)",
+            fmt_bytes(rss),
+            fmt_bytes(peak)
+        );
     }
 }
 
@@ -161,12 +246,26 @@ fn main() -> Result<()> {
     }
 
     let ctx = GpuContext::new()?;
-    println!("device  : {}  [{precision:?}]", ctx.describe());
+    println!("device    : {}  [{precision:?}]", ctx.describe());
     println!(
-        "model   : {name}, {} elems, {} dofs",
+        "model     : {name}, {} elems, {} dofs",
         data.num_elements(),
         data.num_dofs()
     );
+    let (kin, law) = if total {
+        (
+            "total Lagrangian: Green-Lagrange strain, undeformed configuration",
+            "2nd Piola-Kirchhoff stress",
+        )
+    } else {
+        (
+            "updated Lagrangian: Euler-Almansi strain, current configuration",
+            "Cauchy stress",
+        )
+    };
+    println!("kinematics: {kin}");
+    println!("material  : compressible neo-Hookean, {law}, E = {YOUNG:.1e} Pa, nu = {POISSON}");
+    println!("solver    : Newton, SA-AMG-PCG on the CPU");
     let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, precision)?;
     let mut model = Model {
         data,
@@ -176,6 +275,9 @@ fn main() -> Result<()> {
             Precision::F32 => 1e-4 * LEN,
             Precision::F64 => 1e-8 * LEN,
         },
+        amg_report: String::new(),
+        solver_mem: MemoryReport::new(""),
+        totals: (0, 0, 0.0),
     };
 
     // load steps
@@ -219,10 +321,23 @@ fn main() -> Result<()> {
         }
     }
     println!("\nsolve   : {:.1} s", t.elapsed().as_secs_f64());
+    let (solves, cg, seconds) = model.totals;
+    println!(
+        "AMG     : {solves} linear solves, {cg} CG iterations ({:.0} per solve), {seconds:.1} s incl. AMG setup",
+        cg as f64 / solves as f64
+    );
+    println!("          hierarchy of the last solve:");
+    for line in model.amg_report.lines() {
+        println!("          {line}");
+    }
 
     // stresses and equilibrium at the solution
     let Model {
-        mut data, asm, bc, ..
+        mut data,
+        asm,
+        bc,
+        solver_mem,
+        ..
     } = model;
     asm.upload_field(&data, names::DISPLACEMENT)?;
     asm.assemble();
@@ -251,5 +366,7 @@ fn main() -> Result<()> {
     let file = "cantilever_finite_strain.vtk";
     io::write_vtk(&data, file).map_err(|e| Error::Mesh(e.to_string()))?;
     println!("wrote {file} (undeformed mesh; warp by `displacement` to see the shape)");
+
+    print_memory(&data, &asm, &solver_mem);
     Ok(())
 }
