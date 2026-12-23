@@ -75,6 +75,14 @@ elif [ "$ext" = so ]; then
   echo "         install it (Debian: libvulkan1) and run this script again" >&2
 fi
 
+if [ "$ext" = dylib ]; then
+  # macOS records the path of the build folder; make it relative and sign again
+  id="$(otool -D "$lib/libprisma.dylib" | tail -n 1)"
+  install_name_tool -id @rpath/libprisma.dylib "$lib/libprisma.dylib"
+  install_name_tool -change "$id" @rpath/libprisma.dylib "$prefix/bin/prisma"
+  codesign --force --sign - "$lib/libprisma.dylib" "$prefix/bin/prisma"
+fi
+
 "$prefix/bin/prisma" --version >/dev/null || fail "the installed program does not start"
 echo "installed:"
 (cd "$prefix" && ls -1 bin/prisma lib/prisma/*)
