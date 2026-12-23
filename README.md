@@ -317,6 +317,25 @@ For 32-bit devices, set `ANDROID_ABI=armeabi-v7a` and `ANDROID_TRIPLE=armv7-linu
 
 Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` then applies f64 iterative refinement automatically. Phones typically allow about 128 MiB per storage buffer. `GpuAssembler::new` checks every buffer against the device limit and returns `Error::Gpu` naming the buffer that is too large. The scatter map (2.25 KiB per Hex8) usually hits the limit first, at about 58 k Hex8 elements per assembler with a 128 MiB limit. Long runs heat the phone, and it lowers its clocks, so repeat benchmark timings and expect drift.
 
+## Nightly tests
+
+`.github/workflows/nightly.yml` runs the test suite every night on `master`, and on demand from the *Actions* tab. Every job uses `scripts/ci-gpu-test.sh`, which fails if the wrong device is picked or a GPU test is skipped.
+
+| Job | Device | Runner |
+|---|---|---|
+| `lavapipe` | Mesa software Vulkan, f32 and f64 | GitHub |
+| `metal` | Apple silicon GPU (virtualised), f32 | GitHub |
+| `android-emulator` | software Vulkan in the Android emulator | GitHub |
+| `desktop-gpu` | NVIDIA and AMD, Vulkan, f32 and f64 | self-hosted |
+| `android-phone` | the phone's GPU, arm64 | self-hosted |
+
+The self-hosted jobs are skipped until a runner exists. To switch one on, add the machine under *Settings → Actions → Runners* with the label `nvidia`, `amd` or `android`. It needs `rustup`, a C linker and the GPU driver. Then set a repository variable under *Settings → Secrets and variables → Actions → Variables*:
+
+* `GPU_RUNNERS`: JSON list of the desktop labels, e.g. `["nvidia", "amd"]`.
+* `ANDROID_PHONE`: `true`. The machine runs x86-64 Linux with `adb` on `PATH`, `ANDROID_NDK_HOME` set and the phone connected with USB debugging enabled.
+
+On Android, `inp_parser_tests` and `inp_model_tests` are left out because they use files of the build machine.
+
 ## Verification (run on Mesa lavapipe, Vulkan)
 
 | Test | Result |
