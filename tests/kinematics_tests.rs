@@ -442,7 +442,10 @@ fn stress_matches_closed_form() {
             let s = data.field("stress").unwrap().entity(3);
             assert!(rel_err(s, &exact) < 1e-12, "{s:?} vs {exact:?}");
             let Some(ctx) = &ctx else { continue };
-            for (prec, tol) in [(Precision::F32, 1e-5), (Precision::F64, 1e-12)] {
+            // The kernels use 1 + d with d = J^2 - 1, which loses digits for
+            // small J: one f32 rounding of d is an error of eps / (2 J^2).
+            let tol32 = (f32::EPSILON as f64 / (j * j)).max(1e-5);
+            for (prec, tol) in [(Precision::F32, tol32), (Precision::F64, 1e-12)] {
                 if prec == Precision::F64 && !ctx.supports_f64() {
                     continue;
                 }
