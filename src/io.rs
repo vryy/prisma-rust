@@ -1,5 +1,8 @@
-//! Legacy-VTK export of the mesh and *every* registered field, including
-//! fields added by plugins (open with ParaView / VisIt).
+//! Model input ([`abaqus`]) and legacy-VTK export of the mesh and *every*
+//! registered field, including fields added by plugins (open with ParaView /
+//! VisIt).
+
+pub mod abaqus;
 
 use crate::data::GlobalData;
 use crate::field::Location;

@@ -310,6 +310,36 @@ fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
 }
 
+/// `integral(N_a) dV` for each node of a Hex8, the consistent nodal weights of
+/// a uniform body force. `None` if the element is inverted at a Gauss point.
+pub(crate) fn nodal_volumes(x: &[[f64; 3]; 8]) -> Option<[f64; 8]> {
+    let gp = 1.0 / 3f64.sqrt();
+    let mut v = [0.0; 8];
+    for q in 0..NQP {
+        let xi = sign(q).map(|s| s * gp);
+        // f[a] = 1 + s_a xi, per direction
+        let f = |a: usize| [0, 1, 2].map(|i| 1.0 + sign(a)[i] * xi[i]);
+        let mut cols = [[0.0; 3]; 3];
+        for a in 0..8 {
+            let (s, f) = (sign(a), f(a));
+            let dn = [s[0] * f[1] * f[2], s[1] * f[0] * f[2], s[2] * f[0] * f[1]];
+            for j in 0..3 {
+                for i in 0..3 {
+                    cols[j][i] += 0.125 * dn[j] * x[a][i];
+                }
+            }
+        }
+        let det = dot(cols[0], cross(cols[1], cols[2]));
+        if det.is_nan() || det <= 0.0 {
+            return None;
+        }
+        for (a, v) in v.iter_mut().enumerate() {
+            *v += 0.125 * f(a).iter().product::<f64>() * det;
+        }
+    }
+    Some(v)
+}
+
 /// Voigt index of the stress component `(i, j)`.
 const VOIGT: [[usize; 3]; 3] = [[0, 3, 5], [3, 1, 4], [5, 4, 2]];
 

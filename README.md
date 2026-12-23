@@ -21,7 +21,9 @@ src/
   elements/       hex8          (8-node hex, 2×2×2 Gauss, any kinematics and constitutive law)
   materials/      linear_elastic (isotropic, small strain), neo_hookean (finite strain)
   plugins/        von_mises     (post-processing kernel)
+  model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
   io.rs           legacy VTK export of every field
+  io/abaqus/      Abaqus .inp reader                 – input deck → Model
 ```
 
 ## Global data
@@ -167,8 +169,41 @@ cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--f64, --tl, --cpu-solve)
+cargo run --release --example run_inp -- examples/decks/cantilever.inp  # any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
 ```
+
+## Abaqus input files
+
+```rust
+let model = io::abaqus::read("job.inp")?;            // mesh, sets, materials, sections, one step
+let Analysis { data, plugins, prescribed, warnings, .. } = model.build()?;
+// data.external_force holds the load, prescribed goes to solver::apply_dirichlet
+```
+
+```
+cargo run --release --example run_inp -- examples/decks/cantilever.inp
+```
+
+A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comments, continuation lines and defaults. Anything else that could change the solution is an error naming the file and line; only output requests are ignored.
+
+| Keyword | Supported | Becomes |
+|---|---|---|
+| `*NODE`, `*ELEMENT` | `C3D8` | `coords`, connectivity |
+| `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
+| `*SOLID SECTION` | `ELSET`, `MATERIAL` | one element block each |
+| `*MATERIAL`, `*ELASTIC` | isotropic, no temperature dependence | `LinearElastic` |
+| `*HYPERELASTIC, NEO HOOKE` | `D1 > 0` | `NeoHookean` with the same initial shear and bulk modulus |
+| `*DENSITY` | | field `density` |
+| `*BOUNDARY` | displacements, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
+| `*STEP`, `*STATIC` | one step | `NLGEOM=NO`: `hex8_elastic`; `NLGEOM=YES`: `hex8_ul_neo_hooke` |
+| `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |
+| `*HEADING`, `*INCLUDE` | | |
+
+* **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8` at reduced order and Prisma does not, and the two neo-Hookean energies differ at large volume change.
+* **`NLGEOM` with `*ELASTIC`** is rejected, because `LinearElastic` is small strain only.
+* **Not covered:** other elements, pressure, amplitudes, several steps, constraints such as `*TIE`, contact.
 
 ## Linear solver
 
@@ -277,6 +312,7 @@ Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` t
 | Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
+| Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -310,4 +346,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler.
-* Only one element formulation is included (Hex8), with three built-in kinematics (small strain, total and updated Lagrangian) and two built-in materials (isotropic linear elasticity, neo-Hookean). Tet4, Hex20 and 2-D elements go in as further plugins without core changes and can reuse any `Kinematics` and `ConstitutiveLaw`.
+* Only one element formulation is included (Hex8), with three built-in kinematics (small strain, total and updated Lagrangian) and two built-in materials (isotropic linear elasticity, neo-Hookean). The `.inp` reader is limited to it as well. Tet4, Hex20 and 2-D elements go in as further plugins without core changes and can reuse any `Kinematics` and `ConstitutiveLaw`.

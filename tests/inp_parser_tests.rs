@@ -1,0 +1,555 @@
+//! Abaqus input parser, keyword by keyword: what is read, and what is rejected
+//! with which message. `inp_model_tests.rs` covers the way into the solver.
+
+use prisma::io::abaqus::{parse, read};
+use prisma::model::{Increments, Law, Model};
+use std::path::PathBuf;
+
+const CUBE: &str = "\
+*NODE
+1, 0., 0., 0.
+2, 1., 0., 0.
+3, 1., 1., 0.
+4, 0., 1., 0.
+5, 0., 0., 1.
+6, 1., 0., 1.
+7, 1., 1., 1.
+8, 0., 1., 1.
+*ELEMENT, TYPE=C3D8, ELSET=ALL
+1, 1, 2, 3, 4, 5, 6, 7, 8
+";
+
+/// A unit cube followed by `rest`.
+fn cube(rest: &str) -> Model {
+    parse(&format!("{CUBE}{rest}")).unwrap()
+}
+
+/// The cube with these lines inside a static step.
+fn step(lines: &str) -> String {
+    format!("{CUBE}*STEP\n*STATIC\n{lines}\n*END STEP\n")
+}
+
+/// Parsing must fail, and the message must contain every one of `parts`.
+#[track_caller]
+fn fails(deck: &str, parts: &[&str]) {
+    let msg = parse(deck).expect_err("deck must be rejected").to_string();
+    for p in parts {
+        assert!(msg.contains(p), "'{msg}' does not mention '{p}'");
+    }
+}
+
+/// Same, for lines after the cube (whose last line is number 11).
+#[track_caller]
+fn cube_fails(rest: &str, parts: &[&str]) {
+    fails(&format!("{CUBE}{rest}"), parts);
+}
+
+/// A folder of its own for tests that need files.
+fn folder(name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (f, content) in files {
+        std::fs::write(dir.join(f), content).unwrap();
+    }
+    dir
+}
+
+// ----------------------------------------------------------------- syntax ---
+
+#[test]
+fn syntax_case_blanks_comments_and_line_ends() {
+    let m = parse(
+        "** comment\r\n*node ,  nset = Bottom\r\n 1 ,1. , 2.,3.\r\n\r\n** comment\r\n2,\t4.,5.,6.\r\n\
+         *NSET,NSET=BOTTOM\r\n2\r\n*sOLID   section, elset=E, material=m\r\n*Elset, elset=e\r\n\
+         *Material, name=M\r\n",
+    )
+    .unwrap();
+    assert_eq!(m.coords, [[1., 2., 3.], [4., 5., 6.]]);
+    assert_eq!(m.node_sets["BOTTOM"], [0, 1]);
+    assert_eq!(m.sections[0].elem_set, "E");
+}
+
+#[test]
+fn syntax_numbers() {
+    let m = parse("*NODE\n1, 1.5D+3, -2.E-1, .5\n2, 7\n3, , 1d0\n").unwrap();
+    assert_eq!(m.coords, [[1500., -0.2, 0.5], [7., 0., 0.], [0., 1., 0.]]);
+    for bad in ["1.0x", "nan", "inf", "1 2", "1e999"] {
+        fails(&format!("*NODE\n1, {bad}\n"), &["<input>:2:", bad]);
+    }
+}
+
+#[test]
+fn syntax_quoted_names_keep_case_and_commas() {
+    let m = cube(
+        "*NSET, NSET=\"Left, top\"\n1\n*NSET, NSET=left\n2\n*NSET, NSET=Q\n\"Left, top\", LEFT\n",
+    );
+    assert_eq!(m.node_sets["Left, top"], [0]);
+    assert_eq!(m.node_sets["LEFT"], [1]);
+    assert_eq!(m.node_sets["Q"], [0, 1]);
+}
+
+#[test]
+fn syntax_continuation_lines() {
+    let nodes = CUBE.split("*ELEMENT").next().unwrap();
+    let m = parse(&format!(
+        "{nodes}*ELEMENT,\n TYPE=C3D8,\n ELSET=A\n1, 1, 2, 3,\n4, 5, 6,\n** comment\n7, 8\n2, 1,2,3,4,5,6,7,8,\n"
+    ))
+    .unwrap();
+    assert_eq!(m.elements, [[0, 1, 2, 3, 4, 5, 6, 7]; 2]);
+    assert_eq!(m.elem_sets["A"], [0, 1]);
+    fails("*NODE,\n*NSET, NSET=A\n", &["<input>:1:", "comma"]);
+}
+
+#[test]
+fn syntax_malformed_input() {
+    fails("1, 2, 3\n", &["<input>:1:", "before the first keyword"]);
+    fails("*NODE, NSET=A, NSET=B\n", &["NSET given twice"]);
+    fails("*NODE, NSET\n", &["NSET needs a value"]);
+    fails("*NODE, NSET=\n", &["NSET needs a value"]);
+    // a data line of commas only must not panic anywhere
+    for kw in [
+        "*NODE",
+        "*ELEMENT, TYPE=C3D8",
+        "*NSET, NSET=A",
+        "*NSET, NSET=A, GENERATE",
+        "*ELSET, ELSET=A",
+        "*MATERIAL, NAME=M\n*ELASTIC",
+        "*MATERIAL, NAME=M\n*HYPERELASTIC, NEO HOOKE",
+        "*MATERIAL, NAME=M\n*DENSITY",
+        "*BOUNDARY",
+        "*STEP\n*STATIC\n*CLOAD",
+        "*STEP\n*STATIC\n*DLOAD",
+    ] {
+        assert!(parse(&format!("{kw}\n,,\n")).is_err(), "{kw}");
+    }
+}
+
+#[test]
+fn unsupported_input_is_never_skipped() {
+    fails("*HEADING\nx\n*TIE, NAME=A\n", &["<input>:3:", "*TIE"]);
+    fails("*NODE, SYSTEM=C\n", &["SYSTEM"]);
+    for kw in [
+        "*PART, NAME=P",
+        "*ASSEMBLY, NAME=A",
+        "*INSTANCE, NAME=I, PART=P",
+    ] {
+        fails(kw, &["flat input file"]);
+    }
+    fails("*STEP\n*DYNAMIC\n*END STEP\n", &["*DYNAMIC"]);
+}
+
+#[test]
+fn output_requests_are_ignored() {
+    let m = parse(&step(
+        "*RESTART, WRITE, FREQUENCY=0\n*OUTPUT, FIELD, VARIABLE=PRESELECT\n*NODE OUTPUT\nU, RF\n\
+         *EL PRINT, ELSET=ALL\nS",
+    ))
+    .unwrap();
+    assert!(m.step.unwrap().point_loads.is_empty());
+}
+
+// ------------------------------------------------------ *HEADING, *INCLUDE ---
+
+#[test]
+fn heading() {
+    assert_eq!(
+        parse("*HEADING\nBeam, steel\nUnits: N, m\n").unwrap().title,
+        "Beam, steel\nUnits: N, m"
+    );
+    assert_eq!(parse("").unwrap().title, "");
+}
+
+#[test]
+fn include_is_transparent() {
+    // whole blocks, bare data lines in the middle of a block, and nesting
+    let dir = folder(
+        "include",
+        &[
+            (
+                "main.inp",
+                b"*NODE\n1, 1.\n*INCLUDE, INPUT=n.inc\n4, 4.\n*Include, input=Sets.inc\n",
+            ),
+            ("n.inc", b"2, 2.\n*INCLUDE, INPUT=\"n 2.inc\""),
+            ("n 2.inc", b"3, 3."),
+            ("Sets.inc", b"*NSET, NSET=S\n4\n"),
+        ],
+    );
+    let m = read(dir.join("main.inp")).unwrap();
+    assert_eq!(
+        m.coords.iter().map(|x| x[0]).collect::<Vec<_>>(),
+        [1., 2., 3., 4.]
+    );
+    assert_eq!(m.node_sets["S"], [3]);
+}
+
+#[test]
+fn include_errors_name_the_right_file() {
+    let dir = folder(
+        "include_errors",
+        &[
+            ("bad.inp", b"*NODE\n*INCLUDE, INPUT=bad.inc\n"),
+            ("bad.inc", b"1, 0.\n1, 0.\n"),
+            ("after.inp", b"*NODE\n*INCLUDE, INPUT=ok.inc\n2, zero\n"),
+            ("ok.inc", b"1, 0.\n"),
+            ("missing.inp", b"*INCLUDE, INPUT=nowhere.inc\n"),
+            ("loop.inp", b"*INCLUDE, INPUT=loop.inp\n"),
+        ],
+    );
+    let msg = |f: &str| read(dir.join(f)).unwrap_err().to_string();
+    assert!(msg("bad.inp").contains("bad.inc:2:"), "{}", msg("bad.inp"));
+    assert!(
+        msg("after.inp").contains("after.inp:3:"),
+        "{}",
+        msg("after.inp")
+    );
+    assert!(msg("missing.inp").contains("nowhere.inc"));
+    assert!(msg("loop.inp").contains("nested too deeply"));
+    assert!(msg("no_such_deck.inp").contains("cannot read"));
+    fails("*INCLUDE, INPUT=a.inc\n", &["read from a file"]);
+}
+
+#[test]
+fn files_in_legacy_encodings_are_read() {
+    let dir = folder(
+        "latin1",
+        &[("a.inp", b"*HEADING\nTr\xe4ger\n*NODE\n1, 2.\n")],
+    );
+    assert_eq!(read(dir.join("a.inp")).unwrap().coords, [[2., 0., 0.]]);
+}
+
+// ------------------------------------------------------------------- mesh ---
+
+#[test]
+fn node() {
+    let m = parse("*NODE\n10, 1., 2., 3.\n7, 4., 5., 6.\n*NODE, NSET=N\n900000000\n").unwrap();
+    assert_eq!(m.node_labels, [10, 7, 900000000]);
+    assert_eq!(m.coords[1], [4., 5., 6.]);
+    assert_eq!(m.node_sets["N"], [2]);
+    fails(
+        "*NODE\n1, 0.\n1, 1.\n",
+        &["<input>:3:", "node 1 is defined twice"],
+    );
+    fails("*NODE\n0, 0.\n", &["positive integer"]);
+    fails("*NODE\n1, 0., 0., 0., 1.\n", &["at most 4 values"]);
+}
+
+#[test]
+fn element() {
+    let m = cube("*ELEMENT, TYPE=c3d8\n70, 8, 7, 6, 5, 4, 3, 2, 1\n");
+    assert_eq!(m.elem_labels, [1, 70]);
+    assert_eq!(m.elements[1], [7, 6, 5, 4, 3, 2, 1, 0]);
+    assert_eq!(m.elem_sets["ALL"], [0]);
+    // the integration rule differs from Abaqus
+    assert_eq!(m.warnings.len(), 1);
+    assert!(m.warnings[0].contains("C3D8"));
+
+    for ty in ["C3D8R", "C3D8I", "C3D4", "C3D20"] {
+        cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
+    }
+    cube_fails("*ELEMENT\n", &["TYPE is required"]);
+    let e = |line: &str| format!("*ELEMENT, TYPE=C3D8\n{line}\n");
+    cube_fails(&e("1, 1,2,3,4,5,6,7,8"), &["element 1 is defined twice"]);
+    cube_fails(&e("2, 1,2,3,4,5,6,7"), &["<input>:13:", "found 8 values"]);
+    cube_fails(&e("2, 1,2,3,4,5,6,7,"), &["found 8 values"]);
+    cube_fails(&e("2, 1,2,3,4,5,6,7,8,9"), &["at most 9"]);
+    cube_fails(
+        &e("2, 1,2,3,4,5,6,7,99"),
+        &["<input>:13:", "node 99 is not defined"],
+    );
+}
+
+#[test]
+fn elements_may_precede_their_nodes() {
+    let (nodes, elems) = CUBE.split_at(CUBE.find("*ELEMENT").unwrap());
+    let m = parse(&format!("{elems}{nodes}")).unwrap();
+    assert_eq!(m.elements, [[0, 1, 2, 3, 4, 5, 6, 7]]);
+}
+
+#[test]
+fn nset() {
+    let m = cube(
+        "*NSET, NSET=A\n5, 3, 3,\n1\n*NSET, NSET=G, GENERATE\n1, 7, 3\n8, 8\n\
+         *NSET, NSET=B\nA, 2\n*NSET, NSET=A\n8\n*NSET, NSET=E, ELSET=ALL\n",
+    );
+    assert_eq!(m.node_sets["A"], [0, 2, 4, 7]); // sorted, unique, extended
+    assert_eq!(m.node_sets["G"], [0, 3, 6, 7]);
+    assert_eq!(m.node_sets["B"], [0, 1, 2, 4]); // A as it was at that point
+    assert_eq!(m.node_sets["E"], [0, 1, 2, 3, 4, 5, 6, 7]);
+
+    cube_fails("*NSET\n1\n", &["NSET is required"]);
+    cube_fails(
+        "*NSET, NSET=A\n99\n",
+        &["<input>:12:", "node 99 is not defined"],
+    );
+    cube_fails(
+        "*NSET, NSET=A\nB\n",
+        &["<input>:13:", "set 'B' is not defined yet"],
+    );
+    cube_fails("*NSET, NSET=A, ELSET=B\n", &["element set 'B'"]);
+    cube_fails("*NSET, NSET=A, GENERATE\n1, 8, 2\n", &["steps of 2"]);
+    cube_fails("*NSET, NSET=A, GENERATE\n8, 1\n", &["from 8 to 1"]);
+    cube_fails("*NSET, NSET=A, GENERATE\n8\n", &["first, last"]);
+    cube_fails("*NSET, NSET=A, INSTANCE=P\n1\n", &["INSTANCE"]);
+}
+
+#[test]
+fn elset() {
+    let more: String = (2..=6).map(|e| format!("{e}, 1,2,3,4,5,6,7,8\n")).collect();
+    let m = cube(&format!(
+        "*ELEMENT, TYPE=C3D8, ELSET=ALL\n{more}*ELSET, ELSET=ODD, GENERATE\n1, 5, 2\n*ELSET, ELSET=S\nODD, 6\n"
+    ));
+    assert_eq!(m.elem_sets["ALL"], [0, 1, 2, 3, 4, 5]);
+    assert_eq!(m.elem_sets["ODD"], [0, 2, 4]);
+    assert_eq!(m.elem_sets["S"], [0, 2, 4, 5]);
+    // node and element sets have separate names
+    assert_eq!(cube("*NSET, NSET=ALL\n8\n").node_sets["ALL"], [7]);
+    cube_fails("*ELSET, ELSET=A\n5\n", &["element 5 is not defined"]);
+}
+
+// ------------------------------------------------- materials and sections ---
+
+#[test]
+fn material_elastic_density() {
+    let m = parse(
+        "*MATERIAL, NAME=Steel\n*DENSITY\n7850.,\n*ELASTIC\n210.E9, 0.3\n\
+         *MATERIAL, NAME=CORK\n*ELASTIC, TYPE=ISOTROPIC\n1.E6\n",
+    )
+    .unwrap();
+    let steel = &m.materials["STEEL"];
+    assert_eq!(
+        steel.law,
+        Some(Law::Elastic {
+            young: 210e9,
+            poisson: 0.3
+        })
+    );
+    assert_eq!(steel.density, Some(7850.));
+    let cork = &m.materials["CORK"];
+    assert_eq!(
+        cork.law,
+        Some(Law::Elastic {
+            young: 1e6,
+            poisson: 0.
+        })
+    );
+    assert_eq!(cork.density, None);
+
+    let mat = |s: &str| format!("*MATERIAL, NAME=M\n{s}\n");
+    fails(&mat("*ELASTIC\n1., 0.5"), &["<input>:3:", "Poisson"]);
+    fails(&mat("*ELASTIC\n0., 0.3"), &["Young"]);
+    fails(&mat("*ELASTIC"), &["data line is missing"]);
+    fails(&mat("*ELASTIC\n1., 0.3, 20."), &["at most 2"]); // temperature
+    fails(&mat("*ELASTIC\n1., 0.3\n2., 0.3"), &["only one data line"]);
+    fails(&mat("*ELASTIC, TYPE=ORTHOTROPIC\n1."), &["ORTHOTROPIC"]);
+    fails(
+        &mat("*ELASTIC\n1.\n*ELASTIC\n1."),
+        &["already has an elastic"],
+    );
+    fails(&mat("*DENSITY\n0."), &["density must be positive"]);
+    fails(
+        &mat("*DENSITY\n1.\n*DENSITY\n1."),
+        &["already has a density"],
+    );
+    fails(&mat("*PLASTIC\n1., 0."), &["*PLASTIC"]);
+    fails(&mat("*MATERIAL, NAME=m"), &["'M' is defined twice"]);
+    fails("*ELASTIC\n1., 0.\n", &["must follow a *MATERIAL"]);
+    // another option ends the material
+    fails(
+        &mat("*NODE\n*ELASTIC\n1., 0."),
+        &["must follow a *MATERIAL"],
+    );
+}
+
+#[test]
+fn hyperelastic_constants() {
+    let m = parse("*MATERIAL, NAME=R\n*HYPERELASTIC, neo  hooke\n0.4, 2.\n").unwrap();
+    let Some(Law::NeoHooke { young, poisson }) = m.materials["R"].law else {
+        panic!("wrong law");
+    };
+    // mu = 2 C10, K = 2 / D1
+    assert!((young / (2. * (1. + poisson)) - 0.8).abs() < 1e-14);
+    assert!((young / (3. * (1. - 2. * poisson)) - 1.0).abs() < 1e-14);
+    assert!(m.warnings[0].contains("NEO HOOKE"));
+
+    let mat = |s: &str| format!("*MATERIAL, NAME=M\n*HYPERELASTIC{s}\n");
+    fails(&mat("\n1., 0., 1."), &["NEO HOOKE"]);
+    fails(&mat(", OGDEN\n1."), &["OGDEN"]);
+    fails(&mat(", NEO HOOKE\n1."), &["incompressible"]);
+    fails(&mat(", NEO HOOKE\n-1., 1."), &["C10"]);
+}
+
+#[test]
+fn solid_section() {
+    let mat = "*MATERIAL, NAME=M\n*ELASTIC\n1., 0.\n";
+    // CAE writes a data line with a lone comma
+    let m = cube(&format!("*SOLID SECTION, ELSET=all, MATERIAL=m\n,\n{mat}"));
+    assert_eq!(
+        (
+            m.sections[0].elem_set.as_str(),
+            m.sections[0].material.as_str()
+        ),
+        ("ALL", "M")
+    );
+    cube_fails(
+        "*SOLID SECTION, ELSET=X, MATERIAL=M\n",
+        &["<input>:12:", "element set 'X'"],
+    );
+    cube_fails("*SOLID SECTION, ELSET=ALL, MATERIAL=M\n", &["material 'M'"]);
+    cube_fails("*SOLID SECTION, ELSET=ALL\n", &["MATERIAL is required"]);
+    cube_fails(
+        "*SOLID SECTION, ELSET=ALL, MATERIAL=M, ORIENTATION=O\n",
+        &["ORIENTATION"],
+    );
+}
+
+// ------------------------------------------------------------ constraints ---
+
+#[test]
+fn boundary_components() {
+    let m = cube("*BOUNDARY\n1, 1, 3\n2, 2\n3, 2, 3, 0.\n");
+    let c = [
+        (0, 0, 0.),
+        (0, 1, 0.),
+        (0, 2, 0.),
+        (1, 1, 0.),
+        (2, 1, 0.),
+        (2, 2, 0.),
+    ];
+    assert_eq!(m.constraints, c);
+    // rotations do not exist on solids
+    let m = cube("*BOUNDARY\n1, 1, 6\n2, 4\n");
+    assert_eq!(m.constraints, &c[..3]);
+    assert!(m.warnings.iter().any(|w| w.contains("rotations")));
+}
+
+#[test]
+fn boundary_named_types() {
+    for (name, comps) in [
+        ("ENCASTRE", &[0, 1, 2][..]),
+        ("Pinned", &[0, 1, 2]),
+        ("XSYMM", &[0]),
+        ("YSYMM", &[1]),
+        ("ZSYMM", &[2]),
+        ("XASYMM", &[1, 2]),
+        ("YASYMM", &[0, 2]),
+        ("ZASYMM", &[0, 1]),
+    ] {
+        let m = cube(&format!("*NSET, NSET=S\n3\n*BOUNDARY\nS, {name}\n"));
+        let got: Vec<usize> = m.constraints.iter().map(|c| c.1).collect();
+        assert_eq!(got, comps, "{name}");
+    }
+}
+
+#[test]
+fn boundary_in_step_overrides_the_model() {
+    let deck = |op: &str| {
+        let model = "*BOUNDARY\n1, 1, 2\n";
+        format!(
+            "{CUBE}{model}*STEP\n*STATIC\n*BOUNDARY{op}\n1, 1, 1, 0.5\n*BOUNDARY{op}\n2, 1, 1, 0.1\n*END STEP\n"
+        )
+    };
+    let kept = [(0, 0, 0.5), (0, 1, 0.), (1, 0, 0.1)];
+    assert_eq!(parse(&deck("")).unwrap().constraints, kept);
+    assert_eq!(parse(&deck(", OP=MOD")).unwrap().constraints, kept);
+    assert_eq!(
+        parse(&deck(", OP=NEW")).unwrap().constraints,
+        [kept[0], kept[2]]
+    );
+}
+
+#[test]
+fn boundary_errors() {
+    let b = |s: &str| format!("*BOUNDARY\n{s}\n");
+    cube_fails(&b("1, 1, 1, 0.1"), &["inside a *STEP"]);
+    cube_fails(&b("1, 3, 1"), &["3-1"]);
+    cube_fails(&b("1, 8"), &["8-8"]);
+    cube_fails(&b("1, FIXED"), &["FIXED"]);
+    cube_fails(&b("1, ENCASTRE, 1"), &["no further values"]);
+    cube_fails(&b("99, 1"), &["<input>:13:", "node 99"]);
+    cube_fails(&b("TOP, 1"), &["<input>:13:", "node set 'TOP'"]);
+    cube_fails("*BOUNDARY, TYPE=VELOCITY\n1, 1\n", &["VELOCITY"]);
+    cube_fails("*BOUNDARY, AMPLITUDE=A\n1, 1\n", &["AMPLITUDE"]);
+    fails(
+        &step("*BOUNDARY\n1, 1, 1, 0.1\n1, 1, 1, 0.2"),
+        &["node 1", "different values"],
+    );
+}
+
+// ---------------------------------------------------------- step and loads ---
+
+#[test]
+fn step_and_static() {
+    assert!(cube("").step.is_none());
+    let s = parse("*STEP\n*STATIC\n*END STEP\n").unwrap().step.unwrap();
+    assert!(!s.nlgeom);
+    assert_eq!((s.increments.initial, s.increments.period), (1., 1.));
+
+    for (p, on) in [
+        ("", false),
+        (", NLGEOM", true),
+        (", NLGEOM=yes", true),
+        (", NLGEOM=NO", false),
+    ] {
+        let deck = format!(
+            "*STEP, NAME=Pull, INC=50{p}\nsubtitle\n*STATIC\n0.1, 2., 1e-4, 0.5\n*END STEP\n"
+        );
+        let s = parse(&deck).unwrap().step.unwrap();
+        assert_eq!((s.name.as_str(), s.nlgeom), ("PULL", on), "{p}");
+        assert_eq!(
+            s.increments,
+            Increments {
+                initial: 0.1,
+                period: 2.,
+                min: 1e-4,
+                max: 0.5
+            }
+        );
+    }
+
+    fails("*STEP\n*STATIC\n", &["<input>:1:", "no *END STEP"]);
+    fails("*STEP\n*END STEP\n", &["no *STATIC"]);
+    fails("*STEP\n*STEP\n", &["no *END STEP"]);
+    fails("*STEP, PERTURBATION\n", &["PERTURBATION"]);
+    fails("*STEP\n*STATIC, RIKS\n", &["RIKS"]);
+    fails("*STEP\n*STATIC\n2., 1.\n", &["longer than the step"]);
+    fails("*STEP\n*STATIC\n-1.\n", &["negative"]);
+    let one = "*STEP\n*STATIC\n*END STEP\n";
+    fails(&format!("{one}{one}"), &["only one step"]);
+    fails(&format!("{one}*BOUNDARY\n"), &["after *END STEP"]);
+    fails("*STEP\n*NODE\n", &["not allowed inside"]);
+    fails("*STATIC\n", &["only allowed inside"]);
+}
+
+#[test]
+fn cload() {
+    let m = parse(&step("*NSET, NSET=S\n2, 3\n*CLOAD\nS, 1, 10.\n8, 3, -5.")).unwrap();
+    assert_eq!(
+        m.step.unwrap().point_loads,
+        [(1, 0, 10.), (2, 0, 10.), (7, 2, -5.)]
+    );
+    // repeated loads add up, as separate loads written by CAE have to
+    let m = parse(&step("*CLOAD, OP=NEW\n1, 1, 10.\n*CLOAD, OP=NEW\n1, 1, 1.")).unwrap();
+    assert_eq!(m.step.unwrap().point_loads, [(0, 0, 11.)]);
+    assert!(m.warnings.iter().any(|w| w.contains("*CLOAD")));
+
+    fails(
+        &step("*CLOAD\n1, 4, 1."),
+        &["<input>:15:", "degree of freedom 4"],
+    );
+    fails(&step("*CLOAD, FOLLOWER\n1, 1, 1."), &["FOLLOWER"]);
+    fails(&step("*CLOAD\nTOP, 1, 1."), &["node set 'TOP'"]);
+    cube_fails("*CLOAD\n1, 1, 1.\n", &["only allowed inside"]);
+}
+
+#[test]
+fn dload_gravity() {
+    let deck = |t: &str| step(&format!("*DLOAD\n{t}, GRAV, 10., 0., -3., 4."));
+    for target in ["ALL", "1", ""] {
+        let g = parse(&deck(target)).unwrap().step.unwrap().gravity;
+        assert_eq!(g[0].elements, [0], "'{target}'");
+        assert_eq!(g[0].acceleration, [0., -6., 8.]); // direction is normalised
+    }
+    fails(&deck("X"), &["<input>:15:", "element set 'X'"]);
+    fails(&step("*DLOAD\nALL, GRAV, 10."), &["direction"]);
+    fails(&step("*DLOAD\nALL, P1, 10."), &["'P1' is not supported"]);
+}

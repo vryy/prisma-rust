@@ -1,0 +1,468 @@
+//! Input decks through every component they feed: global data, element,
+//! materials and kinematics, loads, boundary conditions, solvers, GPU
+//! assembly, post-processing and VTK export.
+//!
+//! Reference values marked "CalculiX" come from CalculiX 2.21 run on the same
+//! deck.
+
+use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::io::abaqus;
+use prisma::*;
+use std::fmt::Write;
+
+const DECK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/decks/cantilever.inp");
+
+const STEEL: &str = "*MATERIAL, NAME=STEEL\n*ELASTIC\n1000., 0.3\n*DENSITY\n2.5,\n";
+const RUBBER: &str = "*MATERIAL, NAME=RUBBER\n*HYPERELASTIC, NEO HOOKE\n0.4, 2.\n*DENSITY\n2.5,\n";
+
+/// Label of node / element `i`: sparse and in descending order, so that
+/// nothing works by accident with labels used as indices.
+fn label(i: usize) -> usize {
+    100_000 - 7 * i
+}
+
+/// A box from `mesh_gen` as deck text, elements in set `ALL`.
+fn box_deck(n: [usize; 3], l: [f64; 3]) -> String {
+    let (coords, conn) = mesh_gen::box_hex8(n[0], n[1], n[2], l[0], l[1], l[2]);
+    let mut s = String::from("*NODE, NSET=ALL\n");
+    for (i, x) in coords.chunks(3).enumerate() {
+        writeln!(s, "{}, {:?}, {:?}, {:?}", label(i), x[0], x[1], x[2]).unwrap();
+    }
+    s += "*ELEMENT, TYPE=C3D8, ELSET=ALL\n";
+    for (e, c) in conn.chunks(8).enumerate() {
+        let nodes: Vec<String> = c.iter().map(|&i| label(i as usize).to_string()).collect();
+        writeln!(s, "{}, {}", label(e), nodes.join(", ")).unwrap();
+    }
+    s
+}
+
+/// Data line(s) listing the nodes of a box that satisfy `f`.
+fn nodes_where(n: [usize; 3], l: [f64; 3], f: impl Fn(&[f64]) -> bool) -> String {
+    let (coords, _) = mesh_gen::box_hex8(n[0], n[1], n[2], l[0], l[1], l[2]);
+    (coords.chunks(3).enumerate())
+        .filter(|(_, x)| f(x))
+        .map(|(i, _)| format!("{}\n", label(i)))
+        .collect()
+}
+
+fn build(deck: &str) -> Analysis {
+    abaqus::parse(deck).unwrap().build().unwrap()
+}
+
+#[track_caller]
+fn build_fails(deck: &str, part: &str) {
+    let msg = match abaqus::parse(deck).unwrap().build() {
+        Ok(_) => panic!("build must fail with '{part}'"),
+        Err(e) => e.to_string(),
+    };
+    assert!(msg.contains(part), "{msg}");
+}
+
+fn close(a: &[f64], b: &[f64], tol: f64) {
+    assert_eq!(a.len(), b.len());
+    let max = b.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    for (x, y) in a.iter().zip(b) {
+        assert!((x - y).abs() <= tol * max, "{x:e} vs {y:e} (scale {max:e})");
+    }
+}
+
+/// Newton on the host with `steps` equal load increments; leaves the solution
+/// in `displacement` and the post-processed fields up to date.
+fn solve(a: &mut Analysis, steps: usize) {
+    let load = a.data.field(names::EXTERNAL_FORCE).unwrap().data.clone();
+    for s in 1..=steps {
+        let t = s as f64 / steps as f64;
+        a.data.field_mut(names::EXTERNAL_FORCE).unwrap().data =
+            load.iter().map(|f| t * f).collect();
+        for iter in 0.. {
+            assert!(iter < 15, "no convergence in increment {s}");
+            let (mut k, r) = cpu::assemble(&mut a.data, &a.plugins).unwrap();
+            let mut rhs: Vec<f64> = r.iter().map(|r| -r).collect();
+            let u = &mut a.data.field_mut(names::DISPLACEMENT).unwrap().data;
+            let bc: Vec<_> = a
+                .prescribed
+                .iter()
+                .map(|&(d, v)| (d, t * v - u[d]))
+                .collect();
+            solver::apply_dirichlet(&mut k, &mut rhs, &bc);
+            let mut du = vec![0.0; u.len()];
+            solver::pcg(&k, &rhs, &mut du, 1e-12, 20_000).unwrap();
+            u.iter_mut().zip(&du).for_each(|(u, d)| *u += d);
+            let max = |v: &[f64]| v.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            if max(&du) <= 1e-9 * max(u) {
+                break;
+            }
+        }
+    }
+    cpu::assemble(&mut a.data, &a.plugins).unwrap();
+    cpu::run_stage(&mut a.data, &a.plugins, Stage::PostProcess).unwrap();
+}
+
+/// Displacement at the node with this label.
+fn u_at(a: &Analysis, m: &Model, label: u32) -> [f64; 3] {
+    let i = m.node_labels.iter().position(|&l| l == label).unwrap();
+    let n = a.node_map[i].unwrap() as usize;
+    a.data
+        .field(names::DISPLACEMENT)
+        .unwrap()
+        .entity(n)
+        .try_into()
+        .unwrap()
+}
+
+// ------------------------------------------------ global data and element ---
+
+#[test]
+fn global_data_and_hex8_match_the_mesh_generator() {
+    let (n, l) = ([3, 2, 2], [3., 1., 1.5]);
+    let deck = format!(
+        "{}{STEEL}*SOLID SECTION, ELSET=ALL, MATERIAL=STEEL\n",
+        box_deck(n, l)
+    );
+    let mut a = build(&deck);
+
+    let (coords, conn) = mesh_gen::box_hex8(n[0], n[1], n[2], l[0], l[1], l[2]);
+    let mut data = GlobalData::new(3, 3, coords).unwrap();
+    data.add_block("ref", 8, &conn, &["hex8_elastic", "von_mises"])
+        .unwrap();
+    a.plugins.setup(&mut data).unwrap();
+    data.field_mut("youngs_modulus").unwrap().fill(1000.);
+    data.field_mut("poisson_ratio").unwrap().fill(0.3);
+
+    assert_eq!(a.data.coords().data, data.coords().data);
+    assert_eq!(a.data.connectivity, data.connectivity);
+    assert_eq!(a.data.elem_ptr, data.elem_ptr);
+    assert_eq!(a.data.blocks[0].kernels, ["hex8_elastic", "von_mises"]);
+    let (k, _) = cpu::assemble(&mut a.data, &a.plugins).unwrap();
+    let (k_ref, _) = cpu::assemble(&mut data, &a.plugins).unwrap();
+    assert_eq!(k.values, k_ref.values);
+}
+
+#[test]
+fn sections_become_blocks_with_their_material() {
+    let deck = format!(
+        "{}*ELSET, ELSET=MID\n{}\n*ELSET, ELSET=ENDS\n{}, {}\n{STEEL}*MATERIAL, NAME=SOFT\n*ELASTIC\n5., 0.1\n\
+         *SOLID SECTION, ELSET=MID, MATERIAL=SOFT\n*SOLID SECTION, ELSET=ENDS, MATERIAL=STEEL\n",
+        box_deck([3, 1, 1], [3., 1., 1.]),
+        label(1),
+        label(0),
+        label(2),
+    );
+    let a = build(&deck);
+    let names: Vec<_> = a
+        .data
+        .blocks
+        .iter()
+        .map(|b| (b.name.as_str(), b.elems.clone()))
+        .collect();
+    assert_eq!(names, [("MID", 0..1), ("ENDS", 1..3)]);
+    assert_eq!(a.elem_map, [1, 0, 2]); // elements are regrouped by section
+    assert_eq!(
+        a.data.field("youngs_modulus").unwrap().data,
+        [5., 1000., 1000.]
+    );
+    assert_eq!(a.data.field("poisson_ratio").unwrap().data, [0.1, 0.3, 0.3]);
+    assert_eq!(a.data.field("density").unwrap().data, [0., 2.5, 2.5]);
+    let x0 = |e: usize| a.data.coords().get(a.data.element_nodes(e)[0] as usize, 0);
+    assert_eq!([x0(0), x0(1), x0(2)], [1., 0., 2.]);
+}
+
+#[test]
+fn unused_nodes_are_left_out() {
+    // a reference point ahead of the mesh shifts every index
+    let deck = |extra: &str| {
+        format!(
+            "*NODE, NSET=REF\n1, 9., 9., 9.\n{}{STEEL}*SOLID SECTION, ELSET=ALL, MATERIAL=STEEL\n\
+             *BOUNDARY\nREF, 1, 3\n{}, 2\n*STEP\n*STATIC\n*CLOAD\n{}, 1, 4.\n{extra}*END STEP\n",
+            box_deck([1, 1, 1], [1., 1., 1.]),
+            label(3),
+            label(6)
+        )
+    };
+    let a = build(&deck(""));
+    assert_eq!(a.data.num_nodes(), 8);
+    assert_eq!(a.node_map[..3], [None, Some(0), Some(1)]);
+    assert_eq!(a.prescribed, [(3 * 3 + 1, 0.)]);
+    assert_eq!(a.data.field(names::EXTERNAL_FORCE).unwrap().get(6, 0), 4.);
+    assert!(a.warnings.iter().any(|w| w.contains("1 node(s)")));
+    build_fails(&deck("REF, 1, 1.\n"), "node 1 carries a load");
+}
+
+#[test]
+fn inconsistent_models_are_rejected() {
+    let mesh = box_deck([2, 1, 1], [2., 1., 1.]);
+    let all = "*SOLID SECTION, ELSET=ALL, MATERIAL=STEEL\n";
+    let one = format!(
+        "*ELSET, ELSET=ONE\n{}\n*SOLID SECTION, ELSET=ONE, MATERIAL=STEEL\n",
+        label(0)
+    );
+    build_fails(
+        &format!("{mesh}{STEEL}{one}"),
+        &format!("element {} has no section", label(1)),
+    );
+    build_fails(&format!("{mesh}{STEEL}{one}{all}"), "more than one section");
+    build_fails(
+        &format!("{mesh}*MATERIAL, NAME=STEEL\n{all}"),
+        "no elastic behaviour",
+    );
+    build_fails(
+        &format!(
+            "{mesh}*MATERIAL, NAME=STEEL\n*ELASTIC\n1., 0.\n{all}*STEP\n*STATIC\n*DLOAD\n, GRAV, 1., 1.\n*END STEP\n"
+        ),
+        "no density",
+    );
+    let flipped = "*NODE\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n5,0,0,1\n6,1,0,1\n7,1,1,1\n8,0,1,1\n\
+                   *ELEMENT, TYPE=C3D8, ELSET=ALL\n42, 5,6,7,8,1,2,3,4\n";
+    build_fails(&format!("{flipped}{STEEL}{all}"), "element 42 is inverted");
+}
+
+// ------------------------------------------------ materials and kinematics ---
+
+/// One element under uniaxial tension `force`, free to contract.
+fn tension(material: &str, step: &str, force: f64) -> String {
+    let (n, l) = ([1, 1, 1], [1., 1., 1.]);
+    let name = material.split(['=', '\n']).nth(1).unwrap();
+    let mut s = format!(
+        "{}{material}*SOLID SECTION, ELSET=ALL, MATERIAL={name}\n",
+        box_deck(n, l)
+    );
+    for (c, d) in ["X", "Y", "Z"].iter().enumerate() {
+        let set = nodes_where(n, l, |x| x[c] == 0.);
+        write!(s, "*NSET, NSET={d}0\n{set}*BOUNDARY\n{d}0, {d}SYMM\n").unwrap();
+    }
+    let end = nodes_where(n, l, |x| x[0] == 1.);
+    let f = force / 4.;
+    write!(
+        s,
+        "*NSET, NSET=END\n{end}{step}\n*STATIC\n*CLOAD\nEND, 1, {f:?}\n*END STEP\n"
+    )
+    .unwrap();
+    s
+}
+
+#[test]
+fn linear_elastic_uniaxial_tension() {
+    let mut a = build(&tension(STEEL, "*STEP", 50.));
+    solve(&mut a, 1);
+    let e = 50. / 1000.;
+    let far = a.data.field(names::DISPLACEMENT).unwrap().entity(7); // node (1, 1, 1)
+    close(&[far[0], far[1], far[2]], &[e, -0.3 * e, -0.3 * e], 1e-10);
+    close(
+        a.data.field("stress").unwrap().entity(0),
+        &[50., 0., 0., 0., 0., 0.],
+        1e-10,
+    );
+    close(&a.data.field("von_mises").unwrap().data, &[50.], 1e-10);
+}
+
+#[test]
+fn neo_hookean_uses_updated_lagrangian() {
+    let mut a = build(&tension(RUBBER, "*STEP, NLGEOM=YES", 0.5));
+    assert_eq!(a.data.blocks[0].kernels[0], "hex8_ul_neo_hooke");
+    solve(&mut a, 5);
+    let far = a.data.field(names::DISPLACEMENT).unwrap().entity(7); // node (1, 1, 1)
+    let (l1, l2) = (1. + far[0], 1. + far[1]);
+    // closed form: sigma = (mu (b - 1) + lam ln J) / J, zero sideways, F / l2^2 axially
+    let (mu, lam) = (0.8, 1.0 - 2. / 3. * 0.8);
+    let j = l1 * l2 * l2;
+    let sigma = |l: f64| (mu * (l * l - 1.) + lam * j.ln()) / j;
+    assert!(sigma(l2).abs() < 1e-9, "{}", sigma(l2));
+    assert!((sigma(l1) - 0.5 / (l2 * l2)).abs() < 1e-9);
+    // `stress` and `von_mises` are Cauchy
+    assert!((a.data.field("von_mises").unwrap().data[0] - 0.5 / (l2 * l2)).abs() < 1e-9);
+}
+
+#[test]
+fn material_must_fit_the_kinematics() {
+    build_fails(&tension(STEEL, "*STEP, NLGEOM", 1.), "small strain only");
+    build_fails(&tension(RUBBER, "*STEP", 1.), "needs finite strain");
+}
+
+#[test]
+fn neo_hookean_beam_matches_calculix_at_small_strain() {
+    let deck = std::fs::read_to_string(DECK).unwrap();
+    // units of 1e11 Pa; CalculiX is inaccurate with D1 = 2e-11
+    let deck = deck
+        .replace(
+            "*ELASTIC\n210.0E9, 0.3",
+            "*HYPERELASTIC, NEO HOOKE\n0.4, 2.0",
+        )
+        .replace("7850.0", "7.85E-8")
+        .replace("-1000.0", "-1.0E-8")
+        .replace("NLGEOM=NO", "NLGEOM=YES");
+    let m = abaqus::parse(&deck).unwrap();
+    let mut a = m.build().unwrap();
+    solve(&mut a, 1);
+    close(
+        &u_at(&a, &m, 99),
+        &[2.92108e-4, -1.37141e-8, -4.4024e-3],
+        1e-5,
+    ); // CalculiX
+}
+
+// ------------------------------------------- loads and boundary conditions ---
+
+#[test]
+fn point_loads_and_gravity_fill_external_force() {
+    let (n, l) = ([3, 2, 2], [3., 1., 1.5]);
+    let deck = format!(
+        "{}{STEEL}*SOLID SECTION, ELSET=ALL, MATERIAL=STEEL\n*STEP\n*STATIC\n*CLOAD\n{}, 2, 7.\n\
+         *DLOAD\nALL, GRAV, 9.81, 0., 0., -1.\n{}, GRAV, 2., 1., 0., 0.\n*END STEP\n",
+        box_deck(n, l),
+        label(5),
+        label(0)
+    );
+    let a = build(&deck);
+    let f = a.data.field(names::EXTERNAL_FORCE).unwrap();
+    let total = |c: usize| (0..f.len_entities()).map(|n| f.get(n, c)).sum::<f64>();
+    let mass = 2.5 * 4.5;
+    close(
+        &[total(0), total(1), total(2)],
+        &[2. * mass / 12., 7., -9.81 * mass],
+        1e-13,
+    );
+    assert_eq!(f.get(5, 1), 7.);
+    // a corner node carries an eighth of its element
+    close(&[f.get(0, 2)], &[-9.81 * mass / 12. / 8.], 1e-13);
+}
+
+#[test]
+fn gravity_on_a_distorted_element() {
+    // moment of the nodal forces = weight at the centroid of a truncated pyramid
+    let deck = format!(
+        "*NODE\n1,-1,-1,0\n2,1,-1,0\n3,1,1,0\n4,-1,1,0\n5,-.5,-.5,1\n6,.5,-.5,1\n7,.5,.5,1\n8,-.5,.5,1\n\
+         *ELEMENT, TYPE=C3D8, ELSET=ALL\n1, 1,2,3,4,5,6,7,8\n{STEEL}\
+         *SOLID SECTION, ELSET=ALL, MATERIAL=STEEL\n*STEP\n*STATIC\n*DLOAD\nALL, GRAV, 1., 1., 0., 0.\n*END STEP\n"
+    );
+    let a = build(&deck);
+    let f = a.data.field(names::EXTERNAL_FORCE).unwrap();
+    let (mut weight, mut moment) = (0., 0.);
+    for n in 0..8 {
+        weight += f.get(n, 0);
+        moment += f.get(n, 0) * a.data.coords().get(n, 2);
+    }
+    // frustum: V = h/3 (A + a + sqrt(A a)), z = h/4 (A + 2 sqrt(A a) + 3a) / (A + sqrt(A a) + a)
+    let volume = (4. + 1. + 2.) / 3.;
+    close(
+        &[weight, moment],
+        &[2.5 * volume, 2.5 * volume * (4. + 4. + 3.) / 28.],
+        1e-13,
+    );
+}
+
+#[test]
+fn prescribed_displacements_pass_the_patch_test() {
+    // u = A x on the surface must give u = A x inside, with uniform stress
+    let (n, l) = ([3, 3, 3], [1., 1., 1.]);
+    let g = [
+        [1e-3, 2e-4, -3e-4],
+        [5e-4, -2e-3, 1e-4],
+        [-1e-4, 3e-4, 1.5e-3],
+    ];
+    let (coords, _) = mesh_gen::box_hex8(n[0], n[1], n[2], l[0], l[1], l[2]);
+    let exact: Vec<f64> = (coords.chunks(3))
+        .flat_map(|x| g.map(|r| r[0] * x[0] + r[1] * x[1] + r[2] * x[2]))
+        .collect();
+    let mut deck = format!(
+        "{}{STEEL}*SOLID SECTION, ELSET=ALL, MATERIAL=STEEL\n*BOUNDARY\nALL, 1, 3\n*STEP\n*STATIC\n*BOUNDARY, OP=NEW\n",
+        box_deck(n, l)
+    );
+    for (i, x) in coords.chunks(3).enumerate() {
+        if x.iter().any(|&v| v == 0. || v == 1.) {
+            for c in 0..3 {
+                writeln!(deck, "{}, {}, , {:?}", label(i), c + 1, exact[3 * i + c]).unwrap();
+            }
+        }
+    }
+    deck += "*END STEP\n";
+    let mut a = build(&deck);
+    assert_eq!(a.prescribed.len(), 3 * (64 - 8));
+    solve(&mut a, 1);
+    close(
+        &a.data.field(names::DISPLACEMENT).unwrap().data,
+        &exact,
+        1e-10,
+    );
+    let s = a.data.field("stress").unwrap();
+    for e in 1..27 {
+        close(s.entity(e), s.entity(0), 1e-9);
+    }
+}
+
+// ------------------------------------------------ whole analysis and output ---
+
+#[test]
+fn example_deck_matches_calculix() {
+    let m = abaqus::read(DECK).unwrap();
+    let mut a = m.build().unwrap();
+    solve(&mut a, 1);
+    close(
+        &u_at(&a, &m, 99),
+        &[2.63458e-4, -2.9857e-8, -3.94373e-3],
+        2e-6,
+    ); // CalculiX
+}
+
+#[test]
+fn prescribed_tip_displacement_matches_calculix() {
+    let deck = std::fs::read_to_string(DECK).unwrap();
+    let deck = deck.replace("*CLOAD\nTIP, 3, -1000.0", "*BOUNDARY\nTIP, 3, 3, 0.01");
+    let m = abaqus::parse(&deck).unwrap();
+    let mut a = m.build().unwrap();
+    solve(&mut a, 1);
+    close(&u_at(&a, &m, 99), &[-7.81102e-4, 1.09912e-6, 0.01], 1e-6); // CalculiX
+}
+
+#[test]
+fn amg_solves_a_deck() {
+    let mut a = abaqus::read(DECK).unwrap().build().unwrap();
+    let (mut k, r) = cpu::assemble(&mut a.data, &a.plugins).unwrap();
+    let mut rhs: Vec<f64> = r.iter().map(|r| -r).collect();
+    solver::apply_dirichlet(&mut k, &mut rhs, &a.prescribed);
+    let (mut x, mut y) = (vec![0.0; rhs.len()], vec![0.0; rhs.len()]);
+    solver::amg_pcg(&k, &a.data, &rhs, &mut x, 1e-12, 500).unwrap();
+    solver::pcg(&k, &rhs, &mut y, 1e-12, 20_000).unwrap();
+    close(&x, &y, 1e-8);
+}
+
+#[test]
+fn gpu_assembles_a_deck() {
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping GPU test: {e}");
+            return;
+        }
+    };
+    let elastic = std::fs::read_to_string(DECK).unwrap();
+    for deck in [elastic, tension(RUBBER, "*STEP, NLGEOM", 0.5)] {
+        let mut a = build(&deck);
+        let asm = GpuAssembler::with_precision(&ctx, &a.data, &a.plugins, Precision::F32).unwrap();
+        asm.assemble();
+        let (k, r) = (
+            asm.download_stiffness().unwrap(),
+            asm.download_residual().unwrap(),
+        );
+        let (k_ref, r_ref) = cpu::assemble(&mut a.data, &a.plugins).unwrap();
+        close(&k.values, &k_ref.values, 1e-6);
+        close(&r, &r_ref, 1e-6);
+    }
+}
+
+#[test]
+fn vtk_export_of_a_deck() {
+    let mut a = abaqus::read(DECK).unwrap().build().unwrap();
+    solve(&mut a, 1);
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("deck.vtk");
+    io::write_vtk(&a.data, &path).unwrap();
+    let vtk = std::fs::read_to_string(path).unwrap();
+    for part in [
+        "POINTS 99 double",
+        "CELLS 40 360",
+        "displacement 3 99",
+        "density 1 40",
+        "von_mises 1 40",
+    ] {
+        assert!(vtk.contains(part), "{part}");
+    }
+}
