@@ -166,7 +166,7 @@ cargo run --release --example cantilever            # 80x6x6 steel cantilever un
 cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
-cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps (--f64, --tl, --gpu-solve)
+cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--f64, --tl, --cpu-solve)
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
 ```
 

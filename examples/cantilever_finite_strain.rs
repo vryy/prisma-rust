@@ -1,10 +1,10 @@
 //! Large bending of a soft cantilever under a dead tip load, with finite
 //! strain kinematics and the neo-Hookean material, assembled on the GPU.
 //!
-//! The linear systems are solved with SA-AMG-preconditioned CG on the CPU or,
-//! with `--gpu-solve`, on the GPU (the AMG setup stays on the CPU; the
-//! iteration runs on the device in the assembly precision, with f64 iterative
-//! refinement in f32 mode).
+//! The linear systems are solved with SA-AMG-preconditioned CG on the GPU: the
+//! CG iteration and the AMG V-cycle run on the device in the assembly
+//! precision, with f64 iterative refinement in f32 mode. The AMG setup runs on
+//! the CPU. `--cpu-solve` runs everything but the assembly on the CPU.
 //!
 //! Shows the nonlinear solution loop: load steps, Newton's method with a new
 //! `K` in every iteration, and load steps that grow while Newton converges fast
@@ -15,7 +15,7 @@
 //! inextensible beam without shear. This beam also stretches and shears, so at
 //! full load it deflects 1 to 2 % further.
 //!
-//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--f64] [--tl] [--gpu-solve]`
+//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--f64] [--tl] [--cpu-solve]`
 //!
 //! `--tl` uses the total instead of the updated Lagrangian formulation. The
 //! results are the same, but `stress` is then the second Piola-Kirchhoff
@@ -252,7 +252,7 @@ fn print_memory(
 fn main() -> Result<()> {
     let flag = |name: &str| std::env::args().any(|a| a == name);
     let total = flag("--tl");
-    let gpu_solve = flag("--gpu-solve");
+    let gpu_solve = !flag("--cpu-solve");
     let precision = if flag("--f64") {
         Precision::F64
     } else {
