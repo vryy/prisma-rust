@@ -58,6 +58,7 @@ jobs:
         run: |
           scripts/install.sh --prefix "$RUNNER_TEMP/prisma"
           mv "$RUNNER_TEMP/prisma" "$RUNNER_TEMP/moved" # must be relocatable
+          rm -rf target/shared # and not use the build folder
           cd "$RUNNER_TEMP"
           moved/bin/prisma -i "$GITHUB_WORKSPACE/examples/decks/cantilever.inp" -o xxx | tee log
           grep -Eq '^device.*Vulkan' log
@@ -79,6 +80,7 @@ jobs:
         run: |
           scripts/install.sh --prefix "$RUNNER_TEMP/prisma"
           mv "$RUNNER_TEMP/prisma" "$RUNNER_TEMP/moved" # must be relocatable
+          rm -rf target/shared # and not use the build folder
           cd "$RUNNER_TEMP"
           moved/bin/prisma -i "$GITHUB_WORKSPACE/examples/decks/cantilever.inp" -o xxx | tee log
           grep -Eq '^device.*Metal' log

@@ -38,17 +38,20 @@ case "$(uname -s)" in
 esac
 
 # The library is built as a Rust dylib that shares the standard library with
-# the program. This is not the crate's default, as other builds do not need it,
-# so the program is linked by hand.
+# the program. Other builds do not need this, so it is not in Cargo.toml but in
+# a copy of it.
 build="$PWD/target/shared"
+package="$build/package"
+rm -rf "$package"
+mkdir -p "$package"
+cp Cargo.toml "$package/"
+[ ! -f Cargo.lock ] || cp Cargo.lock "$package/"
+printf '\n[lib]\ncrate-type = ["dylib"]\n\n[workspace]\n' >> "$package/Cargo.toml"
+ln -s "$PWD/src" "$package/src"
 unset CARGO_BUILD_TARGET CARGO_ENCODED_RUSTFLAGS
-RUSTFLAGS="-C prefer-dynamic -C link-arg=-Wl,-rpath,$origin" \
-  cargo rustc --release --lib --crate-type dylib --target-dir "$build"
-version="$(cargo pkgid)"
-CARGO_PKG_VERSION="${version##*[#@]}" rustc --edition 2024 --crate-name prisma_cli \
-  -C opt-level=3 -C prefer-dynamic -C "link-arg=-Wl,-rpath,$origin/../lib/prisma" \
-  --extern "prisma=$build/release/libprisma.$ext" -L "dependency=$build/release/deps" \
-  -o "$build/prisma" src/main.rs
+# search paths: between the libraries, and from the program to them
+RUSTFLAGS="-C prefer-dynamic -C link-arg=-Wl,-rpath,$origin -C link-arg=-Wl,-rpath,$origin/../lib/prisma" \
+  cargo build --release --bin prisma --manifest-path "$package/Cargo.toml" --target-dir "$build"
 
 # The loader is opened at run time, so the linker does not know about it. It
 # finds the GPU drivers of the machine. macOS uses Metal instead.
@@ -62,7 +65,7 @@ fi
 lib="$prefix/lib/prisma"
 mkdir -p "$prefix/bin" "$lib"
 rm -f "$lib"/libstd-* # of an earlier compiler
-install -m 755 "$build/prisma" "$prefix/bin/prisma"
+install -m 755 "$build/release/prisma" "$prefix/bin/prisma"
 install -m 644 "$build/release/libprisma.$ext" "$lib/"
 install -m 644 "$(rustc --print target-libdir)"/libstd-*."$ext" "$lib/"
 if [ -n "$vulkan" ]; then
