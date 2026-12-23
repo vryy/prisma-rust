@@ -1,5 +1,7 @@
 # Prisma — parallel finite element kernel in Rust
 
+[![Nightly](https://github.com/vryy/prisma-rust/actions/workflows/nightly.yml/badge.svg?branch=master)](https://github.com/vryy/prisma-rust/actions/workflows/nightly.yml?query=branch%3Amaster)
+
 Prisma is the computational core of an FE code. All model data lives in flat global arrays that plugins can extend, and element residuals and stiffness matrices are assembled into the global system on the GPU. The GPU code is vendor-neutral through [`wgpu`](https://wgpu.rs) and WGSL compute shaders, so it runs on Vulkan, Metal, DX12, OpenGL/ES and WebGPU, on NVIDIA, AMD, Intel, Apple, mobile GPUs or software rasterisers.
 
 ```
