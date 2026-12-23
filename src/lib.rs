@@ -9,7 +9,8 @@
 //! * **Constitutive laws** ([`ConstitutiveLaw`]): the material model an
 //!   element such as [`elements::Hex8`] evaluates at its quadrature points.
 //! * **Kinematics** ([`Kinematics`]): the strain measure and configuration of
-//!   the formulation. Small strain is built in.
+//!   the formulation: small strain, or finite strain in total or updated
+//!   Lagrangian form.
 //! * **GPU assembly** ([`gpu::GpuAssembler`]): element residuals and
 //!   stiffness matrices are scattered into the global CSR matrix and residual
 //!   vector on any GPU supported by `wgpu` (Vulkan, Metal, DX12, GL, WebGPU),
@@ -53,6 +54,7 @@ pub mod mesh_gen;
 pub mod plugin;
 pub mod solver;
 pub mod sparsity;
+mod tensor;
 
 pub mod elements {
     pub mod hex8;
@@ -61,7 +63,9 @@ pub mod elements {
 
 pub mod materials {
     pub mod linear_elastic;
+    pub mod neo_hookean;
     pub use linear_elastic::LinearElastic;
+    pub use neo_hookean::NeoHookean;
 }
 
 pub mod plugins {
@@ -76,6 +80,7 @@ pub use field::{Field, FieldId, FieldSpec, Location};
 pub use kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
 pub use kinematics::{
     CpuKinematics, KinematicPoint, KinematicTerms, Kinematics, SmallStrain, StrainMeasure,
+    TotalLagrangian, UpdatedLagrangian,
 };
 pub use memory::{MemSpace, MemoryReport};
 pub use plugin::{Plugin, PluginManager};
