@@ -7,19 +7,28 @@
 //! the numbers used in the input file are kept as labels.
 
 use crate::data::{GlobalData, names};
-use crate::elements::{ElasticityPlugin, Hex8Plugin, hex8};
+use crate::elements::{Hex8, Hex8Plugin, hex8};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
-use crate::materials::NeoHookean;
-use crate::plugin::PluginManager;
+use crate::materials::{LinearElastic, NeoHookean, StVenantKirchhoff};
+use crate::plugin::{Plugin, PluginManager};
 use crate::plugins::VonMisesPlugin;
 use std::collections::BTreeMap;
+
+/// Element formulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElementType {
+    /// [`Hex8`], 2x2x2 Gauss points.
+    Hex8,
+    /// [`Hex8::reduced`], one point and hourglass control.
+    Hex8Reduced,
+}
 
 /// Isotropic material model, by its small-strain constants.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Law {
-    /// [`LinearElastic`](crate::materials::LinearElastic), small strain only.
+    /// [`LinearElastic`], or [`StVenantKirchhoff`] in finite strain.
     Elastic { young: f64, poisson: f64 },
     /// [`NeoHookean`], finite strain only.
     NeoHooke { young: f64, poisson: f64 },
@@ -72,9 +81,9 @@ pub struct Model {
     pub title: String,
     pub coords: Vec<[f64; 3]>,
     pub node_labels: Vec<u32>,
-    /// Hex8 connectivity (node indices), in the node order of
-    /// [`Hex8`](crate::elements::Hex8).
+    /// Hex8 connectivity (node indices), in the node order of [`Hex8`].
     pub elements: Vec<[u32; 8]>,
+    pub elem_types: Vec<ElementType>,
     pub elem_labels: Vec<u32>,
     /// Sorted node indices.
     pub node_sets: BTreeMap<String, Vec<u32>>,
@@ -92,7 +101,7 @@ pub struct Model {
 
 /// A [`Model`] ready to assemble.
 pub struct Analysis {
-    /// One block per section, material fields set, and the full load of the
+    /// One block per section and element type, material fields set, and the full load of the
     /// step in `external_force`.
     pub data: GlobalData,
     pub plugins: PluginManager,
@@ -110,16 +119,32 @@ fn err<T>(m: String) -> Result<T> {
     Err(Error::Mesh(m))
 }
 
+/// The element for a material and formulation. Neo-Hooke is always finite strain.
+fn element(law: Law, nlgeom: bool, ty: ElementType) -> Result<Hex8> {
+    let e = match (law, nlgeom) {
+        (Law::Elastic { .. }, false) => Hex8::new(LinearElastic),
+        (Law::Elastic { .. }, true) => {
+            Hex8::with_kinematics(UpdatedLagrangian, StVenantKirchhoff::Spatial)?
+        }
+        (Law::NeoHooke { .. }, _) => Hex8::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?,
+    };
+    Ok(match ty {
+        ElementType::Hex8 => e,
+        ElementType::Hex8Reduced => e.reduced(),
+    })
+}
+
 impl Model {
     /// Create the global data, plugins and boundary conditions.
     ///
-    /// * Elements are grouped by section, so their order may change
+    /// * Elements are grouped by section and element type, so their order may change
     ///   ([`Analysis::elem_map`]).
     /// * Nodes that no element uses (reference points, construction nodes) are
     ///   left out, as they would make `K` singular ([`Analysis::node_map`]).
-    /// * Small strain uses `hex8_elastic`; `nlgeom` uses `hex8_ul_neo_hooke`,
-    ///   so `stress` is the Cauchy stress in both cases. `von_mises` runs in
-    ///   the post-processing stage.
+    /// * Kernels are `hex8_elastic` in small strain, `hex8_ul_svk` or
+    ///   `hex8_ul_neo_hooke` with `nlgeom`, and `hex8r_...` for reduced
+    ///   integration. `stress` is the Cauchy stress in all of them, and
+    ///   `von_mises` runs in the post-processing stage.
     /// * Gravity becomes consistent nodal forces in `external_force`. It is a
     ///   dead load on the reference mass, so this is exact for finite strain.
     pub fn build(&self) -> Result<Analysis> {
@@ -154,12 +179,9 @@ impl Model {
             .collect();
         let mut data = GlobalData::new(3, 3, coords)?;
 
-        // one block per section
-        let kernel = if nlgeom {
-            "hex8_ul_neo_hooke"
-        } else {
-            "hex8_elastic"
-        };
+        // one block per section and element type
+        let mut plugins = PluginManager::new();
+        plugins.add(VonMisesPlugin)?;
         let mut elem_map = vec![u32::MAX; self.elements.len()];
         let mut props = Vec::with_capacity(self.elements.len()); // E, nu, density
         for s in &self.sections {
@@ -167,55 +189,52 @@ impl Model {
             let Some(mat) = self.materials.get(name) else {
                 return err(format!("material '{name}' is not defined"));
             };
-            let (young, poisson) = match (mat.law, nlgeom) {
-                (Some(Law::Elastic { young, poisson }), false)
-                | (Some(Law::NeoHooke { young, poisson }), true) => (young, poisson),
-                (Some(Law::Elastic { .. }), true) => {
-                    return err(format!(
-                        "material '{name}': linear elasticity is small strain only; \
-                         finite strain (NLGEOM) needs a neo-Hookean material"
-                    ));
-                }
-                (Some(Law::NeoHooke { .. }), false) => {
-                    return err(format!(
-                        "material '{name}': the neo-Hookean material needs finite strain (NLGEOM)"
-                    ));
-                }
-                (None, _) => return err(format!("material '{name}' has no elastic behaviour")),
+            let Some(law) = mat.law else {
+                return err(format!("material '{name}' has no elastic behaviour"));
             };
+            let (Law::Elastic { young, poisson } | Law::NeoHooke { young, poisson }) = law;
+            if matches!(law, Law::NeoHooke { .. }) && !nlgeom {
+                return err(format!(
+                    "material '{name}': the neo-Hookean material needs finite strain (NLGEOM)"
+                ));
+            }
             let Some(set) = self.elem_sets.get(&s.elem_set) else {
                 return err(format!("element set '{}' is not defined", s.elem_set));
             };
-            let mut conn = Vec::with_capacity(8 * set.len());
-            for &e in set {
-                let e = e as usize;
-                if elem_map[e] != u32::MAX {
-                    return err(format!(
-                        "element {} is in more than one section",
-                        self.elem_labels[e]
-                    ));
+            for ty in [ElementType::Hex8, ElementType::Hex8Reduced] {
+                let mut conn = Vec::new();
+                for &e in set {
+                    let e = e as usize;
+                    if self.elem_types[e] != ty {
+                        continue;
+                    }
+                    if elem_map[e] != u32::MAX {
+                        return err(format!(
+                            "element {} is in more than one section",
+                            self.elem_labels[e]
+                        ));
+                    }
+                    elem_map[e] = props.len() as u32;
+                    props.push((young, poisson, mat.density));
+                    let nodes = self.elements[e];
+                    conn.extend(nodes.map(|n| node_map[n as usize].expect("node is used")));
                 }
-                elem_map[e] = props.len() as u32;
-                props.push((young, poisson, mat.density));
-                conn.extend(self.elements[e].map(|n| node_map[n as usize].expect("node is used")));
+                if conn.is_empty() {
+                    continue;
+                }
+                let plugin = Hex8Plugin::from(element(law, nlgeom, ty)?);
+                let kernel = plugin.name().to_string();
+                if plugins.kernel(&kernel).is_err() {
+                    plugins.add(plugin)?;
+                }
+                data.add_block(&s.elem_set, 8, &conn, &[&kernel, "von_mises"])?;
             }
-            data.add_block(&s.elem_set, 8, &conn, &[kernel, "von_mises"])?;
         }
         if let Some(e) = elem_map.iter().position(|&e| e == u32::MAX) {
             return err(format!("element {} has no section", self.elem_labels[e]));
         }
 
-        // kernels and material fields
-        let mut plugins = PluginManager::new();
-        plugins.add(VonMisesPlugin)?;
-        if nlgeom {
-            plugins.add(Hex8Plugin::with_kinematics(
-                UpdatedLagrangian,
-                NeoHookean::Spatial,
-            )?)?;
-        } else {
-            plugins.add(ElasticityPlugin)?;
-        }
+        // material fields
         plugins.setup(&mut data)?;
         data.register_field(FieldSpec::element("density", 1))?;
         data.field_mut("youngs_modulus")?.data = props.iter().map(|p| p.0).collect();

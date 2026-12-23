@@ -16,7 +16,7 @@
 //! |---|---|
 //! | `*HEADING`, `*INCLUDE` | include paths are relative to the main file |
 //! | `*NODE` | `NSET` |
-//! | `*ELEMENT` | `TYPE=C3D8`, `ELSET` |
+//! | `*ELEMENT` | `TYPE=C3D8` or `C3D8R`, `ELSET` |
 //! | `*NSET`, `*ELSET` | labels, names of earlier sets, `GENERATE`; `*NSET, ELSET=` |
 //! | `*SOLID SECTION` | `ELSET`, `MATERIAL` |
 //! | `*MATERIAL` | `NAME` |
@@ -24,7 +24,7 @@
 //! | `*HYPERELASTIC` | `NEO HOOKE`, one temperature, `D1 > 0` |
 //! | `*DENSITY` | one temperature |
 //! | `*BOUNDARY` | displacements and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
-//! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM`, `INC` |
+//! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM[=YES\|NO]`, `INC` |
 //! | `*CLOAD` | forces, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
@@ -45,7 +45,7 @@
 mod reader;
 
 use crate::error::Result;
-use crate::model::{Gravity, Increments, Law, Material, Model, Section, Step};
+use crate::model::{ElementType, Gravity, Increments, Law, Material, Model, Section, Step};
 use reader::{Block, Line, Loc, Reader, name};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -234,16 +234,28 @@ impl Parser {
     fn element(&mut self, b: &Block) -> Result<()> {
         b.allow(&["TYPE", "ELSET"])?;
         let ty = b.require("TYPE")?;
-        if ty != "C3D8" {
-            return b.err(format!(
-                "element type {ty} is not supported, only C3D8 (8-node brick, full integration)"
-            ));
-        }
-        self.warn(
-            "C3D8: Abaqus integrates the volumetric strain at reduced order, Prisma's Hex8 uses \
-             2x2x2 points for everything. Expect a stiffer response near incompressibility \
-             (Poisson's ratio close to 0.5)",
-        );
+        let elem_type = match ty.as_str() {
+            "C3D8" => {
+                self.warn(
+                    "C3D8: Abaqus integrates the volumetric strain at reduced order, Prisma's Hex8 \
+                     uses 2x2x2 points for everything. Expect a stiffer response near \
+                     incompressibility (Poisson's ratio close to 0.5)",
+                );
+                ElementType::Hex8
+            }
+            "C3D8R" => {
+                self.warn(
+                    "C3D8R: hourglass control is similar to Abaqus' stiffness control, but not \
+                     identical. Results on coarse meshes in bending will differ",
+                );
+                ElementType::Hex8Reduced
+            }
+            _ => {
+                return b.err(format!(
+                    "element type {ty} is not supported, only C3D8 and C3D8R (8-node bricks)"
+                ));
+            }
+        };
         let mut labels = Vec::with_capacity(b.data.len());
         let mut lines = b.data.iter();
         while let Some(first) = lines.next() {
@@ -263,7 +275,7 @@ impl Parser {
             }
             let Ok(nodes) = <[u32; 8]>::try_from(v.get(1..).unwrap_or(&[])) else {
                 return first.loc.err(format!(
-                    "C3D8 needs an element label and 8 nodes, found {} values",
+                    "{ty} needs an element label and 8 nodes, found {} values",
                     v.len()
                 ));
             };
@@ -272,6 +284,7 @@ impl Parser {
                 return first.loc.err(format!("element {} is defined twice", v[0]));
             }
             self.elem_nodes.push(nodes);
+            self.model.elem_types.push(elem_type);
             self.elem_locs.push(first.loc.clone());
             self.model.elem_labels.push(v[0]);
             labels.push(v[0]);
@@ -609,6 +622,16 @@ impl Parser {
                 };
             }
             self.model.elements.push(idx);
+        }
+        let nlgeom = self.model.step.as_ref().is_some_and(|s| s.nlgeom);
+        let elastic = |m: &Material| matches!(m.law, Some(Law::Elastic { .. }));
+        if nlgeom && self.model.materials.values().any(elastic) {
+            self.warn(
+                "*ELASTIC with NLGEOM: Prisma relates the 2nd Piola-Kirchhoff stress to the \
+                 Green-Lagrange strain, Abaqus the Cauchy stress to the logarithmic strain. Both \
+                 allow any rotation and agree at small strain, but differ by an amount of the \
+                 order of the strain (at 1 % strain, up to about 3 % in stress)",
+            );
         }
         let node_sets = resolve_sets("node", &self.node_sets, &self.node_index)?;
         let elem_sets = resolve_sets("element", &self.elem_sets, &self.elem_index)?;

@@ -274,8 +274,100 @@ fn neo_hookean_uses_updated_lagrangian() {
 
 #[test]
 fn material_must_fit_the_kinematics() {
-    build_fails(&tension(STEEL, "*STEP, NLGEOM", 1.), "small strain only");
+    let a = build(&tension(STEEL, "*STEP, NLGEOM", 1.));
+    assert_eq!(a.data.blocks[0].kernels[0], "hex8_ul_svk");
+    assert!(
+        a.warnings
+            .iter()
+            .any(|w| w.contains("*ELASTIC with NLGEOM"))
+    );
     build_fails(&tension(RUBBER, "*STEP", 1.), "needs finite strain");
+}
+
+/// The example deck as a soft beam that bends by most of its length.
+fn large_bending() -> String {
+    let deck = std::fs::read_to_string(DECK).unwrap();
+    deck.replace("210.0E9, 0.3", "1000., 0.3")
+        .replace("7850.0", "0.05")
+        .replace("-1000.0", "-0.2")
+        .replace("NLGEOM=NO", "NLGEOM=YES")
+}
+
+/// Same deck with C3D8R. CalculiX scales the hourglass stiffness with 0.0005 E,
+/// Prisma with 0.005 of the shear modulus; use the former to compare.
+fn calculix_c3d8r(deck: &str) -> (Model, Analysis) {
+    use prisma::elements::{Hex8, Hex8Plugin};
+    use prisma::materials::{LinearElastic, StVenantKirchhoff};
+    let m = abaqus::parse(&deck.replace("TYPE=C3D8", "TYPE=C3D8R")).unwrap();
+    let mut a = m.build().unwrap();
+    let e = match m.step.as_ref().unwrap().nlgeom {
+        true => Hex8::with_kinematics(UpdatedLagrangian, StVenantKirchhoff::Spatial).unwrap(),
+        false => Hex8::new(LinearElastic),
+    };
+    let e = Hex8Plugin::from(e.reduced_with(0.0005 * 2.0 * (1.0 + 0.3)));
+    assert_eq!(a.data.blocks[0].kernels[0], e.name());
+    a.plugins = PluginManager::new();
+    a.plugins
+        .add(e)
+        .unwrap()
+        .add(plugins::VonMisesPlugin)
+        .unwrap();
+    (m, a)
+}
+
+#[test]
+fn elastic_nlgeom_matches_calculix_in_large_bending() {
+    let m = abaqus::parse(&large_bending()).unwrap();
+    let mut a = m.build().unwrap();
+    solve(&mut a, 20);
+    close(&u_at(&a, &m, 99), &[-2.30633, -3.75192e-4, -6.53796], 2e-6); // CalculiX
+}
+
+#[test]
+fn c3d8r_matches_calculix() {
+    let (m, mut a) = calculix_c3d8r(&std::fs::read_to_string(DECK).unwrap());
+    solve(&mut a, 1);
+    close(
+        &u_at(&a, &m, 99),
+        &[4.87316e-4, 3.14759e-8, -7.28478e-3],
+        2e-6,
+    ); // CalculiX
+    let (m, mut a) = calculix_c3d8r(&large_bending());
+    solve(&mut a, 20);
+    close(&u_at(&a, &m, 99), &[-3.98446, -9.39001e-4, -8.00671], 2e-6); // CalculiX
+}
+
+#[test]
+fn element_types_and_materials_can_be_mixed() {
+    // three elements in a row: C3D8 and C3D8R in one section, rubber in another
+    let mesh = box_deck([3, 1, 1], [3., 1., 1.]);
+    let line = |e: usize| {
+        mesh.lines()
+            .find(|l| l.starts_with(&format!("{}, ", label(e))) && l.matches(',').count() == 8)
+            .unwrap()
+    };
+    let nodes = mesh.split("*ELEMENT").next().unwrap();
+    let deck = format!(
+        "{nodes}*ELEMENT, TYPE=C3D8, ELSET=A\n{}\n*ELEMENT, TYPE=C3D8R, ELSET=A\n{}\n*ELEMENT, TYPE=C3D8R, ELSET=B\n{}\n\
+         {STEEL}{RUBBER}*SOLID SECTION, ELSET=A, MATERIAL=STEEL\n*SOLID SECTION, ELSET=B, MATERIAL=RUBBER\n\
+         *STEP, NLGEOM\n*STATIC\n*END STEP\n",
+        line(0),
+        line(1),
+        line(2)
+    );
+    let mut a = build(&deck);
+    let kernels: Vec<_> = a
+        .data
+        .blocks
+        .iter()
+        .map(|b| b.kernels[0].as_str())
+        .collect();
+    assert_eq!(
+        kernels,
+        ["hex8_ul_svk", "hex8r_ul_svk", "hex8r_ul_neo_hooke"]
+    );
+    assert_eq!(a.elem_map, [0, 1, 2]);
+    cpu::assemble(&mut a.data, &a.plugins).unwrap();
 }
 
 #[test]
@@ -435,7 +527,14 @@ fn gpu_assembles_a_deck() {
         }
     };
     let elastic = std::fs::read_to_string(DECK).unwrap();
-    for deck in [elastic, tension(RUBBER, "*STEP, NLGEOM", 0.5)] {
+    let reduced = elastic.replace("TYPE=C3D8", "TYPE=C3D8R");
+    let decks = [
+        reduced.replace("NLGEOM=NO", "NLGEOM"),
+        reduced,
+        elastic,
+        tension(RUBBER, "*STEP, NLGEOM", 0.5),
+    ];
+    for deck in decks {
         let mut a = build(&deck);
         let asm = GpuAssembler::with_precision(&ctx, &a.data, &a.plugins, Precision::F32).unwrap();
         asm.assemble();

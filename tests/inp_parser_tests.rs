@@ -2,7 +2,7 @@
 //! with which message. `inp_model_tests.rs` covers the way into the solver.
 
 use prisma::io::abaqus::{parse, read};
-use prisma::model::{Increments, Law, Model};
+use prisma::model::{ElementType, Increments, Law, Model};
 use std::path::PathBuf;
 
 const CUBE: &str = "\
@@ -241,9 +241,14 @@ fn element() {
     assert_eq!(m.elem_sets["ALL"], [0]);
     // the integration rule differs from Abaqus
     assert_eq!(m.warnings.len(), 1);
-    assert!(m.warnings[0].contains("C3D8"));
+    assert!(m.warnings[0].contains("C3D8:"));
+    assert_eq!(m.elem_types, [ElementType::Hex8; 2]);
+    let m = cube("*ELEMENT, TYPE=C3D8R, ELSET=R\n2, 1, 2, 3, 4, 5, 6, 7, 8\n");
+    assert_eq!(m.elem_types, [ElementType::Hex8, ElementType::Hex8Reduced]);
+    assert_eq!(m.elem_sets["R"], [1]);
+    assert!(m.warnings.iter().any(|w| w.contains("hourglass")));
 
-    for ty in ["C3D8R", "C3D8I", "C3D4", "C3D20"] {
+    for ty in ["C3D8I", "C3D8H", "C3D8RH", "C3D4", "C3D20R"] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
     }
     cube_fails("*ELEMENT\n", &["TYPE is required"]);
@@ -506,6 +511,7 @@ fn step_and_static() {
         );
     }
 
+    fails("*STEP, NLGEOM=MAYBE\n", &["NLGEOM=MAYBE"]);
     fails("*STEP\n*STATIC\n", &["<input>:1:", "no *END STEP"]);
     fails("*STEP\n*END STEP\n", &["no *STATIC"]);
     fails("*STEP\n*STEP\n", &["no *END STEP"]);
