@@ -1,7 +1,10 @@
 //! Large bending of a soft cantilever under a dead tip load, with finite
 //! strain kinematics and the neo-Hookean material, assembled on the GPU.
 //!
-//! The linear systems are solved on the CPU with SA-AMG-preconditioned CG.
+//! The linear systems are solved with SA-AMG-preconditioned CG on the CPU or,
+//! with `--gpu-solve`, on the GPU (the AMG setup stays on the CPU; the
+//! iteration runs on the device in the assembly precision, with f64 iterative
+//! refinement in f32 mode).
 //!
 //! Shows the nonlinear solution loop: load steps, Newton's method with a new
 //! `K` in every iteration, and load steps that grow while Newton converges fast
@@ -12,7 +15,7 @@
 //! inextensible beam without shear. This beam also stretches and shears, so at
 //! full load it deflects 1 to 2 % further.
 //!
-//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--f64] [--tl]`
+//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--f64] [--tl] [--gpu-solve]`
 //!
 //! `--tl` uses the total instead of the updated Lagrangian formulation. The
 //! results are the same, but `stress` is then the second Piola-Kirchhoff
@@ -20,7 +23,7 @@
 
 use prisma::amg::{Amg, AmgOptions};
 use prisma::elements::Hex8Plugin;
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
 use prisma::materials::NeoHookean;
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::*;
@@ -76,11 +79,24 @@ struct Model<'a> {
     bc: Vec<(usize, f64)>,
     /// Largest displacement correction accepted as converged.
     tol: f64,
+    /// Solve on this device instead of the CPU.
+    gpu_solve: Option<(&'a GpuContext, Precision)>,
     /// AMG hierarchy and memory of the most recent linear solve.
     amg_report: String,
     solver_mem: MemoryReport,
-    /// Linear solves, CG iterations and seconds, failed load steps included.
-    totals: (usize, usize, f64),
+    gpu_solver_mem: Option<MemoryReport>,
+    totals: Totals,
+}
+
+/// Sums over all linear solves, failed load steps included.
+#[derive(Default)]
+struct Totals {
+    solves: usize,
+    cg: usize,
+    /// Seconds in the AMG setup, in `GpuPcg::new` and in the iteration.
+    amg_setup: f64,
+    gpu_setup: f64,
+    iteration: f64,
 }
 
 impl Model<'_> {
@@ -101,18 +117,10 @@ impl Model<'_> {
             let mut rhs: Vec<f64> = r.iter().map(|v| -v).collect();
             solver::apply_dirichlet(&mut k, &mut rhs, &self.bc);
             let mut du = vec![0.0; rhs.len()];
-            let t = Instant::now();
-            let mut amg = Amg::for_model(&k, &self.data, &AmgOptions::default())
-                .map_err(|e| e.to_string())?;
             // fails if K is not positive definite
-            let st = solver::pcg_with(&k, &rhs, &mut du, &mut amg, 1e-8, 2000);
-            self.totals.0 += 1;
-            self.totals.2 += t.elapsed().as_secs_f64();
-            self.amg_report = amg.report().to_string();
-            self.solver_mem = solver_memory(&k, &amg, self.bc.capacity());
-            let st = st.map_err(|e| e.to_string())?;
-            self.totals.1 += st.iterations;
-            cg += st.iterations;
+            cg += self
+                .solve_linear(&k, &rhs, &mut du)
+                .map_err(|e| e.to_string())?;
             let u = &mut self.data.field_mut(names::DISPLACEMENT).unwrap().data;
             u.iter_mut().zip(&du).for_each(|(u, d)| *u += d);
             if du.iter().all(|d| d.abs() < self.tol) {
@@ -121,15 +129,56 @@ impl Model<'_> {
         }
         Err(format!("no convergence in {MAX_NEWTON} iterations"))
     }
+
+    /// Solves `k du = rhs` with SA-AMG-PCG; returns the CG iterations.
+    fn solve_linear(&mut self, k: &CsrMatrix, rhs: &[f64], du: &mut [f64]) -> Result<usize> {
+        let (rtol, max_iter) = (1e-8, 2000);
+        let t = Instant::now();
+        let mut amg = Amg::for_model(k, &self.data, &AmgOptions::default())?;
+        self.totals.solves += 1;
+        self.totals.amg_setup += t.elapsed().as_secs_f64();
+        self.amg_report = amg.report().to_string();
+        self.solver_mem = solver_memory(k, &amg, self.bc.capacity(), self.gpu_solve.is_some());
+
+        let its = if let Some((ctx, precision)) = self.gpu_solve {
+            let t = Instant::now();
+            let pcg = GpuPcg::new(ctx, k, GpuPreconditioner::Amg(&amg), precision)?;
+            self.totals.gpu_setup += t.elapsed().as_secs_f64();
+            self.gpu_solver_mem = Some(pcg.memory_report());
+            let t = Instant::now();
+            let st = pcg.solve(k, rhs, du, rtol, max_iter);
+            self.totals.iteration += t.elapsed().as_secs_f64();
+            let st = st?;
+            // stopping at the round-off floor is fine for Newton, stalling early is not
+            if !(st.converged || st.rel_residual < 1e-5) {
+                return Err(Error::Solver(format!(
+                    "GPU PCG stalled at a relative residual of {:.1e}",
+                    st.rel_residual
+                )));
+            }
+            st.iterations
+        } else {
+            let t = Instant::now();
+            let st = solver::pcg_with(k, rhs, du, &mut amg, rtol, max_iter);
+            self.totals.iteration += t.elapsed().as_secs_f64();
+            st?.iterations
+        };
+        self.totals.cg += its;
+        Ok(its)
+    }
 }
 
 /// Host memory of one Newton iteration's linear system and its solver.
-fn solver_memory(k: &CsrMatrix, amg: &Amg, num_bc: usize) -> MemoryReport {
+fn solver_memory(k: &CsrMatrix, amg: &Amg, num_bc: usize, gpu_solve: bool) -> MemoryReport {
     let n = k.nrows();
     let mut m = k.memory_report("Global stiffness K + solver");
     let vectors = [
         ("R, rhs, du", 3, "f64"),
-        ("PCG work vectors", 4, "f64: r, z, p, Ap"),
+        if gpu_solve {
+            ("refinement vectors", 2, "f64: r, c")
+        } else {
+            ("PCG work vectors", 4, "f64: r, z, p, Ap")
+        },
     ];
     for (name, count, what) in vectors {
         let note = format!("{what} ({count} x {n})");
@@ -142,15 +191,25 @@ fn solver_memory(k: &CsrMatrix, amg: &Amg, num_bc: usize) -> MemoryReport {
 }
 
 /// Prints where the host and device memory goes.
-fn print_memory(data: &GlobalData, asm: &GpuAssembler, solver: &MemoryReport) {
+fn print_memory(
+    data: &GlobalData,
+    asm: &GpuAssembler,
+    solver: &MemoryReport,
+    gpu_solver: Option<&MemoryReport>,
+) {
     println!("\n================ memory footprint ================\n");
     let host = data.memory_report();
     let gpu = asm.memory_report();
     println!("{host}\n{gpu}\n{solver}");
+    if let Some(m) = gpu_solver {
+        println!("{m}");
+    }
 
     let mut all = MemoryReport::new("Summary");
     let persistent = asm.device_bytes();
-    let peak = gpu.total(MemSpace::Device);
+    let staging = gpu.total(MemSpace::Device) - persistent;
+    let solver_dev = gpu_solver.map_or(0, |m| m.total(MemSpace::Device));
+    let peak = persistent + solver_dev + staging;
     for (name, space, bytes) in [
         ("global data", MemSpace::Host, host.total(MemSpace::Host)),
         (
@@ -164,13 +223,12 @@ fn print_memory(data: &GlobalData, asm: &GpuAssembler, solver: &MemoryReport) {
             solver.total(MemSpace::Host),
         ),
         ("persistent GPU buffers", MemSpace::Device, persistent),
-        (
-            "transient staging (peak)",
-            MemSpace::Device,
-            peak - persistent,
-        ),
+        ("GPU solver buffers", MemSpace::Device, solver_dev),
+        ("transient staging (peak)", MemSpace::Device, staging),
     ] {
-        all.add(name, space, bytes, "");
+        if bytes > 0 {
+            all.add(name, space, bytes, "");
+        }
     }
     print!("{all}");
     let (ne, n) = (data.num_elements(), data.num_dofs());
@@ -194,6 +252,7 @@ fn print_memory(data: &GlobalData, asm: &GpuAssembler, solver: &MemoryReport) {
 fn main() -> Result<()> {
     let flag = |name: &str| std::env::args().any(|a| a == name);
     let total = flag("--tl");
+    let gpu_solve = flag("--gpu-solve");
     let precision = if flag("--f64") {
         Precision::F64
     } else {
@@ -265,7 +324,14 @@ fn main() -> Result<()> {
     };
     println!("kinematics: {kin}");
     println!("material  : compressible neo-Hookean, {law}, E = {YOUNG:.1e} Pa, nu = {POISSON}");
-    println!("solver    : Newton, SA-AMG-PCG on the CPU");
+    println!(
+        "solver    : Newton, SA-AMG-PCG on the {}",
+        if gpu_solve {
+            "GPU (AMG setup on the CPU)"
+        } else {
+            "CPU"
+        }
+    );
     let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, precision)?;
     let mut model = Model {
         data,
@@ -275,9 +341,11 @@ fn main() -> Result<()> {
             Precision::F32 => 1e-4 * LEN,
             Precision::F64 => 1e-8 * LEN,
         },
+        gpu_solve: gpu_solve.then_some((&ctx, precision)),
         amg_report: String::new(),
         solver_mem: MemoryReport::new(""),
-        totals: (0, 0, 0.0),
+        gpu_solver_mem: None,
+        totals: Totals::default(),
     };
 
     // load steps
@@ -321,11 +389,18 @@ fn main() -> Result<()> {
         }
     }
     println!("\nsolve   : {:.1} s", t.elapsed().as_secs_f64());
-    let (solves, cg, seconds) = model.totals;
+    let n = &model.totals;
     println!(
-        "AMG     : {solves} linear solves, {cg} CG iterations ({:.0} per solve), {seconds:.1} s incl. AMG setup",
-        cg as f64 / solves as f64
+        "AMG     : {} linear solves, {} CG iterations ({:.0} per solve)",
+        n.solves,
+        n.cg,
+        n.cg as f64 / n.solves as f64
     );
+    print!("          AMG setup {:.2} s, ", n.amg_setup);
+    if gpu_solve {
+        print!("GPU solver setup {:.2} s, ", n.gpu_setup);
+    }
+    println!("iteration {:.2} s", n.iteration);
     println!("          hierarchy of the last solve:");
     for line in model.amg_report.lines() {
         println!("          {line}");
@@ -337,6 +412,7 @@ fn main() -> Result<()> {
         asm,
         bc,
         solver_mem,
+        gpu_solver_mem,
         ..
     } = model;
     asm.upload_field(&data, names::DISPLACEMENT)?;
@@ -367,6 +443,6 @@ fn main() -> Result<()> {
     io::write_vtk(&data, file).map_err(|e| Error::Mesh(e.to_string()))?;
     println!("wrote {file} (undeformed mesh; warp by `displacement` to see the shape)");
 
-    print_memory(&data, &asm, &solver_mem);
+    print_memory(&data, &asm, &solver_mem, gpu_solver_mem.as_ref());
     Ok(())
 }
