@@ -12,6 +12,8 @@ pub enum Error {
     InvalidName(String),
     /// Mesh or data inconsistency.
     Mesh(String),
+    /// Input file problem; the message starts with `file:line:`.
+    Input(String),
     /// An element block references a kernel that no plugin provides.
     UnknownKernel(String),
     /// A constitutive law is not written for the kinematics' strain measure.
@@ -29,6 +31,7 @@ impl fmt::Display for Error {
             Error::FieldConflict(m) => write!(f, "field conflict: {m}"),
             Error::InvalidName(n) => write!(f, "invalid identifier '{n}'"),
             Error::Mesh(m) => write!(f, "mesh error: {m}"),
+            Error::Input(m) => write!(f, "input error: {m}"),
             Error::UnknownKernel(n) => write!(f, "no plugin provides element kernel '{n}'"),
             Error::Kinematics(m) => write!(f, "kinematics error: {m}"),
             Error::Gpu(m) => write!(f, "GPU error: {m}"),

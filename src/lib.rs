@@ -15,6 +15,8 @@
 //!   stiffness matrices are scattered into the global CSR matrix and residual
 //!   vector on any GPU supported by `wgpu` (Vulkan, Metal, DX12, GL, WebGPU),
 //!   race-free via element coloring.
+//! * **Input** ([`io::abaqus`]): Abaqus `.inp` decks are read into a
+//!   format-neutral [`Model`], which builds the global data and plugins.
 //! * **Linear solver** ([`solver`]): preconditioned CG on the host, with
 //!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]).
 //!
@@ -51,6 +53,7 @@ pub mod kernel;
 pub mod kinematics;
 pub mod memory;
 pub mod mesh_gen;
+pub mod model;
 pub mod plugin;
 pub mod solver;
 pub mod sparsity;
@@ -64,8 +67,10 @@ pub mod elements {
 pub mod materials {
     pub mod linear_elastic;
     pub mod neo_hookean;
+    pub mod st_venant_kirchhoff;
     pub use linear_elastic::LinearElastic;
     pub use neo_hookean::NeoHookean;
+    pub use st_venant_kirchhoff::StVenantKirchhoff;
 }
 
 pub mod plugins {
@@ -83,5 +88,6 @@ pub use kinematics::{
     TotalLagrangian, UpdatedLagrangian,
 };
 pub use memory::{MemSpace, MemoryReport};
+pub use model::{Analysis, Model};
 pub use plugin::{Plugin, PluginManager};
 pub use sparsity::{CsrMatrix, CsrPattern};

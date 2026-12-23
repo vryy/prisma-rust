@@ -1,0 +1,805 @@
+//! Reader for Abaqus input files (`.inp`).
+//!
+//! ```no_run
+//! let model = prisma::io::abaqus::read("job.inp")?;
+//! let analysis = model.build()?;
+//! analysis.warnings.iter().for_each(|w| eprintln!("warning: {w}"));
+//! # Ok::<(), prisma::Error>(())
+//! ```
+//!
+//! A documented subset of Abaqus/Standard is supported. Whatever could change
+//! the solution and is not in this list, be it a keyword, a parameter or a
+//! value, is an error that names the file and line; nothing is skipped
+//! silently.
+//!
+//! | Keyword | Supported |
+//! |---|---|
+//! | `*HEADING`, `*INCLUDE` | include paths are relative to the main file |
+//! | `*NODE` | `NSET` |
+//! | `*ELEMENT` | `TYPE=C3D8` or `C3D8R`, `ELSET` |
+//! | `*NSET`, `*ELSET` | labels, names of earlier sets, `GENERATE`; `*NSET, ELSET=` |
+//! | `*SOLID SECTION` | `ELSET`, `MATERIAL` |
+//! | `*MATERIAL` | `NAME` |
+//! | `*ELASTIC` | isotropic, one temperature |
+//! | `*HYPERELASTIC` | `NEO HOOKE`, one temperature, `D1 > 0` |
+//! | `*DENSITY` | one temperature |
+//! | `*BOUNDARY` | displacements and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
+//! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM[=YES\|NO]`, `INC` |
+//! | `*CLOAD` | forces, `OP` |
+//! | `*DLOAD` | `GRAV`, `OP` |
+//!
+//! Output requests (`*OUTPUT`, `*NODE PRINT`, `*RESTART`, ...) do not affect
+//! the solution and are ignored. The deck must be flat: `*PART`, `*INSTANCE`
+//! and `*ASSEMBLY` are not supported.
+//!
+//! # Conventions
+//!
+//! * Keywords, parameters and names are case-insensitive; names are stored in
+//!   upper case. A name in double quotes keeps its case.
+//! * `**` starts a comment. Blank lines are ignored.
+//! * A line ending in a comma continues on the next one for keyword lines and
+//!   `*ELEMENT` data.
+//! * Blank data fields take their default, normally zero.
+//! * Units are the user's responsibility, as in Abaqus.
+
+mod reader;
+
+use crate::error::Result;
+use crate::model::{ElementType, Gravity, Increments, Law, Material, Model, Section, Step};
+use reader::{Block, Line, Loc, Reader, name};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+/// Read a deck from a file.
+pub fn read(path: impl AsRef<Path>) -> Result<Model> {
+    Parser::default().run(Reader::from_file(path.as_ref())?)
+}
+
+/// Read a deck from a string. `*INCLUDE` is not available.
+pub fn parse(text: &str) -> Result<Model> {
+    Parser::default().run(Reader::from_text(text))
+}
+
+/// Output requests: accepted and ignored.
+const OUTPUT: &[&str] = &[
+    "PREPRINT",
+    "RESTART",
+    "OUTPUT",
+    "NODE OUTPUT",
+    "ELEMENT OUTPUT",
+    "ENERGY OUTPUT",
+    "NODE PRINT",
+    "EL PRINT",
+    "ENERGY PRINT",
+    "NODE FILE",
+    "EL FILE",
+    "ENERGY FILE",
+    "FILE FORMAT",
+    "MONITOR",
+    "PRINT",
+];
+
+/// A set as written: labels, and where it was first defined.
+struct LabelSet {
+    labels: Vec<u32>,
+    loc: Loc,
+}
+type LabelSets = BTreeMap<String, LabelSet>;
+
+/// A node or element, a set of them, or everything.
+#[derive(Clone)]
+enum Target {
+    Label(u32),
+    Set(String),
+    All,
+}
+
+struct Constraint {
+    target: Target,
+    comps: Vec<usize>,
+    value: f64,
+    in_step: bool,
+    loc: Loc,
+}
+
+/// Sets, constraints and loads may refer to entities defined later in the
+/// deck, so labels are resolved once everything has been read.
+#[derive(Default)]
+struct Parser {
+    model: Model,
+    /// Node labels of each element.
+    elem_nodes: Vec<[u32; 8]>,
+    elem_locs: Vec<Loc>,
+    node_index: HashMap<u32, u32>,
+    elem_index: HashMap<u32, u32>,
+    node_sets: LabelSets,
+    elem_sets: LabelSets,
+    section_locs: Vec<Loc>,
+    /// Material that `*ELASTIC` etc. belong to.
+    material: Option<String>,
+    constraints: Vec<Constraint>,
+    point_loads: Vec<(Target, usize, f64, Loc)>,
+    gravity: Vec<(Target, [f64; 3], Loc)>,
+    /// `*STEP` that has not ended yet.
+    open_step: Option<Loc>,
+    has_static: bool,
+}
+
+impl Parser {
+    fn run(mut self, mut reader: Reader) -> Result<Model> {
+        while let Some(b) = reader.next_block()? {
+            self.block(&b)?;
+        }
+        self.finish()
+    }
+
+    fn warn(&mut self, msg: &str) {
+        if !self.model.warnings.iter().any(|w| w == msg) {
+            self.model.warnings.push(msg.to_string());
+        }
+    }
+
+    fn block(&mut self, b: &Block) -> Result<()> {
+        let kw = b.keyword.as_str();
+        if OUTPUT.contains(&kw) {
+            return Ok(());
+        }
+        if !matches!(kw, "ELASTIC" | "HYPERELASTIC" | "DENSITY") {
+            self.material = None;
+        }
+        // where the option may appear: Some(true) = inside a step only
+        let step_option = match kw {
+            "HEADING" | "NODE" | "ELEMENT" | "SOLID SECTION" | "MATERIAL" | "ELASTIC"
+            | "HYPERELASTIC" | "DENSITY" => Some(false),
+            "STATIC" | "CLOAD" | "DLOAD" | "END STEP" => Some(true),
+            _ => None,
+        };
+        match (step_option, self.open_step.is_some()) {
+            (Some(true), false) => return b.err("only allowed inside a *STEP"),
+            (Some(false), true) => return b.err("not allowed inside a *STEP"),
+            _ => {}
+        }
+        if self.model.step.is_some() && self.open_step.is_none() && kw != "STEP" {
+            return b.err("not allowed after *END STEP");
+        }
+        match kw {
+            "HEADING" => {
+                b.allow(&[])?;
+                let lines: Vec<&str> = b.data.iter().map(|l| l.text.as_str()).collect();
+                self.model.title = lines.join("\n");
+                Ok(())
+            }
+            "NODE" => self.node(b),
+            "ELEMENT" => self.element(b),
+            "NSET" => self.nset(b),
+            "ELSET" => {
+                b.allow(&["ELSET", "GENERATE"])?;
+                read_set(b, "ELSET", &mut self.elem_sets)
+            }
+            "SOLID SECTION" => self.solid_section(b),
+            "MATERIAL" => self.new_material(b),
+            "ELASTIC" => self.elastic(b),
+            "HYPERELASTIC" => self.hyperelastic(b),
+            "DENSITY" => self.density(b),
+            "BOUNDARY" => self.boundary(b),
+            "STEP" => self.step(b),
+            "STATIC" => self.static_(b),
+            "CLOAD" => self.cload(b),
+            "DLOAD" => self.dload(b),
+            "END STEP" => {
+                b.allow(&[])?;
+                b.no_data()?;
+                self.open_step = None;
+                match self.has_static {
+                    true => Ok(()),
+                    false => b.err("the step has no *STATIC procedure"),
+                }
+            }
+            "PART" | "INSTANCE" | "ASSEMBLY" => b.err(
+                "parts and assemblies are not supported; write a flat input file \
+                 (Abaqus/CAE: 'Do not use parts and assemblies in input files' in \
+                 the model attributes)",
+            ),
+            _ => b.err("keyword is not supported"),
+        }
+    }
+
+    // ------------------------------------------------------------- mesh ---
+
+    fn node(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NSET"])?;
+        let mut labels = Vec::with_capacity(b.data.len());
+        for l in &b.data {
+            let f = l.fields(4)?;
+            let label = l.label(f[0])?;
+            let index = self.model.coords.len() as u32;
+            if self.node_index.insert(label, index).is_some() {
+                return l.loc.err(format!("node {label} is defined twice"));
+            }
+            let x = [
+                l.real(&f, 1, 0.0)?,
+                l.real(&f, 2, 0.0)?,
+                l.real(&f, 3, 0.0)?,
+            ];
+            self.model.coords.push(x);
+            self.model.node_labels.push(label);
+            labels.push(label);
+        }
+        if let Some(n) = b.get("NSET")? {
+            extend_set(&mut self.node_sets, n, labels, &b.loc);
+        }
+        Ok(())
+    }
+
+    fn element(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["TYPE", "ELSET"])?;
+        let ty = b.require("TYPE")?;
+        let elem_type = match ty.as_str() {
+            "C3D8" => {
+                self.warn(
+                    "C3D8: Abaqus integrates the volumetric strain at reduced order, Prisma's Hex8 \
+                     uses 2x2x2 points for everything. Expect a stiffer response near \
+                     incompressibility (Poisson's ratio close to 0.5)",
+                );
+                ElementType::Hex8
+            }
+            "C3D8R" => {
+                self.warn(
+                    "C3D8R: hourglass control is similar to Abaqus' stiffness control, but not \
+                     identical. Results on coarse meshes in bending will differ",
+                );
+                ElementType::Hex8Reduced
+            }
+            _ => {
+                return b.err(format!(
+                    "element type {ty} is not supported, only C3D8 and C3D8R (8-node bricks)"
+                ));
+            }
+        };
+        let mut labels = Vec::with_capacity(b.data.len());
+        let mut lines = b.data.iter();
+        while let Some(first) = lines.next() {
+            let mut v: Vec<u32> = Vec::with_capacity(9);
+            let mut l = first;
+            loop {
+                for f in l.fields(9 - v.len())? {
+                    v.push(l.label(f)?);
+                }
+                if v.len() == 9 || !l.text.ends_with(',') {
+                    break;
+                }
+                match lines.next() {
+                    Some(next) => l = next,
+                    None => break,
+                }
+            }
+            let Ok(nodes) = <[u32; 8]>::try_from(v.get(1..).unwrap_or(&[])) else {
+                return first.loc.err(format!(
+                    "{ty} needs an element label and 8 nodes, found {} values",
+                    v.len()
+                ));
+            };
+            let index = self.elem_nodes.len() as u32;
+            if self.elem_index.insert(v[0], index).is_some() {
+                return first.loc.err(format!("element {} is defined twice", v[0]));
+            }
+            self.elem_nodes.push(nodes);
+            self.model.elem_types.push(elem_type);
+            self.elem_locs.push(first.loc.clone());
+            self.model.elem_labels.push(v[0]);
+            labels.push(v[0]);
+        }
+        if let Some(n) = b.get("ELSET")? {
+            extend_set(&mut self.elem_sets, n, labels, &b.loc);
+        }
+        Ok(())
+    }
+
+    fn nset(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NSET", "ELSET", "GENERATE"])?;
+        let Some(elset) = b.get("ELSET")? else {
+            return read_set(b, "NSET", &mut self.node_sets);
+        };
+        // the nodes of all elements in an existing element set
+        b.no_data()?;
+        let Some(set) = self.elem_sets.get(&elset) else {
+            return b.err(format!("element set '{elset}' is not defined yet"));
+        };
+        let mut labels = Vec::new();
+        for e in &set.labels {
+            match self.elem_index.get(e) {
+                Some(&i) => labels.extend(self.elem_nodes[i as usize]),
+                None => return b.err(format!("element {e} is not defined yet")),
+            }
+        }
+        extend_set(&mut self.node_sets, b.require("NSET")?, labels, &b.loc);
+        Ok(())
+    }
+
+    // -------------------------------------------- sections and materials ---
+
+    fn solid_section(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["ELSET", "MATERIAL"])?;
+        // the optional data line holds a thickness, which solids do not use
+        if b.data.len() > 1 {
+            b.one_line()?;
+        }
+        self.model.sections.push(Section {
+            elem_set: b.require("ELSET")?,
+            material: b.require("MATERIAL")?,
+        });
+        self.section_locs.push(b.loc.clone());
+        Ok(())
+    }
+
+    fn new_material(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NAME"])?;
+        b.no_data()?;
+        let n = b.require("NAME")?;
+        let old = self.model.materials.insert(n.clone(), Material::default());
+        if old.is_some() {
+            return b.err(format!("material '{n}' is defined twice"));
+        }
+        self.material = Some(n);
+        Ok(())
+    }
+
+    fn current_material(&mut self, b: &Block) -> Result<&mut Material> {
+        match &self.material {
+            Some(n) => Ok(self.model.materials.get_mut(n).expect("inserted before")),
+            None => b.err("must follow a *MATERIAL"),
+        }
+    }
+
+    fn set_law(&mut self, b: &Block, law: Law) -> Result<()> {
+        let m = self.current_material(b)?;
+        if m.law.is_some() {
+            return b.err("the material already has an elastic behaviour");
+        }
+        m.law = Some(law);
+        Ok(())
+    }
+
+    fn elastic(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["TYPE"])?;
+        if let Some(t) = b.get("TYPE")?
+            && !matches!(t.as_str(), "ISOTROPIC" | "ISO")
+        {
+            return b.err(format!("TYPE={t} is not supported, only ISOTROPIC"));
+        }
+        let l = b.one_line()?;
+        let f = l.fields(2)?; // a third value would be a temperature
+        let (young, poisson) = (l.real(&f, 0, 0.0)?, l.real(&f, 1, 0.0)?);
+        if young <= 0.0 {
+            return l.loc.err("Young's modulus must be positive");
+        }
+        if poisson <= -1.0 || poisson >= 0.5 {
+            return l.loc.err("Poisson's ratio must be between -1 and 0.5");
+        }
+        self.set_law(b, Law::Elastic { young, poisson })
+    }
+
+    fn hyperelastic(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NEO HOOKE"])?;
+        if !b.has("NEO HOOKE") {
+            return b.err("only the NEO HOOKE form is supported");
+        }
+        let l = b.one_line()?;
+        let f = l.fields(2)?;
+        let (c10, d1) = (l.real(&f, 0, 0.0)?, l.real(&f, 1, 0.0)?);
+        if c10 <= 0.0 {
+            return l.loc.err("C10 must be positive");
+        }
+        if d1 <= 0.0 {
+            return l
+                .loc
+                .err("D1 must be positive; incompressible materials are not supported");
+        }
+        // initial shear and bulk modulus
+        let (mu, k) = (2.0 * c10, 2.0 / d1);
+        let law = Law::NeoHooke {
+            young: 9.0 * k * mu / (3.0 * k + mu),
+            poisson: (3.0 * k - 2.0 * mu) / (2.0 * (3.0 * k + mu)),
+        };
+        self.warn(
+            "*HYPERELASTIC, NEO HOOKE: Abaqus splits the energy into deviatoric and volumetric \
+             parts, Prisma's neo-Hookean material does not. Both have the same small-strain \
+             moduli, but differ at large volume change",
+        );
+        self.set_law(b, law)
+    }
+
+    fn density(&mut self, b: &Block) -> Result<()> {
+        b.allow(&[])?;
+        let l = b.one_line()?;
+        let rho = l.real(&l.fields(1)?, 0, 0.0)?;
+        if rho <= 0.0 {
+            return l.loc.err("density must be positive");
+        }
+        let m = self.current_material(b)?;
+        if m.density.replace(rho).is_some() {
+            return b.err("the material already has a density");
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------- constraints, step, loads ---
+
+    fn boundary(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["OP", "TYPE"])?;
+        if let Some(t) = b.get("TYPE")?
+            && t != "DISPLACEMENT"
+        {
+            return b.err(format!("TYPE={t} is not supported"));
+        }
+        let in_step = self.open_step.is_some();
+        if op_is_new(b)? {
+            if !in_step {
+                return b.err("OP is only allowed inside a *STEP");
+            }
+            self.constraints.retain(|c| c.in_step); // drop the initial conditions
+        }
+        for l in &b.data {
+            let f = l.fields(4)?;
+            let target = target(l, f[0])?;
+            let kind = f.get(1).copied().unwrap_or("");
+            // names constrain displacements 1-3 and rotations 4-6; solids have no rotations
+            let named: Option<&[usize]> = match name(kind).as_str() {
+                "ENCASTRE" | "PINNED" => Some(&[0, 1, 2]),
+                "XSYMM" => Some(&[0]),
+                "YSYMM" => Some(&[1]),
+                "ZSYMM" => Some(&[2]),
+                "XASYMM" => Some(&[1, 2]),
+                "YASYMM" => Some(&[0, 2]),
+                "ZASYMM" => Some(&[0, 1]),
+                _ => None,
+            };
+            let (comps, value) = match named {
+                Some(_) if f.len() > 2 => {
+                    return l.loc.err(format!("{kind} takes no further values"));
+                }
+                Some(c) => (c.to_vec(), 0.0),
+                None => {
+                    let first = l.label(kind)?;
+                    let last = match f.get(2) {
+                        None | Some(&"") => first,
+                        Some(s) => l.label(s)?,
+                    };
+                    if first > last || last > 6 {
+                        return l
+                            .loc
+                            .err(format!("bad range of degrees of freedom {first}-{last}"));
+                    }
+                    if last > 3 {
+                        self.warn(
+                            "*BOUNDARY: rotations (4-6) do not exist on solids and are ignored",
+                        );
+                    }
+                    let comps = (first..=last.min(3)).map(|d| d as usize - 1).collect();
+                    (comps, l.real(&f, 3, 0.0)?)
+                }
+            };
+            if value != 0.0 && !in_step {
+                return l
+                    .loc
+                    .err("a nonzero displacement must be prescribed inside a *STEP");
+            }
+            self.constraints.push(Constraint {
+                target,
+                comps,
+                value,
+                in_step,
+                loc: l.loc.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NAME", "NLGEOM", "INC"])?;
+        if self.open_step.is_some() {
+            return b.err("the previous step has no *END STEP");
+        }
+        if self.model.step.is_some() {
+            return b.err("only one step is supported");
+        }
+        let nlgeom = match b.has("NLGEOM") {
+            false => false,
+            true => match b.raw("NLGEOM").ok().flatten().map(name).as_deref() {
+                None | Some("YES") => true, // the bare parameter means YES
+                Some("NO") => false,
+                Some(v) => return b.err(format!("NLGEOM={v} is not supported")),
+            },
+        };
+        // data lines are a subtitle
+        self.model.step = Some(Step {
+            name: b.get("NAME")?.unwrap_or_else(|| "STEP-1".into()),
+            nlgeom,
+            increments: Increments {
+                initial: 1.0,
+                period: 1.0,
+                min: 1e-5,
+                max: 1.0,
+            },
+            point_loads: Vec::new(),
+            gravity: Vec::new(),
+        });
+        self.open_step = Some(b.loc.clone());
+        Ok(())
+    }
+
+    fn static_(&mut self, b: &Block) -> Result<()> {
+        b.allow(&[])?;
+        if std::mem::replace(&mut self.has_static, true) {
+            return b.err("given twice in the same step");
+        }
+        if b.data.is_empty() {
+            return Ok(());
+        }
+        let l = b.one_line()?;
+        let f = l.fields(4)?;
+        // zero means default
+        let get = |i, default| match l.real(&f, i, 0.0) {
+            Ok(0.0) => Ok(default),
+            Ok(v) if v < 0.0 => l.loc.err("times must not be negative"),
+            r => r,
+        };
+        let period = get(1, 1.0)?;
+        let initial = get(0, period)?;
+        let inc = Increments {
+            initial,
+            period,
+            min: get(2, initial.min(1e-5 * period))?,
+            max: get(3, period)?,
+        };
+        if inc.initial > inc.period {
+            return l.loc.err("the initial increment is longer than the step");
+        }
+        self.model.step.as_mut().expect("inside a step").increments = inc;
+        Ok(())
+    }
+
+    fn cload(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["OP"])?;
+        op_is_new(b)?; // no loads from earlier steps to remove
+        for l in &b.data {
+            let f = l.fields(3)?;
+            let target = target(l, f[0])?;
+            let dof = l.label(f.get(1).unwrap_or(&""))? as usize;
+            if dof > 3 {
+                return l.loc.err(format!("solids have no degree of freedom {dof}"));
+            }
+            let value = l.real(&f, 2, 0.0)?;
+            self.point_loads
+                .push((target, dof - 1, value, l.loc.clone()));
+        }
+        Ok(())
+    }
+
+    fn dload(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["OP"])?;
+        op_is_new(b)?;
+        for l in &b.data {
+            let f = l.fields(6)?;
+            let target = match f[0] {
+                "" => Target::All,
+                s => target(l, s)?,
+            };
+            let kind = name(f.get(1).unwrap_or(&""));
+            if kind != "GRAV" {
+                return l
+                    .loc
+                    .err(format!("load type '{kind}' is not supported, only GRAV"));
+            }
+            let g = l.real(&f, 2, 0.0)?;
+            let d = [
+                l.real(&f, 3, 0.0)?,
+                l.real(&f, 4, 0.0)?,
+                l.real(&f, 5, 0.0)?,
+            ];
+            let norm = d.iter().map(|c| c * c).sum::<f64>().sqrt();
+            if norm == 0.0 {
+                return l.loc.err("GRAV needs a direction");
+            }
+            self.gravity
+                .push((target, d.map(|c| g * c / norm), l.loc.clone()));
+        }
+        Ok(())
+    }
+
+    // ---------------------------------------------------------- resolution ---
+
+    fn finish(mut self) -> Result<Model> {
+        if let Some(loc) = &self.open_step {
+            return loc.err("*STEP has no *END STEP");
+        }
+        for (nodes, loc) in self.elem_nodes.iter().zip(&self.elem_locs) {
+            let mut idx = [0; 8];
+            for (i, n) in idx.iter_mut().zip(nodes) {
+                *i = match self.node_index.get(n) {
+                    Some(&i) => i,
+                    None => return loc.err(format!("node {n} is not defined")),
+                };
+            }
+            self.model.elements.push(idx);
+        }
+        let nlgeom = self.model.step.as_ref().is_some_and(|s| s.nlgeom);
+        let elastic = |m: &Material| matches!(m.law, Some(Law::Elastic { .. }));
+        if nlgeom && self.model.materials.values().any(elastic) {
+            self.warn(
+                "*ELASTIC with NLGEOM: Prisma relates the 2nd Piola-Kirchhoff stress to the \
+                 Green-Lagrange strain, Abaqus the Cauchy stress to the logarithmic strain. Both \
+                 allow any rotation and agree at small strain, but differ by an amount of the \
+                 order of the strain (at 1 % strain, up to about 3 % in stress)",
+            );
+        }
+        let node_sets = resolve_sets("node", &self.node_sets, &self.node_index)?;
+        let elem_sets = resolve_sets("element", &self.elem_sets, &self.elem_index)?;
+        for (s, loc) in self.model.sections.iter().zip(&self.section_locs) {
+            if !elem_sets.contains_key(&s.elem_set) {
+                return loc.err(format!("element set '{}' is not defined", s.elem_set));
+            }
+            if !self.model.materials.contains_key(&s.material) {
+                return loc.err(format!("material '{}' is not defined", s.material));
+            }
+        }
+        let nodes = |t: &Target, loc: &Loc| resolve("node", t, &self.node_index, &node_sets, loc);
+
+        // a step overrides the initial conditions; otherwise values must agree
+        let mut fixed: BTreeMap<(u32, usize), (f64, bool)> = BTreeMap::new();
+        self.constraints.sort_by_key(|c| c.in_step);
+        for c in &self.constraints {
+            for n in nodes(&c.target, &c.loc)? {
+                for &comp in &c.comps {
+                    let old = fixed.insert((n, comp), (c.value, c.in_step));
+                    if old.is_some_and(|(v, s)| s == c.in_step && v != c.value) {
+                        return c.loc.err(format!(
+                            "node {}, degree of freedom {} is prescribed twice with different values",
+                            self.model.node_labels[n as usize],
+                            comp + 1
+                        ));
+                    }
+                }
+            }
+        }
+        self.model.constraints = fixed.iter().map(|(&(n, c), &(v, _))| (n, c, v)).collect();
+
+        let mut loads: BTreeMap<(u32, usize), f64> = BTreeMap::new();
+        let mut repeated = false;
+        for (t, comp, value, loc) in &self.point_loads {
+            for n in nodes(t, loc)? {
+                let f = loads.entry((n, *comp));
+                repeated |= matches!(f, std::collections::btree_map::Entry::Occupied(_));
+                *f.or_default() += value;
+            }
+        }
+        let mut gravity = Vec::new();
+        for (t, acceleration, loc) in &self.gravity {
+            gravity.push(Gravity {
+                elements: resolve("element", t, &self.elem_index, &elem_sets, loc)?,
+                acceleration: *acceleration,
+            });
+        }
+        if let Some(step) = &mut self.model.step {
+            step.point_loads = loads.iter().map(|(&(n, c), &f)| (n, c, f)).collect();
+            step.gravity = gravity;
+        }
+        if repeated {
+            self.warn("*CLOAD: some nodes are loaded more than once; the forces are added");
+        }
+        self.model.node_sets = node_sets;
+        self.model.elem_sets = elem_sets;
+        Ok(self.model)
+    }
+}
+
+/// `OP=NEW`; `OP=MOD` is the default.
+fn op_is_new(b: &Block) -> Result<bool> {
+    match b.get("OP")?.as_deref() {
+        None | Some("MOD") => Ok(false),
+        Some("NEW") => Ok(true),
+        Some(v) => b.err(format!("OP={v} is not supported")),
+    }
+}
+
+/// Numbers are labels, everything else is a set name.
+fn target(l: &Line, s: &str) -> Result<Target> {
+    if s.is_empty() {
+        l.loc.err("a label or set name is required")
+    } else if s.bytes().all(|c| c.is_ascii_digit()) {
+        Ok(Target::Label(l.label(s)?))
+    } else {
+        Ok(Target::Set(name(s)))
+    }
+}
+
+fn extend_set(sets: &mut LabelSets, name: String, labels: Vec<u32>, loc: &Loc) {
+    sets.entry(name)
+        .or_insert_with(|| LabelSet {
+            labels: Vec::new(),
+            loc: loc.clone(),
+        })
+        .labels
+        .extend(labels);
+}
+
+/// Data lines of `*NSET` / `*ELSET`. Repeated definitions extend the set.
+fn read_set(b: &Block, key: &str, sets: &mut LabelSets) -> Result<()> {
+    let set = b.require(key)?;
+    let mut labels = Vec::new();
+    for l in &b.data {
+        if b.has("GENERATE") {
+            let f = l.fields(3)?;
+            let v = f.iter().map(|s| l.label(s)).collect::<Result<Vec<_>>>()?;
+            let (first, last, inc) = match v[..] {
+                [a, b] => (a, b, 1),
+                [a, b, c] => (a, b, c),
+                _ => return l.loc.err("GENERATE needs first, last and increment"),
+            };
+            if last < first || !(last - first).is_multiple_of(inc) {
+                return l.loc.err(format!(
+                    "cannot get from {first} to {last} in steps of {inc}"
+                ));
+            }
+            labels.extend((first..=last).step_by(inc as usize));
+            continue;
+        }
+        for s in l.fields(16)? {
+            match target(l, s)? {
+                Target::Label(n) => labels.push(n),
+                Target::Set(n) => match sets.get(&n) {
+                    Some(s) => labels.extend(&s.labels),
+                    None => return l.loc.err(format!("set '{n}' is not defined yet")),
+                },
+                Target::All => unreachable!(),
+            }
+        }
+    }
+    extend_set(sets, set, labels, &b.loc);
+    Ok(())
+}
+
+fn resolve_sets(
+    what: &str,
+    sets: &LabelSets,
+    index: &HashMap<u32, u32>,
+) -> Result<BTreeMap<String, Vec<u32>>> {
+    let mut out = BTreeMap::new();
+    for (name, set) in sets {
+        let mut v = Vec::with_capacity(set.labels.len());
+        for l in &set.labels {
+            match index.get(l) {
+                Some(&i) => v.push(i),
+                None => {
+                    return set
+                        .loc
+                        .err(format!("set '{name}': {what} {l} is not defined"));
+                }
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        out.insert(name.clone(), v);
+    }
+    Ok(out)
+}
+
+fn resolve(
+    what: &str,
+    target: &Target,
+    index: &HashMap<u32, u32>,
+    sets: &BTreeMap<String, Vec<u32>>,
+    loc: &Loc,
+) -> Result<Vec<u32>> {
+    match target {
+        Target::All => Ok((0..index.len() as u32).collect()),
+        Target::Label(n) => match index.get(n) {
+            Some(&i) => Ok(vec![i]),
+            None => loc.err(format!("{what} {n} is not defined")),
+        },
+        Target::Set(s) => match sets.get(s) {
+            Some(v) => Ok(v.clone()),
+            None => loc.err(format!("{what} set '{s}' is not defined")),
+        },
+    }
+}

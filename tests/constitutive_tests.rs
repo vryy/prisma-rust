@@ -391,6 +391,36 @@ fn law_with_history_requires_its_commit_kernel() {
     assert!(e.contains("hex8_j2_commit"), "{e}");
 }
 
+/// One Gauss point per element: history has its size, and in a uniform strain
+/// state the result is that of full integration.
+#[test]
+fn j2_history_with_reduced_integration() {
+    let (mut full, pf) = j2_model([2, 2, 2], 0.0);
+    let mut red = mesh([2, 2, 2], 0.0, &["hex8r_j2", "hex8r_j2_commit"]);
+    let mut pr = PluginManager::new();
+    let j2r = prisma::elements::Hex8::new(J2).reduced();
+    pr.add(Hex8Plugin::from(j2r)).unwrap();
+    pr.setup(&mut red).unwrap();
+    for f in ["youngs_modulus", "poisson_ratio", "yield_stress", "hardening"] {
+        red.field_mut(f).unwrap().data = full.field(f).unwrap().data.clone();
+    }
+    for shear in [0.01, -0.005, 0.02] {
+        for (d, p) in [(&mut full, &pf), (&mut red, &pr)] {
+            let u = d.coords().data.chunks(3).flat_map(|x| [shear * x[1], 0.0, 0.0]).collect();
+            d.field_mut(names::DISPLACEMENT).unwrap().data = u;
+            cpu::assemble(d, p).unwrap();
+            cpu::run_stage(d, p, COMMIT_STATE).unwrap();
+        }
+        let s = |d: &GlobalData| d.field("stress").unwrap().data.clone();
+        assert!(rel_err(&s(&red), &s(&full)) < 1e-12);
+    }
+    let state = |d: &GlobalData, n: &str| d.field(n).unwrap().entity(0).to_vec();
+    let (sf, sr) = (state(&full, "hex8_j2_state_old"), state(&red, "hex8r_j2_state_old"));
+    assert_eq!(sf.len(), 8 * sr.len());
+    assert!(max_abs(&sr) > 0.0);
+    assert!(rel_err(&sr, &sf[..sr.len()]) < 1e-12);
+}
+
 #[test]
 fn gpu_matches_cpu_for_custom_laws() {
     let ctx = match GpuContext::new() {
