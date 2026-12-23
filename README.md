@@ -27,7 +27,32 @@ src/
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
   io.rs           legacy VTK export of every field
   io/abaqus/      Abaqus .inp reader                 – input deck → Model
+  main.rs         the prisma program                 – input deck → VTK
 ```
+
+## Running and installing the program
+
+```
+scripts/install.sh --prefix /opt/prisma      # Linux and macOS, default ~/.local
+cd /opt/prisma/bin
+./prisma -i a.inp -o xxx                     # writes xxx.vtk
+```
+
+`-i` takes an [Abaqus input file](#abaqus-input-files). `-o` is the name of the result, with or without `.vtk`; it may be a folder, and without it the result is named after the input file and written to the current folder. `--cpu` assembles on the CPU, which also happens, with a warning, if no GPU is found. `prisma --help` lists everything. The exit code is 0 on success, 1 if the analysis fails and 2 for wrong arguments.
+
+| Installed | |
+|---|---|
+| `bin/prisma` | the program |
+| `lib/prisma/libprisma.so` | this library, including its Rust dependencies |
+| `lib/prisma/libstd-*.so` | the Rust standard library |
+| `lib/prisma/libvulkan.so.1` | Vulkan loader, Linux only |
+
+* **Relocatable.** The program finds its libraries relative to itself, so the folder can be moved or copied to another machine with the same system and processor type. Rust is only needed for building.
+* **Taken from the machine:** the C runtime (glibc, `libgcc_s`) and the GPU driver. A driver has to match the hardware, and drivers need the machine's own C runtime. glibc must not be older than on the build machine, so build on the oldest system you want to support.
+* **`libprisma.so`** has a Rust interface. Other programs can link to it only with the same compiler version; there is no C interface.
+* **Windows:** `cargo install --path . --root <folder>` installs a single `bin\prisma.exe` without separate libraries. This works on the other systems too.
+
+From the source tree, `cargo run --release -- -i a.inp -o xxx` does the same without installing.
 
 ## Global data
 
@@ -185,7 +210,7 @@ cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--f64, --tl, --cpu-solve)
-cargo run --release --example run_inp -- examples/decks/cantilever.inp  # any Abaqus deck within the supported subset
+cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
 ```
 
@@ -198,7 +223,7 @@ let Analysis { data, plugins, prescribed, warnings, .. } = model.build()?;
 ```
 
 ```
-cargo run --release --example run_inp -- examples/decks/cantilever.inp
+cargo run --release -- -i examples/decks/cantilever.inp -o cantilever
 ```
 
 A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comments, continuation lines and defaults. Anything else that could change the solution is an error naming the file and line; only output requests are ignored.
@@ -336,7 +361,7 @@ The self-hosted jobs are skipped until a runner exists. To switch one on, add th
 * `GPU_RUNNERS`: JSON list of the desktop labels, e.g. `["nvidia", "amd"]`.
 * `ANDROID_PHONE`: `true`. The machine runs x86-64 Linux with `adb` on `PATH`, `ANDROID_NDK_HOME` set and the phone connected with USB debugging enabled.
 
-On Android, `inp_parser_tests` and `inp_model_tests` are left out because they use files of the build machine.
+On Android, the `inp_*` tests are left out because they use files of the build machine. `lavapipe` and `metal` also install the program with `scripts/install.sh` and run it.
 
 ## Verification (run on Mesa lavapipe, Vulkan)
 

@@ -54,7 +54,14 @@ jobs:
           cargo build --release --examples
           cargo run --release --example cantilever -- --f64 --gpu-solve
           cargo run --release --example cantilever_finite_strain -- 20 2 2 --f64
-          cargo run --release --example run_inp -- examples/decks/cantilever.inp
+      - name: Install the program and run it
+        run: |
+          scripts/install.sh --prefix "$RUNNER_TEMP/prisma"
+          mv "$RUNNER_TEMP/prisma" "$RUNNER_TEMP/moved" # must be relocatable
+          cd "$RUNNER_TEMP"
+          moved/bin/prisma -i "$GITHUB_WORKSPACE/examples/decks/cantilever.inp" -o xxx | tee log
+          grep -Eq '^device.*Vulkan' log
+          test -s xxx.vtk
 
   metal:
     name: Metal (Apple silicon)
@@ -68,6 +75,14 @@ jobs:
         run: rustup toolchain install stable --profile minimal
       - name: Test
         run: scripts/ci-gpu-test.sh 'Apple.*Metal'
+      - name: Install the program and run it
+        run: |
+          scripts/install.sh --prefix "$RUNNER_TEMP/prisma"
+          mv "$RUNNER_TEMP/prisma" "$RUNNER_TEMP/moved" # must be relocatable
+          cd "$RUNNER_TEMP"
+          moved/bin/prisma -i "$GITHUB_WORKSPACE/examples/decks/cantilever.inp" -o xxx | tee log
+          grep -Eq '^device.*Metal' log
+          test -s xxx.vtk
 
   android-emulator:
     name: Android emulator (software Vulkan)
