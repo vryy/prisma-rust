@@ -1,4 +1,4 @@
-//! # Prisma — parallel finite element kernel
+//! # Prisma — massively parallel finite element kernel in Rust
 //!
 //! * **Global data** ([`GlobalData`]): nodal coordinates, element connectivity
 //!   (flat CSR vector), displacement and every other nodal / elemental /
@@ -16,6 +16,8 @@
 //!   stiffness matrices are scattered into the global CSR matrix and residual
 //!   vector on any GPU supported by `wgpu` (Vulkan, Metal, DX12, GL, WebGPU),
 //!   race-free via element coloring.
+//! * **CPU assembly** ([`cpu`]): the same on the host in f64, multithreaded
+//!   with [`cpu::CpuAssembler`].
 //! * **Input** ([`io::abaqus`]): Abaqus `.inp` decks are read into a
 //!   format-neutral [`Model`], which builds the global data and plugins.
 //! * **Linear solver** ([`solver`]): preconditioned CG on the host, with

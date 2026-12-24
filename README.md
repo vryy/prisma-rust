@@ -1,9 +1,9 @@
-# Prisma — parallel finite element kernel in Rust
+# Prisma — massively parallel finite element kernel in Rust
 
 [![Tests](https://github.com/vryy/prisma-rust/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/vryy/prisma-rust/actions/workflows/tests.yml?query=branch%3Amaster)
 [![Nightly](https://github.com/vryy/prisma-rust/actions/workflows/nightly.yml/badge.svg?branch=master)](https://github.com/vryy/prisma-rust/actions/workflows/nightly.yml?query=branch%3Amaster)
 
-Prisma is the computational core of an FE code. All model data lives in flat global arrays that plugins can extend, and element residuals and stiffness matrices are assembled into the global system on the GPU. The GPU code is vendor-neutral through [`wgpu`](https://wgpu.rs) and WGSL compute shaders, so it runs on Vulkan, Metal, DX12, OpenGL/ES and WebGPU, on NVIDIA, AMD, Intel, Apple, mobile GPUs or software rasterisers.
+Prisma is the computational core of an FE code. All model data lives in flat global arrays that plugins can extend, and element residuals and stiffness matrices are assembled into the global system on the GPU. The GPU code is vendor-neutral through [`wgpu`](https://wgpu.rs) and WGSL compute shaders, so it runs on Vulkan, Metal, DX12, OpenGL/ES and WebGPU, on NVIDIA, AMD, Intel, Apple, mobile GPUs or software rasterisers. The same kernels also run multithreaded on the CPU, and a [benchmark suite](#performance-benchmarks) compares the two.
 
 ```
 src/
@@ -18,7 +18,7 @@ src/
   plugin.rs       Plugin, PluginManager              – registers fields and kernels
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
                   GpuPcg (gpu/solver.rs)             – PCG + AMG V-cycle on the device
-  cpu.rs          host reference assembler
+  cpu.rs          host assembly: serial reference and CpuAssembler (multithreaded)
   solver.rs       Dirichlet elimination, PCG and GMRES with pluggable preconditioner (f64)
   newton.rs       Newton-Raphson with line search
   statics.rs      Statics                            – equilibrium of a solid under one load increment
@@ -35,6 +35,8 @@ src/
   io.rs           legacy VTK export of every field
   io/abaqus/      Abaqus .inp reader                 – input deck → Model
   main.rs         the prisma program                 – input deck → VTK
+benches/
+  cpu_vs_gpu.rs   run time on the CPU and the GPU    – cargo bench
 ```
 
 ## Running and installing the program
@@ -86,6 +88,19 @@ A field is one contiguous `Vec<f64>` laid out `data[entity * ncomp + comp]`. Plu
 * **`Precision::F64`:** for adapters with `SHADER_F64` (most desktop Vulkan and DX12 GPUs; not Metal or WebGPU). Use it when residual accuracy matters: on the cantilever example, f32 leaves ~50 N of round-off in the free-dof residual and a 0.55 % error in the support reaction, while f64 leaves 7e-7 N and an exact reaction.
 
 In WGSL, write `real(1.0)` rather than a bare literal inside `select(...)`.
+
+## CPU assembly
+
+`cpu::CpuAssembler` is the multithreaded counterpart in f64, for every kernel with a host version. It uses the same scatter map and coloring, and runs the elements of one color in parallel with `rayon`:
+
+```rust
+let mut asm = cpu::CpuAssembler::new(&data);          // once per mesh
+asm.assemble(&mut data, &plugins)?;                   // K, R and element fields such as stress
+let (k, r) = (asm.stiffness(), asm.residual());
+asm.run_stage(&mut data, &plugins, Stage::PostProcess)?;
+```
+
+The result is bit-identical for any number of threads. `RAYON_NUM_THREADS` sets their number (default: all). `cpu::assemble` is the serial reference that the tests compare with; it sets up the sparsity pattern in every call. `prisma --cpu`, `Statics` and `CahnHilliard` still use the serial one.
 
 ## Writing a plugin
 
@@ -359,6 +374,7 @@ cargo run --release --example cantilever_finite_strain  # large bending, Newton 
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
+cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
 
 Both cantilever examples take `--shape` with `hex8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `q4`, `q8`, `q9`, and `hex8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `nx ny nz` are cells along the length, width and height; a cell has six tetrahedra, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
@@ -462,6 +478,32 @@ let stats = g.solve(&k, &rhs, &mut du, 1e-8, 1000)?;          // iteration: GPU
 
 `examples/solver_bench.rs` compares, on the same K, CPU Jacobi-PCG, CPU SA-AMG-PCG and GPU Jacobi/SA-AMG-PCG in f32 and f64. For each it reports setup and median solve times, iterations, true residual and the deviation from the CPU AMG solution. The GPU solver was developed and verified on Mesa lavapipe, which runs "GPU" kernels on the CPU, so the timings there say nothing about real hardware. Run the benchmark on your GPU to measure.
 
+## Performance benchmarks
+
+```
+cargo bench                                 # everything
+cargo bench -- --quick                      # small meshes, one to two minutes
+cargo bench -- assembly solver --large      # some groups, with a mesh of 256,000 Hex8
+cargo bench -- --threads 1,4,8,16 --csv results.csv
+```
+
+`benches/cpu_vs_gpu.rs` prints the run time on the CPU, with one and with all threads, next to that on the GPU in f32 and, where supported, f64:
+
+| Group | Measured | CPU | GPU |
+|---|---|---|---|
+| `assembly` | K and R: Hex8 in several sizes, neo-Hookean Hex8, H20, T10 | `CpuAssembler` | `GpuAssembler`, K stays on the device |
+| `stress` | von Mises stress from the element stresses | `CpuAssembler` | `GpuAssembler` |
+| `solver` | AMG-PCG to 1e-8 without the setup | `pcg_with` | `GpuPcg` |
+| `analysis` | assembly, boundary conditions, AMG setup and solution | all of the above | also the transfer of K; boundary conditions and AMG setup on the CPU |
+
+* **Times** are medians after a warm-up run. Preparing the assembler (sparsity pattern, coloring, shaders) is not included.
+* **Checked.** Every GPU result is compared with that of the CPU: K, stress or displacement. If one deviates too much, the program names it and exits with 1.
+* **Precision.** The CPU always computes in f64, so the f64 column is the like-for-like comparison.
+* **Software renderers** such as lavapipe run the "GPU" kernels on the CPU. The program warns about that; such times say nothing about a real GPU. `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` select the device.
+* **`too large`** in the table: a buffer would exceed the limit of the device.
+
+The tables are Markdown. `examples/solver_bench.rs` looks at the linear solver in more detail.
+
 ## Running on Android
 
 The library has no desktop-only dependencies. wgpu uses the phone's Vulkan driver, and rayon and `memory::process_rss` work as on Linux. The examples run as command-line programs on the phone over `adb`: the phone's CPU and GPU do the work, output prints in your computer's terminal, and files such as `cantilever.vtk` are written on the phone.
@@ -502,7 +544,7 @@ Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` t
 
 ## Tests on pull requests
 
-`.github/workflows/tests.yml` runs the test suite on Mesa software Vulkan (lavapipe) for every pull request, and again on `master` after a merge. It uses the same script as the nightly tests, so a skipped GPU test counts as a failure.
+`.github/workflows/tests.yml` runs the test suite on Mesa software Vulkan (lavapipe) for every pull request, and again on `master` after a merge. It uses the same script as the nightly tests, so a skipped GPU test counts as a failure. It also runs the small [benchmarks](#performance-benchmarks) once, to check the results and not the times.
 
 ## Nightly tests
 
@@ -540,6 +582,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
+| Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -569,6 +612,7 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 
 ## Current limits and natural next steps
 
+* Parallel means the threads of one GPU or one CPU. There is no domain decomposition across several GPUs or machines.
 * The PCG solve runs on the CPU or the GPU (`GpuPcg`), but the AMG setup and `apply_dirichlet` run on the host. `GpuPcg` therefore uploads K from the host instead of binding the assembler's device K. Applying Dirichlet conditions on the device would remove that round trip for Newton loops.
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).

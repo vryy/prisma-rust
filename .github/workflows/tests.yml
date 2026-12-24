@@ -47,3 +47,5 @@ jobs:
         run: cargo test --release --doc
       - name: Build examples
         run: cargo build --release --examples
+      - name: Benchmarks (results only, times on lavapipe mean nothing)
+        run: cargo bench -- --quick --reps 1
