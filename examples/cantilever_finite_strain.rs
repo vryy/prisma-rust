@@ -92,7 +92,7 @@ fn end_face(data: &GlobalData, element: Element, cells: [usize; 3]) -> Vec<(usiz
         Some(Shape::T10) => (6, 3, [0.0, 1.0 / 3.0, 0.0]),
         Some(Shape::H20) => (8, 4, [-1.0 / 12.0, 1.0 / 3.0, 0.0]),
         Some(Shape::H27) => (9, 4, [1.0 / 36.0, 1.0 / 9.0, 4.0 / 9.0]),
-        None => (4, 4, [0.25, 0.0, 0.0]),
+        Some(Shape::H8) | None => (4, 4, [0.25, 0.0, 0.0]),
     };
     let faces = match element.shape {
         Some(Shape::T4 | Shape::T10) => 2 * cells[1] * cells[2],
