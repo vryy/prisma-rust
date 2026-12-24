@@ -1,4 +1,4 @@
-//! Spinodal decomposition in the unit square: a mixture with small random
+//! Spinodal decomposition in the unit square or cube: a mixture with small random
 //! fluctuations separates into two phases, whose domains then coarsen.
 //!
 //! Solves the Cahn-Hilliard equation with backward Euler and Newton's method
@@ -7,11 +7,21 @@
 //! fails, if `c` changes too much, or if the free energy, which can only fall,
 //! rises.
 //!
-//! Run: `cargo run --release --example cahn_hilliard [nx ny] [--shape <name>]
-//! [--mean <c>] [--end <t>] [--dt <first step>] [--f64] [--cpu] [--no-line-search]
-//! [--verbose]`
+//! Run: `cargo run --release --example cahn_hilliard [nx ny [nz]] [--dim <2|3>]
+//! [--shape <name>] [--mean <c>] [--interface <width>] [--end <t>]
+//! [--dt <first step>] [--f64] [--cpu] [--no-line-search] [--verbose]`
 //!
-//! `--shape` is `q4` (default), `q8` or `q9`. `--mean` is the mean concentration
+//! | `--dim` | `--shape` | cells | `--interface` | `--end` |
+//! |---|---|---|---|---|
+//! | 2 (default) | `q4`, `q8`, `q9` | 128x128 | 0.015 | 0.1 |
+//! | 3 | `h8`, `h20`, `h27` | 32x32x32 | 0.06 | 0.5 |
+//!
+//! The first shape and the numbers are the defaults; quadratic shapes use half as
+//! many cells. `--interface` is the width `sqrt(2 kappa / W)`. Keep it at about two
+//! elements or more: in 3-D it is wider by default because the mesh is coarser. All
+//! times are proportional to its square.
+//!
+//! `--mean` is the mean concentration
 //! between -1 and 1: 0 (default) gives a labyrinth, 0.4 droplets. Without a GPU
 //! the CPU assembles; `--cpu` forces that.
 //!
@@ -27,7 +37,7 @@
 //! The first term is zero in the pure phases `c = -1` and `c = 1` and largest
 //! where they are fully mixed, `c = 0`. The second makes every interface cost
 //! energy. The equation moves material so that `E` falls, while the total amount
-//! of each phase, `integral c`, stays the same. In the default run:
+//! of each phase, `integral c`, stays the same. In the default run in 2-D:
 //!
 //! * **Start:** `E = 0.25`, almost fully mixed (`W/4` times the area).
 //! * **Separation**, until about `t = 0.005`: `c` moves towards -1 and 1, and `E`
@@ -35,7 +45,8 @@
 //! * **Coarsening:** domains merge or vanish, which shortens the interfaces. Nearly
 //!   all energy is now in them, `sqrt(8 kappa W) / 3 = 0.01` per unit length, so
 //!   `E = 0.074` at `t = 0.1` means a total length of about 7. This gets ever slower,
-//!   because material has to diffuse further between larger domains.
+//!   because material has to diffuse further between larger domains. In 3-D the energy
+//!   is in the area of the interfaces, 0.04 per unit area with the default width.
 //!
 //! This also checks the solution: `E` must never rise, and `mass change`, the
 //! change of `integral c`, must stay zero up to round-off and the tolerance of the
@@ -48,7 +59,7 @@
 //! shortening is a backtrack. If no step helps, the time step fails and is
 //! repeated with half the size.
 //!
-//! In the default run there are no backtracks. The line search is on, but the time
+//! In the default runs there are no backtracks. The line search is on, but the time
 //! steps are so small that the last state is a good initial guess, and all full
 //! steps are accepted. To see it act, use `32 32 --cpu --end 1` (about a minute),
 //! where some time steps are too large.
@@ -63,6 +74,7 @@
 //!
 //! Writes `target/cahn_hilliard/ch_*.vtk`, which ParaView opens as a series, and
 //! `history.csv` with a row for every accepted time step.
+//! Results of an earlier run are replaced.
 
 use prisma::cahn_hilliard::CahnHilliard;
 use prisma::elements::{CahnHilliardPlugin, Shape};
@@ -75,14 +87,14 @@ use std::time::Instant;
 /// Largest change of `c` at a node aimed at in a time step. Steps with more than
 /// twice as much are repeated.
 const CHANGE: f64 = 0.15;
-/// Width of an interface, `sqrt(2 kappa / W)`, for `W = 1`.
-const INTERFACE: f64 = 0.015;
 const NOISE: f64 = 0.05;
 
 struct Args {
-    cells: [usize; 2],
+    cells: [usize; 3],
     shape: Shape,
     mean: f64,
+    /// Width of an interface, `sqrt(2 kappa / W)`, with `W = 1`.
+    interface: f64,
     end: f64,
     dt: Option<f64>,
     f64: bool,
@@ -93,10 +105,11 @@ struct Args {
 
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
-        cells: [0; 2],
+        cells: [0; 3],
         shape: Shape::Q4,
         mean: 0.0,
-        end: 0.1,
+        interface: 0.0,
+        end: 0.0,
         dt: None,
         f64: false,
         cpu: false,
@@ -104,21 +117,28 @@ fn parse_args() -> std::result::Result<Args, String> {
         verbose: false,
     };
     let mut cells = Vec::new();
+    let (mut dim, mut shape, mut interface, mut end) = (None, None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         let number = |v: String| v.parse::<f64>().map_err(|_| format!("{v}: not a number"));
         match arg.as_str() {
-            "--shape" => {
-                a.shape = match value()?.as_str() {
-                    "q4" => Shape::Q4,
-                    "q8" => Shape::Q8,
-                    "q9" => Shape::Q9,
-                    s => return Err(format!("unknown shape {s}")),
+            "--dim" => {
+                dim = match value()?.as_str() {
+                    "2" => Some(2),
+                    "3" => Some(3),
+                    s => return Err(format!("--dim is 2 or 3, not {s}")),
                 }
             }
+            "--shape" => {
+                let name = value()?;
+                let mut all = Shape::ALL.into_iter();
+                let found = all.find(|s| s.name() == name);
+                shape = Some(found.ok_or(format!("unknown shape {name}"))?);
+            }
+            "--interface" => interface = Some(number(value()?)?),
             "--mean" => a.mean = number(value()?)?,
-            "--end" => a.end = number(value()?)?,
+            "--end" => end = Some(number(value()?)?),
             "--dt" => a.dt = Some(number(value()?)?),
             "--f64" => a.f64 = true,
             "--cpu" => a.cpu = true,
@@ -130,12 +150,31 @@ fn parse_args() -> std::result::Result<Args, String> {
             },
         }
     }
-    a.cells = match cells[..] {
-        [] if a.shape == Shape::Q4 => [128; 2],
-        [] => [64; 2], // the same number of nodes per length
-        [nx, ny] => [nx, ny],
-        _ => return Err("give both nx and ny".into()),
+    let dim = dim.or(shape.map(Shape::dim)).unwrap_or(2);
+    a.shape = shape.unwrap_or(if dim == 2 { Shape::Q4 } else { Shape::H8 });
+    if a.shape.dim() != dim {
+        return Err(format!("{} is not a {dim}-D shape", a.shape.name()));
+    }
+    // 3-D is coarser, with wider interfaces to match
+    let (n, width, time) = if dim == 2 {
+        (128, 0.015, 0.1)
+    } else {
+        (32, 0.06, 0.5)
     };
+    // the same number of nodes per length
+    let n = if a.shape.is_quadratic() { n / 2 } else { n };
+    a.cells = match cells[..] {
+        [] if dim == 2 => [n, n, 0],
+        [] => [n; 3],
+        [nx, ny] if dim == 2 => [nx, ny, 0],
+        [nx, ny, nz] if dim == 3 => [nx, ny, nz],
+        _ => return Err(format!("give {dim} numbers of cells")),
+    };
+    a.interface = interface.unwrap_or(width);
+    if a.interface.is_nan() || a.interface <= 0.0 {
+        return Err("--interface must be positive".into());
+    }
+    a.end = end.unwrap_or(time);
     Ok(a)
 }
 
@@ -172,17 +211,16 @@ fn main() -> Result<()> {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
-    let [nx, ny] = args.cells;
 
     let kernel = format!("{}_cahn_hilliard", args.shape.name());
-    let (coords, conn) = mesh_gen::box_mesh(args.shape, [nx, ny, 0], [1.0; 3]);
-    let mut data = GlobalData::new(2, 2, coords)?;
+    let (coords, conn) = mesh_gen::box_mesh(args.shape, args.cells, [1.0; 3]);
+    let mut data = GlobalData::new(args.shape.dim(), 2, coords)?;
     data.add_block("alloy", args.shape.num_nodes(), &conn, &[&kernel])?;
     let mut plugins = PluginManager::new();
     plugins.add(CahnHilliardPlugin::new(args.shape)?)?;
     plugins.setup(&mut data)?;
     data.field_mut("gradient_energy")?
-        .fill(0.5 * INTERFACE * INTERFACE);
+        .fill(0.5 * args.interface * args.interface);
 
     let ctx = match args.cpu {
         true => None,
@@ -215,6 +253,14 @@ fn main() -> Result<()> {
     let dir = std::path::Path::new("target/cahn_hilliard");
     let io_error = |e: std::io::Error| Error::Input(format!("{}: {e}", dir.display()));
     std::fs::create_dir_all(dir).map_err(io_error)?;
+    // files of a longer earlier run would continue the series of this one
+    for entry in std::fs::read_dir(dir).map_err(io_error)? {
+        let path = entry.map_err(io_error)?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("ch_") && name.ends_with(".vtk") {
+            std::fs::remove_file(&path).map_err(io_error)?;
+        }
+    }
     let mut history = std::fs::File::create(dir.join("history.csv")).map_err(io_error)?;
     writeln!(
         history,

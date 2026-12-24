@@ -308,7 +308,7 @@ let stats = ch.step(dt)?;                                          // on failure
 * **Linear solver.** The tangent is symmetric but indefinite, so CG does not apply. GMRES with a block preconditioner of two scalar AMG V-cycles takes about 5 to 25 iterations per Newton step, for any mesh and for time steps from 0.001 to 100 times the limit above once the phases have separated. If a step is far above the limit while they have not, GMRES can fail; that also ends the step with an error. GMRES and AMG run on the CPU; the GPU assembles.
 * **Not included:** second-order time integration, other free energies, concentration-dependent mobility, prescribed or periodic boundary values.
 
-`examples/cahn_hilliard.rs` is spinodal decomposition in 2-D with adaptive time steps. It writes a series of VTK files and the energy over time, and prints what the line search did; `--verbose` lists every Newton iteration.
+`examples/cahn_hilliard.rs` is spinodal decomposition in 2-D or, with `--dim 3`, in 3-D, with adaptive time steps. It writes a series of VTK files and the energy over time, and prints what the line search did; `--verbose` lists every Newton iteration.
 
 ## Usage
 
@@ -338,7 +338,7 @@ cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve)
-cargo run --release --example cahn_hilliard        # 2-D spinodal decomposition, 128x128 Q4 (--mean 0.4 for droplets, --shape, --f64, --cpu)
+cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
 ```
@@ -520,7 +520,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
 | Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
-| Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
+| Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |

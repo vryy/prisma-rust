@@ -327,6 +327,39 @@ fn linear_iterations_do_not_depend_on_the_mesh_and_time_step() {
     }
 }
 
+/// A state that does not depend on z evolves in 3-D as it does in 2-D.
+#[test]
+fn three_dimensions_reproduce_two() {
+    for (flat, solid) in [
+        (Shape::Q4, Shape::H8),
+        (Shape::Q8, Shape::H20),
+        (Shape::Q9, Shape::H27),
+    ] {
+        let run = |shape| {
+            let mut ch = solver(shape, [8, 8, 2], [1.0, 1.0, 0.3], 0.004);
+            ch.set_concentration(|x| 0.4 * (PI * x[0]).cos() * (2.0 * PI * x[1]).cos() + 0.1)
+                .unwrap();
+            for _ in 0..5 {
+                ch.step(0.01).unwrap();
+            }
+            ch
+        };
+        let (a, b) = (run(flat), run(solid));
+        assert!((b.free_energy() / (0.3 * a.free_energy()) - 1.0).abs() < 1e-7);
+        let (ca, cb) = (a.concentration(), b.concentration());
+        let (xa, xb) = (&a.data().coords().data, &b.data().coords().data);
+        let mut compared = 0;
+        for (x, cb) in xb.chunks(3).zip(&cb) {
+            let same = |y: &[f64]| (x[0] - y[0]).abs() + (x[1] - y[1]).abs() < 1e-9;
+            if let Some(i) = xa.chunks(2).position(same) {
+                assert!((ca[i] - cb).abs() < 1e-6, "{solid:?}: {} {cb}", ca[i]);
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, cb.len());
+    }
+}
+
 /// Full Newton steps first lead away from the solution here, although it is the
 /// only one.
 #[test]
