@@ -15,14 +15,54 @@
 //! between -1 and 1: 0 (default) gives a labyrinth, 0.4 droplets. Without a GPU
 //! the CPU assembles; `--cpu` forces that.
 //!
+//! # Energy
+//!
+//! The free energy measures how far the mixture is from its separated state:
+//!
+//! ```text
+//! E = integral  W/4 (c^2 - 1)^2  +  kappa/2 |grad c|^2
+//!               mixing              interfaces
+//! ```
+//!
+//! The first term is zero in the pure phases `c = -1` and `c = 1` and largest
+//! where they are fully mixed, `c = 0`. The second makes every interface cost
+//! energy. The equation moves material so that `E` falls, while the total amount
+//! of each phase, `integral c`, stays the same. In the default run:
+//!
+//! * **Start:** `E = 0.25`, almost fully mixed (`W/4` times the area).
+//! * **Separation**, until about `t = 0.005`: `c` moves towards -1 and 1, and `E`
+//!   falls quickly to 0.18.
+//! * **Coarsening:** domains merge or vanish, which shortens the interfaces. Nearly
+//!   all energy is now in them, `sqrt(8 kappa W) / 3 = 0.01` per unit length, so
+//!   `E = 0.074` at `t = 0.1` means a total length of about 7. This gets ever slower,
+//!   because material has to diffuse further between larger domains.
+//!
+//! This also checks the solution: `E` must never rise, and `mass change`, the
+//! change of `integral c`, must stay zero up to round-off and the tolerance of the
+//! solver.
+//!
+//! # Line search
+//!
+//! Every Newton iteration first tries the full step. If that does not lower the
+//! residual `|R|` enough, the line search shortens the step until it does; each
+//! shortening is a backtrack. If no step helps, the time step fails and is
+//! repeated with half the size.
+//!
+//! In the default run there are no backtracks. The line search is on, but the time
+//! steps are so small that the last state is a good initial guess, and all full
+//! steps are accepted. To see it act, use `32 32 --cpu --end 1` (about a minute),
+//! where some time steps are too large.
+//!
+//! # Output
+//!
 //! The table has a line for every time step that writes a file, needs the line
-//! search or is rejected. `backtracks` counts how often the line search shortened
-//! a Newton step, and `shortest` is the shortest step taken, 1 being a full one.
-//! Where it acted, every Newton iteration is listed. `--verbose` lists all time
-//! steps and iterations.
+//! search or is rejected, so step numbers are skipped. `backtracks` counts how
+//! often a Newton step was shortened, and `shortest` is the shortest step taken, 1
+//! being a full one. Where the line search acted, every Newton iteration is listed.
+//! `--verbose` lists all time steps and iterations.
 //!
 //! Writes `target/cahn_hilliard/ch_*.vtk`, which ParaView opens as a series, and
-//! `history.csv`.
+//! `history.csv` with a row for every accepted time step.
 
 use prisma::cahn_hilliard::CahnHilliard;
 use prisma::elements::{CahnHilliardPlugin, Shape};
