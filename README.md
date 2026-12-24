@@ -1,5 +1,6 @@
 # Prisma — parallel finite element kernel in Rust
 
+[![Tests](https://github.com/vryy/prisma-rust/actions/workflows/tests.yml/badge.svg?branch=master)](https://github.com/vryy/prisma-rust/actions/workflows/tests.yml?query=branch%3Amaster)
 [![Nightly](https://github.com/vryy/prisma-rust/actions/workflows/nightly.yml/badge.svg?branch=master)](https://github.com/vryy/prisma-rust/actions/workflows/nightly.yml?query=branch%3Amaster)
 
 Prisma is the computational core of an FE code. All model data lives in flat global arrays that plugins can extend, and element residuals and stiffness matrices are assembled into the global system on the GPU. The GPU code is vendor-neutral through [`wgpu`](https://wgpu.rs) and WGSL compute shaders, so it runs on Vulkan, Metal, DX12, OpenGL/ES and WebGPU, on NVIDIA, AMD, Intel, Apple, mobile GPUs or software rasterisers.
@@ -343,6 +344,10 @@ adb pull /data/local/tmp/prisma/cantilever.vtk .
 For 32-bit devices, set `ANDROID_ABI=armeabi-v7a` and `ANDROID_TRIPLE=armv7-linux-androideabi` (in PowerShell: `$env:ANDROID_ABI = 'armeabi-v7a'`, `$env:ANDROID_TRIPLE = 'armv7-linux-androideabi'`).
 
 Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` then applies f64 iterative refinement automatically. Phones typically allow about 128 MiB per storage buffer. `GpuAssembler::new` checks every buffer against the device limit and returns `Error::Gpu` naming the buffer that is too large. The scatter map (2.25 KiB per Hex8) usually hits the limit first, at about 58 k Hex8 elements per assembler with a 128 MiB limit. Long runs heat the phone, and it lowers its clocks, so repeat benchmark timings and expect drift.
+
+## Tests on pull requests
+
+`.github/workflows/tests.yml` runs the test suite on Mesa software Vulkan (lavapipe) for every pull request, and again on `master` after a merge. It uses the same script as the nightly tests, so a skipped GPU test counts as a failure.
 
 ## Nightly tests
 
