@@ -1,0 +1,184 @@
+//! The `prisma` program: arguments, result file, exit codes.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const DECK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/decks/cantilever.inp");
+
+/// Empty folder for one test.
+fn folder(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("cli")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn prisma(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_prisma"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+#[track_caller]
+fn succeeds(dir: &Path, args: &[&str]) -> String {
+    let o = prisma(dir, args);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{args:?}: {err}");
+    String::from_utf8(o.stdout).unwrap()
+}
+#[track_caller]
+fn fails(dir: &Path, args: &[&str], code: i32, part: &str) {
+    let o = prisma(dir, args);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(code), "{args:?}: {err}");
+    assert!(err.contains(part), "{args:?}: {err}");
+}
+
+/// Files below `dir`, with `/` as separator.
+fn files(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        let name = p.file_name().unwrap().to_str().unwrap().to_string();
+        match p.is_dir() {
+            true => out.extend(files(&p).iter().map(|f| format!("{name}/{f}"))),
+            false => out.push(name),
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Largest |u_i| that the program prints.
+fn max_u(stdout: &str) -> f64 {
+    let s = stdout.split("max |u_i| = ").nth(1).expect(stdout);
+    s.split(',').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn output_name() {
+    let dir = folder("output_name");
+    for args in [
+        &["-i", DECK, "--cpu"][..], // named after the input
+        &["-o", "xxx", "-i", DECK, "--cpu"],
+        &["--input", DECK, "--output", "y.VTK", "--cpu"],
+        &["-i", DECK, "-o", "run.1", "--cpu"],
+        &["-i", DECK, "-o", "new/sub/z", "--cpu"], // creates folders
+        &["-i", DECK, "-o", "new", "--cpu"],       // an existing folder
+        &["-i", DECK, "-o", "other/", "--cpu"],
+    ] {
+        succeeds(&dir, args);
+    }
+    let expected = [
+        "cantilever.vtk",
+        "new/cantilever.vtk",
+        "new/sub/z.vtk",
+        "other/cantilever.vtk",
+        "run.1.vtk",
+        "xxx.vtk",
+        "y.VTK",
+    ];
+    assert_eq!(files(&dir), expected);
+    let vtk = std::fs::read_to_string(dir.join("xxx.vtk")).unwrap();
+    for part in [
+        "POINTS 99",
+        "displacement 3 99",
+        "stress 6 40",
+        "von_mises 1 40",
+    ] {
+        assert!(vtk.contains(part), "{part}");
+    }
+}
+
+#[test]
+fn cpu_and_default_device_agree() {
+    let dir = folder("devices");
+    // CalculiX: tip deflection 3.94373e-3
+    let cpu = succeeds(&dir, &["-i", DECK, "-o", "cpu", "--cpu"]);
+    assert!(cpu.contains("CPU [F64]"), "{cpu}");
+    assert!((max_u(&cpu) / 3.94373e-3 - 1.0).abs() < 1e-5);
+    // the GPU if there is one; f32 only has a few digits
+    let default = succeeds(&dir, &["-i", DECK, "-o", "default"]);
+    assert!(
+        (max_u(&default) / max_u(&cpu) - 1.0).abs() < 1e-3,
+        "{default}"
+    );
+}
+
+#[test]
+fn falls_back_to_the_cpu_without_a_gpu() {
+    let dir = folder("no_gpu");
+    let o = Command::new(env!("CARGO_BIN_EXE_prisma"))
+        .args(["-i", DECK, "-o", "a"])
+        .env("WGPU_ADAPTER_NAME", "no such adapter")
+        .env("WGPU_BACKEND", "noop") // not available
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        out.contains("no GPU adapter") && out.contains("CPU [F64]"),
+        "{out}"
+    );
+}
+
+#[test]
+fn nonlinear_deck_runs_in_increments() {
+    let dir = folder("nlgeom");
+    let deck = std::fs::read_to_string(DECK).unwrap();
+    let deck = deck
+        .replace("210.0E9, 0.3", "1000., 0.3")
+        .replace("7850.0", "0.05")
+        .replace("-1000.0", "-0.2")
+        .replace("NLGEOM=NO", "NLGEOM")
+        .replace("1.0, 1.0\n", "0.1, 1.0\n");
+    std::fs::write(dir.join("a.inp"), &deck).unwrap();
+    let out = succeeds(&dir, &["-i", "a.inp", "-o", "xxx", "--cpu"]);
+    assert!(out.contains("increment 10/10"), "{out}");
+    assert!((max_u(&out) / 6.53796 - 1.0).abs() < 1e-5, "{out}"); // CalculiX
+
+    // far too much load for one increment: an error, not a result
+    let hard = deck
+        .replace("0.1, 1.0\n", "1.0, 1.0\n")
+        .replace("-0.2\n", "-5000.\n");
+    std::fs::write(dir.join("b.inp"), hard).unwrap();
+    fails(&dir, &["-i", "b.inp", "--cpu"], 1, "increment 1 of 1");
+    assert_eq!(files(&dir), ["a.inp", "b.inp", "xxx.vtk"]);
+}
+
+#[test]
+fn wrong_arguments() {
+    let dir = folder("arguments");
+    fails(&dir, &[], 2, "no input file");
+    fails(&dir, &["-o", "x"], 2, "no input file");
+    fails(&dir, &["-i"], 2, "-i needs a value");
+    fails(&dir, &["-i", "-o", "x"], 2, "-i needs a value");
+    fails(&dir, &["-i", DECK, "-i", DECK], 2, "given twice");
+    fails(&dir, &["-i", DECK, "extra"], 2, "unknown argument 'extra'");
+    assert!(succeeds(&dir, &["--help"]).contains("Usage: prisma -i"));
+    assert_eq!(
+        succeeds(&dir, &["-V"]).trim(),
+        concat!("prisma ", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(files(&dir).is_empty());
+}
+
+#[test]
+fn errors_leave_no_output_behind() {
+    let dir = folder("errors");
+    fails(&dir, &["-i", "missing.inp", "-o", "x"], 1, "missing.inp");
+    std::fs::write(dir.join("bad.inp"), "*NODE\n1, zero\n").unwrap();
+    fails(&dir, &["-i", "bad.inp", "-o", "x"], 1, "bad.inp:2:");
+    // the output folder would have to be created below a file
+    fails(
+        &dir,
+        &["-i", DECK, "-o", "bad.inp/x", "--cpu"],
+        1,
+        "cannot write",
+    );
+    assert_eq!(files(&dir), ["bad.inp"]);
+}
