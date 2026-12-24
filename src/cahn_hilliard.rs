@@ -181,6 +181,7 @@ pub struct CahnHilliard<'c> {
     /// Tolerance and limits for Newton's method. `tol` is relative: 1 is the
     /// residual of an error of 1 in `c` everywhere.
     pub newton: NewtonOptions,
+    last_newton: NewtonStats,
 }
 
 /// The nonlinear system of one time step.
@@ -272,6 +273,7 @@ impl<'c> CahnHilliard<'c> {
                 tol,
                 ..Default::default()
             },
+            last_newton: NewtonStats::default(),
         })
     }
 
@@ -292,6 +294,7 @@ impl<'c> CahnHilliard<'c> {
     /// Advance by `dt`. After an error the state is the one before the step, so
     /// it can be repeated with a smaller `dt`.
     pub fn step(&mut self, dt: f64) -> Result<StepStats> {
+        self.last_newton = NewtonStats::default();
         if !(dt > 0.0 && dt.is_finite()) {
             return Err(Error::Solver(format!("invalid time step {dt}")));
         }
@@ -336,14 +339,23 @@ impl<'c> CahnHilliard<'c> {
             weight: [1.0 / (unit * well), 1.0 / unit],
             tol: self.newton.tol,
         };
-        let newton = newton::solve(&mut problem, &mut x, &self.newton)?;
+        newton::solve(&mut problem, &mut x, &self.newton, &mut self.last_newton)?;
         if let Some(asm) = &self.gpu {
             asm.download_field(&mut self.data, "free_energy")?;
             asm.download_field(&mut self.data, "concentration_integral")?;
         }
         let max_change =
             (x.iter().zip(start).step_by(2)).fold(0.0, |m: f64, (a, b)| m.max((a - b).abs()));
-        Ok(StepStats { newton, max_change })
+        Ok(StepStats {
+            newton: self.last_newton.clone(),
+            max_change,
+        })
+    }
+
+    /// What Newton's method did in the last [`step`](Self::step), also if that
+    /// failed.
+    pub fn last_newton(&self) -> &NewtonStats {
+        &self.last_newton
     }
 
     /// Largest `dt` for which a step is known to have only one solution, and to

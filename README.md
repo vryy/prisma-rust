@@ -303,12 +303,12 @@ let stats = ch.step(dt)?;                                          // on failure
 ```
 
 * **Discretisation:** mixed form with `c` and `μ` as nodal unknowns, backward Euler. All quadrilaterals and hexahedra work, in 2-D and 3-D. Tetrahedra are rejected, because their quadrature has too few points for a mass matrix.
-* **Newton with line search** (`newton::solve`, usable for any problem). The full step is tried first and shortened only if it does not lower `‖R‖`. `ch.newton` has the options.
+* **Newton with line search** (`newton::solve`, usable for any problem). The full step is tried first and shortened only if it does not lower `‖R‖`. `ch.newton` has the options, and `ch.last_newton()` the residuals and step lengths, also of a failed step.
 * **Time step.** Up to `ch.unique_time_step()` = 4κ/(MW²) a step has exactly one solution and lowers the energy. Newton then converges, mostly with full steps; the line search helps in the hard cases (6 instead of 11 iterations in one test). Well above that limit it can stop in a local minimum of `‖R‖`, for example when a droplet vanishes within the step. `step` then fails; repeat it with a smaller `dt`, as the example does.
 * **Linear solver.** The tangent is symmetric but indefinite, so CG does not apply. GMRES with a block preconditioner of two scalar AMG V-cycles takes about 5 to 25 iterations per Newton step, for any mesh and for time steps from 0.001 to 100 times the limit above once the phases have separated. If a step is far above the limit while they have not, GMRES can fail; that also ends the step with an error. GMRES and AMG run on the CPU; the GPU assembles.
 * **Not included:** second-order time integration, other free energies, concentration-dependent mobility, prescribed or periodic boundary values.
 
-`examples/cahn_hilliard.rs` is spinodal decomposition in 2-D with adaptive time steps. It writes a series of VTK files and the energy over time.
+`examples/cahn_hilliard.rs` is spinodal decomposition in 2-D with adaptive time steps. It writes a series of VTK files and the energy over time, and prints what the line search did; `--verbose` lists every Newton iteration.
 
 ## Usage
 

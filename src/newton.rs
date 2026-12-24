@@ -57,16 +57,21 @@ pub struct NewtonStats {
     pub backtracks: usize,
     /// Norm of `R` at the start and after every iteration.
     pub residuals: Vec<f64>,
+    /// Length of the step taken in every iteration, 1 for a full Newton step.
+    /// One entry is missing if the last iteration failed.
+    pub steps: Vec<f64>,
 }
 
 /// Solve `R(x) = 0` from the initial guess in `x`. After success, the last
 /// residual was evaluated at the solution. After an error, `x` is the last
-/// iterate.
+/// iterate. `stats` is reset, and valid in both cases.
 pub fn solve(
     problem: &mut dyn NonlinearProblem,
     x: &mut [f64],
     opts: &NewtonOptions,
-) -> Result<NewtonStats> {
+    stats: &mut NewtonStats,
+) -> Result<()> {
+    *stats = NewtonStats::default();
     /// Part of the decrease of `‖R‖` predicted by the tangent that is required.
     const DECREASE: f64 = 1e-4;
     let n = x.len();
@@ -77,10 +82,7 @@ pub fn solve(
     if !norm.is_finite() {
         return Err(Error::Solver("Newton: R is not finite at the start".into()));
     }
-    let mut stats = NewtonStats {
-        residuals: vec![norm],
-        ..Default::default()
-    };
+    stats.residuals.push(norm);
     while norm > opts.tol {
         if stats.iterations == opts.max_iter {
             return Err(Error::Solver(format!(
@@ -125,8 +127,9 @@ pub fn solve(
         }
         x.copy_from_slice(&trial);
         stats.residuals.push(norm);
+        stats.steps.push(step);
     }
-    Ok(stats)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -155,7 +158,9 @@ mod tests {
             line_search,
             ..Default::default()
         };
-        let stats = solve(&mut Scalar { f, slope: 0.0 }, &mut x, &opts)?;
+        let mut stats = NewtonStats::default();
+        solve(&mut Scalar { f, slope: 0.0 }, &mut x, &opts, &mut stats)?;
+        assert_eq!(stats.steps.len(), stats.iterations);
         Ok((x[0], stats))
     }
 
@@ -164,6 +169,7 @@ mod tests {
         let (x, stats) = run(|x| (x * x - 2.0, 2.0 * x), 1.5, true).unwrap();
         assert!((x - 2f64.sqrt()).abs() < 1e-13);
         assert_eq!(stats.backtracks, 0);
+        assert!(stats.steps.iter().all(|&s| s == 1.0));
         assert!(stats.iterations <= 4, "{:?}", stats.residuals);
     }
 
@@ -174,7 +180,7 @@ mod tests {
         assert!(run(atan, 3.0, false).is_err());
         let (x, stats) = run(atan, 3.0, true).unwrap();
         assert!(x.abs() < 1e-12);
-        assert!(stats.backtracks > 0);
+        assert!(stats.backtracks > 0 && stats.steps[0] < 1.0);
         assert!(stats.residuals.windows(2).all(|r| r[1] < r[0]));
     }
 

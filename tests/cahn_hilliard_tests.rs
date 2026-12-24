@@ -353,6 +353,7 @@ fn failed_step_leaves_the_state_unchanged() {
     let before = (ch.concentration(), ch.free_energy());
     ch.newton.max_iter = 1;
     assert!(ch.step(0.1).is_err());
+    assert_eq!(ch.last_newton().iterations, 1);
     assert_eq!(before, (ch.concentration(), ch.free_energy()));
     assert!(ch.step(0.0).is_err());
     assert!(ch.step(f64::NAN).is_err());

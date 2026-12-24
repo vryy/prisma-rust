@@ -8,11 +8,18 @@
 //! rises.
 //!
 //! Run: `cargo run --release --example cahn_hilliard [nx ny] [--shape <name>]
-//! [--mean <c>] [--end <t>] [--dt <first step>] [--f64] [--cpu] [--no-line-search]`
+//! [--mean <c>] [--end <t>] [--dt <first step>] [--f64] [--cpu] [--no-line-search]
+//! [--verbose]`
 //!
 //! `--shape` is `q4` (default), `q8` or `q9`. `--mean` is the mean concentration
 //! between -1 and 1: 0 (default) gives a labyrinth, 0.4 droplets. Without a GPU
 //! the CPU assembles; `--cpu` forces that.
+//!
+//! The table has a line for every time step that writes a file, needs the line
+//! search or is rejected. `backtracks` counts how often the line search shortened
+//! a Newton step, and `shortest` is the shortest step taken, 1 being a full one.
+//! Where it acted, every Newton iteration is listed. `--verbose` lists all time
+//! steps and iterations.
 //!
 //! Writes `target/cahn_hilliard/ch_*.vtk`, which ParaView opens as a series, and
 //! `history.csv`.
@@ -20,6 +27,7 @@
 use prisma::cahn_hilliard::CahnHilliard;
 use prisma::elements::{CahnHilliardPlugin, Shape};
 use prisma::gpu::{GpuContext, Precision};
+use prisma::newton::NewtonStats;
 use prisma::*;
 use std::io::Write;
 use std::time::Instant;
@@ -40,6 +48,7 @@ struct Args {
     f64: bool,
     cpu: bool,
     line_search: bool,
+    verbose: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
@@ -52,6 +61,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         f64: false,
         cpu: false,
         line_search: true,
+        verbose: false,
     };
     let mut cells = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -73,6 +83,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--f64" => a.f64 = true,
             "--cpu" => a.cpu = true,
             "--no-line-search" => a.line_search = false,
+            "--verbose" => a.verbose = true,
             _ => match arg.parse() {
                 Ok(n) if n > 0 => cells.push(n),
                 _ => return Err(format!("unknown argument {arg}")),
@@ -99,6 +110,21 @@ fn noise(x: &[f64]) -> f64 {
     });
     z >>= 11;
     z as f64 / (1u64 << 52) as f64 - 1.0
+}
+
+/// Residual and step length of every Newton iteration of a time step.
+fn print_newton(s: &NewtonStats) {
+    for (i, step) in s.steps.iter().enumerate() {
+        let (r0, r1) = (s.residuals[i], s.residuals[i + 1]);
+        let how = if *step < 1.0 { "shortened" } else { "full" };
+        println!(
+            "           Newton {:2}: |R| {r0:.1e} -> {r1:.1e}, step length {step:.3} ({how})",
+            i + 1
+        );
+    }
+    if s.iterations > s.steps.len() {
+        println!("           Newton {:2}: no step taken", s.iterations);
+    }
 }
 
 fn main() -> Result<()> {
@@ -150,16 +176,24 @@ fn main() -> Result<()> {
     let io_error = |e: std::io::Error| Error::Input(format!("{}: {e}", dir.display()));
     std::fs::create_dir_all(dir).map_err(io_error)?;
     let mut history = std::fs::File::create(dir.join("history.csv")).map_err(io_error)?;
-    writeln!(history, "t,dt,energy,mass,newton,gmres,backtracks").map_err(io_error)?;
+    writeln!(
+        history,
+        "t,dt,energy,mass,newton,gmres,backtracks,shortest_step"
+    )
+    .map_err(io_error)?;
 
     let timer = Instant::now();
     let mass = ch.concentration_integral();
     let mut dt = args.dt.unwrap_or(0.25 * ch.unique_time_step());
     let (mut t, mut steps, mut rejected, mut frame) = (0.0, 0, 0, 0);
-    let (mut newton, mut gmres, mut backtracks) = (0, 0, 0);
+    let (mut newton, mut gmres) = (0, 0);
+    // of the line search, in all time steps and in the rejected ones
+    let (mut taken, mut full, mut backtracks, mut in_rejected) = (0, 0, 0, 0);
     let mut next_frame = ch.unique_time_step();
     ch.write_vtk(dir.join("ch_000.vtk"))?;
-    println!("\n   step         t        dt  Newton  GMRES  shortened     energy  mass change");
+    println!(
+        "\n   step         t        dt  Newton  GMRES  backtracks  shortest     energy  mass change"
+    );
     while t < args.end * (1.0 - 1e-9) {
         // do not leave a tiny last step
         let left = args.end - t;
@@ -169,7 +203,13 @@ fn main() -> Result<()> {
             _ => dt,
         };
         let before = (ch.free_energy(), ch.data().clone());
-        let why = match ch.step(dt) {
+        let result = ch.step(dt);
+        let search = ch.last_newton().clone();
+        taken += search.steps.len();
+        full += search.steps.iter().filter(|s| **s == 1.0).count();
+        backtracks += search.backtracks;
+        let details = args.verbose || search.backtracks > 0;
+        let why = match result {
             Err(e) => e.to_string(),
             Ok(s) if s.max_change > 2.0 * CHANGE => format!("c changes by {:.2}", s.max_change),
             Ok(_) if ch.free_energy() > before.0 * (1.0 + 1e-6) => "the energy rises".into(),
@@ -179,10 +219,10 @@ fn main() -> Result<()> {
                 let n = &s.newton;
                 newton += n.iterations;
                 gmres += n.linear_iterations;
-                backtracks += n.backtracks;
+                let shortest = n.steps.iter().fold(1.0, |m: f64, s| m.min(*s));
                 let (energy, m) = (ch.free_energy(), ch.concentration_integral());
                 let line = format!(
-                    "{steps:7}  {t:8.2e}  {dt:8.2e}  {:6}  {:5}  {:9}  {energy:9.6}  {:11.1e}",
+                    "{steps:7}  {t:8.2e}  {dt:8.2e}  {:6}  {:5}  {:10}  {shortest:8.3}  {energy:9.6}  {:11.1e}",
                     n.iterations,
                     n.linear_iterations,
                     n.backtracks,
@@ -190,7 +230,7 @@ fn main() -> Result<()> {
                 );
                 writeln!(
                     history,
-                    "{t},{dt},{energy},{m},{},{},{}",
+                    "{t},{dt},{energy},{m},{},{},{},{shortest}",
                     n.iterations, n.linear_iterations, n.backtracks
                 )
                 .map_err(io_error)?;
@@ -201,6 +241,11 @@ fn main() -> Result<()> {
                     while next_frame <= t {
                         next_frame *= 1.5;
                     }
+                } else if details {
+                    println!("{line}");
+                }
+                if details {
+                    print_newton(n);
                 }
                 // smooth control of the change, slower if Newton has to work
                 let limit = if n.iterations <= 5 { 1.5 } else { 0.8 };
@@ -209,10 +254,14 @@ fn main() -> Result<()> {
             }
         };
         rejected += 1;
+        in_rejected += search.backtracks;
         println!(
             "         {:8.2e}  {dt:8.2e}  {why}: retry with half the step",
             t + dt
         );
+        if details {
+            print_newton(&search);
+        }
         *ch.data_mut() = before.1;
         dt *= 0.5;
         if dt < 1e-6 * ch.unique_time_step() {
@@ -221,8 +270,13 @@ fn main() -> Result<()> {
     }
     println!(
         "\n{steps} steps ({rejected} rejected), {newton} Newton and {gmres} GMRES iterations, \
-         {backtracks} steps shortened, {:.1} s",
+         {:.1} s",
         timer.elapsed().as_secs_f64()
+    );
+    println!(
+        "line search {}: {full} of {taken} Newton steps taken in full, {backtracks} backtracks \
+         ({in_rejected} in rejected time steps)",
+        if args.line_search { "on" } else { "off" }
     );
     let c = ch.concentration();
     let (lo, hi) = (c.iter()).fold((f64::MAX, f64::MIN), |(l, h), &c| (l.min(c), h.max(c)));
