@@ -19,12 +19,15 @@ src/
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
                   GpuPcg (gpu/solver.rs)             – PCG + AMG V-cycle on the device
   cpu.rs          host reference assembler
-  solver.rs       Dirichlet elimination, PCG with pluggable preconditioner (f64)
+  solver.rs       Dirichlet elimination, PCG and GMRES with pluggable preconditioner (f64)
+  newton.rs       Newton-Raphson with line search
+  cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
   elements/       hex8          (8-node hex, 2×2×2 Gauss or reduced integration with hourglass control,
                                  any kinematics and constitutive law)
                   shape, solid  (Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H8, H20, H27,
                                  also with reduced integration or incompatible modes; the same generality)
+                  cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
@@ -198,7 +201,7 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 ```
 
 * **Voigt order** is xx, yy, zz, xy, yz, xz with engineering shear strains.
-* **Tangent.** All 36 entries are used, so it may be anisotropic or unsymmetric. The included solvers are conjugate gradients and need a symmetric positive definite `K`.
+* **Tangent.** All 36 entries are used, so it may be anisotropic or unsymmetric. Conjugate gradients need a symmetric positive definite `K`; for others there is `solver::gmres_with`.
 * **History.** With `num_state() > 0`, `(*mp).state` holds the last committed history on entry and the updated history on exit. Put both `hex8_mylaw` and `hex8_mylaw_commit` on the block (`setup` checks this). After Newton has converged, assemble at the solution and call `asm.run_stage(COMMIT_STATE)`. Newton iterates always restart from the committed state.
 * **Host version.** Implement `CpuConstitutiveLaw` and return it from `cpu()` to use the host assembler.
 
@@ -277,6 +280,36 @@ The two are the same model and give the same `K` and `R`; pick by the stress you
 * **Loads** in `external_force` are dead loads. Follower loads such as pressure need their own kernel.
 * **Buckling.** Past a limit or bifurcation point `K` is no longer positive definite and PCG stops with an error.
 
+## Cahn–Hilliard phase field
+
+```
+∂c/∂t = ∇·(M ∇μ),   μ = W (c³ − c) − κ ∇²c      no flux through the boundary, ∂c/∂n = 0
+```
+
+describes a mixture that separates into the phases `c = −1` and `c = 1`. It conserves `∫ c` and lowers the free energy `∫ W/4 (c² − 1)² + κ/2 |∇c|²`. Interfaces have the profile `tanh(x / √(2κ/W))`; use at least two or three elements over `√(2κ/W)`.
+
+```rust
+use prisma::{cahn_hilliard::CahnHilliard, elements::CahnHilliardPlugin};
+let (coords, conn) = mesh_gen::box_mesh(Shape::Q4, [128, 128, 0], [1.0; 3]);
+let mut data = GlobalData::new(2, 2, coords)?;                     // two dofs per node: c, mu
+data.add_block("alloy", 4, &conn, &["q4_cahn_hilliard"])?;
+plugins.add(CahnHilliardPlugin::new(Shape::Q4)?)?;
+plugins.setup(&mut data)?;
+data.field_mut("gradient_energy")?.fill(1e-4);                     // also: mobility, well_height
+
+let mut ch = CahnHilliard::new(data, plugins, Some((&ctx, Precision::F32)))?;   // None: assemble on the CPU
+ch.set_concentration(|x| ...)?;
+let stats = ch.step(dt)?;                                          // on failure the state is unchanged
+```
+
+* **Discretisation:** mixed form with `c` and `μ` as nodal unknowns, backward Euler. All quadrilaterals and hexahedra work, in 2-D and 3-D. Tetrahedra are rejected, because their quadrature has too few points for a mass matrix.
+* **Newton with line search** (`newton::solve`, usable for any problem). The full step is tried first and shortened only if it does not lower `‖R‖`. `ch.newton` has the options.
+* **Time step.** Up to `ch.unique_time_step()` = 4κ/(MW²) a step has exactly one solution and lowers the energy. Newton then converges, mostly with full steps; the line search helps in the hard cases (6 instead of 11 iterations in one test). Well above that limit it can stop in a local minimum of `‖R‖`, for example when a droplet vanishes within the step. `step` then fails; repeat it with a smaller `dt`, as the example does.
+* **Linear solver.** The tangent is symmetric but indefinite, so CG does not apply. GMRES with a block preconditioner of two scalar AMG V-cycles takes about 5 to 25 iterations per Newton step, for any mesh and for time steps from 0.001 to 100 times the limit above once the phases have separated. If a step is far above the limit while they have not, GMRES can fail; that also ends the step with an error. GMRES and AMG run on the CPU; the GPU assembles.
+* **Not included:** second-order time integration, other free energies, concentration-dependent mobility, prescribed or periodic boundary values.
+
+`examples/cahn_hilliard.rs` is spinodal decomposition in 2-D with adaptive time steps. It writes a series of VTK files and the energy over time.
+
 ## Usage
 
 ```rust
@@ -305,6 +338,7 @@ cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve)
+cargo run --release --example cahn_hilliard        # 2-D spinodal decomposition, 128x128 Q4 (--mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
 ```
@@ -362,6 +396,8 @@ let mut amg = amg::Amg::for_model(&k, &data, &amg::AmgOptions::default())?;  // 
 let stats = solver::pcg_with(&k, &rhs, &mut du, &mut amg, 1e-10, 1000)?;
 // one-shot: solver::amg_pcg(&k, &data, &rhs, &mut du, 1e-10, 1000)?
 ```
+
+For matrices that are not symmetric positive definite, `solver::gmres_with` is restarted GMRES with the same arguments and any `Preconditioner`.
 
 How the AMG works:
 
@@ -484,6 +520,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
 | Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
+| Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -517,4 +554,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). Missing are triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). The Cahn–Hilliard element is not coupled to them. Missing are triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes.
