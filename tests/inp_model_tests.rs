@@ -802,6 +802,11 @@ fn nine_node_and_incompatible_2d_elements_are_accurate() {
         };
         let (q8, q9) = (e("8", Shape::Q8, ""), e("9", Shape::Q9, ""));
         assert!(q9 < 0.025 && q9 < q8, "{state}9: {q9}, {state}8: {q8}");
+        let (q8r, q9r) = (e("8R", Shape::Q8, "r"), e("9R", Shape::Q9, "r"));
+        assert!(
+            q9r < 0.025 && q9r < q8r,
+            "{state}9R: {q9r}, {state}8R: {q8r}"
+        );
         let (q4, q4i) = (e("4", Shape::Q4, ""), e("4I", Shape::Q4, "i"));
         assert!(
             q4i < 0.025 && q4i < 0.2 * q4,

@@ -251,7 +251,7 @@ fn element() {
 
     for ty in [
         "C3D8H", "C3D8RH", "C3D6", "C3D10R", "C3D9", "CPE3", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
-        "CPE9R", "SC8R", "S4",
+        "CPE9I", "SC8R", "S4",
     ] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
     }
@@ -338,6 +338,7 @@ fn two_dimensional_and_incompatible_element_types() {
             ("8", Shape::Q8, Full),
             ("8R", Shape::Q8, Reduced),
             ("9", Shape::Q9, Full),
+            ("9R", Shape::Q9, Reduced),
         ] {
             let ty = ElementType::solid(shape)
                 .with_integration(integration)

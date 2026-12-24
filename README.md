@@ -116,7 +116,7 @@ The version in `examples/cantilever.rs` works for every shape, with tables fille
 | `Hex8` | 8 | 2×2×2, or 1 with [hourglass control](#reduced-integration) | trilinear hexahedron | `C3D8`, `C3D8R` | `hex8_elastic`, `hex8r_elastic` |
 | `Shape::Q4` | 4 | 2×2, also with [incompatible modes](#incompatible-modes) | bilinear quadrilateral | `CPE4`, `CPE4I` | `q4_elastic`, `q4i_elastic` |
 | `Shape::Q8` | 8 | 3×3 | serendipity quadrilateral | `CPE8`, `CPE8R` | `q8_elastic` |
-| `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9` in input files) | `q9_elastic` |
+| `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9`, `CPE9R` in input files) | `q9_elastic` |
 | `Shape::T4` | 4 | 1 | linear tetrahedron | `C3D4` | `t4_elastic` |
 | `Shape::T10` | 10 | 4 | quadratic tetrahedron | `C3D10` | `t10_elastic` |
 | `Shape::H8` | 8 | 2×2×2, also with [incompatible modes](#incompatible-modes) | trilinear hexahedron | `C3D8I` | `h8i_elastic` |
@@ -231,7 +231,7 @@ plugins.add(SolidPlugin::from(Solid::new(Shape::H27, LinearElastic).reduced_with
 | | points | modes without strain | default coefficient | Abaqus |
 |---|---|---|---|---|
 | Q8 | 2×2 | 1 | none | `CPE8R` |
-| Q9 | 2×2 | 3 | 0.1 | – |
+| Q9 | 2×2 | 3 | 0.1 | – (`CPE9R` in input files) |
 | T10 | 1 | 18 | 1 | – |
 | H20 | 2×2×2 | 6 | none | `C3D20R` |
 | H27 | 2×2×2 | 27 | 0.1 | `C3D27R` (similar, not identical) |
@@ -330,7 +330,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | Keyword | Supported | Becomes |
 |---|---|---|
 | `*NODE` | | `coords` |
-| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`; plane stress and axisymmetric the same with `CPS` and `CAX` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I` |
+| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I` |
 | `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
 | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain and plane stress) | one element block per section and element type |
 | `*MATERIAL`, `*ELASTIC` | isotropic, no temperature dependence | `LinearElastic`, or `StVenantKirchhoff` with `NLGEOM` |
@@ -345,7 +345,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 * **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does not; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); and the two neo-Hookean energies differ at large volume change.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **2-D decks** must lie in the plane z = 0 and cannot be mixed with 3-D elements.
-* **`CPE9`, `CPS9`, `CAX9`** are an extension, as Abaqus has no 2-D elements with 9 nodes: the nodes of `CPE8`, then the centre.
+* **`CPE9`, `CPS9`, `CAX9`** and their `R` versions are an extension, as Abaqus has no 2-D solid elements with 9 nodes: the nodes of `CPE8`, then the centre. With `R` they have 2×2 points and [hourglass control](#quadratic-elements).
 * **Axisymmetric decks:** `*CLOAD` is the total force on the ring. `GRAV` must act along the axis. A node on the axis that is free to move radially gives a warning.
 * **Not covered:** other elements (among them triangles and wedges), pressure, amplitudes, several steps, constraints such as `*TIE`, contact.
 

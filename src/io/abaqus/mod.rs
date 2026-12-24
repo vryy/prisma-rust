@@ -37,12 +37,14 @@
 //! | | |
 //! |---|---|
 //! | 3-D | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` |
-//! | plane strain | `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9` |
-//! | plane stress | `CPS4`, `CPS4I`, `CPS8`, `CPS8R`, `CPS9` |
-//! | axisymmetric | `CAX4`, `CAX4I`, `CAX8`, `CAX8R`, `CAX9` |
+//! | plane strain | `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R` |
+//! | plane stress | `CPS4`, `CPS4I`, `CPS8`, `CPS8R`, `CPS9`, `CPS9R` |
+//! | axisymmetric | `CAX4`, `CAX4I`, `CAX8`, `CAX8R`, `CAX9`, `CAX9R` |
 //!
-//! Abaqus has no 2-D elements with 9 nodes. `CPE9`, `CPS9` and `CAX9` are an
-//! extension: the nodes of `CPE8`, then the centre; 3x3 points.
+//! Abaqus has no 2-D solid elements with 9 nodes. `CPE9`, `CPS9`, `CAX9` and
+//! their `R` versions are an extension: the nodes of `CPE8`, then the centre;
+//! 3x3 points, or 2x2 with hourglass control
+//! ([`Solid::reduced`](crate::elements::Solid::reduced)).
 //!
 //! As in Abaqus, axisymmetric elements have the radius as first and the axis
 //! of revolution as second coordinate, `*CLOAD` is the total force on the
@@ -137,6 +139,7 @@ fn element_type(ty: &str) -> Option<(ElementType, Option<&'static str>)> {
         (_, "8") => (Shape::Q8, Full, None),
         (_, "8R") => (Shape::Q8, Reduced, None),
         (_, "9") => (Shape::Q9, Full, None),
+        (_, "9R") => (Shape::Q9, Reduced, None),
         _ => return None,
     };
     let element = ElementType::solid(shape)
@@ -304,7 +307,7 @@ impl Parser {
             return b.err(format!(
                 "element type {ty} is not supported, only C3D4, C3D8, C3D8I, C3D8R, C3D10, C3D20, \
                  C3D20R, C3D27, C3D27R and, in plane strain (CPE), plane stress (CPS) and \
-                 axisymmetry (CAX), 4, 4I, 8, 8R and 9 nodes, e.g. CPS8R"
+                 axisymmetry (CAX), 4, 4I, 8, 8R, 9 and 9R, e.g. CPS8R"
             ));
         };
         if let Some(d) = difference {
