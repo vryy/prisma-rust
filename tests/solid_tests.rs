@@ -1,0 +1,542 @@
+//! The `Solid` elements (Q4, Q8, Q9, T4, T10, H20, H27) at element level.
+//! Comparisons with CalculiX are in `inp_model_tests.rs`.
+
+#![allow(clippy::needless_range_loop)] // index loops read best in tensor code
+
+use prisma::elements::{Hex8Plugin, Shape, Solid, SolidPlugin};
+use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::materials::{LinearElastic, NeoHookean};
+use prisma::mesh_gen::{box_hex8, box_mesh};
+use prisma::*;
+
+type Mat = [[f64; 3]; 3];
+
+const E: f64 = 200.0;
+const NU: f64 = 0.3;
+/// In 2-D only the upper left block is used.
+const STRETCH: Mat = [[1.2, 0.3, 0.0], [-0.1, 0.9, 0.2], [0.1, 0.0, 1.1]];
+
+fn rnd(i: usize) -> f64 {
+    let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 29;
+    (x % 2_000_001) as f64 / 1_000_000.0 - 1.0
+}
+fn max_abs(v: &[f64]) -> f64 {
+    v.iter().fold(0.0, |m, x| m.max(x.abs()))
+}
+#[track_caller]
+fn close(a: &[f64], b: &[f64], tol: f64, what: &str) {
+    assert_eq!(a.len(), b.len(), "{what}");
+    let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+    let e = max_abs(&d) / max_abs(b);
+    assert!(e <= tol, "{what}: relative error {e:e}"); // also fails for NaN
+}
+
+fn small(s: Shape) -> Solid {
+    Solid::new(s, LinearElastic)
+}
+fn neo_tl(s: Shape) -> Solid {
+    Solid::with_kinematics(s, TotalLagrangian, NeoHookean::Material).unwrap()
+}
+fn neo_ul(s: Shape) -> Solid {
+    Solid::with_kinematics(s, UpdatedLagrangian, NeoHookean::Spatial).unwrap()
+}
+
+/// Unit square or cube of `n` cells per side; all nodes moved by up to `distort`.
+fn model(n: usize, distort: f64, element: Solid) -> (GlobalData, PluginManager) {
+    let s = element.shape();
+    let (mut coords, conn) = box_mesh(s, [n; 3], [1.0; 3]);
+    for (i, x) in coords.iter_mut().enumerate() {
+        *x += distort * rnd(i);
+    }
+    let mut data = GlobalData::new(s.dim(), s.dim(), coords).unwrap();
+    let kernels = [element.name().to_string()];
+    let mut names: Vec<&str> = kernels.iter().map(|s| s.as_str()).collect();
+    let required = element.required_kernels();
+    names.extend(required.iter().map(|s| s.as_str()));
+    data.add_block("solid", s.num_nodes(), &conn, &names)
+        .unwrap();
+    let mut p = PluginManager::new();
+    p.add(SolidPlugin::from(element)).unwrap();
+    p.setup(&mut data).unwrap();
+    if data.field("youngs_modulus").is_ok() {
+        data.field_mut("youngs_modulus").unwrap().fill(E);
+        data.field_mut("poisson_ratio").unwrap().fill(NU);
+    }
+    (data, p)
+}
+
+/// `u = scale (f - 1) x` plus noise.
+fn deform(data: &mut GlobalData, f: &Mat, scale: f64, noise: f64) {
+    let dim = data.dim;
+    let u: Vec<f64> = (data.coords().data.chunks(dim))
+        .flat_map(|x| {
+            (0..dim)
+                .map(|i| scale * ((0..dim).map(|j| f[i][j] * x[j]).sum::<f64>() - x[i]))
+                .collect::<Vec<_>>()
+        })
+        .enumerate()
+        .map(|(i, u)| u + noise * rnd(i + 5))
+        .collect();
+    data.field_mut(names::DISPLACEMENT).unwrap().data = u;
+}
+
+fn dense(k: &CsrMatrix) -> Vec<Vec<f64>> {
+    let n = k.nrows();
+    let at = |i, j| k.pattern.find(i, j).map_or(0.0, |s| k.values[s]);
+    (0..n).map(|i| (0..n).map(|j| at(i, j)).collect()).collect()
+}
+
+/// Number of zero-energy modes of a positive semidefinite K.
+fn zero_modes(k: &CsrMatrix) -> usize {
+    let mut a = dense(k);
+    let n = a.len();
+    let scale = (0..n).fold(0.0f64, |m, i| m.max(a[i][i]));
+    for s in 0..n {
+        let p = (s..n).max_by(|&i, &j| a[i][i].total_cmp(&a[j][j])).unwrap();
+        if a[p][p] < 1e-10 * scale {
+            return n - s;
+        }
+        a.swap(s, p);
+        a.iter_mut().for_each(|r| r.swap(s, p));
+        for i in s + 1..n {
+            let f = a[i][s] / a[s][s];
+            for j in s..n {
+                a[i][j] -= f * a[s][j];
+            }
+        }
+    }
+    0
+}
+
+/// Nodes of a unit box that are on its boundary.
+fn boundary(coords: &[f64], dim: usize) -> Vec<usize> {
+    (coords.chunks(dim).enumerate())
+        .filter(|(_, x)| x.iter().any(|&v| v.abs() < 1e-9 || (v - 1.0).abs() < 1e-9))
+        .map(|(n, _)| n)
+        .collect()
+}
+
+#[test]
+fn names_and_generated_meshes() {
+    assert_eq!(small(Shape::Q4).name(), "q4_elastic");
+    assert_eq!(neo_ul(Shape::H27).name(), "h27_ul_neo_hooke");
+    assert!(Solid::with_kinematics(Shape::T4, TotalLagrangian, LinearElastic).is_err());
+    let nodes = |s| box_mesh(s, [2, 3, 4], [1.0; 3]).0.len() / s.dim();
+    assert_eq!(nodes(Shape::Q4), 3 * 4);
+    assert_eq!(nodes(Shape::Q9), 5 * 7);
+    assert_eq!(nodes(Shape::Q8), 5 * 7 - 6);
+    assert_eq!(nodes(Shape::T4), 3 * 4 * 5);
+    assert_eq!(nodes(Shape::T10), 5 * 7 * 9);
+    assert_eq!(nodes(Shape::H27), 5 * 7 * 9);
+    assert_eq!(nodes(Shape::H20), 60 + 2 * 20 + 3 * 15 + 4 * 12);
+}
+
+#[test]
+fn only_rigid_body_modes_have_no_energy() {
+    for s in Shape::ALL {
+        for distort in [0.0, 0.05] {
+            let (mut d, p) = model(1, distort, small(s));
+            let (k, _) = cpu::assemble(&mut d, &p).unwrap();
+            assert_eq!(zero_modes(&k), if s.dim() == 2 { 3 } else { 6 }, "{s:?}");
+        }
+    }
+}
+
+/// A linear displacement field on a distorted mesh gives the exact uniform stress and no force on interior nodes.
+/// Edges may be curved, except for T10, whose four points do not integrate
+/// curved elements exactly.
+#[test]
+fn patch_test() {
+    let (lam, mu) = (E * NU / (1.3 * 0.4), E / 2.6);
+    for s in Shape::ALL {
+        for (element, scale) in [
+            (small as fn(Shape) -> Solid, 1e-3),
+            (neo_ul, 1.0),
+            (neo_tl, 1.0),
+        ] {
+            let (mut d, p) = model(3, 0.0, element(s));
+            let on_boundary = boundary(&d.coords().data, d.dim);
+            for (i, x) in d
+                .field_mut(names::COORDS)
+                .unwrap()
+                .data
+                .iter_mut()
+                .enumerate()
+            {
+                if !on_boundary.contains(&(i / s.dim())) {
+                    *x += 0.02 * rnd(i);
+                }
+            }
+            if s == Shape::T10 {
+                for e in 0..d.num_elements() {
+                    let nodes: Vec<usize> =
+                        d.element_nodes(e).iter().map(|&n| n as usize).collect();
+                    let x = d.field_mut(names::COORDS).unwrap();
+                    for (m, [a, b]) in [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]]
+                        .iter()
+                        .enumerate()
+                    {
+                        for c in 0..3 {
+                            let v = 0.5 * (x.get(nodes[*a], c) + x.get(nodes[*b], c));
+                            x.set(nodes[4 + m], c, v);
+                        }
+                    }
+                }
+            }
+            deform(&mut d, &STRETCH, scale, 0.0);
+            let (_, r) = cpu::assemble(&mut d, &p).unwrap();
+            let name = element(s).name().to_string();
+            let sig = &d.field("stress").unwrap().data;
+            for e in sig.chunks(6) {
+                close(e, &sig[..6], 1e-11, &name);
+            }
+            for n in (0..d.num_nodes()).filter(|n| !on_boundary.contains(n)) {
+                let f = max_abs(&r[s.dim() * n..s.dim() * (n + 1)]);
+                assert!(f < 1e-11 * max_abs(&r), "{name}: {f:e}");
+            }
+            if scale < 1.0 {
+                // plane strain: the third direction does not deform
+                let h = |i: usize, j: usize| {
+                    let on = i < s.dim() && j < s.dim();
+                    let id = if i == j { 1.0 } else { 0.0 };
+                    if on {
+                        scale * (STRETCH[i][j] - id)
+                    } else {
+                        0.0
+                    }
+                };
+                let tr = h(0, 0) + h(1, 1) + h(2, 2);
+                let shear = |i, j| mu * (h(i, j) + h(j, i));
+                let normal = |i| lam * tr + 2.0 * mu * h(i, i);
+                let exact = [
+                    normal(0),
+                    normal(1),
+                    normal(2),
+                    shear(0, 1),
+                    shear(1, 2),
+                    shear(0, 2),
+                ];
+                close(&sig[..6], &exact, 1e-11, &name);
+            }
+        }
+    }
+}
+
+/// Pure bending is quadratic in the coordinates, so on an undistorted mesh
+/// the quadratic elements reproduce it exactly, whatever the thickness.
+#[test]
+fn quadratic_elements_bend_exactly() {
+    let c = 1e-3;
+    // sigma_xx = -E' c y; anticlastic in 3-D, plane strain in 2-D
+    let exact = |x: &[f64]| match *x {
+        [x, y] => {
+            let n = NU / (1.0 - NU);
+            vec![-c * x * y, 0.5 * c * (x * x + n * y * y)]
+        }
+        [x, y, z] => vec![
+            -c * x * y,
+            0.5 * c * (x * x + NU * (y * y - z * z)),
+            c * NU * y * z,
+        ],
+        _ => unreachable!(),
+    };
+    for s in [Shape::Q8, Shape::Q9, Shape::T10, Shape::H20, Shape::H27] {
+        let (mut d, p) = model(2, 0.0, small(s));
+        let u: Vec<f64> = d.coords().data.chunks(s.dim()).flat_map(exact).collect();
+        d.field_mut(names::DISPLACEMENT).unwrap().data = u;
+        let (_, r) = cpu::assemble(&mut d, &p).unwrap();
+        let ends = |x: &[f64]| x[0] < 1e-9 || x[0] > 1.0 - 1e-9;
+        for (n, x) in d.coords().data.chunks(s.dim()).enumerate() {
+            if !ends(x) {
+                let f = max_abs(&r[s.dim() * n..s.dim() * (n + 1)]);
+                assert!(f < 1e-12 * max_abs(&r), "{s:?}: {f:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn stiffness_is_the_derivative_of_the_residual() {
+    for s in Shape::ALL {
+        for element in [neo_ul as fn(Shape) -> Solid, neo_tl] {
+            let (mut d, p) = model(1, 0.03, element(s));
+            deform(&mut d, &STRETCH, 1.0, 0.02);
+            let (k, _) = cpu::assemble(&mut d, &p).unwrap();
+            let k = dense(&k);
+            let h = 1e-6;
+            // a handful of columns is enough
+            for j in (0..d.num_dofs()).step_by(d.num_dofs() / 8) {
+                let mut r = [1.0, -1.0].map(|sign| {
+                    d.field_mut(names::DISPLACEMENT).unwrap().data[j] += sign * h;
+                    let r = cpu::assemble(&mut d, &p).unwrap().1;
+                    d.field_mut(names::DISPLACEMENT).unwrap().data[j] -= sign * h;
+                    r
+                });
+                let (lo, hi) = (r[1].clone(), &mut r[0]);
+                hi.iter_mut()
+                    .zip(&lo)
+                    .for_each(|(a, b)| *a = (*a - b) / (2.0 * h));
+                let col: Vec<f64> = k.iter().map(|row| row[j]).collect();
+                close(hi, &col, 1e-7, element(s).name());
+            }
+        }
+    }
+}
+
+#[test]
+fn total_and_updated_lagrangian_agree() {
+    for s in Shape::ALL {
+        let [a, b] = [neo_ul(s), neo_tl(s)].map(|e| {
+            let (mut d, p) = model(2, 0.03, e);
+            deform(&mut d, &STRETCH, 1.0, 0.02);
+            let (k, r) = cpu::assemble(&mut d, &p).unwrap();
+            (k.values, r)
+        });
+        close(&a.0, &b.0, 1e-12, s.name());
+        close(&a.1, &b.1, 1e-12, s.name());
+    }
+}
+
+/// Plane strain is a slice of a 3-D model that cannot move in z, scaled by the
+/// thickness.
+#[test]
+fn q4_is_a_slice_of_hex8() {
+    let thickness = 0.25;
+    for (finite, distort) in [(false, 0.0), (true, 0.0), (false, 0.05), (true, 0.05)] {
+        let element = if finite { neo_ul } else { small };
+        let (mut flat, pf) = model(2, distort, element(Shape::Q4));
+        flat.field_mut("thickness").unwrap().fill(thickness);
+        deform(&mut flat, &STRETCH, 1.0, 0.02);
+        let (_, rf) = cpu::assemble(&mut flat, &pf).unwrap();
+
+        let (mut coords, conn) = box_hex8(2, 2, 1, 1.0, 1.0, thickness);
+        let mut u = vec![0.0; coords.len()];
+        let uf = &flat.field(names::DISPLACEMENT).unwrap().data;
+        for n in 0..coords.len() / 3 {
+            let m = n % 9; // both meshes number x first, then y
+            coords[3 * n..3 * n + 2].copy_from_slice(&flat.coords().data[2 * m..2 * m + 2]);
+            u[3 * n..3 * n + 2].copy_from_slice(&uf[2 * m..2 * m + 2]);
+        }
+        let plugin = match finite {
+            false => Hex8Plugin::new(LinearElastic),
+            true => Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial).unwrap(),
+        };
+        let mut d = GlobalData::new(3, 3, coords).unwrap();
+        d.add_block("b", 8, &conn, &[plugin.name()]).unwrap();
+        let mut p = PluginManager::new();
+        p.add(plugin).unwrap();
+        p.setup(&mut d).unwrap();
+        d.field_mut("youngs_modulus").unwrap().fill(E);
+        d.field_mut("poisson_ratio").unwrap().fill(NU);
+        d.field_mut(names::DISPLACEMENT).unwrap().data = u;
+        let (_, r) = cpu::assemble(&mut d, &p).unwrap();
+        // the two layers of nodes share the force
+        let sum: Vec<f64> = (0..18)
+            .map(|i| r[i / 2 * 3 + i % 2] + r[(i / 2 + 9) * 3 + i % 2])
+            .collect();
+        close(&rf, &sum, 1e-12, "force");
+        let stress = |d: &GlobalData| d.field("stress").unwrap().data.clone();
+        if distort == 0.0 {
+            // Solid averages by volume, Hex8 over the points
+            close(&stress(&flat), &stress(&d), 1e-12, "stress");
+        }
+    }
+}
+
+/// Stress grows with a history variable that counts committed steps.
+struct Hardening;
+impl ConstitutiveLaw for Hardening {
+    fn name(&self) -> &str {
+        "hardening"
+    }
+    fn fields(&self) -> Vec<FieldSpec> {
+        Vec::new()
+    }
+    fn num_state(&self) -> usize {
+        2
+    }
+    fn wgsl(&self) -> String {
+        "fn constitutive_law(mp: ptr<function, MaterialPoint>) {
+            let m = 1.0 + (*mp).state[0];
+            for (var i = 0u; i < 6u; i++) {
+                (*mp).stress[i] = m * (*mp).strain[i];
+                (*mp).tangent[7u * i] = m;
+            }
+            (*mp).state[0] += 1.0;
+            (*mp).state[1] = real((*mp).qp) + (*mp).strain[0];
+        }"
+        .into()
+    }
+    fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
+        Some(self)
+    }
+}
+impl CpuConstitutiveLaw for Hardening {
+    fn evaluate(&self, _: &GlobalData, mp: &mut MaterialPoint) {
+        let m = 1.0 + mp.state[0];
+        for i in 0..6 {
+            mp.stress[i] = m * mp.strain[i];
+            mp.tangent[i][i] = m;
+        }
+        mp.state[0] += 1.0;
+        mp.state[1] = mp.qp as f64 + mp.strain[0];
+    }
+}
+
+#[test]
+fn gpu_matches_cpu() {
+    let Ok(ctx) = GpuContext::new() else {
+        eprintln!("skipping GPU test: no adapter");
+        return;
+    };
+    let mut precisions = vec![(Precision::F32, 2e-5)];
+    if ctx.supports_f64() {
+        precisions.push((Precision::F64, 1e-12));
+    }
+    let hardening = |s| Solid::new(s, Hardening);
+    for s in Shape::ALL {
+        for element in [small as fn(Shape) -> Solid, neo_tl, neo_ul, hardening] {
+            for &(precision, tol) in &precisions {
+                let (mut d, p) = model(2, 0.03, element(s));
+                if s.dim() == 2 {
+                    let t = &mut d.field_mut("thickness").unwrap().data;
+                    t.iter_mut()
+                        .enumerate()
+                        .for_each(|(i, t)| *t = 1.0 + 0.3 * rnd(i));
+                }
+                deform(&mut d, &STRETCH, 1.0, 0.02);
+                let name = format!("{} {precision:?}", element(s).name());
+                let mut dg = d.clone();
+                let asm = GpuAssembler::with_precision(&ctx, &dg, &p, precision).unwrap();
+                let state = format!("{}_state", element(s).name());
+                // the second pass starts from the history of the first
+                for _ in 0..2 {
+                    let (k, r) = cpu::assemble(&mut d, &p).unwrap();
+                    asm.assemble();
+                    close(
+                        &asm.download_stiffness().unwrap().values,
+                        &k.values,
+                        tol,
+                        &name,
+                    );
+                    close(&asm.download_residual().unwrap(), &r, tol, &name);
+                    let fields = ["stress", &state];
+                    for f in fields.iter().filter(|f| d.field(f).is_ok()) {
+                        asm.download_field(&mut dg, f).unwrap();
+                        close(
+                            &dg.field(f).unwrap().data,
+                            &d.field(f).unwrap().data,
+                            tol,
+                            &name,
+                        );
+                    }
+                    cpu::run_stage(&mut d, &p, COMMIT_STATE).unwrap();
+                    asm.run_stage(COMMIT_STATE);
+                }
+            }
+        }
+    }
+}
+
+/// Different shapes in one model, each with its own tables.
+#[test]
+fn shapes_can_be_mixed() {
+    let mut coords = Vec::new();
+    let mut blocks = Vec::new();
+    for s in [Shape::Q4, Shape::Q8, Shape::Q9] {
+        let base = (coords.len() / 2) as u32;
+        let (x, conn) = box_mesh(s, [3, 2, 0], [1.0; 3]);
+        coords.extend(x);
+        blocks.push((s, conn.iter().map(|n| n + base).collect::<Vec<_>>()));
+    }
+    let mut d = GlobalData::new(2, 2, coords).unwrap();
+    let mut p = PluginManager::new();
+    for (s, conn) in &blocks {
+        d.add_block(s.name(), s.num_nodes(), conn, &[small(*s).name()])
+            .unwrap();
+        p.add(SolidPlugin::from(small(*s))).unwrap();
+    }
+    p.setup(&mut d).unwrap();
+    deform(&mut d, &STRETCH, 1.0, 0.0);
+    let (k, r) = cpu::assemble(&mut d, &p).unwrap();
+    let sig = &d.field("stress").unwrap().data;
+    sig.chunks(6)
+        .for_each(|e| close(e, &sig[..6], 1e-12, "stress"));
+    let Ok(ctx) = GpuContext::new() else {
+        eprintln!("skipping GPU test: no adapter");
+        return;
+    };
+    let asm = GpuAssembler::new(&ctx, &d, &p).unwrap();
+    asm.assemble();
+    close(
+        &asm.download_stiffness().unwrap().values,
+        &k.values,
+        1e-5,
+        "K",
+    );
+    close(&asm.download_residual().unwrap(), &r, 1e-5, "R");
+}
+
+/// Cantilever under an end load, solved with SA-AMG-PCG: Timoshenko beam
+/// theory, except for T4, which is too stiff in bending.
+#[test]
+fn cantilever_with_amg() {
+    let (l, load) = (8.0, 1e-3);
+    for s in Shape::ALL {
+        let (coords, conn) = box_mesh(
+            s,
+            if s.dim() == 2 {
+                [128, 16, 0]
+            } else {
+                [16, 2, 2]
+            },
+            [l, 1.0, 1.0],
+        );
+        let dim = s.dim();
+        let mut d = GlobalData::new(dim, dim, coords).unwrap();
+        let element = small(s);
+        d.add_block("b", s.num_nodes(), &conn, &[element.name()])
+            .unwrap();
+        let mut p = PluginManager::new();
+        p.add(SolidPlugin::from(element)).unwrap();
+        p.setup(&mut d).unwrap();
+        d.field_mut("youngs_modulus").unwrap().fill(E);
+        d.field_mut("poisson_ratio").unwrap().fill(NU);
+        let at = |d: &GlobalData, x: f64| -> Vec<usize> {
+            let hit = |p: &[f64]| (p[0] - x).abs() < 1e-9;
+            let c = d.coords().data.chunks(dim).enumerate();
+            c.filter(|(_, p)| hit(p)).map(|(n, _)| n).collect()
+        };
+        let (root, tip) = (at(&d, 0.0), at(&d, l));
+        for &n in &tip {
+            let f = load / tip.len() as f64;
+            d.field_mut(names::EXTERNAL_FORCE).unwrap().set(n, 1, f);
+        }
+        let (mut k, r) = cpu::assemble(&mut d, &p).unwrap();
+        let mut rhs: Vec<f64> = r.iter().map(|r| -r).collect();
+        let bc: Vec<_> = (root.iter())
+            .flat_map(|&n| (0..dim).map(move |c| (dim * n + c, 0.0)))
+            .collect();
+        solver::apply_dirichlet(&mut k, &mut rhs, &bc);
+        let mut u = vec![0.0; d.num_dofs()];
+        let stats = solver::amg_pcg(&k, &d, &rhs, &mut u, 1e-10, 200).unwrap();
+        assert!(stats.iterations < 60, "{s:?} {stats:?}");
+        let tip_u = tip.iter().map(|n| u[dim * n + 1]).sum::<f64>() / tip.len() as f64;
+        let em = if dim == 2 { E / (1.0 - NU * NU) } else { E };
+        let g = E / (2.0 * (1.0 + NU));
+        let beam = load * l * l * l / (3.0 * em / 12.0) + load * l / (5.0 / 6.0 * g);
+        let ratio = tip_u / beam;
+        println!(
+            "{s:?}: {} iterations, {ratio:.4} x beam theory",
+            stats.iterations
+        );
+        let expected = match s {
+            Shape::T4 => 0.3..0.95,
+            _ => 0.98..1.01,
+        };
+        assert!(expected.contains(&ratio), "{s:?}: {ratio}");
+    }
+}

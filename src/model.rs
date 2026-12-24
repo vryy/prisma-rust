@@ -7,7 +7,7 @@
 //! the numbers used in the input file are kept as labels.
 
 use crate::data::{GlobalData, names};
-use crate::elements::{Hex8, Hex8Plugin, hex8};
+use crate::elements::{Hex8, Hex8Plugin, Shape, Solid, SolidPlugin, hex8};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
@@ -23,6 +23,33 @@ pub enum ElementType {
     Hex8,
     /// [`Hex8::reduced`], one point and hourglass control.
     Hex8Reduced,
+    /// [`Solid`]; the 2-D shapes are plane strain.
+    Solid(Shape),
+}
+
+impl ElementType {
+    /// Spatial dimension, 2 or 3.
+    pub fn dim(self) -> usize {
+        match self {
+            Self::Hex8 | Self::Hex8Reduced => 3,
+            Self::Solid(s) => s.dim(),
+        }
+    }
+    pub fn num_nodes(self) -> usize {
+        match self {
+            Self::Hex8 | Self::Hex8Reduced => 8,
+            Self::Solid(s) => s.num_nodes(),
+        }
+    }
+    /// `integral(N_a) dV` (area in 2-D); `None` if the element is inverted.
+    fn nodal_volumes(self, x: &[[f64; 3]]) -> Option<Vec<f64>> {
+        match self {
+            Self::Hex8 | Self::Hex8Reduced => {
+                hex8::nodal_volumes(x.try_into().ok()?).map(|v| v.to_vec())
+            }
+            Self::Solid(s) => s.nodal_volumes(x),
+        }
+    }
 }
 
 /// Isotropic material model, by its small-strain constants.
@@ -45,6 +72,8 @@ pub struct Material {
 pub struct Section {
     pub elem_set: String,
     pub material: String,
+    /// Used by 2-D elements only.
+    pub thickness: f64,
 }
 
 /// Time incrementation of a static step.
@@ -81,8 +110,9 @@ pub struct Model {
     pub title: String,
     pub coords: Vec<[f64; 3]>,
     pub node_labels: Vec<u32>,
-    /// Hex8 connectivity (node indices), in the node order of [`Hex8`].
-    pub elements: Vec<[u32; 8]>,
+    /// Connectivity (node indices), in the node order of [`Hex8`] or [`Shape`].
+    /// All elements must have the same dimension; in 2-D, z must be zero.
+    pub elements: Vec<Vec<u32>>,
     pub elem_types: Vec<ElementType>,
     pub elem_labels: Vec<u32>,
     /// Sorted node indices.
@@ -119,8 +149,33 @@ fn err<T>(m: String) -> Result<T> {
     Err(Error::Mesh(m))
 }
 
-/// The element for a material and formulation. Neo-Hooke is always finite strain.
-fn element(law: Law, nlgeom: bool, ty: ElementType) -> Result<Hex8> {
+/// Add the element for a material and formulation, unless it is there already,
+/// and return its kernel name. Neo-Hooke is always finite strain.
+fn add_element(
+    plugins: &mut PluginManager,
+    law: Law,
+    nlgeom: bool,
+    ty: ElementType,
+) -> Result<String> {
+    fn add(plugins: &mut PluginManager, plugin: impl Plugin + 'static) -> Result<String> {
+        let kernel = plugin.name().to_string();
+        if plugins.kernel(&kernel).is_err() {
+            plugins.add(plugin)?;
+        }
+        Ok(kernel)
+    }
+    if let ElementType::Solid(s) = ty {
+        let e = match (law, nlgeom) {
+            (Law::Elastic { .. }, false) => Solid::new(s, LinearElastic),
+            (Law::Elastic { .. }, true) => {
+                Solid::with_kinematics(s, UpdatedLagrangian, StVenantKirchhoff::Spatial)?
+            }
+            (Law::NeoHooke { .. }, _) => {
+                Solid::with_kinematics(s, UpdatedLagrangian, NeoHookean::Spatial)?
+            }
+        };
+        return add(plugins, SolidPlugin::from(e));
+    }
     let e = match (law, nlgeom) {
         (Law::Elastic { .. }, false) => Hex8::new(LinearElastic),
         (Law::Elastic { .. }, true) => {
@@ -128,10 +183,11 @@ fn element(law: Law, nlgeom: bool, ty: ElementType) -> Result<Hex8> {
         }
         (Law::NeoHooke { .. }, _) => Hex8::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?,
     };
-    Ok(match ty {
-        ElementType::Hex8 => e,
+    let e = match ty {
         ElementType::Hex8Reduced => e.reduced(),
-    })
+        _ => e,
+    };
+    add(plugins, Hex8Plugin::from(e))
 }
 
 impl Model {
@@ -143,12 +199,16 @@ impl Model {
     ///   left out, as they would make `K` singular ([`Analysis::node_map`]).
     /// * Kernels are `hex8_elastic` in small strain, `hex8_ul_svk` or
     ///   `hex8_ul_neo_hooke` with `nlgeom`, and `hex8r_...` for reduced
-    ///   integration. `stress` is the Cauchy stress in all of them, and
+    ///   integration; `h20_...` etc. for the other shapes. `stress` is the Cauchy stress in all of them, and
     ///   `von_mises` runs in the post-processing stage.
     /// * Gravity becomes consistent nodal forces in `external_force`. It is a
     ///   dead load on the reference mass, so this is exact for finite strain.
     pub fn build(&self) -> Result<Analysis> {
         let nlgeom = self.step.as_ref().is_some_and(|s| s.nlgeom);
+        let dim = self.elem_types.first().map_or(3, |t| t.dim());
+        if self.elem_types.iter().any(|t| t.dim() != dim) {
+            return err("2-D and 3-D elements cannot be used in the same model".into());
+        }
         let mut warnings = self.warnings.clone();
 
         // nodes
@@ -173,17 +233,25 @@ impl Model {
                 "{unused} node(s) belong to no element and are left out"
             ));
         }
+        if dim == 2
+            && let Some(n) = (0..used.len()).find(|&n| used[n] && self.coords[n][2] != 0.0)
+        {
+            return err(format!(
+                "node {} of a 2-D element is not in the plane z = 0",
+                self.node_labels[n]
+            ));
+        }
         let coords = (self.coords.iter().zip(&used))
             .filter(|(_, u)| **u)
-            .flat_map(|(x, _)| *x)
+            .flat_map(|(x, _)| x[..dim].to_vec())
             .collect();
-        let mut data = GlobalData::new(3, 3, coords)?;
+        let mut data = GlobalData::new(dim, dim, coords)?;
 
         // one block per section and element type
         let mut plugins = PluginManager::new();
         plugins.add(VonMisesPlugin)?;
         let mut elem_map = vec![u32::MAX; self.elements.len()];
-        let mut props = Vec::with_capacity(self.elements.len()); // E, nu, density
+        let mut props = Vec::with_capacity(self.elements.len()); // E, nu, density, thickness
         for s in &self.sections {
             let name = &s.material;
             let Some(mat) = self.materials.get(name) else {
@@ -201,7 +269,15 @@ impl Model {
             let Some(set) = self.elem_sets.get(&s.elem_set) else {
                 return err(format!("element set '{}' is not defined", s.elem_set));
             };
-            for ty in [ElementType::Hex8, ElementType::Hex8Reduced] {
+            // in order of first appearance
+            let mut types: Vec<ElementType> = Vec::new();
+            for &e in set {
+                let ty = self.elem_types[e as usize];
+                if !types.contains(&ty) {
+                    types.push(ty);
+                }
+            }
+            for ty in types {
                 let mut conn = Vec::new();
                 for &e in set {
                     let e = e as usize;
@@ -215,19 +291,13 @@ impl Model {
                         ));
                     }
                     elem_map[e] = props.len() as u32;
-                    props.push((young, poisson, mat.density));
-                    let nodes = self.elements[e];
-                    conn.extend(nodes.map(|n| node_map[n as usize].expect("node is used")));
+                    props.push((young, poisson, mat.density, s.thickness));
+                    let nodes = self.elements[e].iter();
+                    conn.extend(nodes.map(|&n| node_map[n as usize].expect("node is used")));
                 }
-                if conn.is_empty() {
-                    continue;
-                }
-                let plugin = Hex8Plugin::from(element(law, nlgeom, ty)?);
-                let kernel = plugin.name().to_string();
-                if plugins.kernel(&kernel).is_err() {
-                    plugins.add(plugin)?;
-                }
-                data.add_block(&s.elem_set, 8, &conn, &[&kernel, "von_mises"])?;
+                let kernel = add_element(&mut plugins, law, nlgeom, ty)?;
+                let kernels = [&kernel, "von_mises"];
+                data.add_block(&s.elem_set, ty.num_nodes(), &conn, &kernels)?;
             }
         }
         if let Some(e) = elem_map.iter().position(|&e| e == u32::MAX) {
@@ -240,15 +310,20 @@ impl Model {
         data.field_mut("youngs_modulus")?.data = props.iter().map(|p| p.0).collect();
         data.field_mut("poisson_ratio")?.data = props.iter().map(|p| p.1).collect();
         data.field_mut("density")?.data = props.iter().map(|p| p.2.unwrap_or(0.0)).collect();
+        if dim == 2 {
+            data.register_field(FieldSpec::element("thickness", 1))?;
+            data.field_mut("thickness")?.data = props.iter().map(|p| p.3).collect();
+        }
 
         // loads
         let mut volumes = Vec::with_capacity(self.elements.len());
         for (e, nodes) in self.elements.iter().enumerate() {
-            match hex8::nodal_volumes(&nodes.map(|n| self.coords[n as usize])) {
+            let x: Vec<[f64; 3]> = nodes.iter().map(|&n| self.coords[n as usize]).collect();
+            match self.elem_types[e].nodal_volumes(&x) {
                 Some(v) => volumes.push(v),
                 None => {
                     return err(format!(
-                        "element {} is inverted; check its node order",
+                        "element {} is inverted or badly distorted; check its node order",
                         self.elem_labels[e]
                     ));
                 }
@@ -257,36 +332,55 @@ impl Model {
         let force = data.field_mut(names::EXTERNAL_FORCE)?;
         if let Some(step) = &self.step {
             for &(n, c, f) in &step.point_loads {
+                if c >= dim {
+                    return err(format!(
+                        "node {} carries a load in z, but the model is 2-D",
+                        self.node_labels[n as usize]
+                    ));
+                }
                 let Some(m) = node_map[n as usize] else {
                     return err(format!(
                         "node {} carries a load but belongs to no element",
                         self.node_labels[n as usize]
                     ));
                 };
-                force.data[3 * m as usize + c] += f;
+                force.data[dim * m as usize + c] += f;
             }
             for g in &step.gravity {
+                if g.acceleration[dim..].iter().any(|&a| a != 0.0) {
+                    return err("gravity has a z component, but the model is 2-D".into());
+                }
                 for &e in &g.elements {
                     let e = e as usize;
-                    let Some(rho) = props[elem_map[e] as usize].2 else {
+                    let (_, _, density, thickness) = props[elem_map[e] as usize];
+                    let Some(rho) = density else {
                         return err(format!(
                             "element {} has a gravity load but its material has no density",
                             self.elem_labels[e]
                         ));
                     };
-                    for (n, v) in self.elements[e].iter().zip(volumes[e]) {
+                    for (n, v) in self.elements[e].iter().zip(&volumes[e]) {
                         let m = node_map[*n as usize].expect("node is used") as usize;
-                        for c in 0..3 {
-                            force.data[3 * m + c] += rho * v * g.acceleration[c];
+                        let v = if dim == 2 { v * thickness } else { *v };
+                        for c in 0..dim {
+                            force.data[dim * m + c] += rho * v * g.acceleration[c];
                         }
                     }
                 }
             }
         }
 
+        let mut dropped = false;
         let prescribed = (self.constraints.iter())
+            .filter(|&&(_, c, v)| {
+                dropped |= c >= dim && v != 0.0;
+                c < dim
+            })
             .filter_map(|&(n, c, v)| node_map[n as usize].map(|m| (data.dof(m as usize, c), v)))
             .collect();
+        if dropped {
+            return err("a displacement in z is prescribed, but the model is 2-D".into());
+        }
         Ok(Analysis {
             data,
             plugins,

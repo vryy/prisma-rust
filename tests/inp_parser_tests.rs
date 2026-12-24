@@ -1,6 +1,7 @@
 //! Abaqus input parser, keyword by keyword: what is read, and what is rejected
 //! with which message. `inp_model_tests.rs` covers the way into the solver.
 
+use prisma::elements::Shape;
 use prisma::io::abaqus::{parse, read};
 use prisma::model::{ElementType, Increments, Law, Model};
 use std::path::PathBuf;
@@ -248,9 +249,12 @@ fn element() {
     assert_eq!(m.elem_sets["R"], [1]);
     assert!(m.warnings.iter().any(|w| w.contains("hourglass")));
 
-    for ty in ["C3D8I", "C3D8H", "C3D8RH", "C3D4", "C3D20R"] {
+    for ty in [
+        "C3D8I", "C3D8H", "C3D8RH", "C3D6", "C3D20R", "CPS4", "CPE4R",
+    ] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
     }
+    cube_fails("*ELEMENT, TYPE=CPS8\n", &["plane strain only"]);
     cube_fails("*ELEMENT\n", &["TYPE is required"]);
     let e = |line: &str| format!("*ELEMENT, TYPE=C3D8\n{line}\n");
     cube_fails(&e("1, 1,2,3,4,5,6,7,8"), &["element 1 is defined twice"]);
@@ -261,6 +265,37 @@ fn element() {
         &e("2, 1,2,3,4,5,6,7,99"),
         &["<input>:13:", "node 99 is not defined"],
     );
+}
+
+#[test]
+fn other_element_types() {
+    let nodes: String = (1..=27).map(|i| format!("{i}, {i}.\n")).collect();
+    let deck = |ty: &str, data: &str| format!("*NODE\n{nodes}*ELEMENT, TYPE={ty}\n{data}\n");
+    for (ty, shape) in [
+        ("CPE4", Shape::Q4),
+        ("CPE8", Shape::Q8),
+        ("C3D4", Shape::T4),
+        ("C3D10", Shape::T10),
+        ("C3D20", Shape::H20),
+        ("C3D27", Shape::H27),
+    ] {
+        let n = shape.num_nodes();
+        let list = |n: usize| -> String {
+            let v: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+            let lines: Vec<String> = v.chunks(15).map(|c| c.join(", ")).collect();
+            format!("7, {}", lines.join(",\n"))
+        };
+        let m = parse(&deck(ty, &list(n))).unwrap();
+        assert_eq!(m.elem_types, [ElementType::Solid(shape)]);
+        assert_eq!(m.elements[0].len(), n);
+        assert_eq!(
+            m.elements[0][..n.min(20)],
+            Vec::from_iter(0..n.min(20) as u32)
+        );
+        let expected = format!("{n} nodes, found {n} values");
+        fails(&deck(ty, &list(n - 1)), &[ty, &expected]);
+        assert_eq!(m.warnings.len(), usize::from(ty == "CPE4"));
+    }
 }
 
 #[test]
@@ -400,6 +435,15 @@ fn solid_section() {
         &["<input>:12:", "element set 'X'"],
     );
     cube_fails("*SOLID SECTION, ELSET=ALL, MATERIAL=M\n", &["material 'M'"]);
+    assert_eq!(m.sections[0].thickness, 1.0); // blank is the default
+    let m = cube(&format!(
+        "*SOLID SECTION, ELSET=all, MATERIAL=m\n0.5\n{mat}"
+    ));
+    assert_eq!(m.sections[0].thickness, 0.5);
+    cube_fails(
+        &format!("*SOLID SECTION, ELSET=all, MATERIAL=m\n-1.\n{mat}"),
+        &["thickness must be positive"],
+    );
     cube_fails("*SOLID SECTION, ELSET=ALL\n", &["MATERIAL is required"]);
     cube_fails(
         "*SOLID SECTION, ELSET=ALL, MATERIAL=M, ORIENTATION=O\n",

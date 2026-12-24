@@ -20,7 +20,7 @@
 //! The two state fields (elem, Gauss point major, the kinematics' history
 //! before the law's) exist only if either has history. The block then also needs the kernel `hex8_foo_commit`
 //! on the block, which copies `state` to `state_old` in the
-//! [`COMMIT_STATE`] stage.
+//! [`COMMIT_STATE`](crate::COMMIT_STATE) stage.
 
 //!
 //! # Reduced integration
@@ -42,17 +42,15 @@
 //! refers to the undeformed mesh. Use at least four elements through a
 //! thickness that bends.
 
-use crate::constitutive::{
-    COMMIT_STATE, ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint, material_point_wgsl,
-};
+use super::common::{CommitState, Formulation, cross, dot};
+use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
 use crate::data::{GlobalData, names};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::field::{Field, FieldSpec};
-use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
-use crate::kinematics::{IDENTITY, KinematicPoint, Kinematics, SmallStrain, kinematic_point_wgsl};
+use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
+use crate::kinematics::{IDENTITY, Kinematics, SmallStrain};
 use crate::materials::LinearElastic;
 use crate::plugin::Plugin;
-use crate::tensor::mat3;
 use std::sync::Arc;
 
 /// Default hourglass coefficient `c` of [`Hex8::reduced`].
@@ -260,8 +258,7 @@ fn element_kernel(e: u32) {
 /// Hex8 element with given kinematics and constitutive law.
 pub struct Hex8 {
     name: String,
-    kin: Arc<dyn Kinematics>,
-    law: Arc<dyn ConstitutiveLaw>,
+    form: Formulation,
     /// Hourglass coefficient if integration is reduced.
     hourglass: Option<f64>,
 }
@@ -287,18 +284,9 @@ impl Hex8 {
         kin: Arc<dyn Kinematics>,
         law: Arc<dyn ConstitutiveLaw>,
     ) -> Result<Self> {
-        if !law.accepts(kin.strain_measure()) {
-            return Err(Error::Kinematics(format!(
-                "law '{}' does not accept the strain measure {:?} of kinematics '{}'",
-                law.name(),
-                kin.strain_measure(),
-                kin.name()
-            )));
-        }
         Ok(Self {
             name,
-            kin,
-            law,
+            form: Formulation::new(kin, law)?,
             hourglass: None,
         })
     }
@@ -320,28 +308,9 @@ impl Hex8 {
     fn nqp(&self) -> usize {
         if self.hourglass.is_some() { 1 } else { 8 }
     }
-    /// History variables per Gauss point: kinematics, then law.
-    fn num_state(&self) -> usize {
-        self.kin.num_state() + self.law.num_state()
-    }
-    fn state(&self) -> String {
-        format!("{}_state", self.name)
-    }
-    fn state_old(&self) -> String {
-        format!("{}_state_old", self.name)
-    }
-    fn commit_name(&self) -> String {
-        format!("{}_commit", self.name)
-    }
     /// The kernel that commits the history, if there is any.
     fn commit_kernel(&self) -> Option<CommitState> {
-        let ns = self.num_state();
-        (ns > 0).then(|| CommitState {
-            name: self.commit_name(),
-            state: self.state(),
-            state_old: self.state_old(),
-            ncomp: self.nqp() * ns,
-        })
+        self.form.commit_kernel(&self.name, 3, 8, self.nqp())
     }
 }
 
@@ -356,8 +325,7 @@ impl ElementKernel for Hex8 {
         Some(3)
     }
     fn fields(&self) -> Vec<FieldSpec> {
-        let mut f = self.law.fields();
-        f.extend(self.kin.fields());
+        let mut f = self.form.fields();
         f.push(FieldSpec::element("stress", 6));
         if let Some(c) = self.commit_kernel() {
             f.extend(c.fields());
@@ -368,61 +336,26 @@ impl ElementKernel for Hex8 {
         self.commit_kernel().map(|c| c.name).into_iter().collect()
     }
     fn wgsl(&self) -> String {
-        let (nk, nl) = (self.kin.num_state(), self.law.num_state());
-        let (mut load, mut store) = (String::new(), String::new());
-        for (n, ptr, ofs) in [(nk, "kp", 0), (nl, "mp", nk)] {
-            if n > 0 {
-                let at = format!("e, {}u * q + {ofs}u + i", nk + nl);
-                let head = format!("for (var i = 0u; i < {n}u; i++)");
-                let (old, new) = (self.state_old(), self.state());
-                load += &format!(" {head} {{ (*{ptr}).state[i] = {old}_get({at}); }}");
-                store += &format!(" {head} {{ {new}_set({at}, (*{ptr}).state[i]); }}");
-            }
-        }
-        let args =
-            "e: u32, q: u32, kp: ptr<function, KinematicPoint>, mp: ptr<function, MaterialPoint>";
         let nqp = self.nqp();
         format!(
             "const REDUCED: bool = {};\nconst HOURGLASS: real = {:?};\n\
              const NQP: u32 = {nqp}u;\nconst NQP6: u32 = {}u;\nconst NQP8: u32 = {}u;\n\
-             {}{}fn hex8_load_state({args}) {{{load} }}\n\
-             fn hex8_store_state({args}) {{{store} }}\n\
-             // ---- kinematics ----\n{}\n\
-             // ---- constitutive law ----\n{}\n// ---- element ----\n{WGSL}",
+             {}// ---- element ----\n{WGSL}",
             self.hourglass.is_some(),
             self.hourglass.unwrap_or(0.0),
             6 * nqp,
             8 * nqp,
-            kinematic_point_wgsl(self.kin.as_ref()),
-            material_point_wgsl(nl),
-            self.kin.wgsl(),
-            self.law.wgsl(),
+            self.form.wgsl(&self.name, "hex8"),
         )
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
-        (self.kin.cpu().is_some() && self.law.cpu().is_some())
-            .then_some(self as &dyn CpuElementKernel)
+        self.form.has_cpu().then_some(self as &dyn CpuElementKernel)
     }
 }
 
 fn sign(a: usize) -> [f64; 3] {
     let s = |b: bool| if b { 1.0 } else { -1.0 };
     [s((a + 1) & 2 != 0), s(a & 2 != 0), s(a >= 4)]
-}
-
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
 }
 
 /// `integral(N_a) dV` for each node of a Hex8, the consistent nodal weights of
@@ -471,9 +404,6 @@ fn weighted_gradients(x: &[[f64; 3]; 8], q: usize) -> ([[f64; 3]; 8], f64) {
     let g = dn.map(|d| [0, 1, 2].map(|i| (0..3).map(|j| cof[j][i] * d[j]).sum()));
     (g, dot(cols[0], cof[0]))
 }
-
-/// Voigt index of the stress component `(i, j)`.
-const VOIGT: [[usize; 3]; 3] = [[0, 3, 5], [3, 1, 4], [5, 4, 2]];
 
 /// Shear modulus of a law at zero strain.
 fn shear_modulus(law: &dyn CpuConstitutiveLaw, data: &GlobalData, e: usize, ns: usize) -> f64 {
@@ -526,14 +456,14 @@ fn add_hourglass(
 
 impl CpuElementKernel for Hex8 {
     fn compute(&self, data: &GlobalData, e: usize, out: &mut ElementOutput) {
-        let kin = self.kin.cpu().expect("checked in ElementKernel::cpu");
-        let law = self.law.cpu().expect("checked in ElementKernel::cpu");
-        let terms = self.kin.terms();
-        let (nk, ns) = (self.kin.num_state(), self.num_state());
+        let ns = self.form.num_state();
         let nqp = self.nqp();
         let state_old = match ns {
             0 => &[][..],
-            _ => data.field(&self.state_old()).unwrap().entity(e),
+            _ => data
+                .field(&format!("{}_state_old", self.name))
+                .unwrap()
+                .entity(e),
         };
         let mut state = Vec::with_capacity(nqp * ns);
         let xf = data.coords();
@@ -564,148 +494,31 @@ impl CpuElementKernel for Hex8 {
             }
             g.as_flattened_mut().iter_mut().for_each(|g| *g /= vol);
             if let Some(c) = self.hourglass {
-                let mu = shear_modulus(law, data, e, self.law.num_state());
+                let law = self.form.law.cpu().expect("checked in ElementKernel::cpu");
+                let mu = shear_modulus(law, data, e, self.form.law.num_state());
                 add_hourglass(c * mu * vol, &x, &u, &g, out);
             }
-            let h = mat3(|i, j| (0..8).map(|a| u[a][i] * g[a][j]).sum()); // du_i/dx_j
-            let (kin_old, law_old) = state_old[q * ns..(q + 1) * ns].split_at(nk);
-            let mut kp = KinematicPoint::new(e, q, h, kin_old.to_vec());
-            kin.evaluate(data, &mut kp);
-            assert!(
-                (terms.grad_map || kp.grad_map == IDENTITY)
-                    && (terms.disp_map || kp.disp_map == IDENTITY),
-                "{}: kinematics sets a map that its terms() leave off",
-                self.name
+            let stress = self.form.add_point(
+                &self.name,
+                data,
+                (e, q),
+                3,
+                &u,
+                &mut g,
+                vol,
+                state_old,
+                &mut state,
+                out,
             );
-            let mut mp = MaterialPoint {
-                elem: e,
-                qp: q,
-                strain: kp.strain,
-                def_grad: kp.def_grad,
-                stress: [0.0; 6],
-                tangent: [[0.0; 6]; 6],
-                state: law_old.to_vec(),
-            };
-            law.evaluate(data, &mut mp);
-            state.extend_from_slice(&kp.state);
-            state.extend_from_slice(&mp.state);
-            assert_eq!(state.len(), (q + 1) * ns, "{}: state resized", self.name);
-
-            let w = vol * kp.vol;
-            if terms.grad_map {
-                g = g.map(|v| mat_vec(&kp.grad_map, v));
-            }
-            // sg[a] = w sigma g_a
-            let sg = g.map(|v| {
-                [0, 1, 2].map(|i| {
-                    (0..3)
-                        .map(|j| w * mp.stress[VOIGT[i][j]] * v[j])
-                        .sum::<f64>()
-                })
-            });
-            for a in 0..8 {
-                let f = if terms.disp_map {
-                    mat_vec(&kp.disp_map, sg[a])
-                } else {
-                    sg[a]
-                };
-                for i in 0..3 {
-                    out.re[3 * a + i] += f[i];
-                }
-            }
             for c in 0..6 {
-                sig_avg[c] += mp.stress[c] / nqp as f64;
-            }
-            // K_ab += A B_a^T (w C) B_b A^T + (g_a . w sigma g_b) I
-            for b in 0..8 {
-                let mut cb = [[0.0; 3]; 6]; // w C B_b A^T
-                for (row, c) in cb.iter_mut().zip(&mp.tangent) {
-                    for k in 0..3 {
-                        for l in 0..3 {
-                            row[k] += w * c[VOIGT[k][l]] * g[b][l];
-                        }
-                    }
-                    if terms.disp_map {
-                        *row = mat_vec(&kp.disp_map, *row);
-                    }
-                }
-                for a in 0..8 {
-                    let geo = if terms.geometric {
-                        dot(g[a], sg[b])
-                    } else {
-                        0.0
-                    };
-                    for k in 0..3 {
-                        let mut col = [0.0; 3];
-                        for i in 0..3 {
-                            for j in 0..3 {
-                                col[i] += g[a][j] * cb[VOIGT[i][j]][k];
-                            }
-                        }
-                        if terms.disp_map {
-                            col = mat_vec(&kp.disp_map, col);
-                        }
-                        col[k] += geo;
-                        for i in 0..3 {
-                            out.ke[(3 * a + i) * 24 + 3 * b + k] += col[i];
-                        }
-                    }
-                }
+                sig_avg[c] += stress[c] / nqp as f64;
             }
         }
         out.field_writes.push(("stress".into(), sig_avg.to_vec()));
         if ns > 0 {
-            out.field_writes.push((self.state(), state));
+            out.field_writes
+                .push((format!("{}_state", self.name), state));
         }
-    }
-}
-
-/// Accepts the current history: `state_old = state`.
-struct CommitState {
-    name: String,
-    state: String,
-    state_old: String,
-    ncomp: usize,
-}
-
-impl ElementKernel for CommitState {
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn nodes_per_element(&self) -> Option<usize> {
-        Some(8)
-    }
-    fn dim(&self) -> Option<usize> {
-        Some(3)
-    }
-    fn stage(&self) -> Stage {
-        COMMIT_STATE
-    }
-    fn fields(&self) -> Vec<FieldSpec> {
-        vec![
-            FieldSpec::element(&self.state, self.ncomp),
-            FieldSpec::element(&self.state_old, self.ncomp),
-        ]
-    }
-    fn wgsl(&self) -> String {
-        format!(
-            "fn element_kernel(e: u32) {{
-    for (var i = 0u; i < {n}u; i++) {{ {old}_set(e, i, {new}_get(e, i)); }}
-}}",
-            n = self.ncomp,
-            old = self.state_old,
-            new = self.state,
-        )
-    }
-    fn cpu(&self) -> Option<&dyn CpuElementKernel> {
-        Some(self)
-    }
-}
-
-impl CpuElementKernel for CommitState {
-    fn compute(&self, data: &GlobalData, e: usize, out: &mut ElementOutput) {
-        let s = data.field(&self.state).unwrap().entity(e).to_vec();
-        out.field_writes.push((self.state_old.clone(), s));
     }
 }
 

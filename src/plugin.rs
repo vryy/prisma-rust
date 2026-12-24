@@ -63,6 +63,7 @@ impl PluginManager {
             for spec in self.kernels[n].fields() {
                 data.register_field(spec)?;
             }
+            self.kernels[n].init_fields(data)?;
         }
         for b in &data.blocks {
             for kn in &b.kernels {

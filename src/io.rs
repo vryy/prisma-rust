@@ -33,11 +33,16 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
     writeln!(w, "CELL_TYPES {ne}")?;
     for e in 0..ne {
         let t = match (data.dim, data.element_nodes(e).len()) {
-            (3, 8) => 12, // hexahedron
-            (3, 4) => 10, // tetra
-            (2, 4) => 9,  // quad
-            (2, 3) => 5,  // triangle
-            _ => 2,       // poly-vertex fallback
+            (3, 8) => 12,  // hexahedron
+            (3, 4) => 10,  // tetra
+            (2, 4) => 9,   // quad
+            (2, 3) => 5,   // triangle
+            (2, 8) => 23,  // quadratic quad
+            (2, 9) => 28,  // biquadratic quad
+            (3, 10) => 24, // quadratic tetra
+            (3, 20) => 25, // quadratic hexahedron
+            (3, 27) => 29, // triquadratic hexahedron
+            _ => 2,        // poly-vertex fallback
         };
         writeln!(w, "{t}")?;
     }

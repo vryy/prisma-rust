@@ -1,0 +1,363 @@
+//! Shape functions, node order and quadrature of the [`Solid`](super::Solid)
+//! elements.
+//!
+//! | | element | nodes | points | order integrated |
+//! |---|---|---|---|---|
+//! | [`Q4`](Shape::Q4) | bilinear quadrilateral | 4 | 2x2 | 3 |
+//! | [`Q8`](Shape::Q8) | serendipity quadrilateral | 8 | 3x3 | 5 |
+//! | [`Q9`](Shape::Q9) | biquadratic quadrilateral | 9 | 3x3 | 5 |
+//! | [`T4`](Shape::T4) | linear tetrahedron | 4 | 1 | 1 |
+//! | [`T10`](Shape::T10) | quadratic tetrahedron | 10 | 4 | 2 |
+//! | [`H20`](Shape::H20) | serendipity hexahedron | 20 | 3x3x3 | 5 |
+//! | [`H27`](Shape::H27) | triquadratic hexahedron | 27 | 3x3x3 | 5 |
+//!
+//! # Node order
+//!
+//! That of the corresponding VTK cell, which is also the Abaqus order except
+//! for the last seven nodes of the H27:
+//!
+//! * **Q4, Q8, Q9:** corners counter-clockwise; midside nodes of the edges
+//!   1-2, 2-3, 3-4, 4-1; centre.
+//! * **T4, T10:** corners, 4 on the side that 1-2-3 circle counter-clockwise;
+//!   midside nodes of 1-2, 2-3, 3-1, 1-4, 2-4, 3-4.
+//! * **H20, H27:** corners as in [`Hex8`](super::Hex8); midside nodes of the
+//!   bottom edges 1-2, 2-3, 3-4, 4-1, of the top edges 5-6, 6-7, 7-8, 8-5 and of
+//!   the vertical edges 1-5, 2-6, 3-7, 4-8; then for H27 the centres of the
+//!   faces -x, +x, -y, +y, -z, +z and of the element.
+//!
+//! Quadrature points of quadrilaterals and hexahedra are numbered with the
+//! first natural coordinate running fastest.
+
+/// Element shape and interpolation; see the [module docs](self).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shape {
+    Q4,
+    Q8,
+    Q9,
+    T4,
+    T10,
+    H20,
+    H27,
+}
+
+/// Natural coordinates of the corners, midside nodes, faces and centre of a
+/// hexahedron. The first 8 are those of [`Hex8`](super::Hex8).
+const HEX: [[i8; 3]; 27] = [
+    [-1, -1, -1],
+    [1, -1, -1],
+    [1, 1, -1],
+    [-1, 1, -1],
+    [-1, -1, 1],
+    [1, -1, 1],
+    [1, 1, 1],
+    [-1, 1, 1],
+    [0, -1, -1],
+    [1, 0, -1],
+    [0, 1, -1],
+    [-1, 0, -1],
+    [0, -1, 1],
+    [1, 0, 1],
+    [0, 1, 1],
+    [-1, 0, 1],
+    [-1, -1, 0],
+    [1, -1, 0],
+    [1, 1, 0],
+    [-1, 1, 0],
+    [-1, 0, 0],
+    [1, 0, 0],
+    [0, -1, 0],
+    [0, 1, 0],
+    [0, 0, -1],
+    [0, 0, 1],
+    [0, 0, 0],
+];
+const QUAD: [[i8; 3]; 9] = [
+    [-1, -1, 0],
+    [1, -1, 0],
+    [1, 1, 0],
+    [-1, 1, 0],
+    [0, -1, 0],
+    [1, 0, 0],
+    [0, 1, 0],
+    [-1, 0, 0],
+    [0, 0, 0],
+];
+/// The corners each midside node of a T10 lies between.
+const TET_EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]];
+const TET_GRAD: [[f64; 3]; 4] = [
+    [-1.0, -1.0, -1.0],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
+];
+
+impl Shape {
+    pub const ALL: [Shape; 7] = [
+        Shape::Q4,
+        Shape::Q8,
+        Shape::Q9,
+        Shape::T4,
+        Shape::T10,
+        Shape::H20,
+        Shape::H27,
+    ];
+
+    /// Lower-case name, the start of the kernel names.
+    pub fn name(self) -> &'static str {
+        match self {
+            Shape::Q4 => "q4",
+            Shape::Q8 => "q8",
+            Shape::Q9 => "q9",
+            Shape::T4 => "t4",
+            Shape::T10 => "t10",
+            Shape::H20 => "h20",
+            Shape::H27 => "h27",
+        }
+    }
+    /// 2 or 3.
+    pub fn dim(self) -> usize {
+        match self {
+            Shape::Q4 | Shape::Q8 | Shape::Q9 => 2,
+            _ => 3,
+        }
+    }
+    pub fn num_nodes(self) -> usize {
+        match self {
+            Shape::Q4 | Shape::T4 => 4,
+            Shape::Q8 => 8,
+            Shape::Q9 => 9,
+            Shape::T10 => 10,
+            Shape::H20 => 20,
+            Shape::H27 => 27,
+        }
+    }
+    fn is_tet(self) -> bool {
+        matches!(self, Shape::T4 | Shape::T10)
+    }
+
+    /// Natural coordinates of the nodes: `[-1, 1]` in each direction, or
+    /// `r, s, t >= 0, r + s + t <= 1` for tetrahedra. Unused ones are zero.
+    pub fn node_coords(self) -> Vec<[f64; 3]> {
+        let n = self.num_nodes();
+        if self.is_tet() {
+            let corners = [[0.0; 3], TET_GRAD[1], TET_GRAD[2], TET_GRAD[3]];
+            let mids =
+                TET_EDGES.map(|[a, b]| [0, 1, 2].map(|i| 0.5 * (corners[a][i] + corners[b][i])));
+            return corners.into_iter().chain(mids).take(n).collect();
+        }
+        let table: &[[i8; 3]] = if self.dim() == 2 { &QUAD } else { &HEX };
+        table[..n].iter().map(|x| x.map(f64::from)).collect()
+    }
+
+    /// Integration points: natural coordinates and weight. The weights add up
+    /// to the volume of the reference element.
+    pub fn quadrature(self) -> Vec<([f64; 3], f64)> {
+        let line: &[(f64, f64)] = match self {
+            Shape::T4 => return vec![([0.25; 3], 1.0 / 6.0)],
+            Shape::T10 => {
+                let b = (5.0 - 5f64.sqrt()) / 20.0;
+                return (0..4)
+                    .map(|q| {
+                        let x = |i| if i + 1 == q { 1.0 - 3.0 * b } else { b };
+                        ([x(0), x(1), x(2)], 1.0 / 24.0)
+                    })
+                    .collect();
+            }
+            Shape::Q4 => &[(-1.0 / 3.0, 1.0), (1.0 / 3.0, 1.0)],
+            _ => &[(-0.6, 5.0 / 9.0), (0.0, 8.0 / 9.0), (0.6, 5.0 / 9.0)],
+        };
+        // the table holds sign(x) x^2
+        let x = |i: usize| line[i].0.abs().sqrt().copysign(line[i].0);
+        let n = line.len();
+        let mut points = Vec::new();
+        for k in 0..if self.dim() == 3 { n } else { 1 } {
+            for j in 0..n {
+                for i in 0..n {
+                    let (z, wz) = match self.dim() {
+                        3 => (x(k), line[k].1),
+                        _ => (0.0, 1.0),
+                    };
+                    points.push(([x(i), x(j), z], line[i].1 * line[j].1 * wz));
+                }
+            }
+        }
+        points
+    }
+
+    /// Shape functions and their derivatives in natural coordinates at `x`.
+    pub fn eval(self, x: [f64; 3]) -> (Vec<f64>, Vec<[f64; 3]>) {
+        let n = self.num_nodes();
+        if self.is_tet() {
+            let l = [1.0 - x[0] - x[1] - x[2], x[0], x[1], x[2]];
+            if self == Shape::T4 {
+                return (l.to_vec(), TET_GRAD.to_vec());
+            }
+            let corners = (0..4).map(|a| {
+                let d = TET_GRAD[a].map(|g| (4.0 * l[a] - 1.0) * g);
+                (l[a] * (2.0 * l[a] - 1.0), d)
+            });
+            let mids = TET_EDGES.iter().map(|&[a, b]| {
+                let d = [0, 1, 2].map(|i| 4.0 * (TET_GRAD[a][i] * l[b] + l[a] * TET_GRAD[b][i]));
+                (4.0 * l[a] * l[b], d)
+            });
+            return corners.chain(mids).unzip();
+        }
+        let dim = self.dim();
+        (self.node_coords().iter().take(n))
+            .map(|s| {
+                // one factor per direction, times (s . x - dim + 1) at serendipity corners
+                let mut f = [1.0; 3];
+                let mut df = [0.0; 3];
+                for i in 0..dim {
+                    (f[i], df[i]) = match (self, s[i] != 0.0) {
+                        (Shape::Q9 | Shape::H27, true) => {
+                            (0.5 * x[i] * (x[i] + s[i]), x[i] + 0.5 * s[i])
+                        }
+                        (_, true) => (0.5 * (1.0 + s[i] * x[i]), 0.5 * s[i]),
+                        (_, false) => (1.0 - x[i] * x[i], -2.0 * x[i]),
+                    };
+                }
+                let p = f[0] * f[1] * f[2];
+                let dp = [
+                    df[0] * f[1] * f[2],
+                    f[0] * df[1] * f[2],
+                    f[0] * f[1] * df[2],
+                ];
+                let is_corner = s[..dim].iter().all(|&v| v != 0.0);
+                if matches!(self, Shape::Q8 | Shape::H20) && is_corner {
+                    let c = (0..dim).map(|i| s[i] * x[i]).sum::<f64>() - (dim - 1) as f64;
+                    return (p * c, [0, 1, 2].map(|i| dp[i] * c + p * s[i]));
+                }
+                (p, dp)
+            })
+            .unzip()
+    }
+
+    /// `integral(N_a) dV` for each node of an element with nodes at `x`, the
+    /// consistent nodal weights of a uniform body force (area in 2-D). `None`
+    /// if the element is inverted or badly distorted at an integration point.
+    pub(crate) fn nodal_volumes(self, x: &[[f64; 3]]) -> Option<Vec<f64>> {
+        let mut v = vec![0.0; self.num_nodes()];
+        for (xi, w) in self.quadrature() {
+            let (n, dn) = self.eval(xi);
+            let mut g = vec![[0.0; 3]; n.len()];
+            let det = gradients(self.dim(), x, &dn, &mut g);
+            if det.is_nan() || det <= 0.0 {
+                return None;
+            }
+            v.iter_mut().zip(&n).for_each(|(v, n)| *v += n * w * det);
+        }
+        Some(v)
+    }
+}
+
+/// Gradients `dN_a/dx` from the derivatives `dn` in natural coordinates;
+/// returns the Jacobian determinant. In 2-D the third direction is unit.
+pub(crate) fn gradients(dim: usize, x: &[[f64; 3]], dn: &[[f64; 3]], g: &mut [[f64; 3]]) -> f64 {
+    use super::common::{cross, dot};
+    let mut c = [[0.0; 3]; 3]; // columns of J
+    if dim == 2 {
+        c[2][2] = 1.0;
+    }
+    for (x, d) in x.iter().zip(dn) {
+        for j in 0..dim {
+            for i in 0..dim {
+                c[j][i] += x[i] * d[j];
+            }
+        }
+    }
+    let cof = [cross(c[1], c[2]), cross(c[2], c[0]), cross(c[0], c[1])]; // det(J) J^-T
+    let det = dot(c[0], cof[0]);
+    for (g, d) in g.iter_mut().zip(dn) {
+        *g = [0, 1, 2].map(|i| (0..dim).map(|j| cof[j][i] * d[j]).sum::<f64>() / det);
+    }
+    det
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shape_functions_interpolate_the_nodes() {
+        for s in Shape::ALL {
+            let x = s.node_coords();
+            assert_eq!(x.len(), s.num_nodes());
+            for (b, &xb) in x.iter().enumerate() {
+                for (a, n) in s.eval(xb).0.iter().enumerate() {
+                    let delta = if a == b { 1.0 } else { 0.0 };
+                    assert!((n - delta).abs() < 1e-14, "{s:?} N{a} at node {b}: {n}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shape_functions_are_complete_and_differentiated_correctly() {
+        for s in Shape::ALL {
+            let p = [0.13, 0.27, if s.dim() == 3 { 0.31 } else { 0.0 }];
+            let (n, dn) = s.eval(p);
+            let nodes = s.node_coords();
+            let quadratic = s.num_nodes() > 4;
+            // 1, x_i and, for the quadratic ones, x_i x_j are reproduced
+            assert!((n.iter().sum::<f64>() - 1.0).abs() < 1e-14);
+            for i in 0..s.dim() {
+                let v: f64 = n.iter().zip(&nodes).map(|(n, x)| n * x[i]).sum();
+                assert!((v - p[i]).abs() < 1e-14, "{s:?}");
+                for j in (0..s.dim()).filter(|_| quadratic) {
+                    let v: f64 = n.iter().zip(&nodes).map(|(n, x)| n * x[i] * x[j]).sum();
+                    assert!((v - p[i] * p[j]).abs() < 1e-14, "{s:?}");
+                }
+                let h = 1e-5;
+                let (mut lo, mut hi) = (p, p);
+                lo[i] -= h;
+                hi[i] += h;
+                let (lo, hi) = (s.eval(lo).0, s.eval(hi).0);
+                for a in 0..n.len() {
+                    let fd = (hi[a] - lo[a]) / (2.0 * h);
+                    assert!((fd - dn[a][i]).abs() < 1e-9, "{s:?} dN{a}/dx{i}");
+                }
+            }
+            assert!(dn.iter().all(|d| d[s.dim()..].iter().all(|&v| v == 0.0)));
+        }
+    }
+
+    /// Every monomial up to the degree in the module docs.
+    #[test]
+    fn quadrature_is_exact_to_its_order() {
+        let factorial = |n: i32| (1..=n).map(f64::from).product::<f64>();
+        for s in Shape::ALL {
+            let order = match s {
+                Shape::Q4 => 3,
+                Shape::T4 => 1,
+                Shape::T10 => 2,
+                _ => 5,
+            };
+            for i in 0..=order {
+                for j in 0..=order - i {
+                    for k in 0..=if s.dim() == 3 { order - i - j } else { 0 } {
+                        let q: f64 = (s.quadrature().iter())
+                            .map(|(x, w)| w * x[0].powi(i) * x[1].powi(j) * x[2].powi(k))
+                            .sum();
+                        let line = |n: i32| {
+                            if n % 2 == 0 {
+                                2.0 / f64::from(n + 1)
+                            } else {
+                                0.0
+                            }
+                        };
+                        let exact = match (s.is_tet(), s.dim()) {
+                            (true, _) => {
+                                factorial(i) * factorial(j) * factorial(k)
+                                    / factorial(i + j + k + 3)
+                            }
+                            (_, 2) => line(i) * line(j),
+                            _ => line(i) * line(j) * line(k),
+                        };
+                        assert!((q - exact).abs() < 1e-14, "{s:?} {i}{j}{k}: {q} {exact}");
+                    }
+                }
+            }
+        }
+    }
+}
