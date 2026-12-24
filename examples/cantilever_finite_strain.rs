@@ -17,6 +17,11 @@
 //! line search. Should that step fail, as it does with `--no-line-search`, it is
 //! halved like any other and the full load is reached in several steps.
 //!
+//! Load steps with line search also list their Newton iterations: the length of
+//! the step taken (1 is a full Newton step), the CG iterations, the norm of the
+//! residual and the tip displacement afterwards. Only the last of these states
+//! is in equilibrium with the load.
+//!
 //! Each load step is compared with the elastica, the exact solution for an
 //! inextensible beam without shear. This beam also stretches and shears, so at
 //! full load it deflects 1 to 2 % further.
@@ -407,8 +412,18 @@ fn main() -> Result<()> {
         for (f, u) in force.iter_mut().zip(&unit_load) {
             *f = next * bending * u;
         }
+        // tip (deflection, shortening) / L
+        let tip_of = |d: &GlobalData| {
+            let u = d.field(names::DISPLACEMENT).unwrap();
+            let mean = |c| 0.0 - tip.iter().map(|&(n, w)| w * u.get(n, c)).sum::<f64>() / LEN;
+            (mean(up), mean(0))
+        };
+        // every linear solve: tip before it, CG iterations
+        let mut solves = Vec::new();
         let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
-            solver.solve(k, d, rhs, du)
+            let its = solver.solve(k, d, rhs, du)?;
+            solves.push((tip_of(d), its));
+            Ok(its)
         };
         let result = Statics::new(&mut data, &plugins, &bc)
             .gpu(Some(&asm))
@@ -422,21 +437,41 @@ fn main() -> Result<()> {
                         "{next:7.3}  full steps failed after {} iterations: line search",
                         stats.discarded
                     );
+                    println!(
+                        "         iteration  step length    CG       |R|  deflection  shortening"
+                    );
+                    // without those of the failed attempt
+                    let solves = &solves[solves.len() - newton.iterations..];
+                    let start = solves[0].0;
+                    println!(
+                        "         {:9}  {:11}  {:4}  {:8.1e}  {:10.4}  {:10.4}",
+                        "start", "", "", newton.residuals[0], start.0, start.1
+                    );
+                    for (i, &(_, cg)) in solves.iter().enumerate() {
+                        let (w, s) = solves.get(i + 1).map_or_else(|| tip_of(&data), |s| s.0);
+                        println!(
+                            "         {:9}  {:11.4}  {cg:4}  {:8.1e}  {w:10.4}  {s:10.4}",
+                            i + 1,
+                            newton.steps[i],
+                            newton.residuals[i + 1]
+                        );
+                    }
+                    println!(
+                        "         steps shortened {} times in total",
+                        newton.backtracks
+                    );
                 }
                 load = next;
                 if newton.iterations <= 6 {
                     step *= 1.5;
                 }
-                let u = data.field(names::DISPLACEMENT)?;
-                let mean = |c| tip.iter().map(|&(n, w)| w * u.get(n, c)).sum::<f64>() / LEN;
+                let (fe_w, fe_s) = tip_of(&data);
                 let (w, s) = elastica(load);
                 println!(
-                    "{load:7.3}  {:6}  {:4}  {:8.3}  {:7.4}    {w:7.4}  {:7.4}    {s:7.4}",
+                    "{load:7.3}  {:6}  {:4}  {:8.3}  {fe_w:7.4}    {w:7.4}  {fe_s:7.4}    {s:7.4}",
                     newton.iterations,
                     newton.linear_iterations,
-                    newton.steps.iter().copied().fold(1.0, f64::min),
-                    -mean(up),
-                    -mean(0)
+                    newton.steps.iter().copied().fold(1.0, f64::min)
                 );
             }
             Err(why) => {
