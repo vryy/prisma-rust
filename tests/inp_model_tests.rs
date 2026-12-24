@@ -574,6 +574,8 @@ fn vtk_export_of_a_deck() {
 fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
     let n = match shape {
         Shape::T4 | Shape::Q4 => [12, 2, 2],
+        // the hourglass modes of a single row of C3D20R are nearly free
+        Shape::H20 if ty.ends_with('R') => [4, 2, 2],
         _ => [4, 1, 1],
     };
     let l = [10.0, 1.0, 1.0];
@@ -634,7 +636,7 @@ fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
 #[test]
 fn other_elements_match_calculix() {
     type Tip = [f64; 3];
-    let cases: [(&str, Shape, Tip, Tip); 5] = [
+    let cases: [(&str, Shape, Tip, Tip); 7] = [
         (
             "CPE4",
             Shape::Q4,
@@ -664,6 +666,18 @@ fn other_elements_match_calculix() {
             Shape::H20,
             [8.639906e-2, -2.030071, -2.985957e-4],
             [-1.948821e-1, -2.122305, -3.523422e-4],
+        ),
+        (
+            "CPE8R",
+            Shape::Q8,
+            [1.552144e-1, -3.700210, 0.0],
+            [-6.018600e-1, -3.393191, 0.0],
+        ),
+        (
+            "C3D20R",
+            Shape::H20,
+            [8.655011e-2, -2.094268, 9.325898e-4],
+            [-2.104630e-1, -2.190329, 9.198027e-4],
         ),
     ];
     for (ty, shape, linear, nonlinear) in cases {
@@ -707,10 +721,18 @@ fn c3d27_node_order() {
     assert_eq!(m.elements.concat(), conn);
     let mut a = m.build().unwrap();
     assert_eq!(a.data.blocks[0].kernels[0], "h27_elastic");
+    let reduced = c3d27_deck(order).replace("C3D27", "C3D27R");
+    let r = abaqus::parse(&reduced).unwrap();
+    assert_eq!(r.elements, m.elements);
+    let mut b = r.build().unwrap();
+    assert_eq!(b.data.blocks[0].kernels[0], "h27r_elastic");
+    solve(&mut b, 1);
     solve(&mut a, 1);
     let tip = *m.node_sets["TIP"].last().unwrap() as usize;
     let u = a.data.field(names::DISPLACEMENT).unwrap().entity(tip);
     close(&u[1..2], &[-2.030071], 2e-2); // close to C3D20
+    let u = b.data.field(names::DISPLACEMENT).unwrap().entity(tip);
+    close(&u[1..2], &[-2.094268], 2e-2); // close to C3D20R
 
     // any other order is noticed instead of giving a wrong result
     for i in 0..7 {

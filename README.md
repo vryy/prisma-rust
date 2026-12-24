@@ -23,7 +23,8 @@ src/
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
   elements/       hex8          (8-node hex, 2×2×2 Gauss or reduced integration with hourglass control,
                                  any kinematics and constitutive law)
-                  shape, solid  (Q4, Q8, Q9 in plane strain, T4, T10, H20, H27; the same generality)
+                  shape, solid  (Q4, Q8, Q9 in plane strain, T4, T10, H20, H27, also with reduced integration;
+                                 the same generality)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
@@ -170,6 +171,8 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 
 ## Reduced integration
 
+### Hex8
+
 `Hex8::reduced()` turns any Hex8 into the uniform strain element of Flanagan and Belytschko: one material point, average shape function gradients and hourglass stiffness. The kernel is named `hex8r_...` instead of `hex8_...`.
 
 ```rust
@@ -180,6 +183,29 @@ plugins.add(Hex8Plugin::from(Hex8::new(LinearElastic).reduced_with(0.01)))?;    
 * **Locking.** It does not lock near incompressibility: a 16×4×4 cantilever with ν = 0.4999 reaches 1.02 × beam theory, against 0.16 with full integration.
 * **Coarse meshes** in bending depend on the hourglass coefficient (default 0.005, relative to the shear modulus). Use at least four elements through the thickness.
 * **`stress`** is the value at the single point.
+
+### Quadratic elements
+
+`Solid::reduced()` does the same for Q8, Q9, T10, H20 and H27. The kernels are named `q8r_...`, `h20r_...` and so on.
+
+```rust
+plugins.add(SolidPlugin::from(Solid::new(Shape::H20, LinearElastic).reduced()?))?;             // "h20r_elastic"
+plugins.add(SolidPlugin::from(Solid::new(Shape::H27, LinearElastic).reduced_with(0.2)?))?;     // other hourglass coefficient
+```
+
+| | points | modes without strain | default coefficient | Abaqus |
+|---|---|---|---|---|
+| Q8 | 2×2 | 1 | none | `CPE8R` |
+| Q9 | 2×2 | 3 | 0.1 | – |
+| T10 | 1 | 18 | 1 | – |
+| H20 | 2×2×2 | 6 | none | `C3D20R` |
+| H27 | 2×2×2 | 27 | 0.1 | `C3D27R` (similar, not identical) |
+
+* **Hourglass control** is an elastic stiffness on the part of the displacement gradient that the reduced points miss. It vanishes for homogeneous deformation and rigid rotation, and for the quadrilaterals and hexahedra also for quadratic displacements on undistorted meshes.
+* **Q8 and H20** have none by default, which is the standard formulation. Use at least two elements in each direction across the section: in a single row of H20 the free modes can grow in large bending until `K` is indefinite and PCG stops with a breakdown. `reduced_with(0.001)` cures that.
+* **T10 is rarely worth reducing.** With one point its bending stiffness comes entirely from the hourglass control. It converges and is within 1 % of beam theory with two cells through the thickness (ν = 0.3), but with one cell it can be off by 50 %, where the full T10 is within 3 %.
+* **Near incompressibility** (ν = 0.4999, 16×2×2 cantilever), relative to beam theory: H20 0.95 instead of 0.94, H27 0.97 instead of 0.94.
+* **Curved elements:** in 3-D a uniform stress state is reproduced exactly only if the edges are straight.
 
 ## Kinematics
 
@@ -264,7 +290,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | Keyword | Supported | Becomes |
 |---|---|---|
 | `*NODE` | | `coords` |
-| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8R`, `C3D10`, `C3D20`, `C3D27`, plane strain `CPE4`, `CPE8` | connectivity, kernel as listed under [Elements](#elements) |
+| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`, plane strain `CPE4`, `CPE8`, `CPE8R` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R` |
 | `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
 | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain) | one element block per section and element type |
 | `*MATERIAL`, `*ELASTIC` | isotropic, no temperature dependence | `LinearElastic`, or `StVenantKirchhoff` with `NLGEOM` |
@@ -276,10 +302,10 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*HEADING`, `*INCLUDE` | | |
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
-* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8` and `CPE4` at reduced order and Prisma does not; the hourglass control of `C3D8R` is similar but not identical; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); and the two neo-Hookean energies differ at large volume change.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8` and `CPE4` at reduced order and Prisma does not; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); and the two neo-Hookean energies differ at large volume change.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **2-D decks** must lie in the plane z = 0 and cannot be mixed with 3-D elements.
-* **Not covered:** other elements (among them plane stress and reduced integration other than `C3D8R`), pressure, amplitudes, several steps, constraints such as `*TIE`, contact.
+* **Not covered:** other elements (among them plane stress), pressure, amplitudes, several steps, constraints such as `*TIE`, contact.
 
 ## Linear solver
 
@@ -413,7 +439,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
 | Reduced integration, St. Venant-Kirchhoff (`tests/hex8r_tests.rs`) | exactly 6 zero-energy modes with hourglass control, 18 without; homogeneous deformation of a distorted mesh exact; invariant under rigid rotation; K matches finite differences of R; GPU matches CPU. Both elements within 2e-6 of CalculiX 2.21 for a cantilever that bends by up to 0.8 L (with CalculiX's hourglass coefficient) |
-| Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20` within 2e-6 of CalculiX 2.21, small strain and large bending |
+| Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -447,4 +473,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). Missing are plane stress, axisymmetry, triangles, wedges, reduced integration of the quadratic elements, and remedies for volumetric locking other than `Hex8::reduced`.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). Missing are plane stress, axisymmetry, triangles, wedges, and remedies for volumetric locking other than reduced integration.

@@ -25,6 +25,18 @@
 //!   the vertical edges 1-5, 2-6, 3-7, 4-8; then for H27 the centres of the
 //!   faces -x, +x, -y, +y, -z, +z and of the element.
 //!
+//! # Reduced integration
+//!
+//! | | points | modes without strain | default hourglass coefficient |
+//! |---|---|---|---|
+//! | Q8 | 2x2 | 1 | none |
+//! | Q9 | 2x2 | 3 | 0.1 |
+//! | T10 | 1 | 18 | 1 |
+//! | H20 | 2x2x2 | 6 | none |
+//! | H27 | 2x2x2 | 27 | 0.1 |
+//!
+//! See [`Solid::reduced`](super::Solid::reduced).
+//!
 //! Quadrature points of quadrilaterals and hexahedra are numbered with the
 //! first natural coordinate running fastest.
 
@@ -82,6 +94,8 @@ const QUAD: [[i8; 3]; 9] = [
     [-1, 0, 0],
     [0, 0, 0],
 ];
+/// Two-point Gauss rule: `(sign(x) x^2, weight)`.
+const GAUSS_2: [(f64, f64); 2] = [(-1.0 / 3.0, 1.0), (1.0 / 3.0, 1.0)];
 /// The corners each midside node of a T10 lies between.
 const TET_EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]];
 const TET_GRAD: [[f64; 3]; 4] = [
@@ -163,10 +177,44 @@ impl Shape {
                     })
                     .collect();
             }
-            Shape::Q4 => &[(-1.0 / 3.0, 1.0), (1.0 / 3.0, 1.0)],
+            Shape::Q4 => &GAUSS_2,
             _ => &[(-0.6, 5.0 / 9.0), (0.0, 8.0 / 9.0), (0.6, 5.0 / 9.0)],
         };
-        // the table holds sign(x) x^2
+        self.tensor_rule(line)
+    }
+
+    /// Integration points of the reduced element, `None` for Q4 and T4.
+    pub fn reduced_quadrature(self) -> Option<Vec<([f64; 3], f64)>> {
+        match self {
+            Shape::Q4 | Shape::T4 => None,
+            Shape::T10 => Some(Shape::T4.quadrature()),
+            _ => Some(self.tensor_rule(&GAUSS_2)),
+        }
+    }
+
+    /// Interpolation from the [reduced points](Self::reduced_quadrature) to
+    /// `x`: a weight for each of them. Exact for linear functions, except for
+    /// T10, which has one point.
+    pub(crate) fn reduced_weights(self, x: [f64; 3]) -> Vec<f64> {
+        let points = self.reduced_quadrature().unwrap_or_default();
+        let dims = if self.is_tet() { 0 } else { self.dim() };
+        // points at +-1/sqrt(3): x / x_q = 3 x x_q
+        (points.iter())
+            .map(|(p, _)| (0..dims).map(|i| 0.5 * (1.0 + 3.0 * x[i] * p[i])).product())
+            .collect()
+    }
+
+    /// Default coefficient of the hourglass control with reduced integration.
+    pub(crate) fn hourglass(self) -> f64 {
+        match self {
+            Shape::Q9 | Shape::H27 => 0.1,
+            Shape::T10 => 1.0,
+            _ => 0.0,
+        }
+    }
+
+    /// Product rule from `(sign(x) x^2, weight)` on a line.
+    fn tensor_rule(self, line: &[(f64, f64)]) -> Vec<([f64; 3], f64)> {
         let x = |i: usize| line[i].0.abs().sqrt().copysign(line[i].0);
         let n = line.len();
         let mut points = Vec::new();

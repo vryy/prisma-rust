@@ -250,7 +250,7 @@ fn element() {
     assert!(m.warnings.iter().any(|w| w.contains("hourglass")));
 
     for ty in [
-        "C3D8I", "C3D8H", "C3D8RH", "C3D6", "C3D20R", "CPS4", "CPE4R",
+        "C3D8I", "C3D8H", "C3D8RH", "C3D6", "C3D10R", "CPS4", "CPE4R",
     ] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
     }
@@ -271,6 +271,17 @@ fn element() {
 fn other_element_types() {
     let nodes: String = (1..=27).map(|i| format!("{i}, {i}.\n")).collect();
     let deck = |ty: &str, data: &str| format!("*NODE\n{nodes}*ELEMENT, TYPE={ty}\n{data}\n");
+    for (ty, r) in [
+        ("CPE8R", Shape::Q8),
+        ("C3D20R", Shape::H20),
+        ("C3D27R", Shape::H27),
+    ] {
+        let nodes: Vec<String> = (1..=r.num_nodes()).map(|i| i.to_string()).collect();
+        let lines: Vec<String> = nodes.chunks(15).map(|c| c.join(", ")).collect();
+        let m = parse(&deck(ty, &format!("7, {}", lines.join(",\n")))).unwrap();
+        assert_eq!(m.elem_types, [ElementType::SolidReduced(r)]);
+        assert_eq!(m.warnings.len(), usize::from(ty == "C3D27R"));
+    }
     for (ty, shape) in [
         ("CPE4", Shape::Q4),
         ("CPE8", Shape::Q8),

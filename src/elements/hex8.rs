@@ -43,12 +43,12 @@
 //! thickness that bends.
 
 use super::common::{CommitState, Formulation, cross, dot};
-use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
+use crate::constitutive::ConstitutiveLaw;
 use crate::data::{GlobalData, names};
 use crate::error::Result;
 use crate::field::{Field, FieldSpec};
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
-use crate::kinematics::{IDENTITY, Kinematics, SmallStrain};
+use crate::kinematics::{Kinematics, SmallStrain};
 use crate::materials::LinearElastic;
 use crate::plugin::Plugin;
 use std::sync::Arc;
@@ -99,15 +99,6 @@ fn hex8_gradients(x: ptr<function, array<vec3<real>, 8>>, q: u32,
     }
     for (var a = 0u; a < 8u; a++) { (*g)[a] *= 1.0 / vol; }
     return vol;
-}
-
-// shear modulus at zero strain
-fn hex8_shear_modulus(e: u32) -> real {
-    var mp = MaterialPoint();
-    mp.elem = e;
-    mp.def_grad = mat3x3<real>(vec3<real>(1.0, 0.0, 0.0), vec3<real>(0.0, 1.0, 0.0), vec3<real>(0.0, 0.0, 1.0));
-    constitutive_law(&mp);
-    return (mp.tangent[21] + mp.tangent[28] + mp.tangent[35]) / 3.0;
 }
 
 fn element_kernel(e: u32) {
@@ -405,21 +396,6 @@ fn weighted_gradients(x: &[[f64; 3]; 8], q: usize) -> ([[f64; 3]; 8], f64) {
     (g, dot(cols[0], cof[0]))
 }
 
-/// Shear modulus of a law at zero strain.
-fn shear_modulus(law: &dyn CpuConstitutiveLaw, data: &GlobalData, e: usize, ns: usize) -> f64 {
-    let mut mp = MaterialPoint {
-        elem: e,
-        qp: 0,
-        strain: [0.0; 6],
-        def_grad: IDENTITY,
-        stress: [0.0; 6],
-        tangent: [[0.0; 6]; 6],
-        state: vec![0.0; ns],
-    };
-    law.evaluate(data, &mut mp);
-    (3..6).map(|i| mp.tangent[i][i]).sum::<f64>() / 3.0
-}
-
 /// Hourglass force and stiffness; `cmv` is coefficient times shear modulus
 /// times volume, `g` the average gradients.
 fn add_hourglass(
@@ -494,8 +470,7 @@ impl CpuElementKernel for Hex8 {
             }
             g.as_flattened_mut().iter_mut().for_each(|g| *g /= vol);
             if let Some(c) = self.hourglass {
-                let law = self.form.law.cpu().expect("checked in ElementKernel::cpu");
-                let mu = shear_modulus(law, data, e, self.form.law.num_state());
+                let mu = self.form.shear_modulus(data, e);
                 add_hourglass(c * mu * vol, &x, &u, &g, out);
             }
             let stress = self.form.add_point(

@@ -78,7 +78,8 @@ impl Formulation {
     }
 
     /// Everything the element's WGSL needs ahead of it: the point structs,
-    /// `<prefix>_load_state`, `<prefix>_store_state`, kinematics and law.
+    /// `<prefix>_load_state`, `<prefix>_store_state`, kinematics, law and
+    /// `<prefix>_shear_modulus(e)`, the law's shear modulus at zero strain.
     pub fn wgsl(&self, name: &str, prefix: &str) -> String {
         let (nk, nl) = (self.kin.num_state(), self.law.num_state());
         let (mut load, mut store) = (String::new(), String::new());
@@ -96,12 +97,35 @@ impl Formulation {
             "{}{}fn {prefix}_load_state({args}) {{{load} }}\n\
              fn {prefix}_store_state({args}) {{{store} }}\n\
              // ---- kinematics ----\n{}\n\
-             // ---- constitutive law ----\n{}\n",
+             // ---- constitutive law ----\n{}\n\
+             fn {prefix}_shear_modulus(e: u32) -> real {{
+    var mp = MaterialPoint();
+    mp.elem = e;
+    mp.def_grad = mat3x3<real>(vec3<real>(1.0, 0.0, 0.0), vec3<real>(0.0, 1.0, 0.0), vec3<real>(0.0, 0.0, 1.0));
+    constitutive_law(&mp);
+    return (mp.tangent[21] + mp.tangent[28] + mp.tangent[35]) / 3.0;
+}}\n",
             kinematic_point_wgsl(self.kin.as_ref()),
             material_point_wgsl(nl),
             self.kin.wgsl(),
             self.law.wgsl(),
         )
+    }
+
+    /// The law's shear modulus at zero strain.
+    pub fn shear_modulus(&self, data: &GlobalData, e: usize) -> f64 {
+        let mut mp = MaterialPoint {
+            elem: e,
+            qp: 0,
+            strain: [0.0; 6],
+            def_grad: IDENTITY,
+            stress: [0.0; 6],
+            tangent: [[0.0; 6]; 6],
+            state: vec![0.0; self.law.num_state()],
+        };
+        let law = self.law.cpu().expect("checked in ElementKernel::cpu");
+        law.evaluate(data, &mut mp);
+        (3..6).map(|i| mp.tangent[i][i]).sum::<f64>() / 3.0
     }
 
     /// Evaluate integration point `q` and add its force and stiffness to `out`,

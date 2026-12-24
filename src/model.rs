@@ -25,6 +25,8 @@ pub enum ElementType {
     Hex8Reduced,
     /// [`Solid`]; the 2-D shapes are plane strain.
     Solid(Shape),
+    /// [`Solid::reduced`]; not for Q4 and T4.
+    SolidReduced(Shape),
 }
 
 impl ElementType {
@@ -32,13 +34,13 @@ impl ElementType {
     pub fn dim(self) -> usize {
         match self {
             Self::Hex8 | Self::Hex8Reduced => 3,
-            Self::Solid(s) => s.dim(),
+            Self::Solid(s) | Self::SolidReduced(s) => s.dim(),
         }
     }
     pub fn num_nodes(self) -> usize {
         match self {
             Self::Hex8 | Self::Hex8Reduced => 8,
-            Self::Solid(s) => s.num_nodes(),
+            Self::Solid(s) | Self::SolidReduced(s) => s.num_nodes(),
         }
     }
     /// `integral(N_a) dV` (area in 2-D); `None` if the element is inverted.
@@ -47,7 +49,7 @@ impl ElementType {
             Self::Hex8 | Self::Hex8Reduced => {
                 hex8::nodal_volumes(x.try_into().ok()?).map(|v| v.to_vec())
             }
-            Self::Solid(s) => s.nodal_volumes(x),
+            Self::Solid(s) | Self::SolidReduced(s) => s.nodal_volumes(x),
         }
     }
 }
@@ -164,7 +166,7 @@ fn add_element(
         }
         Ok(kernel)
     }
-    if let ElementType::Solid(s) = ty {
+    if let ElementType::Solid(s) | ElementType::SolidReduced(s) = ty {
         let e = match (law, nlgeom) {
             (Law::Elastic { .. }, false) => Solid::new(s, LinearElastic),
             (Law::Elastic { .. }, true) => {
@@ -173,6 +175,10 @@ fn add_element(
             (Law::NeoHooke { .. }, _) => {
                 Solid::with_kinematics(s, UpdatedLagrangian, NeoHookean::Spatial)?
             }
+        };
+        let e = match ty {
+            ElementType::SolidReduced(_) => e.reduced()?,
+            _ => e,
         };
         return add(plugins, SolidPlugin::from(e));
     }
@@ -199,7 +205,7 @@ impl Model {
     ///   left out, as they would make `K` singular ([`Analysis::node_map`]).
     /// * Kernels are `hex8_elastic` in small strain, `hex8_ul_svk` or
     ///   `hex8_ul_neo_hooke` with `nlgeom`, and `hex8r_...` for reduced
-    ///   integration; `h20_...` etc. for the other shapes. `stress` is the Cauchy stress in all of them, and
+    ///   integration; `h20_...`, `h20r_...` etc. for the other shapes. `stress` is the Cauchy stress in all of them, and
     ///   `von_mises` runs in the post-processing stage.
     /// * Gravity becomes consistent nodal forces in `external_force`. It is a
     ///   dead load on the reference mass, so this is exact for finite strain.

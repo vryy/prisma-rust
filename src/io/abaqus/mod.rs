@@ -16,7 +16,7 @@
 //! |---|---|
 //! | `*HEADING`, `*INCLUDE` | include paths are relative to the main file |
 //! | `*NODE` | `NSET` |
-//! | `*ELEMENT` | `TYPE=C3D4`, `C3D8`, `C3D8R`, `C3D10`, `C3D20`, `C3D27` or, in plane strain, `CPE4`, `CPE8`; `ELSET` |
+//! | `*ELEMENT` | `TYPE=C3D4`, `C3D8`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` or, in plane strain, `CPE4`, `CPE8`, `CPE8R`; `ELSET` |
 //! | `*NSET`, `*ELSET` | labels, names of earlier sets, `GENERATE`; `*NSET, ELSET=` |
 //! | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (used in plane strain) |
 //! | `*MATERIAL` | `NAME` |
@@ -260,20 +260,29 @@ impl Parser {
                 ElementType::Solid(Shape::Q4)
             }
             "CPE8" => ElementType::Solid(Shape::Q8),
+            "CPE8R" => ElementType::SolidReduced(Shape::Q8),
             "C3D4" => ElementType::Solid(Shape::T4),
             "C3D10" => ElementType::Solid(Shape::T10),
             "C3D20" => ElementType::Solid(Shape::H20),
+            "C3D20R" => ElementType::SolidReduced(Shape::H20),
             "C3D27" => ElementType::Solid(Shape::H27),
+            "C3D27R" => {
+                self.warn(
+                    "C3D27R: Prisma uses 2x2x2 points and hourglass control. Abaqus' reduced \
+                     integration differs, and so will results on coarse meshes",
+                );
+                ElementType::SolidReduced(Shape::H27)
+            }
             "CPS3" | "CPS4" | "CPS4R" | "CPS6" | "CPS8" | "CPS8R" => {
                 return b.err(format!(
                     "element type {ty} is not supported: 2-D elements are plane strain only \
-                     (CPE4, CPE8)"
+                     (CPE4, CPE8, CPE8R)"
                 ));
             }
             _ => {
                 return b.err(format!(
                     "element type {ty} is not supported, only C3D4, C3D8, C3D8R, C3D10, C3D20, \
-                     C3D27, CPE4 and CPE8"
+                     C3D20R, C3D27, C3D27R, CPE4, CPE8 and CPE8R"
                 ));
             }
         };
@@ -302,7 +311,7 @@ impl Parser {
                 ));
             }
             let mut nodes = v[1..].to_vec();
-            if elem_type == ElementType::Solid(Shape::H27) {
+            if nen == 27 {
                 // v[k] is Abaqus' node k: 21 is the centre, 22-27 are the faces
                 // -z, +z, -y, +x, +y, -x; Shape has -x, +x, -y, +y, -z, +z, centre
                 nodes[20..].copy_from_slice(&[27, 25, 24, 26, 22, 23, 21].map(|k| v[k]));

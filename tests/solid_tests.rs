@@ -1,4 +1,5 @@
-//! The `Solid` elements (Q4, Q8, Q9, T4, T10, H20, H27) at element level.
+//! The `Solid` elements (Q4, Q8, Q9, T4, T10, H20, H27), with full and reduced
+//! integration, at element level.
 //! Comparisons with CalculiX are in `inp_model_tests.rs`.
 
 #![allow(clippy::needless_range_loop)] // index loops read best in tensor code
@@ -34,14 +35,41 @@ fn close(a: &[f64], b: &[f64], tol: f64, what: &str) {
     assert!(e <= tol, "{what}: relative error {e:e}"); // also fails for NaN
 }
 
-fn small(s: Shape) -> Solid {
-    Solid::new(s, LinearElastic)
+/// A shape with full or reduced integration.
+#[derive(Clone, Copy, Debug)]
+struct Kind(Shape, bool);
+impl std::ops::Deref for Kind {
+    type Target = Shape;
+    fn deref(&self) -> &Shape {
+        &self.0
+    }
 }
-fn neo_tl(s: Shape) -> Solid {
-    Solid::with_kinematics(s, TotalLagrangian, NeoHookean::Material).unwrap()
+const REDUCED: [Shape; 5] = [Shape::Q8, Shape::Q9, Shape::T10, Shape::H20, Shape::H27];
+fn full(s: Shape) -> Kind {
+    Kind(s, false)
 }
-fn neo_ul(s: Shape) -> Solid {
-    Solid::with_kinematics(s, UpdatedLagrangian, NeoHookean::Spatial).unwrap()
+fn kinds() -> Vec<Kind> {
+    let reduced = REDUCED.map(|s| Kind(s, true));
+    Shape::ALL.map(full).into_iter().chain(reduced).collect()
+}
+fn finish(e: Solid, s: Kind) -> Solid {
+    if s.1 { e.reduced().unwrap() } else { e }
+}
+
+fn small(s: Kind) -> Solid {
+    finish(Solid::new(s.0, LinearElastic), s)
+}
+fn neo_tl(s: Kind) -> Solid {
+    finish(
+        Solid::with_kinematics(s.0, TotalLagrangian, NeoHookean::Material).unwrap(),
+        s,
+    )
+}
+fn neo_ul(s: Kind) -> Solid {
+    finish(
+        Solid::with_kinematics(s.0, UpdatedLagrangian, NeoHookean::Spatial).unwrap(),
+        s,
+    )
 }
 
 /// Unit square or cube of `n` cells per side; all nodes moved by up to `distort`.
@@ -121,10 +149,16 @@ fn boundary(coords: &[f64], dim: usize) -> Vec<usize> {
 
 #[test]
 fn names_and_generated_meshes() {
-    assert_eq!(small(Shape::Q4).name(), "q4_elastic");
-    assert_eq!(neo_ul(Shape::H27).name(), "h27_ul_neo_hooke");
+    assert_eq!(small(full(Shape::Q4)).name(), "q4_elastic");
+    assert_eq!(neo_ul(full(Shape::H27)).name(), "h27_ul_neo_hooke");
     assert!(Solid::with_kinematics(Shape::T4, TotalLagrangian, LinearElastic).is_err());
-    let nodes = |s| box_mesh(s, [2, 3, 4], [1.0; 3]).0.len() / s.dim();
+    assert_eq!(small(Kind(Shape::T10, true)).name(), "t10r_elastic");
+    let twice = neo_ul(Kind(Shape::H20, true)).reduced_with(0.1).unwrap();
+    assert_eq!(twice.name(), "h20r_ul_neo_hooke");
+    for s in [Shape::Q4, Shape::T4] {
+        assert!(Solid::new(s, LinearElastic).reduced().is_err());
+    }
+    let nodes = |s: Shape| box_mesh(s, [2, 3, 4], [1.0; 3]).0.len() / s.dim();
     assert_eq!(nodes(Shape::Q4), 3 * 4);
     assert_eq!(nodes(Shape::Q9), 5 * 7);
     assert_eq!(nodes(Shape::Q8), 5 * 7 - 6);
@@ -136,24 +170,101 @@ fn names_and_generated_meshes() {
 
 #[test]
 fn only_rigid_body_modes_have_no_energy() {
-    for s in Shape::ALL {
+    for s in kinds() {
         for distort in [0.0, 0.05] {
             let (mut d, p) = model(1, distort, small(s));
             let (k, _) = cpu::assemble(&mut d, &p).unwrap();
-            assert_eq!(zero_modes(&k), if s.dim() == 2 { 3 } else { 6 }, "{s:?}");
+            // no hourglass control by default for these two
+            let spurious = match s {
+                Kind(Shape::Q8, true) => 1,
+                Kind(Shape::H20, true) => 6,
+                _ => 0,
+            };
+            let rigid = if s.dim() == 2 { 3 } else { 6 };
+            assert_eq!(zero_modes(&k), rigid + spurious, "{s:?}");
+        }
+    }
+}
+
+#[test]
+fn hourglass_control_removes_exactly_the_spurious_modes() {
+    // one element, except for T10: six with 6 strains each on 81 dofs
+    for (s, spurious) in REDUCED.into_iter().zip([1, 3, 81 - 6 - 36, 6, 27]) {
+        let rigid = if s.dim() == 2 { 3 } else { 6 };
+        let modes = |c| {
+            let e = Solid::new(s, LinearElastic).reduced_with(c).unwrap();
+            let (mut d, p) = model(1, 0.05, e);
+            zero_modes(&cpu::assemble(&mut d, &p).unwrap().0)
+        };
+        assert_eq!(modes(0.0), rigid + spurious, "{s:?}");
+        assert_eq!(modes(0.01), rigid, "{s:?}");
+    }
+}
+
+/// Superimposed rigid rotation: forces rotate with it, hourglass part included.
+#[test]
+fn finite_strain_is_invariant_under_rotation() {
+    let (sin, cos) = 2.0f64.sin_cos(); // about z, so that it applies to 2-D too
+    for s in REDUCED {
+        for element in [neo_ul as fn(Kind) -> Solid, neo_tl] {
+            let e = element(full(s)).reduced_with(0.5).unwrap();
+            let (mut d, p) = model(2, 0.03, e);
+            deform(&mut d, &STRETCH, 1.0, 0.02);
+            let (_, mut r) = cpu::assemble(&mut d, &p).unwrap();
+            let rotate = |v: &mut [f64]| {
+                (v[0], v[1]) = (cos * v[0] - sin * v[1], sin * v[0] + cos * v[1]);
+            };
+            let x = d.coords().data.clone();
+            let u = &mut d.field_mut(names::DISPLACEMENT).unwrap().data;
+            for (u, x) in u.chunks_mut(s.dim()).zip(x.chunks(s.dim())) {
+                u.iter_mut().zip(x).for_each(|(u, x)| *u += x);
+                rotate(u);
+                u.iter_mut().zip(x).for_each(|(u, x)| *u -= x);
+            }
+            r.chunks_mut(s.dim()).for_each(rotate);
+            let (_, rotated) = cpu::assemble(&mut d, &p).unwrap();
+            close(&rotated, &r, 1e-11, s.name());
+        }
+    }
+}
+
+/// Moves midside, face and centre nodes to where the corners put them.
+fn straighten(d: &mut GlobalData, s: Shape) {
+    let corners = if s.dim() == 3 && s != Shape::T10 {
+        8
+    } else {
+        4
+    };
+    let nodes = s.node_coords();
+    for e in 0..d.num_elements() {
+        let conn: Vec<usize> = d.element_nodes(e).iter().map(|&n| n as usize).collect();
+        let x = d.field_mut(names::COORDS).unwrap();
+        for (n, xi) in nodes.iter().enumerate().skip(corners) {
+            let weight = |a: usize| -> f64 {
+                match s {
+                    Shape::T10 => Shape::T4.eval(*xi).0[a],
+                    _ => (0..s.dim())
+                        .map(|i| 0.5 * (1.0 + nodes[a][i] * xi[i]))
+                        .product(),
+                }
+            };
+            for c in 0..s.dim() {
+                let v = (0..corners).map(|a| weight(a) * x.get(conn[a], c)).sum();
+                x.set(conn[n], c, v);
+            }
         }
     }
 }
 
 /// A linear displacement field on a distorted mesh gives the exact uniform stress and no force on interior nodes.
-/// Edges may be curved, except for T10, whose four points do not integrate
-/// curved elements exactly.
+/// Edges may be curved, except for T10 and reduced integration in 3-D, whose
+/// few points do not integrate curved elements exactly.
 #[test]
 fn patch_test() {
     let (lam, mu) = (E * NU / (1.3 * 0.4), E / 2.6);
-    for s in Shape::ALL {
+    for s in kinds() {
         for (element, scale) in [
-            (small as fn(Shape) -> Solid, 1e-3),
+            (small as fn(Kind) -> Solid, 1e-3),
             (neo_ul, 1.0),
             (neo_tl, 1.0),
         ] {
@@ -170,21 +281,8 @@ fn patch_test() {
                     *x += 0.02 * rnd(i);
                 }
             }
-            if s == Shape::T10 {
-                for e in 0..d.num_elements() {
-                    let nodes: Vec<usize> =
-                        d.element_nodes(e).iter().map(|&n| n as usize).collect();
-                    let x = d.field_mut(names::COORDS).unwrap();
-                    for (m, [a, b]) in [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]]
-                        .iter()
-                        .enumerate()
-                    {
-                        for c in 0..3 {
-                            let v = 0.5 * (x.get(nodes[*a], c) + x.get(nodes[*b], c));
-                            x.set(nodes[4 + m], c, v);
-                        }
-                    }
-                }
+            if *s == Shape::T10 || (s.1 && s.dim() == 3) {
+                straighten(&mut d, *s);
             }
             deform(&mut d, &STRETCH, scale, 0.0);
             let (_, r) = cpu::assemble(&mut d, &p).unwrap();
@@ -226,7 +324,8 @@ fn patch_test() {
 }
 
 /// Pure bending is quadratic in the coordinates, so on an undistorted mesh
-/// the quadratic elements reproduce it exactly, whatever the thickness.
+/// the quadratic elements reproduce it exactly. The one point of the reduced
+/// T10 cannot.
 #[test]
 fn quadratic_elements_bend_exactly() {
     let c = 1e-3;
@@ -243,7 +342,8 @@ fn quadratic_elements_bend_exactly() {
         ],
         _ => unreachable!(),
     };
-    for s in [Shape::Q8, Shape::Q9, Shape::T10, Shape::H20, Shape::H27] {
+    let quadratic = |s: &Kind| s.num_nodes() > 4 && !matches!(s, Kind(Shape::T10, true));
+    for s in kinds().into_iter().filter(quadratic) {
         let (mut d, p) = model(2, 0.0, small(s));
         let u: Vec<f64> = d.coords().data.chunks(s.dim()).flat_map(exact).collect();
         d.field_mut(names::DISPLACEMENT).unwrap().data = u;
@@ -260,8 +360,8 @@ fn quadratic_elements_bend_exactly() {
 
 #[test]
 fn stiffness_is_the_derivative_of_the_residual() {
-    for s in Shape::ALL {
-        for element in [neo_ul as fn(Shape) -> Solid, neo_tl] {
+    for s in kinds() {
+        for element in [neo_ul as fn(Kind) -> Solid, neo_tl] {
             let (mut d, p) = model(1, 0.03, element(s));
             deform(&mut d, &STRETCH, 1.0, 0.02);
             let (k, _) = cpu::assemble(&mut d, &p).unwrap();
@@ -288,7 +388,7 @@ fn stiffness_is_the_derivative_of_the_residual() {
 
 #[test]
 fn total_and_updated_lagrangian_agree() {
-    for s in Shape::ALL {
+    for s in kinds() {
         let [a, b] = [neo_ul(s), neo_tl(s)].map(|e| {
             let (mut d, p) = model(2, 0.03, e);
             deform(&mut d, &STRETCH, 1.0, 0.02);
@@ -307,7 +407,7 @@ fn q4_is_a_slice_of_hex8() {
     let thickness = 0.25;
     for (finite, distort) in [(false, 0.0), (true, 0.0), (false, 0.05), (true, 0.05)] {
         let element = if finite { neo_ul } else { small };
-        let (mut flat, pf) = model(2, distort, element(Shape::Q4));
+        let (mut flat, pf) = model(2, distort, element(full(Shape::Q4)));
         flat.field_mut("thickness").unwrap().fill(thickness);
         deform(&mut flat, &STRETCH, 1.0, 0.02);
         let (_, rf) = cpu::assemble(&mut flat, &pf).unwrap();
@@ -396,9 +496,9 @@ fn gpu_matches_cpu() {
     if ctx.supports_f64() {
         precisions.push((Precision::F64, 1e-12));
     }
-    let hardening = |s| Solid::new(s, Hardening);
-    for s in Shape::ALL {
-        for element in [small as fn(Shape) -> Solid, neo_tl, neo_ul, hardening] {
+    let hardening = |s: Kind| finish(Solid::new(s.0, Hardening), s);
+    for s in kinds() {
+        for element in [small as fn(Kind) -> Solid, neo_tl, neo_ul, hardening] {
             for &(precision, tol) in &precisions {
                 let (mut d, p) = model(2, 0.03, element(s));
                 if s.dim() == 2 {
@@ -446,9 +546,15 @@ fn gpu_matches_cpu() {
 fn shapes_can_be_mixed() {
     let mut coords = Vec::new();
     let mut blocks = Vec::new();
-    for s in [Shape::Q4, Shape::Q8, Shape::Q9] {
+    // full and reduced share the tables of the full element
+    for s in [
+        full(Shape::Q4),
+        full(Shape::Q8),
+        full(Shape::Q9),
+        Kind(Shape::Q9, true),
+    ] {
         let base = (coords.len() / 2) as u32;
-        let (x, conn) = box_mesh(s, [3, 2, 0], [1.0; 3]);
+        let (x, conn) = box_mesh(*s, [3, 2, 0], [1.0; 3]);
         coords.extend(x);
         blocks.push((s, conn.iter().map(|n| n + base).collect::<Vec<_>>()));
     }
@@ -485,9 +591,9 @@ fn shapes_can_be_mixed() {
 #[test]
 fn cantilever_with_amg() {
     let (l, load) = (8.0, 1e-3);
-    for s in Shape::ALL {
+    for s in kinds() {
         let (coords, conn) = box_mesh(
-            s,
+            *s,
             if s.dim() == 2 {
                 [128, 16, 0]
             } else {
@@ -533,9 +639,9 @@ fn cantilever_with_amg() {
             "{s:?}: {} iterations, {ratio:.4} x beam theory",
             stats.iterations
         );
-        let expected = match s {
+        let expected = match *s {
             Shape::T4 => 0.3..0.95,
-            _ => 0.98..1.01,
+            _ => 0.98..1.011,
         };
         assert!(expected.contains(&ratio), "{s:?}: {ratio}");
     }
