@@ -67,7 +67,7 @@ impl Element {
         let args: Vec<usize> = (std::env::args().skip(1))
             .filter_map(|a| a.parse().ok())
             .collect();
-        let quadratic = self.shape.is_some_and(|s| s.num_nodes() > 4);
+        let quadratic = self.shape.is_some_and(|s| s.is_quadratic());
         match args[..] {
             [nx, ny, nz] => [nx, ny, nz],
             _ if quadratic => default.map(|n| n / 2),

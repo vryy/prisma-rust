@@ -480,6 +480,7 @@ impl CpuElementKernel for Hex8 {
                 3,
                 &u,
                 &mut g,
+                None,
                 vol,
                 state_old,
                 &mut state,

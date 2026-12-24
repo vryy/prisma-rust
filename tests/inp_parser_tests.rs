@@ -1,7 +1,7 @@
 //! Abaqus input parser, keyword by keyword: what is read, and what is rejected
 //! with which message. `inp_model_tests.rs` covers the way into the solver.
 
-use prisma::elements::Shape;
+use prisma::elements::{Integration, Shape, StressState};
 use prisma::io::abaqus::{parse, read};
 use prisma::model::{ElementType, Increments, Law, Model};
 use std::path::PathBuf;
@@ -250,11 +250,11 @@ fn element() {
     assert!(m.warnings.iter().any(|w| w.contains("hourglass")));
 
     for ty in [
-        "C3D8I", "C3D8H", "C3D8RH", "C3D6", "C3D10R", "CPS4", "CPE4R",
+        "C3D8H", "C3D8RH", "C3D6", "C3D10R", "C3D9", "CPE3", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
+        "CPE9I", "SC8R", "S4",
     ] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
     }
-    cube_fails("*ELEMENT, TYPE=CPS8\n", &["plane strain only"]);
     cube_fails("*ELEMENT\n", &["TYPE is required"]);
     let e = |line: &str| format!("*ELEMENT, TYPE=C3D8\n{line}\n");
     cube_fails(&e("1, 1,2,3,4,5,6,7,8"), &["element 1 is defined twice"]);
@@ -279,7 +279,10 @@ fn other_element_types() {
         let nodes: Vec<String> = (1..=r.num_nodes()).map(|i| i.to_string()).collect();
         let lines: Vec<String> = nodes.chunks(15).map(|c| c.join(", ")).collect();
         let m = parse(&deck(ty, &format!("7, {}", lines.join(",\n")))).unwrap();
-        assert_eq!(m.elem_types, [ElementType::SolidReduced(r)]);
+        assert_eq!(
+            m.elem_types,
+            [ElementType::solid(r).with_integration(Integration::Reduced)]
+        );
         assert_eq!(m.warnings.len(), usize::from(ty == "C3D27R"));
     }
     for (ty, shape) in [
@@ -297,7 +300,7 @@ fn other_element_types() {
             format!("7, {}", lines.join(",\n"))
         };
         let m = parse(&deck(ty, &list(n))).unwrap();
-        assert_eq!(m.elem_types, [ElementType::Solid(shape)]);
+        assert_eq!(m.elem_types, [ElementType::solid(shape)]);
         assert_eq!(m.elements[0].len(), n);
         assert_eq!(
             m.elements[0][..n.min(20)],
@@ -307,6 +310,46 @@ fn other_element_types() {
         fails(&deck(ty, &list(n - 1)), &[ty, &expected]);
         assert_eq!(m.warnings.len(), usize::from(ty == "CPE4"));
     }
+}
+
+#[test]
+fn two_dimensional_and_incompatible_element_types() {
+    use Integration::*;
+    let nodes: String = (1..=9).map(|i| format!("{i}, {i}.\n")).collect();
+    let check = |ty: &str, expected: ElementType, warnings: usize| {
+        let list: Vec<String> = (1..=expected.num_nodes()).map(|i| i.to_string()).collect();
+        let list = list.join(", ");
+        let m = parse(&format!("*NODE\n{nodes}*ELEMENT, TYPE={ty}\n7, {list}\n")).unwrap();
+        assert_eq!(m.elem_types, [expected], "{ty}");
+        assert_eq!(
+            m.elements[0],
+            Vec::from_iter(0..expected.num_nodes() as u32)
+        );
+        assert_eq!(m.warnings.len(), warnings, "{ty}");
+    };
+    for (prefix, state) in [
+        ("CPE", StressState::PlaneStrain),
+        ("CPS", StressState::PlaneStress),
+        ("CAX", StressState::Axisymmetric),
+    ] {
+        for (end, shape, integration) in [
+            ("4", Shape::Q4, Full),
+            ("4I", Shape::Q4, Incompatible),
+            ("8", Shape::Q8, Full),
+            ("8R", Shape::Q8, Reduced),
+            ("9", Shape::Q9, Full),
+            ("9R", Shape::Q9, Reduced),
+        ] {
+            let ty = ElementType::solid(shape)
+                .with_integration(integration)
+                .with_stress_state(state);
+            // the linear ones differ from Abaqus, except in plane stress
+            let warnings = usize::from(shape == Shape::Q4 && prefix != "CPS");
+            check(&format!("{prefix}{end}"), ty, warnings);
+        }
+    }
+    let c3d8i = ElementType::solid(Shape::H8).with_integration(Incompatible);
+    check("C3D8I", c3d8i, 1);
 }
 
 #[test]

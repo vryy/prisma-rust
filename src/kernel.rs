@@ -10,6 +10,7 @@
 //!
 //! | WGSL symbol                         | meaning                                          |
 //! |-------------------------------------|--------------------------------------------------|
+//! | `real`, `REAL_EPSILON`              | scalar type, `f32` or `f64`; its machine epsilon |
 //! | `DIM`, `NDOF_PER_NODE`              | spatial dimension, dofs per node                 |
 //! | `NUM_NODES`, `NUM_ELEMS`            | mesh sizes                                       |
 //! | `nodes_per_elem(e)`, `node_of(e,a)` | element connectivity                             |

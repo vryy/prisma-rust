@@ -16,9 +16,9 @@
 //! |---|---|
 //! | `*HEADING`, `*INCLUDE` | include paths are relative to the main file |
 //! | `*NODE` | `NSET` |
-//! | `*ELEMENT` | `TYPE=C3D4`, `C3D8`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` or, in plane strain, `CPE4`, `CPE8`, `CPE8R`; `ELSET` |
+//! | `*ELEMENT` | `TYPE`, `ELSET`; see [below](#element-types) |
 //! | `*NSET`, `*ELSET` | labels, names of earlier sets, `GENERATE`; `*NSET, ELSET=` |
-//! | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (used in plane strain) |
+//! | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (used in plane strain and plane stress) |
 //! | `*MATERIAL` | `NAME` |
 //! | `*ELASTIC` | isotropic, one temperature |
 //! | `*HYPERELASTIC` | `NEO HOOKE`, one temperature, `D1 > 0` |
@@ -32,6 +32,24 @@
 //! the solution and are ignored. The deck must be flat: `*PART`, `*INSTANCE`
 //! and `*ASSEMBLY` are not supported.
 //!
+//! # Element types
+//!
+//! | | |
+//! |---|---|
+//! | 3-D | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` |
+//! | plane strain | `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R` |
+//! | plane stress | `CPS4`, `CPS4I`, `CPS8`, `CPS8R`, `CPS9`, `CPS9R` |
+//! | axisymmetric | `CAX4`, `CAX4I`, `CAX8`, `CAX8R`, `CAX9`, `CAX9R` |
+//!
+//! Abaqus has no 2-D solid elements with 9 nodes. `CPE9`, `CPS9`, `CAX9` and
+//! their `R` versions are an extension: the nodes of `CPE8`, then the centre;
+//! 3x3 points, or 2x2 with hourglass control
+//! ([`Solid::reduced`](crate::elements::Solid::reduced)).
+//!
+//! As in Abaqus, axisymmetric elements have the radius as first and the axis
+//! of revolution as second coordinate, `*CLOAD` is the total force on the
+//! ring, and `stress_zz` is the hoop stress.
+//!
 //! # Conventions
 //!
 //! * Keywords, parameters and names are case-insensitive; names are stored in
@@ -44,7 +62,7 @@
 
 mod reader;
 
-use crate::elements::Shape;
+use crate::elements::{Integration, Shape, StressState};
 use crate::error::Result;
 use crate::model::{ElementType, Gravity, Increments, Law, Material, Model, Section, Step};
 use reader::{Block, Line, Loc, Reader, name};
@@ -79,6 +97,56 @@ const OUTPUT: &[&str] = &[
     "MONITOR",
     "PRINT",
 ];
+
+/// The element for an Abaqus type, and how it differs from Abaqus' if it does.
+fn element_type(ty: &str) -> Option<(ElementType, Option<&'static str>)> {
+    const SELECTIVE: &str = "Abaqus integrates the volumetric strain at reduced order, Prisma uses \
+         all points for everything. Expect a stiffer response near incompressibility (Poisson's \
+         ratio close to 0.5)";
+    const MODES: &str = "the internal degrees of freedom are not identical to Abaqus', which adds \
+         modes for the volumetric strain. Results on coarse or distorted meshes will differ \
+         slightly";
+    use Integration::{Full, Incompatible, Reduced};
+    let state = match ty.get(..3)? {
+        "C3D" | "CPE" => StressState::PlaneStrain, // the default, which 3-D shapes need
+        "CPS" => StressState::PlaneStress,
+        "CAX" => StressState::Axisymmetric,
+        _ => return None,
+    };
+    let (shape, integration, difference) = match (&ty[..3], &ty[3..]) {
+        ("C3D", "8") => return Some((ElementType::Hex8, Some(SELECTIVE))),
+        ("C3D", "8R") => {
+            let difference = "hourglass control is similar to Abaqus' stiffness control, but not \
+                 identical. Results on coarse meshes in bending will differ";
+            return Some((ElementType::Hex8Reduced, Some(difference)));
+        }
+        ("C3D", "8I") => (Shape::H8, Incompatible, Some(MODES)),
+        ("C3D", "4") => (Shape::T4, Full, None),
+        ("C3D", "10") => (Shape::T10, Full, None),
+        ("C3D", "20") => (Shape::H20, Full, None),
+        ("C3D", "20R") => (Shape::H20, Reduced, None),
+        ("C3D", "27") => (Shape::H27, Full, None),
+        ("C3D", "27R") => {
+            let difference = "Prisma uses 2x2x2 points and hourglass control. Abaqus' reduced \
+                 integration differs, and so will results on coarse meshes";
+            (Shape::H27, Reduced, Some(difference))
+        }
+        ("C3D", _) => return None,
+        ("CPS", "4") => (Shape::Q4, Full, None),
+        ("CPS", "4I") => (Shape::Q4, Incompatible, None),
+        (_, "4") => (Shape::Q4, Full, Some(SELECTIVE)),
+        (_, "4I") => (Shape::Q4, Incompatible, Some(MODES)),
+        (_, "8") => (Shape::Q8, Full, None),
+        (_, "8R") => (Shape::Q8, Reduced, None),
+        (_, "9") => (Shape::Q9, Full, None),
+        (_, "9R") => (Shape::Q9, Reduced, None),
+        _ => return None,
+    };
+    let element = ElementType::solid(shape)
+        .with_integration(integration)
+        .with_stress_state(state);
+    Some((element, difference))
+}
 
 /// A set as written: labels, and where it was first defined.
 struct LabelSet {
@@ -235,57 +303,16 @@ impl Parser {
     fn element(&mut self, b: &Block) -> Result<()> {
         b.allow(&["TYPE", "ELSET"])?;
         let ty = b.require("TYPE")?;
-        let elem_type = match ty.as_str() {
-            "C3D8" => {
-                self.warn(
-                    "C3D8: Abaqus integrates the volumetric strain at reduced order, Prisma's Hex8 \
-                     uses 2x2x2 points for everything. Expect a stiffer response near \
-                     incompressibility (Poisson's ratio close to 0.5)",
-                );
-                ElementType::Hex8
-            }
-            "C3D8R" => {
-                self.warn(
-                    "C3D8R: hourglass control is similar to Abaqus' stiffness control, but not \
-                     identical. Results on coarse meshes in bending will differ",
-                );
-                ElementType::Hex8Reduced
-            }
-            "CPE4" => {
-                self.warn(
-                    "CPE4: Abaqus integrates the volumetric strain at reduced order, Prisma's Q4 \
-                     uses 2x2 points for everything. Expect a stiffer response near \
-                     incompressibility (Poisson's ratio close to 0.5)",
-                );
-                ElementType::Solid(Shape::Q4)
-            }
-            "CPE8" => ElementType::Solid(Shape::Q8),
-            "CPE8R" => ElementType::SolidReduced(Shape::Q8),
-            "C3D4" => ElementType::Solid(Shape::T4),
-            "C3D10" => ElementType::Solid(Shape::T10),
-            "C3D20" => ElementType::Solid(Shape::H20),
-            "C3D20R" => ElementType::SolidReduced(Shape::H20),
-            "C3D27" => ElementType::Solid(Shape::H27),
-            "C3D27R" => {
-                self.warn(
-                    "C3D27R: Prisma uses 2x2x2 points and hourglass control. Abaqus' reduced \
-                     integration differs, and so will results on coarse meshes",
-                );
-                ElementType::SolidReduced(Shape::H27)
-            }
-            "CPS3" | "CPS4" | "CPS4R" | "CPS6" | "CPS8" | "CPS8R" => {
-                return b.err(format!(
-                    "element type {ty} is not supported: 2-D elements are plane strain only \
-                     (CPE4, CPE8, CPE8R)"
-                ));
-            }
-            _ => {
-                return b.err(format!(
-                    "element type {ty} is not supported, only C3D4, C3D8, C3D8R, C3D10, C3D20, \
-                     C3D20R, C3D27, C3D27R, CPE4, CPE8 and CPE8R"
-                ));
-            }
+        let Some((elem_type, difference)) = element_type(&ty) else {
+            return b.err(format!(
+                "element type {ty} is not supported, only C3D4, C3D8, C3D8I, C3D8R, C3D10, C3D20, \
+                 C3D20R, C3D27, C3D27R and, in plane strain (CPE), plane stress (CPS) and \
+                 axisymmetry (CAX), 4, 4I, 8, 8R, 9 and 9R, e.g. CPS8R"
+            ));
         };
+        if let Some(d) = difference {
+            self.warn(&format!("{ty}: {d}"));
+        }
         let nen = elem_type.num_nodes();
         let mut labels = Vec::with_capacity(b.data.len());
         let mut lines = b.data.iter();
@@ -357,7 +384,7 @@ impl Parser {
 
     fn solid_section(&mut self, b: &Block) -> Result<()> {
         b.allow(&["ELSET", "MATERIAL"])?;
-        // the optional data line holds a thickness, which 3-D elements do not use
+        // the optional data line holds a thickness, which only plane elements use
         let mut thickness = 1.0;
         if !b.data.is_empty() {
             let l = b.one_line()?;

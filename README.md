@@ -23,8 +23,8 @@ src/
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
   elements/       hex8          (8-node hex, 2×2×2 Gauss or reduced integration with hourglass control,
                                  any kinematics and constitutive law)
-                  shape, solid  (Q4, Q8, Q9 in plane strain, T4, T10, H20, H27, also with reduced integration;
-                                 the same generality)
+                  shape, solid  (Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H8, H20, H27,
+                                 also with reduced integration or incompatible modes; the same generality)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
@@ -114,11 +114,12 @@ The version in `examples/cantilever.rs` works for every shape, with tables fille
 | | nodes | Gauss points | | Abaqus | kernel, e.g. |
 |---|---|---|---|---|---|
 | `Hex8` | 8 | 2×2×2, or 1 with [hourglass control](#reduced-integration) | trilinear hexahedron | `C3D8`, `C3D8R` | `hex8_elastic`, `hex8r_elastic` |
-| `Shape::Q4` | 4 | 2×2 | bilinear quadrilateral | `CPE4` | `q4_elastic` |
-| `Shape::Q8` | 8 | 3×3 | serendipity quadrilateral | `CPE8` | `q8_elastic` |
-| `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – | `q9_elastic` |
+| `Shape::Q4` | 4 | 2×2, also with [incompatible modes](#incompatible-modes) | bilinear quadrilateral | `CPE4`, `CPE4I` | `q4_elastic`, `q4i_elastic` |
+| `Shape::Q8` | 8 | 3×3 | serendipity quadrilateral | `CPE8`, `CPE8R` | `q8_elastic` |
+| `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9`, `CPE9R` in input files) | `q9_elastic` |
 | `Shape::T4` | 4 | 1 | linear tetrahedron | `C3D4` | `t4_elastic` |
 | `Shape::T10` | 10 | 4 | quadratic tetrahedron | `C3D10` | `t10_elastic` |
+| `Shape::H8` | 8 | 2×2×2, also with [incompatible modes](#incompatible-modes) | trilinear hexahedron | `C3D8I` | `h8i_elastic` |
 | `Shape::H20` | 20 | 3×3×3 | serendipity hexahedron | `C3D20` | `h20_elastic` |
 | `Shape::H27` | 27 | 3×3×3 | triquadratic hexahedron | `C3D27` | `h27_elastic` |
 
@@ -133,11 +134,45 @@ plugins.add(SolidPlugin::with_kinematics(Shape::T10, UpdatedLagrangian, NeoHooke
 ```
 
 * **Node order** is that of the VTK cell; see the docs of `elements::shape`.
-* **2-D is plane strain.** Create the data with `GlobalData::new(2, 2, coords)`. The element field `thickness` (default 1) scales forces and stiffness. The law sees a 3-D strain without z components, and `stress` keeps all six, including `zz`. There is no plane stress or axisymmetry.
+* **2-D is plane strain** by default; see [below](#plane-stress-and-axisymmetry) for the alternatives. Create the data with `GlobalData::new(2, 2, coords)`. The element field `thickness` (default 1) scales forces and stiffness. The law sees a 3-D strain without z components, and `stress` keeps all six, including `zz`.
 * **T4** is very stiff in bending (0.50 × beam theory with two cells through the thickness, against 0.99 for T10) and locks near incompressibility. Prefer T10.
 * **T10** integrates elements with curved edges only approximately with its four points; straight-sided ones are exact.
 * **`stress`** is the volume average over the element.
 * **New shapes** need only an entry in `Shape`: nodes, shape functions and quadrature. The shader reads them from tables in global fields (`h20_dshape`, `h20_weight`) that `ElementKernel::init_fields` fills.
+
+### Plane stress and axisymmetry
+
+Every 2-D element, with any integration, exists in three versions. They differ in the out-of-plane displacement gradient `h_zz`, so every kinematics and law works in all of them unchanged:
+
+```rust
+plugins.add(SolidPlugin::new(Shape::Q8, LinearElastic))?;                                            // plane strain, "q8_elastic"
+plugins.add(SolidPlugin::from(Solid::new(Shape::Q8, LinearElastic).plane_stress()?))?;               // "q8_ps_elastic"
+plugins.add(SolidPlugin::from(Solid::new(Shape::Q8, LinearElastic).reduced()?.axisymmetric()?))?;    // "q8r_ax_elastic"
+```
+
+| | `h_zz` | Abaqus |
+|---|---|---|
+| plane strain | 0 | `CPE...` |
+| plane stress | makes `stress_zz` zero, by a local Newton iteration at each point; the tangent is condensed | `CPS...` |
+| axisymmetric | `u_r / r` | `CAX...` |
+
+* **Plane stress** in finite strain changes the thickness; the field `thickness` is the undeformed one. The law must not couple the plane to out-of-plane shear. Where no thickness makes the stress vanish, `R` is not finite, as for inverted elements.
+* **Axisymmetric:** x is the radius and y the axis of revolution. `stress` holds the hoop stress in `zz`. Volumes, forces and `K` are those of the whole ring (2π), and `thickness` is not used. Radii must not be negative, and nodes on the axis need `u_x = 0`.
+* **Mixing.** Plane strain and plane stress can be used in one model, axisymmetric elements only among themselves (`Model::build` checks this).
+
+### Incompatible modes
+
+`Solid::incompatible()` cures Q4 and H8 of shear locking in bending and most volumetric locking, at the price of a small local iteration per element:
+
+```rust
+plugins.add(SolidPlugin::from(Solid::new(Shape::H8, LinearElastic).incompatible()?))?;                   // "h8i_elastic"
+plugins.add(SolidPlugin::from(Solid::new(Shape::Q4, LinearElastic).incompatible()?.plane_stress()?))?;   // "q4i_ps_elastic"
+```
+
+* **Formulation:** the modes of Wilson as corrected by Taylor, Beresford and Wilson, 9 amplitudes in 3-D and 4 in 2-D, as an enhanced displacement gradient in finite strain (Simo and Armero). Axisymmetric elements have a fifth, for the hoop strain.
+* **Condensed.** The amplitudes are solved for within the element, always from zero. Nothing is stored, and `R` and `K` depend on the nodal displacement only.
+* **Accuracy.** A 16×2×2 cantilever reaches 0.98 × beam theory, against 0.87 for the plain hexahedron; with ν = 0.4999 and 32×4×4 elements 0.91 against 0.30. On rectangular meshes pure bending is exact. The gain shrinks with distortion.
+* **Strong compression** can trigger hourglass patterns that are not physical, a known weakness of these elements.
 
 ## Writing a constitutive law
 
@@ -196,7 +231,7 @@ plugins.add(SolidPlugin::from(Solid::new(Shape::H27, LinearElastic).reduced_with
 | | points | modes without strain | default coefficient | Abaqus |
 |---|---|---|---|---|
 | Q8 | 2×2 | 1 | none | `CPE8R` |
-| Q9 | 2×2 | 3 | 0.1 | – |
+| Q9 | 2×2 | 3 | 0.1 | – (`CPE9R` in input files) |
 | T10 | 1 | 18 | 1 | – |
 | H20 | 2×2×2 | 6 | none | `C3D20R` |
 | H27 | 2×2×2 | 27 | 0.1 | `C3D27R` (similar, not identical) |
@@ -295,9 +330,9 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | Keyword | Supported | Becomes |
 |---|---|---|
 | `*NODE` | | `coords` |
-| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`, plane strain `CPE4`, `CPE8`, `CPE8R` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R` |
+| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I` |
 | `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
-| `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain) | one element block per section and element type |
+| `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain and plane stress) | one element block per section and element type |
 | `*MATERIAL`, `*ELASTIC` | isotropic, no temperature dependence | `LinearElastic`, or `StVenantKirchhoff` with `NLGEOM` |
 | `*HYPERELASTIC, NEO HOOKE` | `D1 > 0` | `NeoHookean` with the same initial shear and bulk modulus |
 | `*DENSITY` | | field `density` |
@@ -307,10 +342,12 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*HEADING`, `*INCLUDE` | | |
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
-* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8` and `CPE4` at reduced order and Prisma does not; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); and the two neo-Hookean energies differ at large volume change.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does not; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); and the two neo-Hookean energies differ at large volume change.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **2-D decks** must lie in the plane z = 0 and cannot be mixed with 3-D elements.
-* **Not covered:** other elements (among them plane stress), pressure, amplitudes, several steps, constraints such as `*TIE`, contact.
+* **`CPE9`, `CPS9`, `CAX9`** and their `R` versions are an extension, as Abaqus has no 2-D solid elements with 9 nodes: the nodes of `CPE8`, then the centre. With `R` they have 2×2 points and [hourglass control](#quadratic-elements).
+* **Axisymmetric decks:** `*CLOAD` is the total force on the ring. `GRAV` must act along the axis. A node on the axis that is free to move radially gives a warning.
+* **Not covered:** other elements (among them triangles and wedges), pressure, amplitudes, several steps, constraints such as `*TIE`, contact.
 
 ## Linear solver
 
@@ -445,6 +482,8 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
 | Reduced integration, St. Venant-Kirchhoff (`tests/hex8r_tests.rs`) | exactly 6 zero-energy modes with hourglass control, 18 without; homogeneous deformation of a distorted mesh exact; invariant under rigid rotation; K matches finite differences of R; GPU matches CPU. Both elements within 2e-6 of CalculiX 2.21 for a cantilever that bends by up to 0.8 L (with CalculiX's hourglass coefficient) |
 | Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
+| Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |
+| Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -478,4 +517,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). Missing are plane stress, axisymmetry, triangles, wedges, and remedies for volumetric locking other than reduced integration.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). Missing are triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes.

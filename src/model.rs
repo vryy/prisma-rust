@@ -7,7 +7,9 @@
 //! the numbers used in the input file are kept as labels.
 
 use crate::data::{GlobalData, names};
-use crate::elements::{Hex8, Hex8Plugin, Shape, Solid, SolidPlugin, hex8};
+use crate::elements::{
+    Hex8, Hex8Plugin, Integration, Shape, Solid, SolidPlugin, StressState, hex8,
+};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
@@ -23,33 +25,67 @@ pub enum ElementType {
     Hex8,
     /// [`Hex8::reduced`], one point and hourglass control.
     Hex8Reduced,
-    /// [`Solid`]; the 2-D shapes are plane strain.
-    Solid(Shape),
-    /// [`Solid::reduced`]; not for Q4 and T4.
-    SolidReduced(Shape),
+    /// [`Solid`]. Not every shape allows every integration, and 3-D shapes only
+    /// the default stress state.
+    Solid {
+        shape: Shape,
+        integration: Integration,
+        state: StressState,
+    },
 }
 
 impl ElementType {
+    /// [`Solid`] with full integration, in plane strain if it is 2-D.
+    pub fn solid(shape: Shape) -> Self {
+        Self::Solid {
+            shape,
+            integration: Integration::Full,
+            state: StressState::PlaneStrain,
+        }
+    }
+    /// The same with another integration; [`Hex8`] is left as it is.
+    pub fn with_integration(mut self, new: Integration) -> Self {
+        if let Self::Solid { integration, .. } = &mut self {
+            *integration = new;
+        }
+        self
+    }
+    /// The same in another stress state; [`Hex8`] is left as it is.
+    pub fn with_stress_state(mut self, new: StressState) -> Self {
+        if let Self::Solid { state, .. } = &mut self {
+            *state = new;
+        }
+        self
+    }
+    pub fn is_axisymmetric(self) -> bool {
+        matches!(
+            self,
+            Self::Solid {
+                state: StressState::Axisymmetric,
+                ..
+            }
+        )
+    }
     /// Spatial dimension, 2 or 3.
     pub fn dim(self) -> usize {
         match self {
             Self::Hex8 | Self::Hex8Reduced => 3,
-            Self::Solid(s) | Self::SolidReduced(s) => s.dim(),
+            Self::Solid { shape, .. } => shape.dim(),
         }
     }
     pub fn num_nodes(self) -> usize {
         match self {
             Self::Hex8 | Self::Hex8Reduced => 8,
-            Self::Solid(s) | Self::SolidReduced(s) => s.num_nodes(),
+            Self::Solid { shape, .. } => shape.num_nodes(),
         }
     }
-    /// `integral(N_a) dV` (area in 2-D); `None` if the element is inverted.
+    /// `integral(N_a) dV` (area in plane strain and stress); `None` if the element is inverted.
     fn nodal_volumes(self, x: &[[f64; 3]]) -> Option<Vec<f64>> {
         match self {
             Self::Hex8 | Self::Hex8Reduced => {
                 hex8::nodal_volumes(x.try_into().ok()?).map(|v| v.to_vec())
             }
-            Self::Solid(s) | Self::SolidReduced(s) => s.nodal_volumes(x),
+            Self::Solid { shape, .. } => shape.nodal_volumes(x, self.is_axisymmetric()),
         }
     }
 }
@@ -74,7 +110,7 @@ pub struct Material {
 pub struct Section {
     pub elem_set: String,
     pub material: String,
-    /// Used by 2-D elements only.
+    /// Used in plane strain and plane stress only.
     pub thickness: f64,
 }
 
@@ -114,6 +150,7 @@ pub struct Model {
     pub node_labels: Vec<u32>,
     /// Connectivity (node indices), in the node order of [`Hex8`] or [`Shape`].
     /// All elements must have the same dimension; in 2-D, z must be zero.
+    /// Axisymmetric elements revolve about y and cannot be mixed with others.
     pub elements: Vec<Vec<u32>>,
     pub elem_types: Vec<ElementType>,
     pub elem_labels: Vec<u32>,
@@ -166,7 +203,12 @@ fn add_element(
         }
         Ok(kernel)
     }
-    if let ElementType::Solid(s) | ElementType::SolidReduced(s) = ty {
+    if let ElementType::Solid {
+        shape: s,
+        integration,
+        state,
+    } = ty
+    {
         let e = match (law, nlgeom) {
             (Law::Elastic { .. }, false) => Solid::new(s, LinearElastic),
             (Law::Elastic { .. }, true) => {
@@ -176,10 +218,7 @@ fn add_element(
                 Solid::with_kinematics(s, UpdatedLagrangian, NeoHookean::Spatial)?
             }
         };
-        let e = match ty {
-            ElementType::SolidReduced(_) => e.reduced()?,
-            _ => e,
-        };
+        let e = e.with_integration(integration)?.with_stress_state(state)?;
         return add(plugins, SolidPlugin::from(e));
     }
     let e = match (law, nlgeom) {
@@ -205,7 +244,8 @@ impl Model {
     ///   left out, as they would make `K` singular ([`Analysis::node_map`]).
     /// * Kernels are `hex8_elastic` in small strain, `hex8_ul_svk` or
     ///   `hex8_ul_neo_hooke` with `nlgeom`, and `hex8r_...` for reduced
-    ///   integration; `h20_...`, `h20r_...` etc. for the other shapes. `stress` is the Cauchy stress in all of them, and
+    ///   integration; `h20_...`, `h20r_...`, `q4i_ps_...` etc. for the other
+    ///   elements, see [`solid`](crate::elements::solid). `stress` is the Cauchy stress in all of them, and
     ///   `von_mises` runs in the post-processing stage.
     /// * Gravity becomes consistent nodal forces in `external_force`. It is a
     ///   dead load on the reference mass, so this is exact for finite strain.
@@ -214,6 +254,10 @@ impl Model {
         let dim = self.elem_types.first().map_or(3, |t| t.dim());
         if self.elem_types.iter().any(|t| t.dim() != dim) {
             return err("2-D and 3-D elements cannot be used in the same model".into());
+        }
+        let axisymmetric = self.elem_types.first().is_some_and(|t| t.is_axisymmetric());
+        if (self.elem_types.iter()).any(|t| t.is_axisymmetric() != axisymmetric) {
+            return err("axisymmetric and plane elements cannot be used in the same model".into());
         }
         let mut warnings = self.warnings.clone();
 
@@ -246,6 +290,25 @@ impl Model {
                 "node {} of a 2-D element is not in the plane z = 0",
                 self.node_labels[n]
             ));
+        }
+        if axisymmetric {
+            if let Some(n) = (0..used.len()).find(|&n| used[n] && self.coords[n][0] < 0.0) {
+                return err(format!(
+                    "node {} of an axisymmetric element has a negative radius",
+                    self.node_labels[n]
+                ));
+            }
+            let free = |n: &usize| {
+                let fixed = |c: &(u32, usize, f64)| (c.0 as usize, c.1) == (*n, 0);
+                used[*n] && self.coords[*n][0] == 0.0 && !self.constraints.iter().any(fixed)
+            };
+            if let Some(n) = (0..used.len()).find(free) {
+                warnings.push(format!(
+                    "node {} is on the axis of revolution but free to move radially; constrain \
+                     degree of freedom 1 there (XSYMM)",
+                    self.node_labels[n]
+                ));
+            }
         }
         let coords = (self.coords.iter().zip(&used))
             .filter(|(_, u)| **u)
@@ -316,7 +379,7 @@ impl Model {
         data.field_mut("youngs_modulus")?.data = props.iter().map(|p| p.0).collect();
         data.field_mut("poisson_ratio")?.data = props.iter().map(|p| p.1).collect();
         data.field_mut("density")?.data = props.iter().map(|p| p.2.unwrap_or(0.0)).collect();
-        if dim == 2 {
+        if dim == 2 && !axisymmetric {
             data.register_field(FieldSpec::element("thickness", 1))?;
             data.field_mut("thickness")?.data = props.iter().map(|p| p.3).collect();
         }
@@ -356,6 +419,11 @@ impl Model {
                 if g.acceleration[dim..].iter().any(|&a| a != 0.0) {
                     return err("gravity has a z component, but the model is 2-D".into());
                 }
+                if axisymmetric && g.acceleration[0] != 0.0 {
+                    return err("gravity has a radial component, but the model is \
+                         axisymmetric; it must act along the axis (2)"
+                        .into());
+                }
                 for &e in &g.elements {
                     let e = e as usize;
                     let (_, _, density, thickness) = props[elem_map[e] as usize];
@@ -367,7 +435,10 @@ impl Model {
                     };
                     for (n, v) in self.elements[e].iter().zip(&volumes[e]) {
                         let m = node_map[*n as usize].expect("node is used") as usize;
-                        let v = if dim == 2 { v * thickness } else { *v };
+                        let v = match dim {
+                            2 if !axisymmetric => v * thickness,
+                            _ => *v,
+                        };
                         for c in 0..dim {
                             force.data[dim * m + c] += rho * v * g.acceleration[c];
                         }

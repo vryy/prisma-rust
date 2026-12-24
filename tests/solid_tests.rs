@@ -1,10 +1,11 @@
-//! The `Solid` elements (Q4, Q8, Q9, T4, T10, H20, H27), with full and reduced
-//! integration, at element level.
+//! The `Solid` elements (Q4, Q8, Q9, T4, T10, H8, H20, H27), with full and
+//! reduced integration and incompatible modes, at element level. Plane stress
+//! and axisymmetry are in `stress_state_tests.rs`.
 //! Comparisons with CalculiX are in `inp_model_tests.rs`.
 
 #![allow(clippy::needless_range_loop)] // index loops read best in tensor code
 
-use prisma::elements::{Hex8Plugin, Shape, Solid, SolidPlugin};
+use prisma::elements::{Hex8Plugin, Integration, Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{LinearElastic, NeoHookean};
 use prisma::mesh_gen::{box_hex8, box_mesh};
@@ -35,9 +36,9 @@ fn close(a: &[f64], b: &[f64], tol: f64, what: &str) {
     assert!(e <= tol, "{what}: relative error {e:e}"); // also fails for NaN
 }
 
-/// A shape with full or reduced integration.
+/// A shape and its integration.
 #[derive(Clone, Copy, Debug)]
-struct Kind(Shape, bool);
+struct Kind(Shape, Integration);
 impl std::ops::Deref for Kind {
     type Target = Shape;
     fn deref(&self) -> &Shape {
@@ -45,15 +46,20 @@ impl std::ops::Deref for Kind {
     }
 }
 const REDUCED: [Shape; 5] = [Shape::Q8, Shape::Q9, Shape::T10, Shape::H20, Shape::H27];
+const FULL: Integration = Integration::Full;
+const RED: Integration = Integration::Reduced;
+const INC: Integration = Integration::Incompatible;
 fn full(s: Shape) -> Kind {
-    Kind(s, false)
+    Kind(s, FULL)
 }
 fn kinds() -> Vec<Kind> {
-    let reduced = REDUCED.map(|s| Kind(s, true));
-    Shape::ALL.map(full).into_iter().chain(reduced).collect()
+    let mut k = Shape::ALL.map(full).to_vec();
+    k.extend(REDUCED.map(|s| Kind(s, RED)));
+    k.extend([Shape::Q4, Shape::H8].map(|s| Kind(s, INC)));
+    k
 }
 fn finish(e: Solid, s: Kind) -> Solid {
-    if s.1 { e.reduced().unwrap() } else { e }
+    e.with_integration(s.1).unwrap()
 }
 
 fn small(s: Kind) -> Solid {
@@ -152,11 +158,15 @@ fn names_and_generated_meshes() {
     assert_eq!(small(full(Shape::Q4)).name(), "q4_elastic");
     assert_eq!(neo_ul(full(Shape::H27)).name(), "h27_ul_neo_hooke");
     assert!(Solid::with_kinematics(Shape::T4, TotalLagrangian, LinearElastic).is_err());
-    assert_eq!(small(Kind(Shape::T10, true)).name(), "t10r_elastic");
-    let twice = neo_ul(Kind(Shape::H20, true)).reduced_with(0.1).unwrap();
+    assert_eq!(small(Kind(Shape::T10, RED)).name(), "t10r_elastic");
+    let twice = neo_ul(Kind(Shape::H20, RED)).reduced_with(0.1).unwrap();
     assert_eq!(twice.name(), "h20r_ul_neo_hooke");
-    for s in [Shape::Q4, Shape::T4] {
+    for s in [Shape::Q4, Shape::T4, Shape::H8] {
         assert!(Solid::new(s, LinearElastic).reduced().is_err());
+    }
+    assert_eq!(neo_ul(Kind(Shape::H8, INC)).name(), "h8i_ul_neo_hooke");
+    for s in [Shape::Q8, Shape::T4, Shape::H20] {
+        assert!(Solid::new(s, LinearElastic).incompatible().is_err());
     }
     let nodes = |s: Shape| box_mesh(s, [2, 3, 4], [1.0; 3]).0.len() / s.dim();
     assert_eq!(nodes(Shape::Q4), 3 * 4);
@@ -176,8 +186,8 @@ fn only_rigid_body_modes_have_no_energy() {
             let (k, _) = cpu::assemble(&mut d, &p).unwrap();
             // no hourglass control by default for these two
             let spurious = match s {
-                Kind(Shape::Q8, true) => 1,
-                Kind(Shape::H20, true) => 6,
+                Kind(Shape::Q8, RED) => 1,
+                Kind(Shape::H20, RED) => 6,
                 _ => 0,
             };
             let rigid = if s.dim() == 2 { 3 } else { 6 };
@@ -281,7 +291,7 @@ fn patch_test() {
                     *x += 0.02 * rnd(i);
                 }
             }
-            if *s == Shape::T10 || (s.1 && s.dim() == 3) {
+            if *s == Shape::T10 || (s.1 == RED && s.dim() == 3) {
                 straighten(&mut d, *s);
             }
             deform(&mut d, &STRETCH, scale, 0.0);
@@ -324,8 +334,8 @@ fn patch_test() {
 }
 
 /// Pure bending is quadratic in the coordinates, so on an undistorted mesh
-/// the quadratic elements reproduce it exactly. The one point of the reduced
-/// T10 cannot.
+/// the quadratic elements reproduce it exactly, and so do incompatible modes.
+/// The one point of the reduced T10 cannot.
 #[test]
 fn quadratic_elements_bend_exactly() {
     let c = 1e-3;
@@ -342,7 +352,8 @@ fn quadratic_elements_bend_exactly() {
         ],
         _ => unreachable!(),
     };
-    let quadratic = |s: &Kind| s.num_nodes() > 4 && !matches!(s, Kind(Shape::T10, true));
+    let quadratic =
+        |s: &Kind| (s.is_quadratic() || s.1 == INC) && !matches!(s, Kind(Shape::T10, RED));
     for s in kinds().into_iter().filter(quadratic) {
         let (mut d, p) = model(2, 0.0, small(s));
         let u: Vec<f64> = d.coords().data.chunks(s.dim()).flat_map(exact).collect();
@@ -443,6 +454,33 @@ fn q4_is_a_slice_of_hex8() {
             // Solid averages by volume, Hex8 over the points
             close(&stress(&flat), &stress(&d), 1e-12, "stress");
         }
+    }
+}
+
+/// The fully integrated H8 is another implementation of `Hex8`.
+#[test]
+fn h8_is_hex8() {
+    for finite in [false, true] {
+        let element = if finite { neo_ul } else { small };
+        let (mut a, pa) = model(2, 0.05, element(full(Shape::H8)));
+        deform(&mut a, &STRETCH, 1.0, 0.02);
+        let (ka, ra) = cpu::assemble(&mut a, &pa).unwrap();
+        let plugin = match finite {
+            false => Hex8Plugin::new(LinearElastic),
+            true => Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial).unwrap(),
+        };
+        let mut b = GlobalData::new(3, 3, a.coords().data.clone()).unwrap();
+        b.add_block("b", 8, &a.connectivity, &[plugin.name()])
+            .unwrap();
+        let mut pb = PluginManager::new();
+        pb.add(plugin).unwrap();
+        pb.setup(&mut b).unwrap();
+        for f in ["youngs_modulus", "poisson_ratio", names::DISPLACEMENT] {
+            b.field_mut(f).unwrap().data = a.field(f).unwrap().data.clone();
+        }
+        let (kb, rb) = cpu::assemble(&mut b, &pb).unwrap();
+        close(&ka.values, &kb.values, 1e-12, "K");
+        close(&ra, &rb, 1e-12, "R");
     }
 }
 
@@ -551,7 +589,7 @@ fn shapes_can_be_mixed() {
         full(Shape::Q4),
         full(Shape::Q8),
         full(Shape::Q9),
-        Kind(Shape::Q9, true),
+        Kind(Shape::Q9, RED),
     ] {
         let base = (coords.len() / 2) as u32;
         let (x, conn) = box_mesh(*s, [3, 2, 0], [1.0; 3]);
@@ -587,7 +625,7 @@ fn shapes_can_be_mixed() {
 }
 
 /// Cantilever under an end load, solved with SA-AMG-PCG: Timoshenko beam
-/// theory, except for T4, which is too stiff in bending.
+/// theory, except for T4 and H8, which are too stiff in bending.
 #[test]
 fn cantilever_with_amg() {
     let (l, load) = (8.0, 1e-3);
@@ -641,6 +679,7 @@ fn cantilever_with_amg() {
         );
         let expected = match *s {
             Shape::T4 => 0.3..0.95,
+            Shape::H8 if s.1 == FULL => 0.8..0.95,
             _ => 0.98..1.011,
         };
         assert!(expected.contains(&ratio), "{s:?}: {ratio}");

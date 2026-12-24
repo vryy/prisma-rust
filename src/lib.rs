@@ -67,7 +67,7 @@ pub mod elements {
     pub mod solid;
     pub use hex8::{ElasticityPlugin, Hex8, Hex8Plugin};
     pub use shape::Shape;
-    pub use solid::{Solid, SolidPlugin};
+    pub use solid::{Integration, Solid, SolidPlugin, StressState};
 }
 
 pub mod materials {
