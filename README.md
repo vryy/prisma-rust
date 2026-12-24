@@ -21,6 +21,7 @@ src/
   cpu.rs          host reference assembler
   solver.rs       Dirichlet elimination, PCG and GMRES with pluggable preconditioner (f64)
   newton.rs       Newton-Raphson with line search
+  statics.rs      Statics                            – equilibrium of a solid under one load increment
   cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
   elements/       hex8          (8-node hex, 2×2×2 Gauss or reduced integration with hourglass control,
@@ -274,11 +275,28 @@ plugins.add(Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?
 
 The two are the same model and give the same `K` and `R`; pick by the stress you want. `StVenantKirchhoff::{Material, Spatial}` is linear elasticity for large rotations and works the same way (`hex8_tl_svk`, `hex8_ul_svk`); it is meant for small strains and gives no resistance to an element being inverted. `NeoHookean` reads `youngs_modulus` and `poisson_ratio` like `LinearElastic`, and reduces to it at small strain.
 
-* **Solving.** The problem is nonlinear: apply the load in steps, and in each step repeat assemble, `apply_dirichlet`, solve `K du = −R`, `displacement += du` until `R` vanishes. `examples/cantilever_finite_strain.rs` is a complete loop with adaptive load steps. `coords` stays the undeformed mesh throughout.
+* **Solving.** The problem is nonlinear; see [Nonlinear statics](#nonlinear-statics). `examples/cantilever_finite_strain.rs` adds adaptive load steps. `coords` stays the undeformed mesh throughout.
 * **`stress` output** is the second Piola–Kirchhoff stress with `TotalLagrangian` and the Cauchy stress with `UpdatedLagrangian`. Use `UpdatedLagrangian` if you want a meaningful `von_mises`.
-* **Inverted elements** (`det F ≤ 0`) make `R` and `K` non-finite with `NeoHookean`. Check for that in the Newton loop and retry with a smaller step.
+* **Inverted elements** (`det F ≤ 0`) make `R` and `K` non-finite with `NeoHookean`. `statics` then shortens the step; check for it in a Newton loop of your own.
 * **Loads** in `external_force` are dead loads. Follower loads such as pressure need their own kernel.
 * **Buckling.** Past a limit or bifurcation point `K` is no longer positive definite and PCG stops with an error.
+
+### Nonlinear statics
+
+`statics::Statics` finds the equilibrium for the load in `external_force` and the prescribed displacements, starting from `displacement`. The `prisma` program uses it for every increment.
+
+```rust
+let stats = Statics::new(&mut data, &plugins, &prescribed)
+    .gpu(Some(&asm))                                 // optional: assemble on the GPU
+    .linear_solver(&mut my_solver)                   // optional: default is SA-AMG-PCG on the CPU
+    .solve(&StaticsOptions { tol: 1e-4, ..Default::default() })?;   // 1e-4 for f32, default 1e-8
+```
+
+* **Newton's method with line search.** By default (`LineSearch::WhenNeeded`) full steps are tried first, as they need fewer iterations where they converge. If they do not, the increment starts again with line search. `Always` and `Never` are the alternatives.
+* **Criterion.** A step is shortened until the work `du·R` at its end is no longer clearly positive, so that it does not overshoot the minimum of the potential energy (`newton::Criterion::Work`). `‖R‖` itself has to rise when a slender part bends, so requiring it to fall, as for Cahn–Hilliard, makes no progress there.
+* **What it brings.** `cantilever_finite_strain --one-step` applies the full load (PL²/EI = 10, bending by 0.82 L) in a single increment and converges in 17 iterations, to the same solution as the default run with about ten load steps. Without line search, full steps fail beyond an increment of roughly PL²/EI = 0.5 from the straight beam. With small increments it saves nothing.
+* **Limits.** `K` must stay positive definite: past a limit or bifurcation point the solution fails, and so can a large increment in strong compression. *Prescribed displacements* are applied in one full step, which the line search cannot shorten, and need small increments: a bar was stretched reliably in increments of 5 to 10 % of its length, but not of 20 %. After a failure `displacement` is restored, so the increment can be repeated with less load.
+* **History** is not committed; do that after `solve`, see [Writing a constitutive law](#writing-a-constitutive-law).
 
 ## Cahn–Hilliard phase field
 
@@ -337,7 +355,7 @@ cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
-cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve)
+cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
@@ -512,6 +530,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | GPU vs f64 CPU reference, distorted mesh, heterogeneous material | rel. error 1.5e-7 (f32), 3e-16 (f64) |
 | Displacement patch test (arbitrary linear field, distorted hexes) | nodal error < 1e-4 · u_max, uniform stress, interior R ≈ 0 |
 | Large bending (`examples/cantilever_finite_strain.rs`, 80×4×4, PL²/EI = 10) | tip deflection 0.8221 L; beam theory with axial stretch and shear 0.8225 L, elastica 0.8106 L |
+| Nonlinear statics (`tests/statics_tests.rs`, `tests/inp_cli_tests.rs`) | bending by 0.8 L in one increment with line search equals 40 increments of full steps (1e-7), also from an input file; GPU matches CPU (1e-3 in f32, 1e-7 in f64); linear problems take the same steps as without; stretching by 10 % with prescribed displacements gives the same in 1 and 5 increments |
 | Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
