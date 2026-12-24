@@ -6,16 +6,17 @@
 //! precision, with f64 iterative refinement in f32 mode. The AMG setup runs on
 //! the CPU. `--cpu-solve` runs everything but the assembly on the CPU.
 //!
-//! Shows the nonlinear solution loop: load steps, Newton's method with a new
-//! `K` in every iteration, and load steps that grow while Newton converges fast
-//! and are halved when an iterate is invalid (inverted element, indefinite `K`)
-//! or Newton does not converge.
+//! Shows the nonlinear solution with `prisma::statics`: load steps that grow
+//! while Newton's method converges fast, and a line search in steps where full
+//! Newton steps fail (inverted element, indefinite `K`, no convergence). If that
+//! fails too, the load step is halved. `--no-line-search` always halves it.
+//! `--one-step` applies the whole load at once, which needs the line search.
 //!
 //! Each load step is compared with the elastica, the exact solution for an
 //! inextensible beam without shear. This beam also stretches and shears, so at
 //! full load it deflects 1 to 2 % further.
 //!
-//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--shape <name>] [--f64] [--tl] [--cpu-solve]`
+//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--shape <name>] [--f64] [--tl] [--cpu-solve] [--no-line-search] [--one-step]`
 //!
 //! `--shape` is `hex8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
 //! `q4`, `q8`, `q9`; `hex8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
@@ -34,6 +35,7 @@ use prisma::elements::{Hex8, Shape, Solid};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
 use prisma::materials::NeoHookean;
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
+use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::time::Instant;
 
@@ -46,6 +48,7 @@ const POISSON: f64 = 0.3;
 const LOAD: f64 = 10.0;
 /// First load step, in the same units; later ones adapt.
 const FIRST_STEP: f64 = 0.25;
+/// Iterations without line search.
 const MAX_NEWTON: usize = 12;
 
 /// Tip `(deflection, shortening) / L` of the elastica for `k = P L^2 / (E I)`:
@@ -120,19 +123,15 @@ fn end_face(data: &GlobalData, element: Element, cells: [usize; 3]) -> Vec<(usiz
     share.into_iter().collect()
 }
 
-struct Model<'a> {
-    data: GlobalData,
-    asm: GpuAssembler<'a>,
-    /// Clamped dofs with their increment, zero.
-    bc: Vec<(usize, f64)>,
-    /// Largest displacement correction accepted as converged.
-    tol: f64,
-    /// Solve on this device instead of the CPU.
-    gpu_solve: Option<(&'a GpuContext, Precision)>,
+/// SA-AMG-PCG on the GPU or the CPU, with what it did.
+struct Solver<'a> {
+    /// Device for the linear solves; `None` solves on the CPU.
+    gpu: Option<(&'a GpuContext, Precision)>,
+    num_bc: usize,
     /// AMG hierarchy and memory of the most recent linear solve.
     amg_report: String,
-    solver_mem: MemoryReport,
-    gpu_solver_mem: Option<MemoryReport>,
+    memory: MemoryReport,
+    gpu_memory: Option<MemoryReport>,
     totals: Totals,
 }
 
@@ -147,52 +146,29 @@ struct Totals {
     iteration: f64,
 }
 
-impl Model<'_> {
-    /// Newton's method at the current load, from the current displacement.
-    /// Returns the Newton and CG iterations, or why the load step failed.
-    fn solve(&mut self) -> std::result::Result<(usize, usize), String> {
-        let mut cg = 0;
-        for it in 1..=MAX_NEWTON {
-            self.asm
-                .upload_field(&self.data, names::DISPLACEMENT)
-                .map_err(|e| e.to_string())?;
-            self.asm.assemble();
-            let r = self.asm.download_residual().map_err(|e| e.to_string())?;
-            if r.iter().any(|v| !v.is_finite()) {
-                return Err("inverted element".into());
-            }
-            let mut k = self.asm.download_stiffness().map_err(|e| e.to_string())?;
-            let mut rhs: Vec<f64> = r.iter().map(|v| -v).collect();
-            solver::apply_dirichlet(&mut k, &mut rhs, &self.bc);
-            let mut du = vec![0.0; rhs.len()];
-            // fails if K is not positive definite
-            cg += self
-                .solve_linear(&k, &rhs, &mut du)
-                .map_err(|e| e.to_string())?;
-            let u = &mut self.data.field_mut(names::DISPLACEMENT).unwrap().data;
-            u.iter_mut().zip(&du).for_each(|(u, d)| *u += d);
-            if du.iter().all(|d| d.abs() < self.tol) {
-                return Ok((it, cg));
-            }
-        }
-        Err(format!("no convergence in {MAX_NEWTON} iterations"))
-    }
-
-    /// Solves `k du = rhs` with SA-AMG-PCG; returns the CG iterations.
-    fn solve_linear(&mut self, k: &CsrMatrix, rhs: &[f64], du: &mut [f64]) -> Result<usize> {
+impl Solver<'_> {
+    /// Solves `k du = rhs`; returns the CG iterations. Fails if `k` is not
+    /// positive definite.
+    fn solve(
+        &mut self,
+        k: &CsrMatrix,
+        data: &GlobalData,
+        rhs: &[f64],
+        du: &mut [f64],
+    ) -> Result<usize> {
         let (rtol, max_iter) = (1e-8, 2000);
         let t = Instant::now();
-        let mut amg = Amg::for_model(k, &self.data, &AmgOptions::default())?;
+        let mut amg = Amg::for_model(k, data, &AmgOptions::default())?;
         self.totals.solves += 1;
         self.totals.amg_setup += t.elapsed().as_secs_f64();
         self.amg_report = amg.report().to_string();
-        self.solver_mem = solver_memory(k, &amg, self.bc.capacity(), self.gpu_solve.is_some());
+        self.memory = solver_memory(k, &amg, self.num_bc, self.gpu.is_some());
 
-        let its = if let Some((ctx, precision)) = self.gpu_solve {
+        let its = if let Some((ctx, precision)) = self.gpu {
             let t = Instant::now();
             let pcg = GpuPcg::new(ctx, k, GpuPreconditioner::Amg(&amg), precision)?;
             self.totals.gpu_setup += t.elapsed().as_secs_f64();
-            self.gpu_solver_mem = Some(pcg.memory_report());
+            self.gpu_memory = Some(pcg.memory_report());
             let t = Instant::now();
             let st = pcg.solve(k, rhs, du, rtol, max_iter);
             self.totals.iteration += t.elapsed().as_secs_f64();
@@ -301,6 +277,10 @@ fn main() -> Result<()> {
     let flag = |name: &str| std::env::args().any(|a| a == name);
     let total = flag("--tl");
     let gpu_solve = !flag("--cpu-solve");
+    let line_search = match flag("--no-line-search") {
+        true => LineSearch::Never,
+        false => LineSearch::WhenNeeded,
+    };
     let precision = if flag("--f64") {
         Precision::F64
     } else {
@@ -375,7 +355,11 @@ fn main() -> Result<()> {
     println!("kinematics: {kin}");
     println!("material  : compressible neo-Hookean, {law}, E = {YOUNG:.1e} Pa, nu = {POISSON}");
     println!(
-        "solver    : Newton, SA-AMG-PCG on the {}",
+        "solver    : Newton, line search {}, SA-AMG-PCG on the {}",
+        match line_search {
+            LineSearch::Never => "off",
+            _ => "when needed",
+        },
         if gpu_solve {
             "GPU (AMG setup on the CPU)"
         } else {
@@ -383,54 +367,73 @@ fn main() -> Result<()> {
         }
     );
     let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, precision)?;
-    let mut model = Model {
-        data,
-        asm,
-        bc,
+    let options = StaticsOptions {
         tol: match precision {
-            Precision::F32 => 1e-4 * LEN,
-            Precision::F64 => 1e-8 * LEN,
+            Precision::F32 => 1e-4,
+            Precision::F64 => 1e-8,
         },
-        gpu_solve: gpu_solve.then_some((&ctx, precision)),
+        max_iter: MAX_NEWTON,
+        line_search,
+        ..Default::default()
+    };
+    let mut solver = Solver {
+        gpu: gpu_solve.then_some((&ctx, precision)),
+        num_bc: bc.capacity(),
         amg_report: String::new(),
-        solver_mem: MemoryReport::new(""),
-        gpu_solver_mem: None,
+        memory: MemoryReport::new(""),
+        gpu_memory: None,
         totals: Totals::default(),
     };
 
     // load steps
     let bending =
         element.beam_modulus(YOUNG, POISSON) * WIDTH * HEIGHT.powi(3) / 12.0 / (LEN * LEN); // E I / L^2
-    println!("\n                            deflection / L      shortening / L");
-    println!("PL^2/EI  Newton    CG       FE   elastica       FE   elastica");
+    println!("\n                                      deflection / L      shortening / L");
+    println!("PL^2/EI  Newton    CG  shortest       FE   elastica       FE   elastica");
     let t = Instant::now();
     let (mut load, mut step) = (0.0, FIRST_STEP);
+    if flag("--one-step") {
+        step = LOAD;
+    }
     while load < LOAD * (1.0 - 1e-9) {
         let next = (load + step).min(LOAD);
-        let force = &mut model.data.field_mut(names::EXTERNAL_FORCE)?.data;
+        let force = &mut data.field_mut(names::EXTERNAL_FORCE)?.data;
         for (f, u) in force.iter_mut().zip(&unit_load) {
             *f = next * bending * u;
         }
-        model.asm.upload_field(&model.data, names::EXTERNAL_FORCE)?;
-
-        let converged = model.data.field(names::DISPLACEMENT)?.data.clone();
-        match model.solve() {
-            Ok((newton, cg)) => {
+        let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
+            solver.solve(k, d, rhs, du)
+        };
+        let result = Statics::new(&mut data, &plugins, &bc)
+            .gpu(Some(&asm))
+            .linear_solver(&mut linear)
+            .solve(&options);
+        match result {
+            Ok(stats) => {
+                let newton = &stats.newton;
+                if stats.line_search {
+                    println!(
+                        "{next:7.3}  full steps failed after {} iterations: line search",
+                        stats.discarded
+                    );
+                }
                 load = next;
-                if newton <= 6 {
+                if newton.iterations <= 6 {
                     step *= 1.5;
                 }
-                let u = model.data.field(names::DISPLACEMENT)?;
+                let u = data.field(names::DISPLACEMENT)?;
                 let mean = |c| tip.iter().map(|&(n, w)| w * u.get(n, c)).sum::<f64>() / LEN;
                 let (w, s) = elastica(load);
                 println!(
-                    "{load:7.3}  {newton:6}  {cg:4}  {:7.4}    {w:7.4}  {:7.4}    {s:7.4}",
+                    "{load:7.3}  {:6}  {:4}  {:8.3}  {:7.4}    {w:7.4}  {:7.4}    {s:7.4}",
+                    newton.iterations,
+                    newton.linear_iterations,
+                    newton.steps.iter().copied().fold(1.0, f64::min),
                     -mean(up),
                     -mean(0)
                 );
             }
             Err(why) => {
-                model.data.field_mut(names::DISPLACEMENT)?.data = converged;
                 step *= 0.5;
                 println!("{next:7.3}  {why}: retry with half the step");
                 if step < 1e-3 * FIRST_STEP {
@@ -440,7 +443,7 @@ fn main() -> Result<()> {
         }
     }
     println!("\nsolve   : {:.1} s", t.elapsed().as_secs_f64());
-    let n = &model.totals;
+    let n = &solver.totals;
     println!(
         "AMG     : {} linear solves, {} CG iterations ({:.0} per solve)",
         n.solves,
@@ -453,19 +456,11 @@ fn main() -> Result<()> {
     }
     println!("iteration {:.2} s", n.iteration);
     println!("          hierarchy of the last solve:");
-    for line in model.amg_report.lines() {
+    for line in solver.amg_report.lines() {
         println!("          {line}");
     }
 
     // stresses and equilibrium at the solution
-    let Model {
-        mut data,
-        asm,
-        bc,
-        solver_mem,
-        gpu_solver_mem,
-        ..
-    } = model;
     asm.upload_field(&data, names::DISPLACEMENT)?;
     asm.assemble();
     asm.run_stage(Stage::PostProcess);
@@ -494,6 +489,6 @@ fn main() -> Result<()> {
     io::write_vtk(&data, file).map_err(|e| Error::Mesh(e.to_string()))?;
     println!("wrote {file} (undeformed mesh; warp by `displacement` to see the shape)");
 
-    print_memory(&data, &asm, &solver_mem, gpu_solver_mem.as_ref());
+    print_memory(&data, &asm, &solver.memory, solver.gpu_memory.as_ref());
     Ok(())
 }

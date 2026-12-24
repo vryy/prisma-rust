@@ -2,10 +2,12 @@
 //! file and writes every field to `result.vtk`.
 //!
 //! The load is applied in equal increments of the size given on `*STATIC`,
-//! each solved with Newton's method and SA-AMG-PCG. Assembly runs on the GPU,
-//! or on the CPU if there is none.
+//! each solved with Newton's method and SA-AMG-PCG, with a line search if it
+//! does not converge otherwise. Assembly runs on the GPU, or on the CPU if
+//! there is none.
 
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::statics::{Statics, StaticsOptions};
 use prisma::*;
 use std::ffi::OsString;
 use std::fs::File;
@@ -109,29 +111,23 @@ enum Assembler<'c> {
     Cpu,
 }
 
-impl Assembler<'_> {
-    /// `K` and `R` for the current displacement and external force.
-    fn assemble(
-        &self,
-        data: &mut GlobalData,
-        plugins: &PluginManager,
-    ) -> Result<(CsrMatrix, Vec<f64>)> {
+impl<'c> Assembler<'c> {
+    fn gpu(&self) -> Option<&GpuAssembler<'c>> {
         match self {
-            Assembler::Cpu => cpu::assemble(data, plugins),
-            Assembler::Gpu(asm) => {
-                asm.upload_field(data, names::EXTERNAL_FORCE)?;
-                asm.upload_field(data, names::DISPLACEMENT)?;
-                asm.assemble();
-                Ok((asm.download_stiffness()?, asm.download_residual()?))
-            }
+            Assembler::Gpu(asm) => Some(asm),
+            Assembler::Cpu => None,
         }
     }
     /// Stress and von Mises stress at the solution.
     fn post_process(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<()> {
-        self.assemble(data, plugins)?;
         match self {
-            Assembler::Cpu => cpu::run_stage(data, plugins, Stage::PostProcess).map(|_| ()),
+            Assembler::Cpu => {
+                cpu::assemble(data, plugins)?;
+                cpu::run_stage(data, plugins, Stage::PostProcess).map(|_| ())
+            }
             Assembler::Gpu(asm) => {
+                asm.upload_field(data, names::DISPLACEMENT)?;
+                asm.assemble();
                 asm.run_stage(Stage::PostProcess);
                 asm.download_field(data, "stress")?;
                 asm.download_field(data, "von_mises")
@@ -140,42 +136,8 @@ impl Assembler<'_> {
     }
 }
 
-fn norm(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
-}
 fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |m, x| m.max(x.abs()))
-}
-
-/// Newton's method for one load increment; returns the number of iterations.
-fn solve_increment(
-    data: &mut GlobalData,
-    plugins: &PluginManager,
-    asm: &Assembler,
-    prescribed: &[(usize, f64)],
-    tol: f64,
-) -> Result<usize> {
-    for iter in 1..=20 {
-        let (mut k, r) = asm.assemble(data, plugins)?;
-        let mut rhs: Vec<f64> = r.iter().map(|r| -r).collect();
-        let u = &data.field(names::DISPLACEMENT)?.data;
-        let bc: Vec<_> = prescribed.iter().map(|&(d, v)| (d, v - u[d])).collect();
-        solver::apply_dirichlet(&mut k, &mut rhs, &bc);
-        let mut du = vec![0.0; data.num_dofs()];
-        solver::amg_pcg(&k, data, &rhs, &mut du, 1e-10, 2000)?;
-        let u = &mut data.field_mut(names::DISPLACEMENT)?.data;
-        u.iter_mut().zip(&du).for_each(|(u, d)| *u += d);
-        let change = norm(&du);
-        if !change.is_finite() {
-            break;
-        }
-        if change <= tol * norm(u) {
-            return Ok(iter);
-        }
-    }
-    Err(Error::Solver(
-        "Newton's method did not converge; use a smaller initial increment on *STATIC".into(),
-    ))
 }
 
 fn run(args: &Args) -> Result<()> {
@@ -225,6 +187,10 @@ fn run(args: &Args) -> Result<()> {
         }
     };
 
+    let options = StaticsOptions {
+        tol,
+        ..Default::default()
+    };
     let load = data.field(names::EXTERNAL_FORCE)?.data.clone();
     let increments = model.step.as_ref().map_or(1, |s| {
         // 1 / 0.1 must not become 11 increments
@@ -234,9 +200,26 @@ fn run(args: &Args) -> Result<()> {
         let t = i as f64 / increments as f64;
         data.field_mut(names::EXTERNAL_FORCE)?.data = load.iter().map(|f| t * f).collect();
         let bc: Vec<_> = prescribed.iter().map(|&(d, v)| (d, t * v)).collect();
-        let n = solve_increment(&mut data, &plugins, &asm, &bc, tol)
-            .map_err(|e| Error::Solver(format!("increment {i} of {increments}: {e}")))?;
-        println!("solve   : increment {i}/{increments}, {n} Newton iteration(s)");
+        let stats = Statics::new(&mut data, &plugins, &bc)
+            .gpu(asm.gpu())
+            .solve(&options)
+            .map_err(|e| {
+                let hint = "use a smaller initial increment on *STATIC";
+                Error::Solver(format!("increment {i} of {increments}: {e}; {hint}"))
+            })?;
+        let n = &stats.newton;
+        print!(
+            "solve   : increment {i}/{increments}, {} Newton iteration(s)",
+            n.iterations
+        );
+        if stats.line_search {
+            let shortest = n.steps.iter().copied().fold(1.0, f64::min);
+            print!(
+                " with line search (shortest step {shortest:.2}), after {} without",
+                stats.discarded
+            );
+        }
+        println!();
     }
 
     asm.post_process(&mut data, &plugins)?;

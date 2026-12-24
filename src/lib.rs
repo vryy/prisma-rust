@@ -20,7 +20,8 @@
 //!   format-neutral [`Model`], which builds the global data and plugins.
 //! * **Linear solver** ([`solver`]): preconditioned CG on the host, with
 //!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]), and GMRES.
-//! * **Nonlinear solver** ([`newton`]): Newton-Raphson with line search.
+//! * **Nonlinear solver** ([`newton`]): Newton-Raphson with line search;
+//!   [`statics`] applies it to the equilibrium of solids.
 //! * **Phase field** ([`cahn_hilliard`]): the Cahn-Hilliard equation.
 //!
 //! ```no_run
@@ -62,6 +63,7 @@ pub mod newton;
 pub mod plugin;
 pub mod solver;
 pub mod sparsity;
+pub mod statics;
 mod tensor;
 
 pub mod elements {

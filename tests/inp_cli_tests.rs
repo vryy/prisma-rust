@@ -182,3 +182,49 @@ fn errors_leave_no_output_behind() {
     );
     assert_eq!(files(&dir), ["bad.inp"]);
 }
+
+/// Bends far in a single increment, which full Newton steps cannot do.
+#[test]
+fn large_bending_uses_the_line_search() {
+    use std::fmt::Write;
+    let dir = folder("line_search");
+    let deck = |initial: f64| {
+        let (nx, id) = (10, |i: usize, j: usize, k: usize| 1 + i + 11 * (j + 2 * k));
+        let mut d = String::from("*NODE\n");
+        for (j, k) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            for i in 0..=nx {
+                writeln!(d, "{}, {i}., {j}., {k}.", id(i, j, k)).unwrap();
+            }
+        }
+        d += "*ELEMENT, TYPE=C3D8I, ELSET=ALL\n";
+        for i in 0..nx {
+            let face = |k| [id(i, 0, k), id(i + 1, 0, k), id(i + 1, 1, k), id(i, 1, k)];
+            let nodes = [face(0), face(1)]
+                .concat()
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>();
+            writeln!(d, "{}, {}", i + 1, nodes.join(", ")).unwrap();
+        }
+        d += "*NSET, NSET=ROOT\n1, 12, 23, 34\n*NSET, NSET=TIP\n11, 22, 33, 44\n";
+        d += "*MATERIAL, NAME=M\n*HYPERELASTIC, NEO HOOKE\n192.3, 0.0024\n";
+        d += "*SOLID SECTION, ELSET=ALL, MATERIAL=M\n*STEP, NLGEOM=YES\n*STATIC\n";
+        writeln!(
+            d,
+            "{initial}, 1.\n*BOUNDARY\nROOT, ENCASTRE\n*CLOAD\nTIP, 3, -1.\n*END STEP"
+        )
+        .unwrap();
+        d
+    };
+    let run = |initial: f64| {
+        std::fs::write(dir.join("a.inp"), deck(initial)).unwrap();
+        succeeds(&dir, &["-i", "a.inp", "--cpu"])
+    };
+    let (one, many) = (run(1.0), run(0.05));
+    assert!(one.contains("with line search"), "{one}");
+    assert!(max_u(&one) > 5.0, "{one}");
+    assert!(
+        (max_u(&one) / max_u(&many) - 1.0).abs() < 1e-5,
+        "{one}{many}"
+    );
+}
