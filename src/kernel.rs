@@ -23,6 +23,7 @@
 //! of one color (no shared nodes) per dispatch.
 
 use crate::data::GlobalData;
+use crate::error::Result;
 use crate::field::FieldSpec;
 
 /// When a kernel runs.
@@ -51,6 +52,12 @@ pub trait ElementKernel: Send + Sync {
     /// Fields the kernel reads or writes. They are registered automatically
     /// (shared with any other plugin that registers the same name).
     fn fields(&self) -> Vec<FieldSpec>;
+    /// Fill fields whose values belong to the kernel, such as tables of
+    /// constants. Called by [`PluginManager::setup`](crate::plugin::PluginManager::setup)
+    /// after the kernel's fields are registered.
+    fn init_fields(&self, _data: &mut GlobalData) -> Result<()> {
+        Ok(())
+    }
     /// Kernels that must run on the same block for this one to work, checked by
     /// [`PluginManager::setup`](crate::plugin::PluginManager::setup).
     fn required_kernels(&self) -> Vec<String> {

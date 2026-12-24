@@ -15,14 +15,22 @@
 //! inextensible beam without shear. This beam also stretches and shears, so at
 //! full load it deflects 1 to 2 % further.
 //!
-//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--f64] [--tl] [--cpu-solve]`
+//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--shape <name>] [--f64] [--tl] [--cpu-solve]`
+//!
+//! `--shape` is `hex8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
+//! `q4`, `q8`, `q9`; `hex8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
+//! integration. `nx ny nz` are cells along the length, width and height; a cell
+//! has six tetrahedra, and 2-D ignores `ny`.
 //!
 //! `--tl` uses the total instead of the updated Lagrangian formulation. The
 //! results are the same, but `stress` is then the second Piola-Kirchhoff
 //! stress, so von Mises is left out.
 
+mod common;
+
+use common::Element;
 use prisma::amg::{Amg, AmgOptions};
-use prisma::elements::Hex8Plugin;
+use prisma::elements::{Hex8, Shape, Solid};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
 use prisma::materials::NeoHookean;
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
@@ -70,6 +78,46 @@ fn elastica(k: f64) -> (f64, f64) {
     }
     let y = shoot(lo);
     (y[2], y[3])
+}
+
+/// Shares of a load spread evenly over the end face, as `(node, share)`. They
+/// follow from integrating the shape functions, so with midside nodes they
+/// are not equal, and can be zero or negative at the corners.
+fn end_face(data: &GlobalData, element: Element, cells: [usize; 3]) -> Vec<(usize, f64)> {
+    // shares of the corners, midside nodes and centre of one element's face
+    let (count, corners, [corner, mid, centre]) = match element.shape {
+        Some(Shape::Q4) => (2, 2, [0.5, 0.0, 0.0]),
+        Some(Shape::Q8 | Shape::Q9) => (3, 2, [1.0 / 6.0, 4.0 / 6.0, 0.0]),
+        Some(Shape::T4) => (3, 3, [1.0 / 3.0, 0.0, 0.0]),
+        Some(Shape::T10) => (6, 3, [0.0, 1.0 / 3.0, 0.0]),
+        Some(Shape::H20) => (8, 4, [-1.0 / 12.0, 1.0 / 3.0, 0.0]),
+        Some(Shape::H27) => (9, 4, [1.0 / 36.0, 1.0 / 9.0, 4.0 / 9.0]),
+        None => (4, 4, [0.25, 0.0, 0.0]),
+    };
+    let faces = match element.shape {
+        Some(Shape::T4 | Shape::T10) => 2 * cells[1] * cells[2],
+        _ if data.dim == 2 => cells[2],
+        _ => cells[1] * cells[2],
+    };
+    let mut share = std::collections::BTreeMap::new();
+    for e in 0..data.num_elements() {
+        // in the element's order: corners, midside nodes, centre of the face
+        let nodes: Vec<usize> = (data.element_nodes(e).iter().map(|&n| n as usize))
+            .filter(|&n| data.coords().get(n, 0) > LEN - 1e-9)
+            .collect();
+        if nodes.len() != count {
+            continue; // not at the end, or touches it only with an edge
+        }
+        for (i, n) in nodes.into_iter().enumerate() {
+            let s = match i {
+                _ if i < corners => corner,
+                8 => centre,
+                _ => mid,
+            };
+            *share.entry(n).or_insert(0.0) += s / faces as f64;
+        }
+    }
+    share.into_iter().collect()
 }
 
 struct Model<'a> {
@@ -258,50 +306,52 @@ fn main() -> Result<()> {
     } else {
         Precision::F32
     };
-    let args: Vec<usize> = std::env::args()
-        .skip(1)
-        .filter_map(|a| a.parse().ok())
-        .collect();
-    let (nx, ny, nz) = match args[..] {
-        [nx, ny, nz] => (nx, ny, nz),
-        _ => (80, 4, 4),
-    };
+    let element = Element::from_args()?;
+    let cells = element.cells([80, 4, 4]);
 
-    // model
-    let element = if total {
-        Hex8Plugin::with_kinematics(TotalLagrangian, NeoHookean::Material)?
+    // model; the height is the last coordinate
+    let dim = element.dim();
+    let up = dim - 1;
+    let mut plugins = PluginManager::new();
+    let name = if total {
+        element.add_to(
+            &mut plugins,
+            || Hex8::with_kinematics(TotalLagrangian, NeoHookean::Material),
+            |s| Solid::with_kinematics(s, TotalLagrangian, NeoHookean::Material),
+        )?
     } else {
-        Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?
+        element.add_to(
+            &mut plugins,
+            || Hex8::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial),
+            |s| Solid::with_kinematics(s, UpdatedLagrangian, NeoHookean::Spatial),
+        )?
     };
-    let name = element.name().to_string();
     let mut kernels = vec![name.as_str()];
     if !total {
         kernels.push("von_mises");
     }
-    let (coords, conn) = mesh_gen::box_hex8(nx, ny, nz, LEN, WIDTH, HEIGHT);
-    let mut data = GlobalData::new(3, 3, coords)?;
-    data.add_block("beam", 8, &conn, &kernels)?;
-    let mut plugins = PluginManager::new();
-    plugins.add(element)?.add(plugins::VonMisesPlugin)?;
+    let (coords, conn) = element.mesh(cells, [LEN, WIDTH, HEIGHT]);
+    let mut data = GlobalData::new(dim, dim, coords)?;
+    data.add_block("beam", element.num_nodes(), &conn, &kernels)?;
+    plugins.add(plugins::VonMisesPlugin)?;
     plugins.setup(&mut data)?;
     data.field_mut("youngs_modulus")?.fill(YOUNG);
     data.field_mut("poisson_ratio")?.fill(POISSON);
+    if dim == 2 {
+        data.field_mut("thickness")?.fill(WIDTH);
+    }
 
     // clamp x = 0; unit load on x = LEN, spread evenly over the end face
     let mut bc = Vec::new();
-    let mut unit_load = vec![0.0; data.num_dofs()];
-    let mut tip = Vec::new();
     for n in 0..data.num_nodes() {
-        let x = data.coords().entity(n);
-        if x[0] < 1e-9 {
-            bc.extend((0..3).map(|c| (data.dof(n, c), 0.0)));
+        if data.coords().get(n, 0) < 1e-9 {
+            bc.extend((0..dim).map(|c| (data.dof(n, c), 0.0)));
         }
-        if x[0] > LEN - 1e-9 {
-            let edge = |v: f64, l: f64| if v < 1e-9 || v > l - 1e-9 { 0.5 } else { 1.0 };
-            let share = edge(x[1], WIDTH) * edge(x[2], HEIGHT) / (ny * nz) as f64;
-            unit_load[data.dof(n, 2)] = -share;
-            tip.push((n, share));
-        }
+    }
+    let tip = end_face(&data, element, cells);
+    let mut unit_load = vec![0.0; data.num_dofs()];
+    for &(n, share) in &tip {
+        unit_load[data.dof(n, up)] = -share;
     }
 
     let ctx = GpuContext::new()?;
@@ -349,7 +399,8 @@ fn main() -> Result<()> {
     };
 
     // load steps
-    let bending = YOUNG * WIDTH * HEIGHT.powi(3) / 12.0 / (LEN * LEN); // E I / L^2
+    let bending =
+        element.beam_modulus(YOUNG, POISSON) * WIDTH * HEIGHT.powi(3) / 12.0 / (LEN * LEN); // E I / L^2
     println!("\n                            deflection / L      shortening / L");
     println!("PL^2/EI  Newton    CG       FE   elastica       FE   elastica");
     let t = Instant::now();
@@ -374,7 +425,7 @@ fn main() -> Result<()> {
                 let (w, s) = elastica(load);
                 println!(
                     "{load:7.3}  {newton:6}  {cg:4}  {:7.4}    {w:7.4}  {:7.4}    {s:7.4}",
-                    -mean(2),
+                    -mean(up),
                     -mean(0)
                 );
             }
@@ -422,7 +473,7 @@ fn main() -> Result<()> {
     let r = asm.download_residual()?;
     let reaction: f64 = bc
         .iter()
-        .filter(|(d, _)| d % 3 == 2)
+        .filter(|(d, _)| d % dim == up)
         .map(|(d, _)| r[*d])
         .sum();
     println!(

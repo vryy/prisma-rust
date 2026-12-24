@@ -16,9 +16,9 @@
 //! |---|---|
 //! | `*HEADING`, `*INCLUDE` | include paths are relative to the main file |
 //! | `*NODE` | `NSET` |
-//! | `*ELEMENT` | `TYPE=C3D8` or `C3D8R`, `ELSET` |
+//! | `*ELEMENT` | `TYPE=C3D4`, `C3D8`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` or, in plane strain, `CPE4`, `CPE8`, `CPE8R`; `ELSET` |
 //! | `*NSET`, `*ELSET` | labels, names of earlier sets, `GENERATE`; `*NSET, ELSET=` |
-//! | `*SOLID SECTION` | `ELSET`, `MATERIAL` |
+//! | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (used in plane strain) |
 //! | `*MATERIAL` | `NAME` |
 //! | `*ELASTIC` | isotropic, one temperature |
 //! | `*HYPERELASTIC` | `NEO HOOKE`, one temperature, `D1 > 0` |
@@ -44,6 +44,7 @@
 
 mod reader;
 
+use crate::elements::Shape;
 use crate::error::Result;
 use crate::model::{ElementType, Gravity, Increments, Law, Material, Model, Section, Step};
 use reader::{Block, Line, Loc, Reader, name};
@@ -108,7 +109,7 @@ struct Constraint {
 struct Parser {
     model: Model,
     /// Node labels of each element.
-    elem_nodes: Vec<[u32; 8]>,
+    elem_nodes: Vec<Vec<u32>>,
     elem_locs: Vec<Loc>,
     node_index: HashMap<u32, u32>,
     elem_index: HashMap<u32, u32>,
@@ -250,22 +251,52 @@ impl Parser {
                 );
                 ElementType::Hex8Reduced
             }
+            "CPE4" => {
+                self.warn(
+                    "CPE4: Abaqus integrates the volumetric strain at reduced order, Prisma's Q4 \
+                     uses 2x2 points for everything. Expect a stiffer response near \
+                     incompressibility (Poisson's ratio close to 0.5)",
+                );
+                ElementType::Solid(Shape::Q4)
+            }
+            "CPE8" => ElementType::Solid(Shape::Q8),
+            "CPE8R" => ElementType::SolidReduced(Shape::Q8),
+            "C3D4" => ElementType::Solid(Shape::T4),
+            "C3D10" => ElementType::Solid(Shape::T10),
+            "C3D20" => ElementType::Solid(Shape::H20),
+            "C3D20R" => ElementType::SolidReduced(Shape::H20),
+            "C3D27" => ElementType::Solid(Shape::H27),
+            "C3D27R" => {
+                self.warn(
+                    "C3D27R: Prisma uses 2x2x2 points and hourglass control. Abaqus' reduced \
+                     integration differs, and so will results on coarse meshes",
+                );
+                ElementType::SolidReduced(Shape::H27)
+            }
+            "CPS3" | "CPS4" | "CPS4R" | "CPS6" | "CPS8" | "CPS8R" => {
+                return b.err(format!(
+                    "element type {ty} is not supported: 2-D elements are plane strain only \
+                     (CPE4, CPE8, CPE8R)"
+                ));
+            }
             _ => {
                 return b.err(format!(
-                    "element type {ty} is not supported, only C3D8 and C3D8R (8-node bricks)"
+                    "element type {ty} is not supported, only C3D4, C3D8, C3D8R, C3D10, C3D20, \
+                     C3D20R, C3D27, C3D27R, CPE4, CPE8 and CPE8R"
                 ));
             }
         };
+        let nen = elem_type.num_nodes();
         let mut labels = Vec::with_capacity(b.data.len());
         let mut lines = b.data.iter();
         while let Some(first) = lines.next() {
-            let mut v: Vec<u32> = Vec::with_capacity(9);
+            let mut v: Vec<u32> = Vec::with_capacity(nen + 1);
             let mut l = first;
             loop {
-                for f in l.fields(9 - v.len())? {
+                for f in l.fields(nen + 1 - v.len())? {
                     v.push(l.label(f)?);
                 }
-                if v.len() == 9 || !l.text.ends_with(',') {
+                if v.len() == nen + 1 || !l.text.ends_with(',') {
                     break;
                 }
                 match lines.next() {
@@ -273,12 +304,18 @@ impl Parser {
                     None => break,
                 }
             }
-            let Ok(nodes) = <[u32; 8]>::try_from(v.get(1..).unwrap_or(&[])) else {
+            if v.len() != nen + 1 {
                 return first.loc.err(format!(
-                    "{ty} needs an element label and 8 nodes, found {} values",
+                    "{ty} needs an element label and {nen} nodes, found {} values",
                     v.len()
                 ));
-            };
+            }
+            let mut nodes = v[1..].to_vec();
+            if nen == 27 {
+                // v[k] is Abaqus' node k: 21 is the centre, 22-27 are the faces
+                // -z, +z, -y, +x, +y, -x; Shape has -x, +x, -y, +y, -z, +z, centre
+                nodes[20..].copy_from_slice(&[27, 25, 24, 26, 22, 23, 21].map(|k| v[k]));
+            }
             let index = self.elem_nodes.len() as u32;
             if self.elem_index.insert(v[0], index).is_some() {
                 return first.loc.err(format!("element {} is defined twice", v[0]));
@@ -308,7 +345,7 @@ impl Parser {
         let mut labels = Vec::new();
         for e in &set.labels {
             match self.elem_index.get(e) {
-                Some(&i) => labels.extend(self.elem_nodes[i as usize]),
+                Some(&i) => labels.extend(&self.elem_nodes[i as usize]),
                 None => return b.err(format!("element {e} is not defined yet")),
             }
         }
@@ -320,13 +357,20 @@ impl Parser {
 
     fn solid_section(&mut self, b: &Block) -> Result<()> {
         b.allow(&["ELSET", "MATERIAL"])?;
-        // the optional data line holds a thickness, which solids do not use
-        if b.data.len() > 1 {
-            b.one_line()?;
+        // the optional data line holds a thickness, which 3-D elements do not use
+        let mut thickness = 1.0;
+        if !b.data.is_empty() {
+            let l = b.one_line()?;
+            match l.real(&l.fields(1)?, 0, 0.0)? {
+                0.0 => {}
+                t if t < 0.0 => return l.loc.err("the thickness must be positive"),
+                t => thickness = t,
+            }
         }
         self.model.sections.push(Section {
             elem_set: b.require("ELSET")?,
             material: b.require("MATERIAL")?,
+            thickness,
         });
         self.section_locs.push(b.loc.clone());
         Ok(())
@@ -614,10 +658,10 @@ impl Parser {
             return loc.err("*STEP has no *END STEP");
         }
         for (nodes, loc) in self.elem_nodes.iter().zip(&self.elem_locs) {
-            let mut idx = [0; 8];
-            for (i, n) in idx.iter_mut().zip(nodes) {
-                *i = match self.node_index.get(n) {
-                    Some(&i) => i,
+            let mut idx = Vec::with_capacity(nodes.len());
+            for n in nodes {
+                match self.node_index.get(n) {
+                    Some(&i) => idx.push(i),
                     None => return loc.err(format!("node {n} is not defined")),
                 };
             }

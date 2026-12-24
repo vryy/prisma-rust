@@ -5,6 +5,7 @@
 //! Reference values marked "CalculiX" come from CalculiX 2.21 run on the same
 //! deck.
 
+use prisma::elements::Shape;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::io::abaqus;
 use prisma::*;
@@ -563,5 +564,257 @@ fn vtk_export_of_a_deck() {
         "von_mises 1 40",
     ] {
         assert!(vtk.contains(part), "{part}");
+    }
+}
+
+// ------------------------------------------------------- other elements ---
+
+/// Slender distorted cantilever (straight edges) under self-weight and an end
+/// load. Labels are `i + 1`.
+fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
+    let n = match shape {
+        Shape::T4 | Shape::Q4 => [12, 2, 2],
+        // the hourglass modes of a single row of C3D20R are nearly free
+        Shape::H20 if ty.ends_with('R') => [4, 2, 2],
+        _ => [4, 1, 1],
+    };
+    let l = [10.0, 1.0, 1.0];
+    let (coords, conn) = mesh_gen::box_mesh(shape, n, l);
+    let dim = shape.dim();
+    let mut s = String::from("*NODE, NSET=ALL\n");
+    for (i, x) in coords.chunks(dim).enumerate() {
+        // affine in each cell along x, so midside nodes stay in the middle
+        let shift = 0.2 * (x[1] - 0.5);
+        let z = x.get(2).copied().unwrap_or(0.0);
+        let taper = 1.0 - 0.03 * x[0];
+        writeln!(
+            s,
+            "{}, {:?}, {:?}, {:?}",
+            i + 1,
+            x[0] + shift,
+            x[1] * taper,
+            z
+        )
+        .unwrap();
+    }
+    writeln!(s, "*ELEMENT, TYPE={ty}, ELSET=ALL").unwrap();
+    for (e, c) in conn.chunks(shape.num_nodes()).enumerate() {
+        let nodes: Vec<u32> = std::iter::once(e as u32).chain(c.iter().copied()).collect();
+        let text: Vec<String> = nodes.iter().map(|n| (n + 1).to_string()).collect();
+        // at most 16 values per line
+        let lines: Vec<String> = text.chunks(16).map(|l| l.join(", ")).collect();
+        writeln!(s, "{}", lines.join(",\n")).unwrap();
+    }
+    let set = |f: &dyn Fn(&[f64]) -> bool| -> String {
+        (coords.chunks(dim).enumerate())
+            .filter(|(_, x)| f(x))
+            .map(|(i, _)| format!("{}\n", i + 1))
+            .collect()
+    };
+    let (root, tip) = (set(&|x| x[0] < 1e-9), set(&|x| x[0] > l[0] - 1e-9));
+    let f = -0.4 / tip.lines().count() as f64;
+    let thickness = if dim == 2 { "0.5" } else { "" };
+    let (g, nl) = if nlgeom {
+        (0.5, ", NLGEOM")
+    } else {
+        (0.05, "")
+    };
+    write!(
+        s,
+        "*NSET, NSET=ROOT\n{root}*NSET, NSET=TIP\n{tip}\
+         *MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n0.05,\n\
+         *SOLID SECTION, ELSET=ALL, MATERIAL=M\n{thickness},\n\
+         *BOUNDARY\nROOT, 1, 3\n\
+         *STEP{nl}\n*STATIC\n0.1, 1.\n*CLOAD\nTIP, 2, {f:?}\n\
+         *DLOAD\nALL, GRAV, {g:?}, 0.6, -0.8, 0.\n*NODE PRINT, NSET=TIP\nU\n*END STEP\n"
+    )
+    .unwrap();
+    s
+}
+/// Displacement of the last tip node, small strain and NLGEOM. CalculiX 2.21
+/// ran the decks of `shape_deck` unchanged.
+#[test]
+fn other_elements_match_calculix() {
+    type Tip = [f64; 3];
+    let cases: [(&str, Shape, Tip, Tip); 7] = [
+        (
+            "CPE4",
+            Shape::Q4,
+            [1.068958e-1, -2.687263, 0.0],
+            [-3.224567e-1, -2.620504, 0.0],
+        ),
+        (
+            "CPE8",
+            Shape::Q8,
+            [1.563358e-1, -3.677753, 0.0],
+            [-5.841878e-1, -3.354999, 0.0],
+        ),
+        (
+            "C3D4",
+            Shape::T4,
+            [1.403896e-2, -5.958294e-1, 9.806562e-2],
+            [-1.108872e-2, -6.610947e-1, 1.075078e-1],
+        ),
+        (
+            "C3D10",
+            Shape::T10,
+            [8.626644e-2, -1.988199, 1.222815e-2],
+            [-1.838967e-1, -2.080512, 1.522340e-2],
+        ),
+        (
+            "C3D20",
+            Shape::H20,
+            [8.639906e-2, -2.030071, -2.985957e-4],
+            [-1.948821e-1, -2.122305, -3.523422e-4],
+        ),
+        (
+            "CPE8R",
+            Shape::Q8,
+            [1.552144e-1, -3.700210, 0.0],
+            [-6.018600e-1, -3.393191, 0.0],
+        ),
+        (
+            "C3D20R",
+            Shape::H20,
+            [8.655011e-2, -2.094268, 9.325898e-4],
+            [-2.104630e-1, -2.190329, 9.198027e-4],
+        ),
+    ];
+    for (ty, shape, linear, nonlinear) in cases {
+        for (nlgeom, expected) in [(false, linear), (true, nonlinear)] {
+            let m = abaqus::parse(&shape_deck(ty, shape, nlgeom)).unwrap();
+            let mut a = m.build().unwrap();
+            solve(&mut a, if nlgeom { 10 } else { 1 });
+            let tip = *m.node_sets["TIP"].last().unwrap() as usize;
+            let u = a.data.field(names::DISPLACEMENT).unwrap().entity(tip);
+            println!("{ty} {nlgeom}");
+            close(u, &expected[..shape.dim()], 2e-6);
+        }
+    }
+}
+
+/// C3D27 in Abaqus' node order, for which there is no CalculiX element.
+/// `order[k]` is the entry of [`Shape::H27`] that Abaqus numbers `21 + k`.
+fn c3d27_deck(order: [usize; 7]) -> String {
+    let deck = shape_deck("C3D27", Shape::H27, false);
+    let (head, rest) = deck.split_once("ELSET=ALL\n").unwrap();
+    let (elems, tail) = rest.split_once("*NSET").unwrap();
+    let values: Vec<&str> = elems.split([',', '\n']).map(str::trim).collect();
+    let values: Vec<&str> = values.into_iter().filter(|v| !v.is_empty()).collect();
+    let mut s = format!("{head}ELSET=ALL\n");
+    for e in values.chunks(28) {
+        let mut v = e.to_vec();
+        for (k, &i) in order.iter().enumerate() {
+            v[21 + k] = e[1 + i];
+        }
+        writeln!(s, "{},\n{}", v[..16].join(", "), v[16..].join(", ")).unwrap();
+    }
+    s + "*NSET" + tail
+}
+
+#[test]
+fn c3d27_node_order() {
+    // centre, -z, +z, -y, +x, +y, -x
+    let order = [26, 24, 25, 22, 21, 23, 20];
+    let m = abaqus::parse(&c3d27_deck(order)).unwrap();
+    let (_, conn) = mesh_gen::box_mesh(Shape::H27, [4, 1, 1], [10.0, 1.0, 1.0]);
+    assert_eq!(m.elements.concat(), conn);
+    let mut a = m.build().unwrap();
+    assert_eq!(a.data.blocks[0].kernels[0], "h27_elastic");
+    let reduced = c3d27_deck(order).replace("C3D27", "C3D27R");
+    let r = abaqus::parse(&reduced).unwrap();
+    assert_eq!(r.elements, m.elements);
+    let mut b = r.build().unwrap();
+    assert_eq!(b.data.blocks[0].kernels[0], "h27r_elastic");
+    solve(&mut b, 1);
+    solve(&mut a, 1);
+    let tip = *m.node_sets["TIP"].last().unwrap() as usize;
+    let u = a.data.field(names::DISPLACEMENT).unwrap().entity(tip);
+    close(&u[1..2], &[-2.030071], 2e-2); // close to C3D20
+    let u = b.data.field(names::DISPLACEMENT).unwrap().entity(tip);
+    close(&u[1..2], &[-2.094268], 2e-2); // close to C3D20R
+
+    // any other order is noticed instead of giving a wrong result
+    for i in 0..7 {
+        for j in 0..i {
+            let mut wrong = order;
+            wrong.swap(i, j);
+            build_fails(&c3d27_deck(wrong), "inverted or badly distorted");
+        }
+    }
+}
+
+const SQUARE: &str = "*NODE\n1, 0., 0.\n2, 2., 0.\n3, 2., 1.\n4, 0., 1.\n\
+     *ELEMENT, TYPE=CPE4, ELSET=ALL\n1, 1, 2, 3, 4\n\
+     *MATERIAL, NAME=M\n*ELASTIC\n1000., 0.3\n*DENSITY\n2.5,\n\
+     *SOLID SECTION, ELSET=ALL, MATERIAL=M\n0.5,\n";
+
+/// Uniaxial tension in plane strain, against the closed form.
+#[test]
+fn plane_strain_tension() {
+    let mut a = build(&format!(
+        "{SQUARE}*BOUNDARY\n1, ENCASTRE\n4, XSYMM\n2, YSYMM\n1, 1, 6\n\
+         *STEP\n*STATIC\n*CLOAD\n2, 1, 10.\n3, 1, 10.\n*END STEP\n"
+    ));
+    assert_eq!((a.data.dim, a.data.ndof_per_node), (2, 2));
+    assert_eq!(a.prescribed.len(), 2 + 1 + 1);
+    solve(&mut a, 1);
+    let s = 20. / 0.5; // force / (height * thickness)
+    let ex = (1. - 0.3 * 0.3) * s / 1000.;
+    let ey = -0.3 * 1.3 * s / 1000.;
+    let u = a.data.field(names::DISPLACEMENT).unwrap().entity(2);
+    close(u, &[2. * ex, ey], 1e-10);
+    let stress = a.data.field("stress").unwrap().entity(0);
+    close(stress, &[s, 0., 0.3 * s, 0., 0., 0.], 1e-10);
+}
+
+#[test]
+fn gravity_in_2d_includes_the_thickness() {
+    let a = build(&format!(
+        "{SQUARE}*STEP\n*STATIC\n*DLOAD\nALL, GRAV, 10., 0., -1., 0.\n*END STEP\n"
+    ));
+    let f = &a.data.field(names::EXTERNAL_FORCE).unwrap().data;
+    let w = -2.5 * 10. * (2. * 1. * 0.5) / 4.;
+    close(f, &[0., w, 0., w, 0., w, 0., w], 1e-13);
+}
+
+#[test]
+fn errors_in_2d() {
+    let step = |s: &str| format!("{SQUARE}*STEP\n*STATIC\n{s}\n*END STEP\n");
+    build_fails(&step("*CLOAD\n2, 3, 1."), "node 2 carries a load in z");
+    build_fails(&step("*DLOAD\nALL, GRAV, 1., 0., 0., 1."), "z component");
+    build_fails(&step("*BOUNDARY\n2, 3, 3, 0.1"), "displacement in z");
+    build_fails(&SQUARE.replace("2., 1.", "2., 1., 0.1"), "node 3 of a 2-D");
+    build_fails(
+        &SQUARE.replace("1, 1, 2, 3, 4", "1, 1, 4, 3, 2"),
+        "inverted",
+    );
+    build_fails(
+        &format!("{SQUARE}*NODE\n5, 0., 0., 1.\n*ELEMENT, TYPE=C3D4, ELSET=ALL\n2, 1, 2, 3, 5\n"),
+        "2-D and 3-D",
+    );
+}
+
+/// VTK cell types of the exported meshes.
+#[test]
+fn vtk_cell_types() {
+    let types = [
+        (Shape::Q4, 9),
+        (Shape::Q8, 23),
+        (Shape::Q9, 28),
+        (Shape::T4, 10),
+        (Shape::T10, 24),
+        (Shape::H20, 25),
+        (Shape::H27, 29),
+    ];
+    for (s, cell) in types {
+        let (x, conn) = mesh_gen::box_mesh(s, [1; 3], [1.; 3]);
+        let mut d = GlobalData::new(s.dim(), s.dim(), x).unwrap();
+        d.add_block("b", s.num_nodes(), &conn, &[]).unwrap();
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(s.name());
+        io::write_vtk(&d, &path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line = text.split("CELL_TYPES").nth(1).unwrap().lines().nth(1);
+        assert_eq!(line, Some(cell.to_string().as_str()), "{s:?}");
     }
 }

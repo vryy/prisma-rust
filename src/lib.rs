@@ -7,7 +7,8 @@
 //! * **Element kernels** ([`ElementKernel`]): WGSL compute code (plus an
 //!   optional f64 host twin) provided by [`Plugin`]s.
 //! * **Constitutive laws** ([`ConstitutiveLaw`]): the material model an
-//!   element such as [`elements::Hex8`] evaluates at its quadrature points.
+//!   element such as [`elements::Hex8`] or [`elements::Solid`] evaluates at its
+//!   quadrature points.
 //! * **Kinematics** ([`Kinematics`]): the strain measure and configuration of
 //!   the formulation: small strain, or finite strain in total or updated
 //!   Lagrangian form.
@@ -60,8 +61,13 @@ pub mod sparsity;
 mod tensor;
 
 pub mod elements {
+    mod common;
     pub mod hex8;
+    pub mod shape;
+    pub mod solid;
     pub use hex8::{ElasticityPlugin, Hex8, Hex8Plugin};
+    pub use shape::Shape;
+    pub use solid::{Solid, SolidPlugin};
 }
 
 pub mod materials {

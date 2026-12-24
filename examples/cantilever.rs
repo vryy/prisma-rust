@@ -1,8 +1,9 @@
 //! Steel cantilever under self-weight, assembled on the GPU.
 //!
 //! Shows a *user-defined plugin* (`BodyForcePlugin`) that
-//!   * adds a global field `gravity` and an elemental field `density`, and
-//!   * contributes a second assembly kernel on the same element block,
+//!   * adds a global field `gravity` and an elemental field `density`,
+//!   * contributes a second assembly kernel on the same element block, and
+//!   * fills tables with the shape functions, so that one kernel serves all shapes,
 //!
 //! without touching the core library.
 //!
@@ -11,81 +12,154 @@
 //! on the GPU (AMG setup stays on the CPU; the iteration runs on the device in
 //! the assembly precision, with f64 iterative refinement in f32 mode).
 //!
-//! Run: `cargo run --release --example cantilever [nx ny nz] [--f64] [--jacobi] [--gpu-solve]`
+//! Run: `cargo run --release --example cantilever [nx ny nz] [--shape <name>] [--f64] [--jacobi] [--gpu-solve]`
+//!
+//! `--shape` is `hex8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
+//! `q4`, `q8`, `q9`; `hex8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
+//! integration. `nx ny nz` are cells along the length, width and height; a cell
+//! has six tetrahedra, and 2-D ignores `ny`.
 
+mod common;
+
+use common::Element;
 use prisma::amg::{Amg, AmgOptions};
+use prisma::elements::{Hex8, Shape, Solid};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
+use prisma::materials::LinearElastic;
 use prisma::*;
 use std::sync::Arc;
 use std::time::Instant;
 
 // ------------------------------------------------------------ user plugin ---
-struct BodyForce;
+/// Self-weight for any element: `f_a = integral(N_a rho g) dV`.
+struct BodyForce {
+    name: String,
+    dim: usize,
+    nen: usize,
+    /// At each integration point: weight, and for each node the shape function
+    /// followed by its derivatives in natural coordinates.
+    points: Vec<(f64, Vec<[f64; 4]>)>,
+}
+
+impl BodyForce {
+    fn new(element: Element) -> Self {
+        let points = match element.shape {
+            Some(s) => (s.quadrature().into_iter())
+                .map(|(x, w)| {
+                    let (n, d) = s.eval(x);
+                    let rows = n.iter().zip(&d).map(|(n, d)| [*n, d[0], d[1], d[2]]);
+                    (w, rows.collect())
+                })
+                .collect(),
+            None => hex8_points(),
+        };
+        Self {
+            name: format!("{}_body_force", element.name()),
+            dim: element.dim(),
+            nen: element.num_nodes(),
+            points,
+        }
+    }
+}
+
+/// Trilinear shape functions at 2x2x2 points. The corners of the H20 are those
+/// of the Hex8.
+fn hex8_points() -> Vec<(f64, Vec<[f64; 4]>)> {
+    let corners = Shape::H20.node_coords()[..8].to_vec();
+    let at = |q: &[f64; 3]| {
+        let x = q.map(|v| v / 3f64.sqrt());
+        let row = |s: &[f64; 3]| {
+            let f = [0, 1, 2].map(|i| 0.5 * (1.0 + s[i] * x[i]));
+            let d = s.map(|s| 0.5 * s);
+            [
+                f[0] * f[1] * f[2],
+                d[0] * f[1] * f[2],
+                f[0] * d[1] * f[2],
+                f[0] * f[1] * d[2],
+            ]
+        };
+        (1.0, corners.iter().map(row).collect())
+    };
+    corners.iter().map(at).collect()
+}
 
 impl ElementKernel for BodyForce {
     fn name(&self) -> &str {
-        "hex8_body_force"
+        &self.name
     }
     fn nodes_per_element(&self) -> Option<usize> {
-        Some(8)
+        Some(self.nen)
     }
     fn dim(&self) -> Option<usize> {
-        Some(3)
+        Some(self.dim)
     }
     fn fields(&self) -> Vec<FieldSpec> {
-        vec![
+        let nqp = self.points.len();
+        let mut fields = vec![
             FieldSpec::element("density", 1),
-            FieldSpec::global("gravity", 3),
-        ]
+            FieldSpec::global("gravity", self.dim),
+            FieldSpec::global("bf_weight", nqp),
+            FieldSpec::global("bf_shape", nqp * self.nen * 4),
+        ];
+        if self.dim == 2 {
+            fields.push(FieldSpec::element("thickness", 1).with_default(1.0));
+        }
+        fields
+    }
+    fn init_fields(&self, data: &mut GlobalData) -> Result<()> {
+        data.field_mut("bf_weight")?.data = self.points.iter().map(|p| p.0).collect();
+        let shape = self.points.iter().flat_map(|p| p.1.as_flattened().to_vec());
+        data.field_mut("bf_shape")?.data = shape.collect();
+        Ok(())
     }
     fn wgsl(&self) -> String {
-        // consistent body load  f_a = integral(N_a rho g) dV  (external, so subtracted from R)
-        r#"
-fn bf_sign(a: u32) -> vec3<real> {
-    return vec3<real>(select(real(-1.0), real(1.0), ((a + 1u) & 2u) != 0u),
-                     select(real(-1.0), real(1.0), (a & 2u) != 0u),
-                     select(real(-1.0), real(1.0), a >= 4u));
-}
+        let thickness = match self.dim {
+            2 => "thickness_get(e, 0u)",
+            _ => "1.0",
+        };
+        // the load is external, so it is subtracted from R
+        format!(
+            "const NEN: u32 = {}u;\nconst NQP: u32 = {}u;\n{}",
+            self.nen,
+            self.points.len(),
+            r#"
 fn element_kernel(e: u32) {
-    let rho = density_get(e, 0u);
-    let g = vec3<real>(gravity_get(0u, 0u), gravity_get(0u, 1u), gravity_get(0u, 2u));
-    var x: array<vec3<real>, 8>;
-    for (var a = 0u; a < 8u; a++) {
+    var x: array<vec3<real>, NEN>;
+    for (var a = 0u; a < NEN; a++) {
         let n = node_of(e, a);
-        x[a] = vec3<real>(coords_get(n, 0u), coords_get(n, 1u), coords_get(n, 2u));
+        for (var c = 0u; c < DIM; c++) { x[a][c] = coords_get(n, c); }
     }
-    var wn: array<real, 8>;
-    for (var q = 0u; q < 8u; q++) {
-        let xi = bf_sign(q) * 0.5773502691896258;
+    var wn: array<real, NEN>;   // integral(N_a) dV
+    for (var q = 0u; q < NQP; q++) {
         var c0 = vec3<real>(0.0); var c1 = vec3<real>(0.0); var c2 = vec3<real>(0.0);
-        for (var a = 0u; a < 8u; a++) {
-            let s = bf_sign(a);
-            c0 += x[a] * (0.125 * s.x * (1.0 + s.y * xi.y) * (1.0 + s.z * xi.z));
-            c1 += x[a] * (0.125 * s.y * (1.0 + s.x * xi.x) * (1.0 + s.z * xi.z));
-            c2 += x[a] * (0.125 * s.z * (1.0 + s.x * xi.x) * (1.0 + s.y * xi.y));
+        if (DIM == 2u) { c2.z = 1.0; }
+        for (var a = 0u; a < NEN; a++) {
+            let i = 4u * (q * NEN + a);
+            c0 += x[a] * bf_shape_get(0u, i + 1u);
+            c1 += x[a] * bf_shape_get(0u, i + 2u);
+            c2 += x[a] * bf_shape_get(0u, i + 3u);
         }
-        let detj = dot(c0, cross(c1, c2));
-        for (var a = 0u; a < 8u; a++) {
-            let s = bf_sign(a);
-            wn[a] += 0.125 * (1.0 + s.x * xi.x) * (1.0 + s.y * xi.y) * (1.0 + s.z * xi.z) * detj;
-        }
+        let dv = dot(c0, cross(c1, c2)) * bf_weight_get(0u, q);
+        for (var a = 0u; a < NEN; a++) { wn[a] += bf_shape_get(0u, 4u * (q * NEN + a)) * dv; }
     }
-    for (var a = 0u; a < 8u; a++) {
-        for (var i = 0u; i < 3u; i++) { add_r(e, 3u * a + i, -rho * g[i] * wn[a]); }
+    let rho = density_get(e, 0u) * THICKNESS;
+    for (var a = 0u; a < NEN; a++) {
+        for (var i = 0u; i < DIM; i++) { add_r(e, DIM * a + i, -rho * gravity_get(0u, i) * wn[a]); }
     }
 }
 "#
-        .into()
+            .replace("THICKNESS", thickness)
+        )
     }
 }
 
-struct BodyForcePlugin;
+struct BodyForcePlugin(Element);
 impl Plugin for BodyForcePlugin {
     fn name(&self) -> &str {
         "body-force"
     }
     fn kernels(&self) -> Vec<Arc<dyn ElementKernel>> {
-        vec![Arc::new(BodyForce)]
+        vec![Arc::new(BodyForce::new(self.0))]
     }
 }
 
@@ -94,40 +168,37 @@ fn main() -> Result<()> {
     let f64_mode = std::env::args().any(|a| a == "--f64");
     let jacobi = std::env::args().any(|a| a == "--jacobi");
     let gpu_solve = std::env::args().any(|a| a == "--gpu-solve");
-    let args: Vec<usize> = std::env::args()
-        .skip(1)
-        .filter_map(|a| a.parse().ok())
-        .collect();
-    let (nx, ny, nz) = if args.len() == 3 {
-        (args[0], args[1], args[2])
-    } else {
-        (80, 6, 6)
-    };
+    let element = Element::from_args()?;
+    let cells = element.cells([80, 6, 6]);
     let (len, b, h) = (10.0, 1.0, 1.0);
     let (young, nu, rho, grav) = (210e9, 0.3, 7850.0, 9.81);
 
-    // global data
-    let (coords, conn) = mesh_gen::box_hex8(nx, ny, nz, len, b, h);
-    let mut data = GlobalData::new(3, 3, coords)?;
-    data.add_block(
-        "beam",
-        8,
-        &conn,
-        &["hex8_elastic", "hex8_body_force", "von_mises"],
-    )?;
-
+    // global data; the height is the last coordinate
+    let dim = element.dim();
+    let up = dim - 1;
     let mut plugins = PluginManager::new();
+    let kernel = element.add_to(
+        &mut plugins,
+        || Ok(Hex8::new(LinearElastic)),
+        |s| Ok(Solid::new(s, LinearElastic)),
+    )?;
     plugins
-        .add(elements::ElasticityPlugin)?
         .add(plugins::VonMisesPlugin)?
-        .add(BodyForcePlugin)?;
+        .add(BodyForcePlugin(element))?;
+
+    let (coords, conn) = element.mesh(cells, [len, b, h]);
+    let mut data = GlobalData::new(dim, dim, coords)?;
+    let body_force = format!("{}_body_force", element.name());
+    let kernels = [&kernel, &body_force, "von_mises"];
+    data.add_block("beam", element.num_nodes(), &conn, &kernels)?;
     plugins.setup(&mut data)?;
     data.field_mut("youngs_modulus")?.fill(young);
     data.field_mut("poisson_ratio")?.fill(nu);
     data.field_mut("density")?.fill(rho);
-    data.field_mut("gravity")?
-        .data
-        .copy_from_slice(&[0.0, 0.0, -grav]);
+    if dim == 2 {
+        data.field_mut("thickness")?.fill(b);
+    }
+    data.field_mut("gravity")?.data[up] = -grav;
 
     let names: Vec<_> = data
         .fields
@@ -152,7 +223,7 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, precision)?;
     println!(
-        "mesh    : {} elems, {} dofs, nnz(K) = {}, {} colors  (setup {:.0} ms)",
+        "mesh    : {kernel}, {} elems, {} dofs, nnz(K) = {}, {} colors  (setup {:.0} ms)",
         data.num_elements(),
         data.num_dofs(),
         asm.pattern().nnz(),
@@ -180,7 +251,7 @@ fn main() -> Result<()> {
     let mut bc = Vec::new();
     for n in 0..data.num_nodes() {
         if data.coords().get(n, 0) < 1e-12 {
-            bc.extend((0..3).map(|c| (data.dof(n, c), 0.0)));
+            bc.extend((0..dim).map(|c| (data.dof(n, c), 0.0)));
         }
     }
     solver::apply_dirichlet(&mut k, &mut rhs, &bc);
@@ -251,18 +322,18 @@ fn main() -> Result<()> {
         .fold(0.0, f64::max);
     let reaction_z: f64 = bc
         .iter()
-        .filter(|(d, _)| d % 3 == 2)
+        .filter(|(d, _)| d % dim == up)
         .map(|(d, _)| r[*d])
         .sum();
 
-    let tip = (0..data.num_nodes())
+    let end: Vec<usize> = (0..data.num_nodes())
         .filter(|&n| (data.coords().get(n, 0) - len).abs() < 1e-9)
-        .map(|n| data.field(names::DISPLACEMENT).unwrap().get(n, 2))
-        .sum::<f64>()
-        / ((ny + 1) * (nz + 1)) as f64;
+        .collect();
+    let u = data.field(names::DISPLACEMENT)?;
+    let tip = end.iter().map(|&n| u.get(n, up)).sum::<f64>() / end.len() as f64;
     let q = rho * grav * b * h;
     let inertia = b * h.powi(3) / 12.0;
-    let tip_beam = -q * len.powi(4) / (8.0 * young * inertia);
+    let tip_beam = -q * len.powi(4) / (8.0 * element.beam_modulus(young, nu) * inertia);
     let vm_max = data
         .field("von_mises")?
         .data
