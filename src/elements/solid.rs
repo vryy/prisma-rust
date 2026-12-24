@@ -1,27 +1,70 @@
 //! Solid elements of any [`Shape`] with any [`Kinematics`]
-//! and [`ConstitutiveLaw`]: Q4, Q8, Q9 (plane strain), T4, T10, H20, H27,
-//! with full integration or, all but Q4 and T4, reduced ([`Solid::reduced`]).
+//! and [`ConstitutiveLaw`]: Q4, Q8, Q9 (plane strain, plane stress or
+//! axisymmetric), T4, T10, H8, H20, H27, with full integration, reduced
+//! integration (Q8, Q9, T10, H20, H27; [`Solid::reduced`]) or incompatible
+//! modes (Q4, H8; [`Solid::incompatible`]).
 //!
 //! Node order and quadrature are described in [`shape`](super::shape). For a
 //! law named `foo` the kernel is `h20_foo` in small strain, and
 //! `h20_<kinematics>_foo` when built with [`Solid::with_kinematics`]; likewise
-//! for the other shapes.
-//! Reduced integration replaces `h20` by `h20r` in every name.
+//! for the other shapes. The start of the name changes with the options:
+//!
+//! | | |
+//! |---|---|
+//! | reduced integration | `q8r_foo` |
+//! | incompatible modes | `q4i_foo` |
+//! | plane stress | `q8_ps_foo`, `q8r_ps_foo` |
+//! | axisymmetric | `q8_ax_foo`, `q8r_ax_foo` |
 //!
 //! Reads:  `coords`, `displacement`, the fields of the law and the kinematics,
-//!         `h20_foo_state_old`, `thickness` (elem, 2-D only, default 1)
+//!         `h20_foo_state_old`, `thickness` (elem, plane strain and plane
+//!         stress only, default 1)
 //! Writes: `R += f_int`, `K += k_e`, `stress` (elem, Voigt xx yy zz xy yz xz,
 //!         volume average; the measure the law returns), `h20_foo_state`
 //!
 //! History works as for [`Hex8`](super::Hex8): if there is any, the block also
 //! needs the kernel `h20_foo_commit`.
 //!
-//! # Plane strain
+//! # Two dimensions
 //!
 //! The 2-D shapes are for models with two coordinates and two displacements
-//! per node. They pass the law a three-dimensional strain whose z components
-//! are zero (`F_zz = 1` in finite strain), so every law works unchanged, and
-//! `stress` includes the out-of-plane `zz`. Plane stress is not available.
+//! per node. They pass the law a three-dimensional strain, so every law works
+//! unchanged, and `stress` includes the out-of-plane `zz`. They differ in the
+//! out-of-plane displacement gradient `h_zz`, see [`StressState`]:
+//!
+//! * **Plane strain** (default): zero.
+//! * **Plane stress** ([`Solid::plane_stress`]): whatever makes `stress_zz`
+//!   vanish. It is found at every integration point by a local Newton
+//!   iteration, and the law's tangent is condensed. In finite strain the
+//!   thickness changes with it; the field `thickness` is the undeformed one.
+//!   The law must not couple the plane to out-of-plane shear.
+//! * **Axisymmetric** ([`Solid::axisymmetric`]): `x` is the radius, `y` the axis
+//!   of revolution, and `h_zz = u_x / x` the hoop strain. Integrals extend over
+//!   the whole circumference, so nodal forces are totals for the ring. All
+//!   radii must be positive or zero. Nodes on the axis need `u_x = 0`.
+//!
+//! # Incompatible modes
+//!
+//! Q4 and H8 are too stiff in bending, because their edges stay straight, and
+//! lock near incompressibility. [`Solid::incompatible`] adds the displacement
+//! gradient
+//!
+//! ```text
+//! H+ = sum_m xi_m (j0 / j) a_m (x) grad0(xi_m)
+//! ```
+//!
+//! of modes `xi_m^2` that are zero at the nodes (Wilson; Taylor, Beresford and
+//! Wilson, IJNME 10, 1976), with the Jacobian taken at the centre, index 0, so
+//! that the patch test is passed. It is the enhanced strain element of Simo
+//! and Rifai (IJNME 29, 1990). In finite strain `H+` is added to the
+//! displacement gradient (Simo and Armero, IJNME 33, 1992).
+//! Axisymmetric elements use `j r` for `j` and have a fifth mode,
+//! `xi eta` in the hoop strain, without which they would lock.
+//!
+//! The amplitudes `a_m` belong to one element. They are found by a local Newton
+//! iteration, always from zero, and condensed: nothing is stored, and `R` and
+//! `K` depend on the nodal displacement only. In strong compression elements of
+//! this kind can develop hourglass patterns that are not physical.
 //!
 //! # Reduced integration
 //!
@@ -52,11 +95,12 @@
 //! # Tables
 //!
 //! The shape function derivatives and weights at the integration points are
-//! global fields, `h20_dshape` and `h20_weight`, filled when the kernel is set
+//! global fields, `h20_dshape` and `h20_weight`, and for axisymmetric elements
+//! also the shape functions, `q8_shape`. They are filled when the kernel is set
 //! up. The shader reads them, so [`Shape`] is their only definition.
 
-use super::common::{CommitState, Formulation, dot};
-use super::shape::{Shape, gradients};
+use super::common::{CommitState, Formulation, dot, max_abs};
+use super::shape::{Shape, gradients, radius};
 use crate::constitutive::ConstitutiveLaw;
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
@@ -64,6 +108,7 @@ use crate::field::FieldSpec;
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
 use crate::kinematics::{Kinematics, SmallStrain};
 use crate::plugin::Plugin;
+use std::f64::consts::TAU;
 use std::sync::Arc;
 
 // Gradients are not stored but recomputed as gmap[q] * dN_a, which keeps the
@@ -78,6 +123,29 @@ fn solid_dshape(q: u32, a: u32) -> vec3<real> {
 }
 
 SOLID_HOURGLASS
+
+// Solves for the unknowns of the first NA columns of m by elimination with
+// pivoting; the other columns are right-hand sides and return the solutions.
+fn solid_solve(m: ptr<function, array<array<real, NAUG>, NA1>>) {
+    for (var s = 0u; s < NA; s++) {
+        var p = s;
+        for (var i = s + 1u; i < NA; i++) {
+            if (abs((*m)[i][s]) > abs((*m)[p][s])) { p = i; }
+        }
+        let d = 1.0 / (*m)[p][s];
+        for (var j = s; j < NAUG; j++) {
+            let t = (*m)[p][j];
+            (*m)[p][j] = (*m)[s][j];
+            (*m)[s][j] = t * d;
+        }
+        for (var i = 0u; i < NA; i++) {
+            let f = (*m)[i][s];
+            if (i == s || f == 0.0) { continue; }
+            for (var j = s; j < NAUG; j++) { (*m)[i][j] -= f * (*m)[s][j]; }
+        }
+    }
+}
+
 fn element_kernel(e: u32) {
     var x: array<vec3<real>, NEN>;
     var u: array<vec3<real>, NEN>;
@@ -95,112 +163,257 @@ fn element_kernel(e: u32) {
     var wc: array<array<real, 36>, NQP>;     // w * tangent
     var jred: array<mat3x3<real>, NQP_HG>;   // J^{-T}
     var khg: array<real, NEN2_HG>;           // hourglass stiffness of node pairs
-    var fint: array<vec3<real>, NEN>;
+    var fint: array<vec3<real>, NT>;
     var sig: array<real, 6>;                 // integral of the stress
     var volume = real(0.0);
+    var rinv: array<real, NQP_AX>;           // 1 / radius
+    var hoop: array<vec2<real>, NQP_AX>;     // d strain_zz / d h_zz, geometric stiffness
 
-    for (var q = 0u; q < NQP; q++) {
-        var c0 = vec3<real>(0.0);   // columns of J
+    // Incompatible modes: nodes NEN .. NT without a position. Their gradients
+    // vary with the integration point, those of the others are gmap * dN_a.
+    var alpha: array<vec3<real>, NIM1>;
+    var ginc: array<array<vec3<real>, NIM1>, NQP_INC>;  // grad_map * gradient
+    var gamp: array<real, NQP_INC>;                     // hoop part of the last mode
+    var gxi: mat3x3<real>;                              // grad(xi_m) at the centre
+    var det0 = real(0.0);                               // det J there, times the radius
+    var r0 = real(1.0);
+    if (INCOMPATIBLE) {
+        // the average over the points is the value at the centre
+        var c0 = vec3<real>(0.0);
         var c1 = vec3<real>(0.0);
         var c2 = vec3<real>(0.0);
         if (DIM == 2u) { c2.z = 1.0; }
-        var d0 = vec3<real>(0.0);   // columns of du/dxi
-        var d1 = vec3<real>(0.0);
-        var d2 = vec3<real>(0.0);
-        for (var a = 0u; a < NEN; a++) {
-            let d = solid_dshape(q, a);
-            c0 += x[a] * d.x;  c1 += x[a] * d.y;  c2 += x[a] * d.z;
-            d0 += u[a] * d.x;  d1 += u[a] * d.y;  d2 += u[a] * d.z;
+        if (AXISYMMETRIC) { r0 = 0.0; }
+        for (var q = 0u; q < NQP; q++) {
+            for (var a = 0u; a < NEN; a++) {
+                let d = solid_dshape(q, a) * (1.0 / real(NQP));
+                c0 += x[a] * d.x;  c1 += x[a] * d.y;  c2 += x[a] * d.z;
+                if (AXISYMMETRIC) { r0 += x[a].x * solid_shape(q, a) / real(NQP); }
+            }
         }
-        let det = dot(c0, cross(c1, c2));
-        let jit = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * (1.0 / det);
-        let dvol = det * SHAPE_weight_get(0u, q) * THICKNESS;
+        det0 = dot(c0, cross(c1, c2));
+        gxi = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * (1.0 / det0);
+        det0 *= r0;
+    }
+    var aug: array<array<real, NAUG>, NA1>;  // [K_aa | K_au | R_a] of the amplitudes
+    var kua: array<array<real, NA1>, ND_INC>;
+    var last = real(0.0);
+    // With incompatible modes: Newton iteration for the amplitudes, then one
+    // more pass for the full stiffness. Otherwise a single pass.
+    var done = !INCOMPATIBLE;
+    for (var iter = 0u; ; iter++) {
+        if (!done || !INCOMPATIBLE) {
+            for (var q = 0u; q < NQP; q++) {
+                var c0 = vec3<real>(0.0);   // columns of J
+                var c1 = vec3<real>(0.0);
+                var c2 = vec3<real>(0.0);
+                if (DIM == 2u) { c2.z = 1.0; }
+                var d0 = vec3<real>(0.0);   // columns of du/dxi
+                var d1 = vec3<real>(0.0);
+                var d2 = vec3<real>(0.0);
+                for (var a = 0u; a < NEN; a++) {
+                    let d = solid_dshape(q, a);
+                    c0 += x[a] * d.x;  c1 += x[a] * d.y;  c2 += x[a] * d.z;
+                    d0 += u[a] * d.x;  d1 += u[a] * d.y;  d2 += u[a] * d.z;
+                }
+                let det = dot(c0, cross(c1, c2));
+                let jit = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * (1.0 / det);
+                var dvol = det * SHAPE_weight_get(0u, q) * THICKNESS;
+                var grad_u = mat3x3<real>(d0, d1, d2) * transpose(jit);
+                if (AXISYMMETRIC) {
+                    var r = real(0.0);
+                    var ur = real(0.0);
+                    for (var a = 0u; a < NEN; a++) {
+                        r += solid_shape(q, a) * x[a].x;
+                        ur += solid_shape(q, a) * u[a].x;
+                    }
+                    dvol *= TAU * r;
+                    rinv[q] = 1.0 / r;
+                    grad_u[2][2] = ur / r;
+                }
+                if (INCOMPATIBLE) {
+                    var scale = det0 / det;
+                    if (AXISYMMETRIC) { scale *= rinv[q]; }
+                    for (var m = 0u; m < DIM; m++) {
+                        let g = gxi[m] * (scale * solid_xi(q, m));
+                        ginc[q][m] = g;
+                        grad_u += mat3x3<real>(alpha[m] * g.x, alpha[m] * g.y, alpha[m] * g.z);
+                    }
+                    if (AXISYMMETRIC) {
+                        gamp[q] = scale * solid_xi(q, 0u) * solid_xi(q, 1u) / r0;
+                        ginc[q][NIM1 - 1u] = vec3<real>(0.0);
+                        grad_u[2][2] += gamp[q] * alpha[NIM1 - 1u].x;
+                    }
+                }
 
-        var kp = kinematic_point(e, q, mat3x3<real>(d0, d1, d2) * transpose(jit));
-        var mp = MaterialPoint();
-        solid_load_state(e, q, &kp, &mp);
-        kinematics(&kp);
-        mp.elem = e;
-        mp.qp = q;
-        mp.strain = kp.strain;
-        mp.def_grad = kp.def_grad;
-        constitutive_law(&mp);
-        solid_store_state(e, q, &kp, &mp);
-        let w = dvol * kp.vol;
+                var kp = KinematicPoint();
+                var mp = MaterialPoint();
+                solid_point(e, q, grad_u, &kp, &mp);
+                solid_store_state(e, q, &kp, &mp);
+                let w = dvol * kp.vol;
 
-        let ws = mat3x3<real>(
-            vec3<real>(mp.stress[0], mp.stress[3], mp.stress[5]),
-            vec3<real>(mp.stress[3], mp.stress[1], mp.stress[4]),
-            vec3<real>(mp.stress[5], mp.stress[4], mp.stress[2])) * w;
-        if (USE_GRAD_MAP) { gmap[q] = kp.grad_map * jit; } else { gmap[q] = jit; }
-        if (USE_HOURGLASS) { jred[q] = jit; }
-        if (USE_GEOMETRIC) { wsig[q] = ws; }
-        if (USE_DISP_MAP) { amap[q] = kp.disp_map; }
-        var fmap = ws * gmap[q];
-        if (USE_DISP_MAP) { fmap = kp.disp_map * fmap; }
-        for (var a = 0u; a < NEN; a++) { fint[a] += fmap * solid_dshape(q, a); }
-        for (var c = 0u; c < 6u; c++) { sig[c] += dvol * mp.stress[c]; }
-        for (var c = 0u; c < 36u; c++) { wc[q][c] = w * mp.tangent[c]; }
-        volume += dvol;
+                let ws = mat3x3<real>(
+                    vec3<real>(mp.stress[0], mp.stress[3], mp.stress[5]),
+                    vec3<real>(mp.stress[3], mp.stress[1], mp.stress[4]),
+                    vec3<real>(mp.stress[5], mp.stress[4], mp.stress[2])) * w;
+                if (USE_GRAD_MAP) { gmap[q] = kp.grad_map * jit; } else { gmap[q] = jit; }
+                if (USE_HOURGLASS) { jred[q] = jit; }
+                if (USE_GEOMETRIC) { wsig[q] = ws; }
+                if (USE_DISP_MAP) { amap[q] = kp.disp_map; }
+                var fmap = ws * gmap[q];
+                if (USE_DISP_MAP) { fmap = kp.disp_map * fmap; }
+                for (var a = 0u; a < NEN; a++) { fint[a] += fmap * solid_dshape(q, a); }
+                if (INCOMPATIBLE) {
+                    for (var m = 0u; m < NIM; m++) {
+                        var f = ws * ginc[q][m];
+                        if (USE_GRAD_MAP) {
+                            ginc[q][m] = kp.grad_map * ginc[q][m];
+                            f = ws * ginc[q][m];
+                        }
+                        if (USE_DISP_MAP) { f = kp.disp_map * f; }
+                        fint[NEN + m] += f;
+                    }
+                }
+                if (AXISYMMETRIC) {
+                    let p = kp.grad_map[2][2];
+                    let ap = kp.disp_map[2][2] * p;
+                    hoop[q] = vec2<real>(ap, p * p * ws[2][2]);
+                    for (var a = 0u; a < NEN; a++) { fint[a].x += solid_shape(q, a) * rinv[q] * ap * ws[2][2]; }
+                    if (INCOMPATIBLE) { fint[NT - 1u].x += gamp[q] * ap * ws[2][2]; }
+                }
+                for (var c = 0u; c < 6u; c++) { sig[c] += dvol * mp.stress[c]; }
+                for (var c = 0u; c < 36u; c++) { wc[q][c] = w * mp.tangent[c]; }
+                volume += dvol;
+            }
+
+        }
+
+        if (USE_HOURGLASS) {
+            solid_hourglass(e, &x, &jred, &khg);
+            for (var a = 0u; a < NEN; a++) {
+                for (var b = 0u; b < NEN; b++) { fint[a] += khg[NEN * a + b] * u[b]; }
+            }
+        }
+        // K_ab = sum_q A B_a^T (w C) B_b A^T + (g_a . w sigma g_b) I; C may be unsymmetric
+        var cb: array<array<vec3<real>, 6>, NQP>;   // w C B_b A^T
+        var sg: array<vec3<real>, NQP_GEO>;         // w sigma g_b
+        let first = select(NEN, 0u, done);
+        for (var b = first; b < NT; b++) {
+            for (var q = 0u; q < NQP; q++) {
+                var gb: vec3<real>;
+                if (b < NEN) { gb = gmap[q] * solid_dshape(q, b); } else { gb = ginc[q % NQP_INC][(b - NEN) % NIM1]; }
+                if (USE_GEOMETRIC) { sg[q] = wsig[q] * gb; }
+                for (var i = 0u; i < 6u; i++) {
+                    let r = 6u * i;
+                    let n = vec3<real>(wc[q][r], wc[q][r + 1u], wc[q][r + 2u]);
+                    let s = vec3<real>(wc[q][r + 3u], wc[q][r + 4u], wc[q][r + 5u]);
+                    var row = n * gb + s.xxy * gb.yxy + s.zyz * gb.zzx;
+                    if (USE_DISP_MAP) { row = amap[q] * row; }
+                    if (AXISYMMETRIC) { row.x += wc[q][r + 2u] * hoop[q].x * solid_hoop(q, b, &rinv, &gamp); }
+                    cb[q][i] = row;
+                }
+            }
+            for (var a = first; a < NT; a++) {
+                var k0 = vec3<real>(0.0);   // ki = row i of K_ab
+                var k1 = vec3<real>(0.0);
+                var k2 = vec3<real>(0.0);
+                for (var q = 0u; q < NQP; q++) {
+                    var ga: vec3<real>;
+                    if (a < NEN) { ga = gmap[q] * solid_dshape(q, a); } else { ga = ginc[q % NQP_INC][(a - NEN) % NIM1]; }
+                    let r0 = ga.x * cb[q][0] + ga.y * cb[q][3] + ga.z * cb[q][5];
+                    let r1 = ga.y * cb[q][1] + ga.x * cb[q][3] + ga.z * cb[q][4];
+                    let r2 = ga.z * cb[q][2] + ga.y * cb[q][4] + ga.x * cb[q][5];
+                    if (USE_DISP_MAP) {
+                        let m = amap[q];
+                        k0 += m[0][0] * r0 + m[1][0] * r1 + m[2][0] * r2;
+                        k1 += m[0][1] * r0 + m[1][1] * r1 + m[2][1] * r2;
+                        k2 += m[0][2] * r0 + m[1][2] * r1 + m[2][2] * r2;
+                    } else {
+                        k0 += r0;  k1 += r1;  k2 += r2;
+                    }
+                    if (USE_GEOMETRIC) {
+                        let s = dot(ga, sg[q]);
+                        k0.x += s;  k1.y += s;  k2.z += s;
+                    }
+                    if (AXISYMMETRIC) {
+                        let ha = solid_hoop(q, a, &rinv, &gamp);
+                        k0 += (ha * hoop[q].x) * cb[q][2];
+                        if (USE_GEOMETRIC) { k0.x += ha * solid_hoop(q, b, &rinv, &gamp) * hoop[q].y; }
+                    }
+                }
+                if (USE_HOURGLASS) {
+                    let s = khg[NEN * a + b];
+                    k0.x += s;  k1.y += s;  k2.z += s;
+                }
+                if (INCOMPATIBLE && (a >= NEN || b >= NEN)) {
+                    let k = array<vec3<real>, 3>(k0, k1, k2);
+                    for (var i = 0u; i < DIM; i++) {
+                        for (var j = 0u; j < DIM; j++) {
+                            let row = DIM * a + i;
+                            let col = DIM * b + j;
+                            // the hoop mode has one component only
+                            if (row >= ND + NA || col >= ND + NA) { continue; }
+                            if (row < ND) {
+                                kua[row % ND_INC][(col - ND) % NA1] = k[i][j];
+                            } else {
+                                aug[(row - ND) % NA1][select(col - ND, NA + col, col < ND) % NAUG] = k[i][j];
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (var k = 0u; k < DIM; k++) {
+                    add_k(e, DIM * a,      DIM * b + k, k0[k]);
+                    add_k(e, DIM * a + 1u, DIM * b + k, k1[k]);
+                    if (DIM == 3u) { add_k(e, DIM * a + 2u, DIM * b + k, k2[k]); }
+                }
+            }
+        }
+        if (!INCOMPATIBLE) { break; }
+
+        for (var i = 0u; i < NA; i++) { aug[i][NAUG - 1u] = fint[NEN + i / DIM][i % DIM]; }
+        solid_solve(&aug);
+        if (done) { break; }
+        var size = real(0.0);
+        for (var a = 0u; a < NEN; a++) {
+            for (var i = 0u; i < DIM; i++) { size = max(size, abs(u[a][i] - u[0][i])); }
+        }
+        var step = real(0.0);
+        var bad = false;
+        for (var i = 0u; i < NA; i++) {
+            let d = abs(aug[i][NAUG - 1u]);
+            size = max(size, abs(alpha[(i / DIM) % NIM1][i % DIM]));
+            step = max(step, d);
+            bad = bad || !(d <= 1e30);
+        }
+        if (step <= 64.0 * REAL_EPSILON * size || (iter > 1u && step >= 0.5 * last && step <= 1e-3 * size)) {
+            done = true;
+        } else if (bad || iter + 1u == MAX_MODE_ITER) {   // no solution: not finite
+            for (var a = 0u; a < NEN; a++) { fint[a] += vec3<real>(1.0 / max(-step, real(0.0))); }
+            done = true;
+        } else {
+            for (var i = 0u; i < NA; i++) { alpha[(i / DIM) % NIM1][i % DIM] -= aug[i][NAUG - 1u]; }
+            last = step;
+            for (var a = 0u; a < NT; a++) { fint[a] = vec3<real>(0.0); }
+            sig = array<real, 6>();
+            volume = 0.0;
+        }
     }
 
-    if (USE_HOURGLASS) {
-        solid_hourglass(e, &x, &jred, &khg);
-        for (var a = 0u; a < NEN; a++) {
-            for (var b = 0u; b < NEN; b++) { fint[a] += khg[NEN * a + b] * u[b]; }
+    if (INCOMPATIBLE) {   // K_uu - K_ua K_aa^-1 K_au, and R_u likewise
+        for (var i = 0u; i < ND; i++) {
+            for (var j = 0u; j < ND; j++) {
+                var s = real(0.0);
+                for (var m = 0u; m < NA; m++) { s += kua[i % ND_INC][m] * aug[m][(NA + j) % NAUG]; }
+                add_k(e, i, j, -s);
+            }
+            for (var m = 0u; m < NA; m++) {
+                fint[i / DIM][i % DIM] -= kua[i % ND_INC][m] * aug[m][NAUG - 1u];
+            }
         }
     }
     for (var a = 0u; a < NEN; a++) {
         for (var i = 0u; i < DIM; i++) { add_r(e, DIM * a + i, fint[a][i]); }
-    }
-    // K_ab = sum_q A B_a^T (w C) B_b A^T + (g_a . w sigma g_b) I; C may be unsymmetric
-    var cb: array<array<vec3<real>, 6>, NQP>;   // w C B_b A^T
-    var sg: array<vec3<real>, NQP_GEO>;         // w sigma g_b
-    for (var b = 0u; b < NEN; b++) {
-        for (var q = 0u; q < NQP; q++) {
-            let gb = gmap[q] * solid_dshape(q, b);
-            if (USE_GEOMETRIC) { sg[q] = wsig[q] * gb; }
-            for (var i = 0u; i < 6u; i++) {
-                let r = 6u * i;
-                let n = vec3<real>(wc[q][r], wc[q][r + 1u], wc[q][r + 2u]);
-                let s = vec3<real>(wc[q][r + 3u], wc[q][r + 4u], wc[q][r + 5u]);
-                var row = n * gb + s.xxy * gb.yxy + s.zyz * gb.zzx;
-                if (USE_DISP_MAP) { row = amap[q] * row; }
-                cb[q][i] = row;
-            }
-        }
-        for (var a = 0u; a < NEN; a++) {
-            var k0 = vec3<real>(0.0);   // ki = row i of K_ab
-            var k1 = vec3<real>(0.0);
-            var k2 = vec3<real>(0.0);
-            for (var q = 0u; q < NQP; q++) {
-                let ga = gmap[q] * solid_dshape(q, a);
-                let r0 = ga.x * cb[q][0] + ga.y * cb[q][3] + ga.z * cb[q][5];
-                let r1 = ga.y * cb[q][1] + ga.x * cb[q][3] + ga.z * cb[q][4];
-                let r2 = ga.z * cb[q][2] + ga.y * cb[q][4] + ga.x * cb[q][5];
-                if (USE_DISP_MAP) {
-                    let m = amap[q];
-                    k0 += m[0][0] * r0 + m[1][0] * r1 + m[2][0] * r2;
-                    k1 += m[0][1] * r0 + m[1][1] * r1 + m[2][1] * r2;
-                    k2 += m[0][2] * r0 + m[1][2] * r1 + m[2][2] * r2;
-                } else {
-                    k0 += r0;  k1 += r1;  k2 += r2;
-                }
-                if (USE_GEOMETRIC) {
-                    let s = dot(ga, sg[q]);
-                    k0.x += s;  k1.y += s;  k2.z += s;
-                }
-            }
-            if (USE_HOURGLASS) {
-                let s = khg[NEN * a + b];
-                k0.x += s;  k1.y += s;  k2.z += s;
-            }
-            for (var k = 0u; k < DIM; k++) {
-                add_k(e, DIM * a,      DIM * b + k, k0[k]);
-                add_k(e, DIM * a + 1u, DIM * b + k, k1[k]);
-                if (DIM == 3u) { add_k(e, DIM * a + 2u, DIM * b + k, k2[k]); }
-            }
-        }
     }
     for (var c = 0u; c < 6u; c++) { stress_set(e, c, sig[c] / volume); }
 }
@@ -233,13 +446,34 @@ fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
             }
             dn[a] = d;
         }
-        let w = cmu * det * FULL_weight_get(0u, p) * THICKNESS;
+        var w = cmu * det * FULL_weight_get(0u, p) * THICKNESS;
+        if (AXISYMMETRIC) {
+            var r = real(0.0);
+            for (var a = 0u; a < NEN; a++) { r += solid_shape_full(p, a) * (*x)[a].x; }
+            w *= TAU * r;
+        }
         for (var a = 0u; a < NEN; a++) {
             for (var b = 0u; b < NEN; b++) { (*khg)[NEN * a + b] += w * dot(dn[a], dn[b]); }
         }
     }
 }
 "#;
+// The two-point rule numbers its points with the first coordinate fastest.
+const XI_WGSL: &str = "
+// natural coordinate m of integration point q of a Q4 or H8
+fn solid_xi(q: u32, m: u32) -> real {
+    return select(real(-0.5773502691896258), real(0.5773502691896258), ((q >> m) & 1u) != 0u);
+}
+";
+const HOOP_WGSL: &str = "
+// d h_zz / d u_r of node or incompatible mode a, axisymmetric only
+fn solid_hoop(q: u32, a: u32, rinv: ptr<function, array<real, NQP_AX>>,
+              gamp: ptr<function, array<real, NQP_INC>>) -> real {
+    if (a < NEN) { return solid_shape(q, a) * (*rinv)[q % NQP_AX]; }
+    if (a + 1u == NT) { return (*gamp)[q % NQP_INC]; }
+    return 0.0;
+}
+";
 /// Stands in for [`HOURGLASS_WGSL`] when there is no hourglass control.
 const NO_HOURGLASS_WGSL: &str = "
 fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
@@ -247,19 +481,54 @@ fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
                    khg: ptr<function, array<real, NEN2_HG>>) {}
 ";
 
-/// Weight and shape function derivatives at integration points.
-type Points = Vec<(f64, Vec<[f64; 3]>)>;
-
-fn tabulate(shape: Shape, quadrature: Vec<([f64; 3], f64)>) -> Points {
-    let row = |(x, w)| (w, shape.eval(x).1);
-    quadrature.into_iter().map(row).collect()
+/// An integration point and the shape functions there.
+struct Point {
+    xi: [f64; 3],
+    weight: f64,
+    n: Vec<f64>,
+    dn: Vec<[f64; 3]>,
 }
+
+fn tabulate(shape: Shape, quadrature: Vec<([f64; 3], f64)>) -> Vec<Point> {
+    let point = |(xi, weight)| {
+        let (n, dn) = shape.eval(xi);
+        Point { xi, weight, n, dn }
+    };
+    quadrature.into_iter().map(point).collect()
+}
+
+/// What a 2-D element assumes about the third direction; see the
+/// [module docs](self). Meaningless in 3-D, where it stays at the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StressState {
+    /// No strain out of the plane.
+    #[default]
+    PlaneStrain,
+    /// No stress out of the plane.
+    PlaneStress,
+    /// Body of revolution about the second axis; the first is the radius.
+    Axisymmetric,
+}
+
+/// How a [`Solid`] is integrated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Integration {
+    #[default]
+    Full,
+    /// [`Solid::reduced`].
+    Reduced,
+    /// Full integration with incompatible modes, [`Solid::incompatible`].
+    Incompatible,
+}
+
+/// Iterations for the amplitudes of the incompatible modes.
+const MAX_MODE_ITER: usize = 25;
 
 /// Hourglass control of a reduced element.
 struct Hourglass {
     coefficient: f64,
     /// Points of full integration.
-    full: Points,
+    full: Vec<Point>,
     /// Interpolation to each of them from the reduced points.
     project: Vec<Vec<f64>>,
 }
@@ -267,10 +536,12 @@ struct Hourglass {
 impl Hourglass {
     /// Force and stiffness; `mu` is the shear modulus times the thickness and
     /// `reduced` holds the gradients at the reduced points.
+    #[allow(clippy::too_many_arguments)]
     fn add(
         &self,
         mu: f64,
         dim: usize,
+        axisymmetric: bool,
         x: &[[f64; 3]],
         u: &[[f64; 3]],
         reduced: &[Vec<[f64; 3]>],
@@ -278,8 +549,11 @@ impl Hourglass {
     ) {
         let (nen, nd) = (x.len(), x.len() * dim);
         let mut g = vec![[0.0; 3]; nen];
-        for ((weight, dn), project) in self.full.iter().zip(&self.project) {
-            let w = self.coefficient * mu * weight * gradients(dim, x, dn, &mut g);
+        for (point, project) in self.full.iter().zip(&self.project) {
+            let mut w = self.coefficient * mu * point.weight * gradients(dim, x, &point.dn, &mut g);
+            if axisymmetric {
+                w *= TAU * radius(&point.n, x);
+            }
             for (gr, p) in reduced.iter().zip(project) {
                 for (g, gr) in g.as_flattened_mut().iter_mut().zip(gr.as_flattened()) {
                     *g -= p * gr;
@@ -302,11 +576,14 @@ impl Hourglass {
 /// [module docs](self).
 pub struct Solid {
     name: String,
+    /// End of the name: `<law>` or `<kinematics>_<law>`.
+    suffix: String,
     shape: Shape,
     form: Formulation,
     /// Where kinematics and law are evaluated.
-    points: Points,
-    reduced: bool,
+    points: Vec<Point>,
+    integration: Integration,
+    state: StressState,
     hourglass: Option<Hourglass>,
 }
 
@@ -314,9 +591,13 @@ impl Solid {
     /// Small-strain element `<shape>_<law>`. Panics if the law does not accept
     /// [`StrainMeasure::Small`](crate::StrainMeasure::Small).
     pub fn new(shape: Shape, law: impl ConstitutiveLaw + 'static) -> Self {
-        let name = format!("{}_{}", shape.name(), law.name());
-        Self::build(name, shape, Arc::new(SmallStrain), Arc::new(law))
-            .unwrap_or_else(|e| panic!("{e}"))
+        Self::build(
+            law.name().to_string(),
+            shape,
+            Arc::new(SmallStrain),
+            Arc::new(law),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
     }
     /// Element `<shape>_<kinematics>_<law>`. Fails if the law does not accept
     /// the kinematics' strain measure.
@@ -325,27 +606,50 @@ impl Solid {
         kin: impl Kinematics + 'static,
         law: impl ConstitutiveLaw + 'static,
     ) -> Result<Self> {
-        let name = format!("{}_{}_{}", shape.name(), kin.name(), law.name());
-        Self::build(name, shape, Arc::new(kin), Arc::new(law))
+        let suffix = format!("{}_{}", kin.name(), law.name());
+        Self::build(suffix, shape, Arc::new(kin), Arc::new(law))
     }
     fn build(
-        name: String,
+        suffix: String,
         shape: Shape,
         kin: Arc<dyn Kinematics>,
         law: Arc<dyn ConstitutiveLaw>,
     ) -> Result<Self> {
-        Ok(Self {
-            name,
+        let mut e = Self {
+            name: String::new(),
+            suffix,
             shape,
             form: Formulation::new(kin, law)?,
             points: tabulate(shape, shape.quadrature()),
-            reduced: false,
+            integration: Integration::Full,
+            state: StressState::PlaneStrain,
             hourglass: None,
-        })
+        };
+        e.rename();
+        Ok(e)
+    }
+    fn rename(&mut self) {
+        let integration = match self.integration {
+            Integration::Full => "",
+            Integration::Reduced => "r",
+            Integration::Incompatible => "i",
+        };
+        let state = match self.state {
+            StressState::PlaneStrain => "",
+            StressState::PlaneStress => "_ps",
+            StressState::Axisymmetric => "_ax",
+        };
+        let (shape, suffix) = (self.shape.name(), &self.suffix);
+        self.name = format!("{shape}{integration}{state}_{suffix}");
+    }
+    fn invalid<T>(&self, what: &str) -> Result<T> {
+        Err(Error::Mesh(format!("{}: {what}", self.name)))
     }
     /// The same element with reduced integration and the default hourglass
     /// control of its shape; `h20r_...` instead of `h20_...`. See the
-    /// [module docs](self). Fails for Q4 and T4.
+    /// [module docs](self). Fails for Q4, T4 and H8, and with incompatible
+    /// modes; the reduced hexahedron with 8 nodes is
+    /// [`Hex8::reduced`](super::Hex8::reduced).
     pub fn reduced(self) -> Result<Self> {
         let c = self.shape.hourglass();
         self.reduced_with(c)
@@ -354,15 +658,10 @@ impl Solid {
     pub fn reduced_with(mut self, hourglass: f64) -> Result<Self> {
         let shape = self.shape;
         let Some(quadrature) = shape.reduced_quadrature() else {
-            return Err(Error::Mesh(format!(
-                "{}: there is no reduced integration for this shape",
-                self.name
-            )));
+            return self.invalid("there is no reduced integration for this shape");
         };
-        if !self.reduced {
-            self.name = self.name.replacen(shape.name(), &self.prefix(true), 1);
-        }
-        self.reduced = true;
+        self.integration = Integration::Reduced;
+        self.rename();
         self.points = tabulate(shape, quadrature);
         self.hourglass = (hourglass != 0.0).then(|| Hourglass {
             coefficient: hourglass,
@@ -373,25 +672,82 @@ impl Solid {
         });
         Ok(self)
     }
-    /// Start of the kernel name and of the names of the tables.
+    /// The same element with incompatible modes; `q4i_...` instead of `q4_...`.
+    /// See the [module docs](self). Only for Q4 and H8.
+    pub fn incompatible(mut self) -> Result<Self> {
+        if !matches!(self.shape, Shape::Q4 | Shape::H8) {
+            return self.invalid("there are no incompatible modes for this shape");
+        }
+        self.integration = Integration::Incompatible;
+        self.rename();
+        Ok(self)
+    }
+    /// The element with the given integration, [`Solid::reduced`] or
+    /// [`Solid::incompatible`].
+    pub fn with_integration(self, integration: Integration) -> Result<Self> {
+        match integration {
+            Integration::Full => Ok(self),
+            Integration::Reduced => self.reduced(),
+            Integration::Incompatible => self.incompatible(),
+        }
+    }
+    /// The same element in plane stress; `q4_ps_...` instead of `q4_...`. See the
+    /// [module docs](self). Fails for 3-D shapes.
+    pub fn plane_stress(self) -> Result<Self> {
+        self.with_stress_state(StressState::PlaneStress)
+    }
+    /// The same element for a body of revolution; `q4_ax_...` instead of
+    /// `q4_...`. See the [module docs](self). Fails for 3-D shapes.
+    pub fn axisymmetric(self) -> Result<Self> {
+        self.with_stress_state(StressState::Axisymmetric)
+    }
+    /// The element in the given stress state. Fails for 3-D shapes, except with
+    /// the default.
+    pub fn with_stress_state(mut self, state: StressState) -> Result<Self> {
+        if self.shape.dim() != 2 && state != StressState::default() {
+            return self.invalid("plane stress and axisymmetry need a 2-D shape");
+        }
+        self.state = state;
+        self.form.plane_stress = state == StressState::PlaneStress;
+        self.rename();
+        Ok(self)
+    }
+    fn is_axisymmetric(&self) -> bool {
+        self.state == StressState::Axisymmetric
+    }
+    /// Incompatible modes, each with the components of a displacement, and the
+    /// number of amplitudes in use: the hoop mode, the last one, has one.
+    fn num_modes(&self) -> (usize, usize) {
+        let (dim, hoop) = (self.shape.dim(), usize::from(self.is_axisymmetric()));
+        match self.integration {
+            Integration::Incompatible => (dim + hoop, dim * dim + hoop),
+            _ => (0, 0),
+        }
+    }
+    /// Start of the names of the tables.
     fn prefix(&self, reduced: bool) -> String {
         format!("{}{}", self.shape.name(), if reduced { "r" } else { "" })
     }
     /// Every table: name and values.
     fn tables(&self) -> Vec<(String, Vec<f64>)> {
-        let dim = self.shape.dim();
+        let (dim, axisymmetric) = (self.shape.dim(), self.is_axisymmetric());
         let mut t = Vec::new();
-        let mut add = |prefix: String, points: &Points| {
+        let mut add = |prefix: String, points: &[Point]| {
             let dshape = (points.iter())
-                .flat_map(|(_, dn)| dn.iter().flat_map(|d| d[..dim].to_vec()))
+                .flat_map(|p| p.dn.iter().flat_map(|d| d[..dim].to_vec()))
                 .collect();
             t.push((format!("{prefix}_dshape"), dshape));
             t.push((
                 format!("{prefix}_weight"),
-                points.iter().map(|p| p.0).collect(),
+                points.iter().map(|p| p.weight).collect(),
             ));
+            if axisymmetric {
+                let shape = points.iter().flat_map(|p| p.n.clone()).collect();
+                t.push((format!("{prefix}_shape"), shape));
+            }
         };
-        add(self.prefix(self.reduced), &self.points);
+        let reduced = self.integration == Integration::Reduced;
+        add(self.prefix(reduced), &self.points);
         if let Some(h) = &self.hourglass {
             add(self.prefix(false), &h.full);
             t.push((format!("{}_project", self.prefix(true)), h.project.concat()));
@@ -423,7 +779,7 @@ impl ElementKernel for Solid {
         let mut f = self.form.fields();
         f.push(FieldSpec::element("stress", 6));
         f.extend((self.tables().into_iter()).map(|(name, v)| FieldSpec::global(name, v.len())));
-        if self.shape.dim() == 2 {
+        if self.shape.dim() == 2 && !self.is_axisymmetric() {
             f.push(FieldSpec::element("thickness", 1).with_default(1.0));
         }
         if let Some(c) = self.commit_kernel() {
@@ -444,8 +800,9 @@ impl ElementKernel for Solid {
         let nqp = self.points.len();
         let terms = self.form.kin.terms();
         let size = |used: bool| if used { nqp } else { 1 };
+        let axisymmetric = self.is_axisymmetric();
         let thickness = match self.shape.dim() {
-            2 => "thickness_get(e, 0u)",
+            2 if !axisymmetric => "thickness_get(e, 0u)",
             _ => "1.0",
         };
         let hourglass = match self.hourglass {
@@ -454,12 +811,43 @@ impl ElementKernel for Solid {
         };
         let nen = self.shape.num_nodes();
         let on = self.hourglass.is_some();
+        let reduced = self.integration == Integration::Reduced;
+        let (nim, na) = self.num_modes();
+        let nd = nen * self.shape.dim();
+        let modes = nim > 0;
+        // [K_aa | K_au | R_a]
+        let naug = if modes { na + nd + 1 } else { 1 };
+        let mut helpers = format!(
+            "const INCOMPATIBLE: bool = {modes};\nconst AXISYMMETRIC: bool = {axisymmetric};\n\
+             const TAU: real = {TAU:?};\nconst MAX_MODE_ITER: u32 = {MAX_MODE_ITER}u;\n\
+             const NIM: u32 = {nim}u;\nconst NIM1: u32 = {}u;\nconst NA: u32 = {na}u;\nconst NA1: u32 = {}u;\n\
+             const NT: u32 = {}u;\nconst ND: u32 = {nd}u;\nconst ND_INC: u32 = {}u;\nconst NAUG: u32 = {naug}u;\n\
+             const NQP_INC: u32 = {}u;\nconst NQP_AX: u32 = {}u;\n{XI_WGSL}",
+            nim.max(1),
+            na.max(1),
+            nen + nim,
+            if modes { nd } else { 1 },
+            size(modes),
+            size(axisymmetric),
+        );
+        // shape functions are tabulated only where they are needed
+        for (name, prefix, used) in [
+            ("solid_shape", self.prefix(reduced), axisymmetric),
+            ("solid_shape_full", self.prefix(false), axisymmetric && on),
+        ] {
+            let value = match used {
+                true => format!("{prefix}_shape_get(0u, q * NEN + a)"),
+                false => "real(0.0)".into(),
+            };
+            helpers += &format!("fn {name}(q: u32, a: u32) -> real {{ return {value}; }}\n");
+        }
+        helpers += HOOP_WGSL;
         format!(
             "const NEN: u32 = {nen}u;\nconst NQP: u32 = {nqp}u;\n\
              const NQP_GEO: u32 = {}u;\nconst NQP_DISP: u32 = {}u;\n\
              const USE_HOURGLASS: bool = {on};\nconst HOURGLASS: real = {:?};\n\
              const NFULL: u32 = {}u;\nconst NQP_HG: u32 = {}u;\nconst NEN2_HG: u32 = {}u;\n\
-             {}// ---- element ----\n{}",
+             {}// ---- element ----\n{helpers}{}",
             size(terms.geometric),
             size(terms.disp_map),
             self.hourglass.as_ref().map_or(0.0, |h| h.coefficient),
@@ -468,7 +856,7 @@ impl ElementKernel for Solid {
             if on { nen * nen } else { 1 },
             self.form.wgsl(&self.name, "solid"),
             WGSL.replace("SOLID_HOURGLASS", hourglass)
-                .replace("SHAPE", &self.prefix(self.reduced))
+                .replace("SHAPE", &self.prefix(reduced))
                 .replace("FULL_", &format!("{}_", self.prefix(false)))
                 .replace("THICKNESS", thickness),
         )
@@ -489,8 +877,9 @@ impl CpuElementKernel for Solid {
                 data.field(&name).unwrap().entity(e)
             }
         };
+        let axisymmetric = self.is_axisymmetric();
         let thickness = match dim {
-            2 => data.field("thickness").unwrap().get(e, 0),
+            2 if !axisymmetric => data.field("thickness").unwrap().get(e, 0),
             _ => 1.0,
         };
         let at_nodes = |name: &str| -> Vec<[f64; 3]> {
@@ -499,47 +888,164 @@ impl CpuElementKernel for Solid {
                 .map(|&n| [0, 1, 2].map(|c| if c < dim { f.get(n as usize, c) } else { 0.0 }))
                 .collect()
         };
-        let (x, u) = (at_nodes(names::COORDS), at_nodes(names::DISPLACEMENT));
+        let (x, mut u) = (at_nodes(names::COORDS), at_nodes(names::DISPLACEMENT));
 
-        out.ke = vec![0.0; (nen * dim) * (nen * dim)];
-        out.re = vec![0.0; nen * dim];
-        let mut state = Vec::with_capacity(self.points.len() * ns);
-        let (mut sig, mut volume) = ([0.0; 6], 0.0);
-        let mut g = vec![[0.0; 3]; nen];
-        let mut reduced = Vec::new(); // gradients at the reduced points
-        for (q, (weight, dn)) in self.points.iter().enumerate() {
-            let vol = gradients(dim, &x, dn, &mut g) * weight * thickness;
-            if self.hourglass.is_some() {
-                reduced.push(g.clone());
+        // incompatible modes follow the nodes in `u`, `g` and the element matrix
+        let (nim, na) = self.num_modes();
+        let nt = nen + nim;
+        u.resize(nt, [0.0; 3]);
+        let modes = (nim > 0).then(|| Modes::new(self.shape, &x, &self.points, axisymmetric));
+
+        let mut last = 0.0;
+        let (mut state, mut sig, mut volume);
+        for iter in 0.. {
+            out.ke = vec![0.0; (nt * dim) * (nt * dim)];
+            out.re = vec![0.0; nt * dim];
+            state = Vec::with_capacity(self.points.len() * ns);
+            (sig, volume) = ([0.0; 6], 0.0);
+            let mut g = vec![[0.0; 3]; nt];
+            let mut reduced = Vec::new(); // gradients at the reduced points
+            for (q, point) in self.points.iter().enumerate() {
+                let det = gradients(dim, &x, &point.dn, &mut g[..nen]);
+                let mut vol = det * point.weight * thickness;
+                let mut hoop = Vec::new();
+                let mut r = 1.0;
+                if axisymmetric {
+                    r = radius(&point.n, &x);
+                    vol *= TAU * r;
+                    hoop.extend(point.n.iter().map(|n| n / r));
+                }
+                if let Some(m) = &modes {
+                    m.add(&point.xi, det * r, &mut g[nen..], &mut hoop);
+                }
+                if self.hourglass.is_some() {
+                    reduced.push(g.clone());
+                }
+                let stress = self.form.add_point(
+                    &self.name,
+                    data,
+                    (e, q),
+                    dim,
+                    &u,
+                    &mut g,
+                    axisymmetric.then_some(&hoop),
+                    vol,
+                    state_old,
+                    &mut state,
+                    out,
+                );
+                for c in 0..6 {
+                    sig[c] += vol * stress[c];
+                }
+                volume += vol;
             }
-            let stress = self.form.add_point(
-                &self.name,
-                data,
-                (e, q),
-                dim,
-                &u,
-                &mut g,
-                vol,
-                state_old,
-                &mut state,
-                out,
-            );
-            for c in 0..6 {
-                sig[c] += vol * stress[c];
+            if let Some(h) = &self.hourglass {
+                let mu = self.form.shear_modulus(data, e) * thickness;
+                h.add(mu, dim, axisymmetric, &x, &u, &reduced, out);
             }
-            volume += vol;
-        }
-        if let Some(h) = &self.hourglass {
-            let mu = self.form.shear_modulus(data, e) * thickness;
-            h.add(mu, dim, &x, &u, &reduced, out);
-        }
-        let stress = sig.map(|s| s / volume).to_vec();
-        out.field_writes.push(("stress".into(), stress));
-        if ns > 0 {
-            out.field_writes
-                .push((format!("{}_state", self.name), state));
+            if nim > 0 {
+                let step = condense(nen * dim, na, nt * dim, out);
+                let spread = (u[..nen].iter())
+                    .flat_map(|v| (0..dim).map(|i| v[i] - u[0][i]))
+                    .collect::<Vec<_>>();
+                let size = max_abs(&spread).max(max_abs(u[nen..].as_flattened()));
+                let d = max_abs(&step);
+                let converged = d <= 64.0 * f64::EPSILON * size
+                    || (iter > 1 && d >= 0.5 * last && d <= 1e-3 * size);
+                if !converged && iter + 1 < MAX_MODE_ITER && step.iter().all(|s| s.abs() <= 1e30) {
+                    for (i, s) in step.iter().enumerate() {
+                        u[nen + i / dim][i % dim] -= s;
+                    }
+                    last = d;
+                    continue;
+                }
+                if !converged {
+                    out.re.fill(f64::INFINITY); // no solution
+                }
+            }
+            let stress = sig.map(|s| s / volume).to_vec();
+            out.field_writes.push(("stress".into(), stress));
+            if ns > 0 {
+                out.field_writes
+                    .push((format!("{}_state", self.name), state));
+            }
+            return;
         }
     }
+}
+
+/// Geometry of the incompatible modes; see the [module docs](self).
+struct Modes {
+    /// `grad(xi_m)` at the centre.
+    grad: Vec<[f64; 3]>,
+    /// Jacobian determinant there, times the radius `r` if axisymmetric.
+    det: f64,
+    /// Radius at the centre if axisymmetric.
+    r: Option<f64>,
+}
+
+impl Modes {
+    fn new(shape: Shape, x: &[[f64; 3]], points: &[Point], axisymmetric: bool) -> Self {
+        let dim = shape.dim();
+        let (n, dn) = shape.eval([0.0; 3]);
+        let mut g = vec![[0.0; 3]; n.len()];
+        let mut det = gradients(dim, x, &dn, &mut g);
+        debug_assert_eq!(points.len(), 1 << dim);
+        let nodes = shape.node_coords();
+        let grad = (0..dim)
+            .map(|m| [0, 1, 2].map(|i| nodes.iter().zip(&g).map(|(s, g)| s[m] * g[i]).sum()))
+            .collect();
+        let r = axisymmetric.then(|| radius(&n, x));
+        det *= r.unwrap_or(1.0);
+        Self { grad, det, r }
+    }
+    /// Gradients of the modes at the point `xi`, where the determinant (times
+    /// radius) is `det`, and their part in `h_zz`, which is appended to `hoop`.
+    fn add(&self, xi: &[f64; 3], det: f64, g: &mut [[f64; 3]], hoop: &mut Vec<f64>) {
+        let scale = self.det / det;
+        for (m, grad) in self.grad.iter().enumerate() {
+            g[m] = grad.map(|v| scale * xi[m] * v);
+        }
+        if let Some(r) = self.r {
+            g[2] = [0.0; 3];
+            // dividing by a length makes the amplitude a displacement
+            hoop.extend([0.0, 0.0, scale * xi[0] * xi[1] / r]);
+        }
+    }
+}
+
+/// Eliminate the `na` amplitudes that follow the first `nd` of `n` unknowns from
+/// `out`. Returns `K_aa^-1 R_a`, the negative Newton step of the amplitudes.
+fn condense(nd: usize, na: usize, n: usize, out: &mut ElementOutput) -> Vec<f64> {
+    let (ke, re) = (&out.ke, &out.re);
+    // [K_aa | K_au | R_a], solved by elimination with pivoting
+    let mut m: Vec<Vec<f64>> = (nd..nd + na)
+        .map(|i| {
+            let row = &ke[i * n..(i + 1) * n];
+            [&row[nd..nd + na], &row[..nd], &re[i..i + 1]].concat()
+        })
+        .collect();
+    for s in 0..na {
+        let p = (s..na).fold(s, |p, i| if m[i][s].abs() > m[p][s].abs() { i } else { p });
+        m.swap(s, p);
+        let d = m[s][s];
+        m[s].iter_mut().for_each(|v| *v /= d);
+        let pivot = m[s].clone();
+        for (_, row) in m.iter_mut().enumerate().filter(|(i, _)| *i != s) {
+            let f = row[s];
+            row.iter_mut().zip(&pivot).for_each(|(v, p)| *v -= f * p);
+        }
+    }
+    let mut k = Vec::with_capacity(nd * nd);
+    let mut r = Vec::with_capacity(nd);
+    for i in 0..nd {
+        let kua = &ke[i * n + nd..i * n + nd + na];
+        let minus = |j: usize| kua.iter().zip(&m).map(|(k, m)| k * m[na + j]).sum::<f64>();
+        k.extend((0..nd).map(|j| ke[i * n + j] - minus(j)));
+        r.push(re[i] - minus(nd));
+    }
+    (out.ke, out.re) = (k, r);
+    m.iter().map(|row| row[na + nd]).collect()
 }
 
 /// Plugin providing one [`Solid`] element: its kernel and, if the law or the

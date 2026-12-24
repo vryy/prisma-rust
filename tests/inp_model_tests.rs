@@ -570,10 +570,12 @@ fn vtk_export_of_a_deck() {
 // ------------------------------------------------------- other elements ---
 
 /// Slender distorted cantilever (straight edges) under self-weight and an end
-/// load. Labels are `i + 1`.
+/// load. Axisymmetric, it is an annular plate clamped at the inner radius 5;
+/// for C3D8I the elements are parallelepipeds. Labels are `i + 1`.
 fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
     let n = match shape {
         Shape::T4 | Shape::Q4 => [12, 2, 2],
+        Shape::H8 => [8, 2, 2],
         // the hourglass modes of a single row of C3D20R are nearly free
         Shape::H20 if ty.ends_with('R') => [4, 2, 2],
         _ => [4, 1, 1],
@@ -581,12 +583,16 @@ fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
     let l = [10.0, 1.0, 1.0];
     let (coords, conn) = mesh_gen::box_mesh(shape, n, l);
     let dim = shape.dim();
+    let axisymmetric = ty.starts_with("CAX");
     let mut s = String::from("*NODE, NSET=ALL\n");
     for (i, x) in coords.chunks(dim).enumerate() {
         // affine in each cell along x, so midside nodes stay in the middle
-        let shift = 0.2 * (x[1] - 0.5);
+        let (shift, taper) = match shape {
+            Shape::H8 => (0.3 * x[1], 1.0),
+            _ => (0.2 * (x[1] - 0.5), 1.0 - 0.03 * x[0]),
+        };
+        let shift = if axisymmetric { shift + 5.0 } else { shift };
         let z = x.get(2).copied().unwrap_or(0.0);
-        let taper = 1.0 - 0.03 * x[0];
         writeln!(
             s,
             "{}, {:?}, {:?}, {:?}",
@@ -612,8 +618,10 @@ fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
             .collect()
     };
     let (root, tip) = (set(&|x| x[0] < 1e-9), set(&|x| x[0] > l[0] - 1e-9));
-    let f = -0.4 / tip.lines().count() as f64;
-    let thickness = if dim == 2 { "0.5" } else { "" };
+    let total = if axisymmetric { -4.0 } else { -0.4 };
+    let f = total / tip.lines().count() as f64;
+    let thickness = if dim == 2 && !axisymmetric { "0.5" } else { "" };
+    let down = if axisymmetric { "0., -1." } else { "0.6, -0.8" };
     let (g, nl) = if nlgeom {
         (0.5, ", NLGEOM")
     } else {
@@ -626,7 +634,7 @@ fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
          *SOLID SECTION, ELSET=ALL, MATERIAL=M\n{thickness},\n\
          *BOUNDARY\nROOT, 1, 3\n\
          *STEP{nl}\n*STATIC\n0.1, 1.\n*CLOAD\nTIP, 2, {f:?}\n\
-         *DLOAD\nALL, GRAV, {g:?}, 0.6, -0.8, 0.\n*NODE PRINT, NSET=TIP\nU\n*END STEP\n"
+         *DLOAD\nALL, GRAV, {g:?}, {down}, 0.\n*NODE PRINT, NSET=TIP\nU\n*END STEP\n"
     )
     .unwrap();
     s
@@ -690,6 +698,115 @@ fn other_elements_match_calculix() {
             println!("{ty} {nlgeom}");
             close(u, &expected[..shape.dim()], 2e-6);
         }
+    }
+}
+
+/// As above, for elements that need another reference than the same deck.
+#[test]
+fn plane_stress_axisymmetric_and_incompatible_elements_match_references() {
+    type Tip = Option<[f64; 2]>;
+    // * CPS: CalculiX approximates plane stress by a 3-D element. The same
+    //   deck with CPE and the constants E (1 + 2 nu) / (1 + nu)^2, nu / (1 + nu)
+    //   is exactly plane stress for this material.
+    // * CAX: CalculiX uses a sector of 2 degrees, which agrees to 1e-5 for
+    //   quadratic elements. Its CAX4 does not converge to the same solution,
+    //   so the reference is an independent small-strain implementation.
+    // * C3D8I: the same as in CalculiX for parallelepipeds only.
+    let cases: [(&str, Shape, Tip, Tip, f64); 7] = [
+        (
+            "CPS4",
+            Shape::Q4,
+            Some([1.187216e-1, -2.983607]),
+            Some([-3.967710e-1, -2.863430]),
+            2e-6,
+        ),
+        (
+            "CPS8",
+            Shape::Q8,
+            Some([1.733654e-1, -4.106274]),
+            Some([-7.037574e-1, -3.643759]),
+            2e-6,
+        ),
+        (
+            "CPS8R",
+            Shape::Q8,
+            Some([1.720147e-1, -4.126946]),
+            Some([-7.241556e-1, -3.684475]),
+            2e-6,
+        ),
+        (
+            "CAX4",
+            Shape::Q4,
+            Some([7.99298e-3, -2.2542104e-1]),
+            None,
+            1e-7,
+        ),
+        (
+            "CAX8",
+            Shape::Q8,
+            Some([1.036804e-2, -2.793749e-1]),
+            Some([4.721499e-3, -5.300523e-1]),
+            1e-5,
+        ),
+        (
+            "CAX8R",
+            Shape::Q8,
+            Some([1.030763e-2, -2.811551e-1]),
+            Some([4.507779e-3, -5.331409e-1]),
+            1e-5,
+        ),
+        (
+            "C3D8I",
+            Shape::H8,
+            Some([1.185728e-1, -1.625779]),
+            Some([-6.298244e-2, -1.811571]),
+            2e-6,
+        ),
+    ];
+    for (ty, shape, linear, nonlinear, tol) in cases {
+        for (nlgeom, expected) in [(false, linear), (true, nonlinear)] {
+            let Some(expected) = expected else { continue };
+            let m = abaqus::parse(&shape_deck(ty, shape, nlgeom)).unwrap();
+            let mut a = m.build().unwrap();
+            solve(&mut a, if nlgeom { 10 } else { 1 });
+            let tip = *m.node_sets["TIP"].last().unwrap() as usize;
+            let u = a.data.field(names::DISPLACEMENT).unwrap().entity(tip);
+            println!("{ty} {nlgeom}");
+            close(&u[..2], &expected, tol);
+        }
+    }
+}
+
+/// Elements that CalculiX does not have, against the converged deflection (32x4
+/// Q8 and Q9 agree to 5e-4): nearer than their relatives on the same mesh.
+#[test]
+fn nine_node_and_incompatible_2d_elements_are_accurate() {
+    let error = |ty: &str, shape, kernel: &str, converged: f64| {
+        let m = abaqus::parse(&shape_deck(ty, shape, true)).unwrap();
+        let mut a = m.build().unwrap();
+        solve(&mut a, 10);
+        assert_eq!(a.data.blocks[0].kernels[0], format!("{kernel}_ul_svk"));
+        let tip = *m.node_sets["TIP"].last().unwrap() as usize;
+        let u = a.data.field(names::DISPLACEMENT).unwrap().entity(tip);
+        println!("{ty}: {:?}, {converged:?}", u[1]);
+        (u[1] / converged - 1.0).abs()
+    };
+    for (state, kernel, converged) in [
+        ("CPE", "", -3.4896),
+        ("CPS", "_ps", -3.7462),
+        ("CAX", "_ax", -0.5548),
+    ] {
+        let e = |end: &str, shape: Shape, i: &str| {
+            let kernel = format!("{}{i}{kernel}", shape.name());
+            error(&format!("{state}{end}"), shape, &kernel, converged)
+        };
+        let (q8, q9) = (e("8", Shape::Q8, ""), e("9", Shape::Q9, ""));
+        assert!(q9 < 0.025 && q9 < q8, "{state}9: {q9}, {state}8: {q8}");
+        let (q4, q4i) = (e("4", Shape::Q4, ""), e("4I", Shape::Q4, "i"));
+        assert!(
+            q4i < 0.025 && q4i < 0.2 * q4,
+            "{state}4I: {q4i}, {state}4: {q4}"
+        );
     }
 }
 
@@ -768,6 +885,60 @@ fn plane_strain_tension() {
     close(stress, &[s, 0., 0.3 * s, 0., 0., 0.], 1e-10);
 }
 
+/// The same in plane stress.
+#[test]
+fn plane_stress_tension() {
+    let mut a = build(&format!(
+        "{}*BOUNDARY\n1, PINNED\n4, XSYMM\n2, YSYMM\n\
+         *STEP\n*STATIC\n*CLOAD\n2, 1, 10.\n3, 1, 10.\n*END STEP\n",
+        SQUARE.replace("CPE4", "CPS4")
+    ));
+    assert_eq!(a.data.blocks[0].kernels[0], "q4_ps_elastic");
+    solve(&mut a, 1);
+    let s = 20. / 0.5;
+    let u = a.data.field(names::DISPLACEMENT).unwrap().entity(2);
+    close(u, &[2. * s / 1000., -0.3 * s / 1000.], 1e-10);
+    let stress = a.data.field("stress").unwrap().entity(0);
+    close(stress, &[s, 0., 0., 0., 0., 0.], 1e-10);
+}
+
+/// A solid cylinder of radius 2 and height 1 on its end: the weight is that of
+/// the whole body, whatever the section says about a thickness.
+#[test]
+fn axisymmetric_gravity() {
+    let deck = SQUARE.replace("CPE4", "CAX4");
+    let step = "*STEP\n*STATIC\n*DLOAD\nALL, GRAV, 10., 0., -1., 0.\n*END STEP\n";
+    let on_axis = "*BOUNDARY\n1, XSYMM\n4, XSYMM\n";
+    let a = build(&format!("{deck}{on_axis}{step}"));
+    assert!(a.data.field("thickness").is_err());
+    let f = &a.data.field(names::EXTERNAL_FORCE).unwrap().data;
+    let pi = std::f64::consts::PI;
+    let w = -2.5 * 10. * pi * 4. / 2.; // per end
+    // a third of it at the axis, two thirds at the radius
+    let (i, o) = (w / 3., w * 2. / 3.);
+    close(f, &[0., i, 0., o, 0., o, 0., i], 1e-13);
+    assert!(!a.warnings.iter().any(|w| w.contains("axis of revolution")));
+
+    let a = build(&format!("{deck}{step}"));
+    assert!(
+        a.warnings
+            .iter()
+            .any(|w| w.starts_with("node 1 is on the axis"))
+    );
+    build_fails(
+        &format!("{deck}{}", step.replace("0., -1., 0.", "1., 0., 0.")),
+        "radial component",
+    );
+    build_fails(
+        &deck.replace("1, 0., 0.\n", "1, -1., 0.\n"),
+        "node 1 of an axisymmetric element has a negative radius",
+    );
+    build_fails(
+        &format!("{deck}*ELEMENT, TYPE=CPS4, ELSET=ALL\n2, 1, 2, 3, 4\n"),
+        "axisymmetric and plane elements",
+    );
+}
+
 #[test]
 fn gravity_in_2d_includes_the_thickness() {
     let a = build(&format!(
@@ -804,6 +975,7 @@ fn vtk_cell_types() {
         (Shape::Q9, 28),
         (Shape::T4, 10),
         (Shape::T10, 24),
+        (Shape::H8, 12),
         (Shape::H20, 25),
         (Shape::H27, 29),
     ];

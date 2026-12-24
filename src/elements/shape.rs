@@ -8,6 +8,7 @@
 //! | [`Q9`](Shape::Q9) | biquadratic quadrilateral | 9 | 3x3 | 5 |
 //! | [`T4`](Shape::T4) | linear tetrahedron | 4 | 1 | 1 |
 //! | [`T10`](Shape::T10) | quadratic tetrahedron | 10 | 4 | 2 |
+//! | [`H8`](Shape::H8) | trilinear hexahedron | 8 | 2x2x2 | 3 |
 //! | [`H20`](Shape::H20) | serendipity hexahedron | 20 | 3x3x3 | 5 |
 //! | [`H27`](Shape::H27) | triquadratic hexahedron | 27 | 3x3x3 | 5 |
 //!
@@ -20,7 +21,7 @@
 //!   1-2, 2-3, 3-4, 4-1; centre.
 //! * **T4, T10:** corners, 4 on the side that 1-2-3 circle counter-clockwise;
 //!   midside nodes of 1-2, 2-3, 3-1, 1-4, 2-4, 3-4.
-//! * **H20, H27:** corners as in [`Hex8`](super::Hex8); midside nodes of the
+//! * **H8, H20, H27:** corners as in [`Hex8`](super::Hex8); midside nodes of the
 //!   bottom edges 1-2, 2-3, 3-4, 4-1, of the top edges 5-6, 6-7, 7-8, 8-5 and of
 //!   the vertical edges 1-5, 2-6, 3-7, 4-8; then for H27 the centres of the
 //!   faces -x, +x, -y, +y, -z, +z and of the element.
@@ -40,6 +41,8 @@
 //! Quadrature points of quadrilaterals and hexahedra are numbered with the
 //! first natural coordinate running fastest.
 
+use std::f64::consts::TAU;
+
 /// Element shape and interpolation; see the [module docs](self).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
@@ -48,6 +51,9 @@ pub enum Shape {
     Q9,
     T4,
     T10,
+    /// The same interpolation and quadrature as [`Hex8`](super::Hex8), there
+    /// for [`Solid::incompatible`](super::Solid::incompatible).
+    H8,
     H20,
     H27,
 }
@@ -106,12 +112,13 @@ const TET_GRAD: [[f64; 3]; 4] = [
 ];
 
 impl Shape {
-    pub const ALL: [Shape; 7] = [
+    pub const ALL: [Shape; 8] = [
         Shape::Q4,
         Shape::Q8,
         Shape::Q9,
         Shape::T4,
         Shape::T10,
+        Shape::H8,
         Shape::H20,
         Shape::H27,
     ];
@@ -124,6 +131,7 @@ impl Shape {
             Shape::Q9 => "q9",
             Shape::T4 => "t4",
             Shape::T10 => "t10",
+            Shape::H8 => "h8",
             Shape::H20 => "h20",
             Shape::H27 => "h27",
         }
@@ -138,12 +146,16 @@ impl Shape {
     pub fn num_nodes(self) -> usize {
         match self {
             Shape::Q4 | Shape::T4 => 4,
-            Shape::Q8 => 8,
+            Shape::Q8 | Shape::H8 => 8,
             Shape::Q9 => 9,
             Shape::T10 => 10,
             Shape::H20 => 20,
             Shape::H27 => 27,
         }
+    }
+    /// Whether the edges have midside nodes.
+    pub fn is_quadratic(self) -> bool {
+        !matches!(self, Shape::Q4 | Shape::T4 | Shape::H8)
     }
     fn is_tet(self) -> bool {
         matches!(self, Shape::T4 | Shape::T10)
@@ -177,16 +189,16 @@ impl Shape {
                     })
                     .collect();
             }
-            Shape::Q4 => &GAUSS_2,
+            Shape::Q4 | Shape::H8 => &GAUSS_2,
             _ => &[(-0.6, 5.0 / 9.0), (0.0, 8.0 / 9.0), (0.6, 5.0 / 9.0)],
         };
         self.tensor_rule(line)
     }
 
-    /// Integration points of the reduced element, `None` for Q4 and T4.
+    /// Integration points of the reduced element, `None` for Q4, T4 and H8.
     pub fn reduced_quadrature(self) -> Option<Vec<([f64; 3], f64)>> {
         match self {
-            Shape::Q4 | Shape::T4 => None,
+            Shape::Q4 | Shape::T4 | Shape::H8 => None,
             Shape::T10 => Some(Shape::T4.quadrature()),
             _ => Some(self.tensor_rule(&GAUSS_2)),
         }
@@ -282,9 +294,10 @@ impl Shape {
     }
 
     /// `integral(N_a) dV` for each node of an element with nodes at `x`, the
-    /// consistent nodal weights of a uniform body force (area in 2-D). `None`
-    /// if the element is inverted or badly distorted at an integration point.
-    pub(crate) fn nodal_volumes(self, x: &[[f64; 3]]) -> Option<Vec<f64>> {
+    /// consistent nodal weights of a uniform body force (area in 2-D, or the
+    /// volume of the ring if `axisymmetric`). `None` if the element is inverted
+    /// or badly distorted at an integration point.
+    pub(crate) fn nodal_volumes(self, x: &[[f64; 3]], axisymmetric: bool) -> Option<Vec<f64>> {
         let mut v = vec![0.0; self.num_nodes()];
         for (xi, w) in self.quadrature() {
             let (n, dn) = self.eval(xi);
@@ -293,10 +306,19 @@ impl Shape {
             if det.is_nan() || det <= 0.0 {
                 return None;
             }
+            let w = match axisymmetric {
+                true => w * TAU * radius(&n, x),
+                false => w,
+            };
             v.iter_mut().zip(&n).for_each(|(v, n)| *v += n * w * det);
         }
         Some(v)
     }
+}
+
+/// Radius at a point of an axisymmetric element with shape functions `n`.
+pub(crate) fn radius(n: &[f64], x: &[[f64; 3]]) -> f64 {
+    n.iter().zip(x).map(|(n, x)| n * x[0]).sum()
 }
 
 /// Gradients `dN_a/dx` from the derivatives `dn` in natural coordinates;
@@ -346,7 +368,7 @@ mod tests {
             let p = [0.13, 0.27, if s.dim() == 3 { 0.31 } else { 0.0 }];
             let (n, dn) = s.eval(p);
             let nodes = s.node_coords();
-            let quadratic = s.num_nodes() > 4;
+            let quadratic = s.is_quadratic();
             // 1, x_i and, for the quadratic ones, x_i x_j are reproduced
             assert!((n.iter().sum::<f64>() - 1.0).abs() < 1e-14);
             for i in 0..s.dim() {
@@ -376,7 +398,7 @@ mod tests {
         let factorial = |n: i32| (1..=n).map(f64::from).product::<f64>();
         for s in Shape::ALL {
             let order = match s {
-                Shape::Q4 => 3,
+                Shape::Q4 | Shape::H8 => 3,
                 Shape::T4 => 1,
                 Shape::T10 => 2,
                 _ => 5,
