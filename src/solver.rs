@@ -1,5 +1,6 @@
 //! Host-side boundary conditions and preconditioned CG (f64): point Jacobi
-//! or smoothed-aggregation AMG ([`crate::amg`]).
+//! or smoothed-aggregation AMG ([`crate::amg`]). GMRES for systems that are not
+//! symmetric positive definite.
 
 use crate::amg::sparse::{axpy, dot};
 use crate::amg::{Amg, AmgOptions, CsrRef};
@@ -44,7 +45,7 @@ pub struct CgStats {
     pub rel_residual: f64,
 }
 
-/// `z ≈ A⁻¹ r`. Must be symmetric positive definite for CG.
+/// `z ≈ A⁻¹ r`. Must be symmetric positive definite for CG, not for GMRES.
 pub trait Preconditioner {
     fn apply(&mut self, r: &[f64], z: &mut [f64]);
 }
@@ -145,4 +146,122 @@ pub fn pcg_with<'a>(
     Err(Error::Solver(format!(
         "PCG did not converge in {max_iter} iterations"
     )))
+}
+
+/// Basis vectors [`gmres_with`] keeps before it restarts.
+pub const GMRES_RESTART: usize = 50;
+
+/// Classical Gram-Schmidt: subtracts from `w` its projection on the orthonormal
+/// `basis` and returns the coefficients. All vectors are processed together in
+/// blocks of fixed size, for speed and to be independent of the threads.
+fn orthogonalize(basis: &[Vec<f64>], w: &mut [f64]) -> Vec<f64> {
+    const BLOCK: usize = 2048;
+    let parts: Vec<Vec<f64>> = (w.par_chunks(BLOCK).enumerate())
+        .map(|(i, w)| {
+            let dot = |v: &Vec<f64>| v[i * BLOCK..].iter().zip(w).map(|(v, w)| v * w).sum();
+            basis.iter().map(dot).collect()
+        })
+        .collect();
+    let mut h = vec![0.0; basis.len()];
+    for part in &parts {
+        h.iter_mut().zip(part).for_each(|(h, p)| *h += p);
+    }
+    w.par_chunks_mut(BLOCK).enumerate().for_each(|(i, w)| {
+        for (v, h) in basis.iter().zip(&h) {
+            let v = &v[i * BLOCK..];
+            w.iter_mut().zip(v).for_each(|(w, v)| *w -= h * v);
+        }
+    });
+    h
+}
+
+/// Restarted GMRES with right preconditioning from the initial guess in `x`;
+/// stops when `‖b − A x‖ ≤ rtol·‖b‖`. Neither `a` nor `m` has to be symmetric or
+/// definite, but `m` must be linear. Needs up to [`GMRES_RESTART`]` + 1` vectors.
+/// Like [`pcg_with`], bit-identical for any number of threads.
+pub fn gmres_with<'a>(
+    a: impl Into<CsrRef<'a>>,
+    b: &[f64],
+    x: &mut [f64],
+    m: &mut dyn Preconditioner,
+    rtol: f64,
+    max_iter: usize,
+) -> Result<CgStats> {
+    let a: CsrRef<'a> = a.into();
+    let n = a.nrows;
+    let bnorm = dot(b, b).sqrt().max(f64::MIN_POSITIVE);
+    let mut r = vec![0.0; n];
+    let mut z = vec![0.0; n];
+    let mut iterations = 0;
+    loop {
+        // the true residual decides, not its estimate
+        a.residual(b, x, &mut r);
+        let beta = dot(&r, &r).sqrt();
+        if beta <= rtol * bnorm {
+            return Ok(CgStats {
+                iterations,
+                rel_residual: beta / bnorm,
+            });
+        }
+        if !beta.is_finite() {
+            return Err(Error::Solver("GMRES: the residual is not finite".into()));
+        }
+        if iterations >= max_iter {
+            return Err(Error::Solver(format!(
+                "GMRES did not converge in {max_iter} iterations"
+            )));
+        }
+        let mut basis = vec![r.iter().map(|r| r / beta).collect::<Vec<f64>>()];
+        let mut h: Vec<Vec<f64>> = Vec::new(); // columns of the triangular factor
+        let mut rotations: Vec<(f64, f64)> = Vec::new();
+        let mut g = vec![beta];
+        while h.len() < GMRES_RESTART && iterations < max_iter {
+            let k = h.len();
+            m.apply(&basis[k], &mut z);
+            let mut w = vec![0.0; n];
+            a.spmv(&z, &mut w);
+            iterations += 1;
+            let before = dot(&w, &w).sqrt();
+            // twice, against loss of orthogonality
+            let mut col = orthogonalize(&basis, &mut w);
+            let again = orthogonalize(&basis, &mut w);
+            col.iter_mut().zip(&again).for_each(|(c, d)| *c += d);
+            let next = dot(&w, &w).sqrt();
+            for (i, &(c, s)) in rotations.iter().enumerate() {
+                (col[i], col[i + 1]) = (c * col[i] + s * col[i + 1], c * col[i + 1] - s * col[i]);
+            }
+            let d = col[k].hypot(next);
+            if d.is_nan() || d <= f64::EPSILON * before {
+                return Err(Error::Solver(format!(
+                    "GMRES breakdown at iteration {iterations} (singular matrix or preconditioner)"
+                )));
+            }
+            let (c, s) = (col[k] / d, next / d);
+            col[k] = d;
+            h.push(col);
+            rotations.push((c, s));
+            g.push(-s * g[k]);
+            g[k] *= c;
+            // a zero `next` means that the solution is in the basis
+            if g[k + 1].abs() <= rtol * bnorm || next <= f64::EPSILON * before {
+                break;
+            }
+            w.par_iter_mut().for_each(|w| *w /= next);
+            basis.push(w);
+        }
+        let k = h.len();
+        let mut y = g[..k].to_vec();
+        for i in (0..k).rev() {
+            y[i] /= h[i][i];
+            for j in 0..i {
+                y[j] -= h[i][j] * y[i];
+            }
+        }
+        r.fill(0.0);
+        for (y, v) in y.iter().zip(&basis) {
+            axpy(*y, v, &mut r);
+        }
+        m.apply(&r, &mut z);
+        axpy(1.0, &z, x);
+    }
 }

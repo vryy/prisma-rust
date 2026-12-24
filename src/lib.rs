@@ -19,7 +19,9 @@
 //! * **Input** ([`io::abaqus`]): Abaqus `.inp` decks are read into a
 //!   format-neutral [`Model`], which builds the global data and plugins.
 //! * **Linear solver** ([`solver`]): preconditioned CG on the host, with
-//!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]).
+//!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]), and GMRES.
+//! * **Nonlinear solver** ([`newton`]): Newton-Raphson with line search.
+//! * **Phase field** ([`cahn_hilliard`]): the Cahn-Hilliard equation.
 //!
 //! ```no_run
 //! use prisma::*;
@@ -42,6 +44,7 @@
 #![allow(clippy::needless_range_loop)] // index loops read best in tensor code
 
 pub mod amg;
+pub mod cahn_hilliard;
 pub mod coloring;
 pub mod constitutive;
 pub mod cpu;
@@ -55,16 +58,19 @@ pub mod kinematics;
 pub mod memory;
 pub mod mesh_gen;
 pub mod model;
+pub mod newton;
 pub mod plugin;
 pub mod solver;
 pub mod sparsity;
 mod tensor;
 
 pub mod elements {
+    pub mod cahn_hilliard;
     mod common;
     pub mod hex8;
     pub mod shape;
     pub mod solid;
+    pub use cahn_hilliard::{CahnHilliard, CahnHilliardPlugin};
     pub use hex8::{ElasticityPlugin, Hex8, Hex8Plugin};
     pub use shape::Shape;
     pub use solid::{Integration, Solid, SolidPlugin, StressState};
