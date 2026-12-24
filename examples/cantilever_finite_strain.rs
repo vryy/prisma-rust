@@ -10,7 +10,12 @@
 //! while Newton's method converges fast, and a line search in steps where full
 //! Newton steps fail (inverted element, indefinite `K`, no convergence). If that
 //! fails too, the load step is halved. `--no-line-search` always halves it.
-//! `--one-step` applies the whole load at once, which needs the line search.
+//!
+//! Every run ends at the same full load, `P L^2 / (E I) = 10`. By default it is
+//! reached in about ten load steps, starting at 0.25. `--one-step` tries the full
+//! load in the first step, from the straight beam, which succeeds thanks to the
+//! line search. Should that step fail, as it does with `--no-line-search`, it is
+//! halved like any other and the full load is reached in several steps.
 //!
 //! Each load step is compared with the elastica, the exact solution for an
 //! inextensible beam without shear. This beam also stretches and shears, so at
@@ -393,6 +398,7 @@ fn main() -> Result<()> {
     let t = Instant::now();
     let (mut load, mut step) = (0.0, FIRST_STEP);
     if flag("--one-step") {
+        // the full load at once; halved below if that fails
         step = LOAD;
     }
     while load < LOAD * (1.0 - 1e-9) {
