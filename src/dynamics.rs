@@ -77,6 +77,23 @@ pub struct DynamicsStats {
     pub peak_solver_bytes: usize,
 }
 
+/// Solver work performed during one accepted dynamics increment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DynamicsStepStats {
+    /// One-based accepted increment number.
+    pub step: usize,
+    /// Time reached by this increment.
+    pub time: f64,
+    /// Accepted time increment.
+    pub increment: f64,
+    /// Newton iterations (zero for explicit integration).
+    pub newton_iterations: usize,
+    /// Newton line-search shortenings (zero for explicit integration).
+    pub shortened: usize,
+    /// Linear solver iterations (CG for implicit integration; zero for explicit).
+    pub linear_iterations: usize,
+}
+
 /// A solid dynamics solve. The model supplies its HRZ-lumped mass and the
 /// prescribed displacements at the end of the step.
 pub struct Dynamics<'a, 'g> {
@@ -159,6 +176,18 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         options: &DynamicsOptions,
         mut monitor: impl FnMut(f64, &[f64], &[f64]) -> Result<()>,
     ) -> Result<DynamicsStats> {
+        self.solve_with_step_stats(options, |step, displacement, velocity| {
+            monitor(step.time, displacement, velocity)
+        })
+    }
+
+    /// As [`solve`](Self::solve), reporting solver work after each accepted
+    /// increment along with displacement and velocity in global dof order.
+    pub fn solve_with_step_stats(
+        &mut self,
+        options: &DynamicsOptions,
+        mut monitor: impl FnMut(DynamicsStepStats, &[f64], &[f64]) -> Result<()>,
+    ) -> Result<DynamicsStats> {
         validate_options(options)?;
         let force = self.data.field(names::EXTERNAL_FORCE)?.data.clone();
         if force.iter().any(|v| !v.is_finite()) {
@@ -176,7 +205,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         &mut self,
         options: &DynamicsOptions,
         force: &[f64],
-        monitor: &mut dyn FnMut(f64, &[f64], &[f64]) -> Result<()>,
+        monitor: &mut dyn FnMut(DynamicsStepStats, &[f64], &[f64]) -> Result<()>,
     ) -> Result<DynamicsStats> {
         let inc = options.increments;
         let (beta, gamma) = (0.25, 0.5); // average-acceleration Newmark
@@ -214,7 +243,17 @@ impl<'a, 'g> Dynamics<'a, 'g> {
                         } else {
                             dt
                         };
-                        self.monitor(end, monitor)?;
+                        self.monitor(
+                            DynamicsStepStats {
+                                step: stats.steps,
+                                time: end,
+                                increment: dt,
+                                newton_iterations: newton.iterations,
+                                shortened: newton.backtracks,
+                                linear_iterations,
+                            },
+                            monitor,
+                        )?;
                         break;
                     }
                     Err(e) if matches!(&e, Error::Solver(_)) && dt > min_dt => {
@@ -315,7 +354,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         &mut self,
         options: &DynamicsOptions,
         force: &[f64],
-        monitor: &mut dyn FnMut(f64, &[f64], &[f64]) -> Result<()>,
+        monitor: &mut dyn FnMut(DynamicsStepStats, &[f64], &[f64]) -> Result<()>,
     ) -> Result<DynamicsStats> {
         let inc = options.increments;
         let mut stats = DynamicsStats::default();
@@ -420,7 +459,15 @@ impl<'a, 'g> Dynamics<'a, 'g> {
             previous_dt = dt;
             proposed = (dt * options.growth_factor).min(inc.max);
             half_velocity = Some(half);
-            self.monitor(end, monitor)?;
+            self.monitor(
+                DynamicsStepStats {
+                    step: stats.steps,
+                    time: end,
+                    increment: dt,
+                    ..DynamicsStepStats::default()
+                },
+                monitor,
+            )?;
         }
         self.set_load(force, inc.period, inc.period)?;
         self.data.field_mut("time")?.data[0] = inc.period;
@@ -479,11 +526,11 @@ impl<'a, 'g> Dynamics<'a, 'g> {
 
     fn monitor(
         &self,
-        time: f64,
-        monitor: &mut dyn FnMut(f64, &[f64], &[f64]) -> Result<()>,
+        step: DynamicsStepStats,
+        monitor: &mut dyn FnMut(DynamicsStepStats, &[f64], &[f64]) -> Result<()>,
     ) -> Result<()> {
         monitor(
-            time,
+            step,
             &self.data.field(names::DISPLACEMENT)?.data,
             &self.data.field("velocity")?.data,
         )

@@ -34,17 +34,25 @@ fn model_build_lumps_solid_mass_and_dynamics_advances_both_methods() {
         let mut samples = Vec::new();
         let stats = Dynamics::new(&mut data, &plugins, &mass, &prescribed)
             .unwrap()
-            .solve_with(&options, |time, displacement, velocity| {
-                samples.push((time, displacement.to_vec(), velocity.to_vec()));
+            .solve_with_step_stats(&options, |step, displacement, velocity| {
+                samples.push((step, displacement.to_vec(), velocity.to_vec()));
                 Ok(())
             })
             .unwrap();
         assert_eq!(stats.final_time, increments.period);
         assert!(stats.steps > 0);
         assert_eq!(samples.len(), stats.steps);
-        assert_eq!(samples.last().unwrap().0, stats.final_time);
-        assert!(samples.iter().all(|(time, u, v)| {
-            time.is_finite() && u.iter().all(|x| x.is_finite()) && v.iter().all(|x| x.is_finite())
+        assert_eq!(samples.last().unwrap().0.time, stats.final_time);
+        assert!(samples.iter().enumerate().all(|(i, (step, u, v))| {
+            step.step == i + 1
+                && step.time.is_finite()
+                && step.increment > 0.0
+                && (method != DynamicsMethod::Explicit
+                    || (step.newton_iterations == 0
+                        && step.shortened == 0
+                        && step.linear_iterations == 0))
+                && u.iter().all(|x| x.is_finite())
+                && v.iter().all(|x| x.is_finite())
         }));
         assert!(
             data.field(names::DISPLACEMENT)

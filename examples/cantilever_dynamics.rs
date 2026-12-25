@@ -310,30 +310,6 @@ fn main() -> Result<()> {
         },
         ..DynamicsOptions::default()
     };
-    let start = Instant::now();
-    let stats = Dynamics::new(
-        &mut analysis.data,
-        &analysis.plugins,
-        &analysis.mass,
-        &analysis.prescribed,
-    )?
-    .gpu(&assembler)
-    .solve_with(&options, |time, displacement, velocity| {
-        let tip_displacement =
-            tip_y_dofs.iter().map(|&dof| displacement[dof]).sum::<f64>() / tip_node_count;
-        let tip_velocity =
-            tip_y_dofs.iter().map(|&dof| velocity[dof]).sum::<f64>() / tip_node_count;
-        writeln!(
-            output,
-            "{time:.9e},{:.9e},{:.9e}",
-            tip_displacement, tip_velocity
-        )
-        .map_err(|e| Error::Input(format!("cannot write {}: {e}", csv_path.display())))
-    })?;
-    output
-        .flush()
-        .map_err(|e| Error::Input(format!("cannot flush {}: {e}", csv_path.display())))?;
-
     println!("GPU device: {} [{precision:?}]", ctx.describe());
     println!(
         "mesh: {} {} elements, {} nodes, {} dofs; divisions {divisions} (GPU setup {:.1} ms)",
@@ -343,6 +319,36 @@ fn main() -> Result<()> {
         analysis.data.num_dofs(),
         setup_time.as_secs_f64() * 1e3
     );
+    println!("\n   step        t  Newton  shortened  GMRES/CG");
+    let start = Instant::now();
+    let stats = Dynamics::new(
+        &mut analysis.data,
+        &analysis.plugins,
+        &analysis.mass,
+        &analysis.prescribed,
+    )?
+    .gpu(&assembler)
+    .solve_with_step_stats(&options, |step, displacement, velocity| {
+        let tip_displacement =
+            tip_y_dofs.iter().map(|&dof| displacement[dof]).sum::<f64>() / tip_node_count;
+        let tip_velocity =
+            tip_y_dofs.iter().map(|&dof| velocity[dof]).sum::<f64>() / tip_node_count;
+        writeln!(
+            output,
+            "{:.9e},{:.9e},{:.9e}",
+            step.time, tip_displacement, tip_velocity
+        )
+        .map_err(|e| Error::Input(format!("cannot write {}: {e}", csv_path.display())))?;
+        println!(
+            "{:7} {:10.4e} {:7} {:10} {:9}",
+            step.step, step.time, step.newton_iterations, step.shortened, step.linear_iterations
+        );
+        Ok(())
+    })?;
+    output
+        .flush()
+        .map_err(|e| Error::Input(format!("cannot flush {}: {e}", csv_path.display())))?;
+
     println!(
         "\n================ solver summary ================\n\
          method: {method:?}\n\
