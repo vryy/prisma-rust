@@ -1,5 +1,6 @@
 //! Explicit and implicit dynamics of solid elements with adaptive time steps.
 
+use crate::amg::{Amg, AmgOptions};
 use crate::constitutive::COMMIT_STATE;
 use crate::cpu;
 use crate::data::{GlobalData, names};
@@ -65,6 +66,14 @@ pub struct DynamicsStats {
     pub largest_step: f64,
     /// Most Newton iterations in any accepted implicit step.
     pub max_newton_iterations: usize,
+    /// Newton iterations across accepted implicit steps.
+    pub newton_iterations: usize,
+    /// Linear system solves across accepted implicit steps.
+    pub linear_solves: usize,
+    /// PCG iterations across accepted implicit steps.
+    pub linear_iterations: usize,
+    /// Estimated peak host bytes for solver working storage.
+    pub peak_solver_bytes: usize,
 }
 
 /// A solid dynamics solve. The model supplies its HRZ-lumped mass and the
@@ -72,7 +81,7 @@ pub struct DynamicsStats {
 pub struct Dynamics<'a> {
     data: &'a mut GlobalData,
     plugins: &'a PluginManager,
-    mass: Vec<f64>,
+    mass: &'a [f64],
     prescribed: Vec<(usize, f64)>,
 }
 
@@ -82,7 +91,7 @@ impl<'a> Dynamics<'a> {
     pub fn new(
         data: &'a mut GlobalData,
         plugins: &'a PluginManager,
-        mass: &[f64],
+        mass: &'a [f64],
         prescribed: &[(usize, f64)],
     ) -> Result<Self> {
         if mass.len() != data.num_dofs() {
@@ -116,7 +125,7 @@ impl<'a> Dynamics<'a> {
         Ok(Self {
             data,
             plugins,
-            mass: mass.to_vec(),
+            mass,
             prescribed: prescribed.to_vec(),
         })
     }
@@ -153,8 +162,12 @@ impl<'a> Dynamics<'a> {
                 let attempt =
                     self.implicit_step(dt, end, inc.period, force, beta, gamma, options.newton);
                 match attempt {
-                    Ok(newton) => {
+                    Ok((newton, linear_solves, linear_iterations, peak_solver_bytes)) => {
                         stats.steps += 1;
+                        stats.newton_iterations += newton.iterations;
+                        stats.linear_solves += linear_solves;
+                        stats.linear_iterations += linear_iterations;
+                        stats.peak_solver_bytes = stats.peak_solver_bytes.max(peak_solver_bytes);
                         stats.final_time = end;
                         stats.smallest_step = if stats.steps == 1 {
                             dt
@@ -205,7 +218,7 @@ impl<'a> Dynamics<'a> {
         beta: f64,
         gamma: f64,
         newton_options: NewtonOptions,
-    ) -> Result<NewtonStats> {
+    ) -> Result<(NewtonStats, usize, usize, usize)> {
         let u_old = self.data.field(names::DISPLACEMENT)?.data.clone();
         let v_old = self.data.field("velocity")?.data.clone();
         let a_old = self.data.field("acceleration")?.data.clone();
@@ -231,14 +244,21 @@ impl<'a> Dynamics<'a> {
         let mut problem = ImplicitStep {
             data: self.data,
             plugins: self.plugins,
-            mass: &self.mass,
+            mass: self.mass,
             predictor: &predictor,
             fixed,
             inv_beta_dt2,
             k: None,
+            linear_solves: 0,
+            linear_iterations: 0,
+            peak_solver_bytes: 0,
         };
         let mut stats = NewtonStats::default();
         newton::solve(&mut problem, &mut x, &newton_options, &mut stats)?;
+        let linear_solves = problem.linear_solves;
+        let linear_iterations = problem.linear_iterations;
+        let peak_solver_bytes = problem.peak_solver_bytes;
+        drop(problem);
         let acceleration: Vec<f64> = x
             .iter()
             .zip(&predictor)
@@ -255,7 +275,7 @@ impl<'a> Dynamics<'a> {
         self.data.field_mut("acceleration")?.data = acceleration;
         self.data.field_mut("time")?.data[0] = end_time;
         cpu::run_stage(self.data, self.plugins, COMMIT_STATE)?;
-        Ok(stats)
+        Ok((stats, linear_solves, linear_iterations, peak_solver_bytes))
     }
 
     fn explicit(&mut self, options: &DynamicsOptions, force: &[f64]) -> Result<DynamicsStats> {
@@ -276,9 +296,12 @@ impl<'a> Dynamics<'a> {
                     return Err(e);
                 }
             };
+            stats.peak_solver_bytes = stats
+                .peak_solver_bytes
+                .max(k.memory_bytes() + residual.capacity() * std::mem::size_of::<f64>());
             let mut acceleration = self.acceleration_from_residual(&residual);
             self.zero_constrained_acceleration(&mut acceleration);
-            let critical = explicit_critical_dt(&k, &self.mass) * options.critical_dt_safety_factor;
+            let critical = explicit_critical_dt(&k, self.mass) * options.critical_dt_safety_factor;
             if critical.is_nan() || critical <= 0.0 {
                 *self.data = saved;
                 return Err(Error::Solver(format!(
@@ -368,7 +391,7 @@ impl<'a> Dynamics<'a> {
     fn acceleration_from_residual(&self, residual: &[f64]) -> Vec<f64> {
         residual
             .iter()
-            .zip(&self.mass)
+            .zip(self.mass)
             .map(|(&r, &m)| -r / m)
             .collect()
     }
@@ -399,6 +422,9 @@ struct ImplicitStep<'a> {
     fixed: Vec<(usize, f64)>,
     inv_beta_dt2: f64,
     k: Option<CsrMatrix>,
+    linear_solves: usize,
+    linear_iterations: usize,
+    peak_solver_bytes: usize,
 }
 
 impl NonlinearProblem for ImplicitStep<'_> {
@@ -430,7 +456,16 @@ impl NonlinearProblem for ImplicitStep<'_> {
         let mut k = self.k.take().expect("residual assembled before solve");
         let mut rhs = rhs.to_vec();
         solver::apply_dirichlet(&mut k, &mut rhs, &self.fixed);
-        Ok(solver::amg_pcg(&k, self.data, &rhs, dx, 1e-10, 2000)?.iterations)
+        let mut amg = Amg::for_model(&k, self.data, &AmgOptions::default())?;
+        let n = k.nrows();
+        let vectors = 6 * n * std::mem::size_of::<f64>();
+        self.peak_solver_bytes = self
+            .peak_solver_bytes
+            .max(k.memory_bytes() + amg.memory_bytes() + vectors);
+        let iterations = solver::pcg_with(&k, &rhs, dx, &mut amg, 1e-10, 2000)?.iterations;
+        self.linear_solves += 1;
+        self.linear_iterations += iterations;
+        Ok(iterations)
     }
 }
 

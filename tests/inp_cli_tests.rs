@@ -155,7 +155,15 @@ fn nonlinear_deck_runs_in_increments() {
 fn dynamic_decks_run_in_the_cli() {
     let dir = folder("dynamics");
     let implicit = succeeds(&dir, &["-i", DYNAMICS_DECK, "-o", "implicit", "--cpu"]);
-    assert!(implicit.contains("dynamic steps"), "{implicit}");
+    for summary in [
+        "solver summary",
+        "Newton iterations",
+        "PCG iterations",
+        "memory footprint",
+        "rollback snapshot",
+    ] {
+        assert!(implicit.contains(summary), "{implicit}");
+    }
     let vtk = std::fs::read_to_string(dir.join("implicit.vtk")).unwrap();
     assert!(vtk.contains("velocity 3 8"));
     assert!(vtk.contains("acceleration 3 8"));
@@ -166,7 +174,9 @@ fn dynamic_decks_run_in_the_cli() {
         .replace("0.0001, 0.001, 0.000001, 0.0002", "0.001");
     std::fs::write(dir.join("explicit.inp"), explicit_deck).unwrap();
     let explicit = succeeds(&dir, &["-i", "explicit.inp", "-o", "explicit"]);
-    assert!(explicit.contains("dynamic steps"), "{explicit}");
+    assert!(explicit.contains("solver summary"), "{explicit}");
+    assert!(explicit.contains("accepted time steps"), "{explicit}");
+    assert!(explicit.contains("memory footprint"), "{explicit}");
     assert!(
         explicit.contains("CPU [F64] (dynamics assembly)"),
         "{explicit}"

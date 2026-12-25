@@ -273,10 +273,53 @@ fn run(args: &Args) -> Result<()> {
         };
         cpu::assemble(&mut data, &plugins)?;
         cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
+        println!("\n================ solver summary ================\n");
+        println!("method             : {method:?}");
+        println!("accepted time steps: {}", stats.steps);
+        println!("rejected attempts  : {}", stats.rejected_steps);
+        println!("final time         : {:.6e}", stats.final_time);
         println!(
-            "solve   : {} dynamic steps, {} rejected, t = {:.6e}",
-            stats.steps, stats.rejected_steps, stats.final_time
+            "accepted dt range  : {:.6e} .. {:.6e}",
+            stats.smallest_step, stats.largest_step
         );
+        if method == DynamicsMethod::Implicit {
+            println!("Newton iterations  : {}", stats.newton_iterations);
+            println!("linear solves      : {}", stats.linear_solves);
+            println!("PCG iterations     : {}", stats.linear_iterations);
+            println!("max Newton/step    : {}", stats.max_newton_iterations);
+        }
+        let data_bytes = data.memory_report().total(memory::MemSpace::Host);
+        let mut memory = data.memory_report();
+        memory.title = "Dynamics memory footprint (host estimate)".into();
+        memory.add(
+            "lumped mass",
+            memory::MemSpace::Host,
+            mass.capacity() * std::mem::size_of::<f64>(),
+            format!("f64 × {} dofs", mass.len()),
+        );
+        memory.add(
+            "rollback snapshot",
+            memory::MemSpace::Host,
+            data_bytes,
+            "GlobalData clone during time-step attempts",
+        );
+        memory.add(
+            "peak assembly/solver",
+            memory::MemSpace::Host,
+            stats.peak_solver_bytes,
+            match method {
+                DynamicsMethod::Implicit => "CSR, AMG and work vectors (estimate)",
+                DynamicsMethod::Explicit => "CSR and assembly residual",
+            },
+        );
+        println!("\n{memory}");
+        if let Some((rss, peak)) = memory::process_rss() {
+            println!(
+                "  process RSS: current {}, peak {}",
+                memory::fmt_bytes(rss),
+                memory::fmt_bytes(peak)
+            );
+        }
         println!(
             "result  : max |u_i| = {:.6e}, max von Mises (element average) = {:.4e}",
             max_abs(&data.field(names::DISPLACEMENT)?.data),
