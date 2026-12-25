@@ -10,7 +10,7 @@
 //! [`write()`] and [`to_text`] make such a file from a [`Model`], for example one of a
 //! generated mesh, for this program, Abaqus or CalculiX.
 //!
-//! A documented subset of Abaqus/Standard is supported. Whatever could change
+//! A documented subset of Abaqus/Standard and solid dynamics is supported. Whatever could change
 //! the solution and is not in this list, be it a keyword, a parameter or a
 //! value, is an error that names the file and line; nothing is skipped
 //! silently.
@@ -40,7 +40,7 @@
 //! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
 //! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil only |
 //! | `*GEOSTATIC` | the procedure of a first step, before that with `*STATIC`: its loads act in full from the start and hold the initial stress |
-//! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM` |
+//! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts the period |
 //! | `*CLOAD` | forces, and moments on shells, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
@@ -67,6 +67,11 @@
 //! As in Abaqus, axisymmetric elements have the radius as first and the axis
 //! of revolution as second coordinate, `*CLOAD` is the total force on the
 //! ring, and `stress_zz` is the hoop stress.
+//!
+//! # Dynamics
+//!
+//! Dynamic loads and prescribed displacements are ramped linearly from zero
+//! to their input values over the step. Dynamic solves use CPU assembly.
 //!
 //! # B-bar and F-bar
 //!
@@ -151,7 +156,7 @@ use crate::materials::{
 };
 use crate::model::{
     ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Material, Model, Plasticity,
-    Section, Step, StressField,
+    Section, Step, StepProcedure, StressField,
 };
 use reader::{Block, Line, Loc, Reader, name};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -323,7 +328,7 @@ struct Parser {
     initial_stress: Vec<(Target, StressField, Loc)>,
     /// `*STEP` that has not ended yet.
     open_step: Option<Loc>,
-    has_static: bool,
+    has_procedure: bool,
     /// The open step has `*GEOSTATIC`.
     in_geostatic: bool,
     /// A step with `*GEOSTATIC` has ended; whether it had `NLGEOM`.
@@ -388,7 +393,7 @@ impl Parser {
             | "HARDENING SOIL"
             | "INITIAL CONDITIONS"
             | "DENSITY" => Some(false),
-            "STATIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "END STEP" => Some(true),
+            "STATIC" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "END STEP" => Some(true),
             _ => None,
         };
         match (step_option, self.open_step.is_some()) {
@@ -436,6 +441,7 @@ impl Parser {
             "STEP" => self.step(b),
             "STATIC" => self.static_(b),
             "GEOSTATIC" => self.geostatic(b),
+            "DYNAMIC" => self.dynamic(b),
             "CLOAD" => self.cload(b),
             "DLOAD" => self.dload(b),
             "END STEP" => {
@@ -446,9 +452,9 @@ impl Parser {
                     self.geostatic = self.model.step.take().map(|s| s.nlgeom);
                     return Ok(());
                 }
-                match self.has_static {
+                match self.has_procedure {
                     true => Ok(()),
-                    false => b.err("the step has no *STATIC procedure"),
+                    false => b.err("the step has no analysis procedure"),
                 }
             }
             "PART" | "INSTANCE" | "ASSEMBLY" => b.err(
@@ -1139,6 +1145,7 @@ impl Parser {
         // data lines are a subtitle
         self.model.step = Some(Step {
             name: b.get("NAME")?.unwrap_or_else(|| "STEP-1".into()),
+            procedure: StepProcedure::Static,
             nlgeom,
             increments: Increments {
                 initial: 1.0,
@@ -1155,9 +1162,11 @@ impl Parser {
 
     fn static_(&mut self, b: &Block) -> Result<()> {
         b.allow(&[])?;
-        if std::mem::replace(&mut self.has_static, true) || self.in_geostatic {
+        if std::mem::replace(&mut self.has_procedure, true) || self.in_geostatic {
             return b.err("the step already has a procedure");
         }
+        let step = self.model.step.as_mut().expect("inside a step");
+        step.procedure = StepProcedure::Static;
         if b.data.is_empty() {
             return Ok(());
         }
@@ -1180,7 +1189,89 @@ impl Parser {
         if inc.initial > inc.period {
             return l.loc.err("the initial increment is longer than the step");
         }
-        self.model.step.as_mut().expect("inside a step").increments = inc;
+        step.increments = inc;
+        Ok(())
+    }
+
+    fn dynamic(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["EXPLICIT"])?;
+        if std::mem::replace(&mut self.has_procedure, true) || self.in_geostatic {
+            return b.err("the step already has a procedure");
+        }
+        let explicit = b.has("EXPLICIT");
+        let step = self.model.step.as_mut().expect("inside a step");
+        step.procedure = if explicit {
+            StepProcedure::DynamicExplicit
+        } else {
+            StepProcedure::DynamicImplicit
+        };
+        let line = if b.data.is_empty() {
+            None
+        } else {
+            Some(b.one_line()?)
+        };
+        let period = match line {
+            Some(l) if explicit => {
+                let f = l.fields(1)?;
+                match l.real(&f, 0, 1.0)? {
+                    t if t > 0.0 => t,
+                    _ => return l.loc.err("time period must be positive"),
+                }
+            }
+            Some(l) => {
+                let f = l.fields(4)?;
+                match l.real(&f, 1, 1.0)? {
+                    t if t > 0.0 => t,
+                    _ => return l.loc.err("time period must be positive"),
+                }
+            }
+            None => 1.0,
+        };
+        let inc = if explicit {
+            Increments {
+                initial: period,
+                period,
+                min: period * 1e-12,
+                max: period,
+            }
+        } else if let Some(l) = b.data.first() {
+            let f = l.fields(4)?;
+            let get = |i, default| match l.real(&f, i, 0.0) {
+                Ok(0.0) => Ok(default),
+                Ok(v) if v < 0.0 => l.loc.err("times must not be negative"),
+                r => r,
+            };
+            let initial = get(0, period)?;
+            Increments {
+                initial,
+                period,
+                min: get(2, initial.min(1e-5 * period))?,
+                max: get(3, period)?,
+            }
+        } else {
+            Increments {
+                initial: period,
+                period,
+                min: 1e-5 * period,
+                max: period,
+            }
+        };
+        if !explicit && let Some(l) = line {
+            if inc.initial > inc.period {
+                return l.loc.err("the initial increment is longer than the step");
+            }
+            if inc.min > inc.initial || inc.initial > inc.max {
+                return l
+                    .loc
+                    .err("the initial increment must be between the minimum and maximum");
+            }
+            if inc.min > inc.max {
+                return l
+                    .loc
+                    .err("the minimum increment is longer than the maximum");
+            }
+        }
+        step.increments = inc;
         Ok(())
     }
 
@@ -1188,7 +1279,7 @@ impl Parser {
     /// is one increment.
     fn geostatic(&mut self, b: &Block) -> Result<()> {
         b.allow(&[])?;
-        if self.has_static || std::mem::replace(&mut self.in_geostatic, true) {
+        if self.has_procedure || std::mem::replace(&mut self.in_geostatic, true) {
             return b.err("the step already has a procedure");
         }
         if self.geostatic.is_some() {

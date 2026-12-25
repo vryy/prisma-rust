@@ -65,6 +65,7 @@ pub mod constitutive;
 pub mod contact;
 pub mod cpu;
 pub mod data;
+pub mod dynamics;
 pub mod error;
 pub mod field;
 pub mod flow;
@@ -136,6 +137,7 @@ pub mod plugins {
 
 pub use constitutive::{COMMIT_STATE, ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
 pub use data::{ElementBlock, GlobalData, names};
+pub use dynamics::{Dynamics, DynamicsMethod, DynamicsOptions, DynamicsStats};
 pub use error::{Error, Result};
 pub use field::{Field, FieldId, FieldSpec, Location};
 pub use kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
@@ -144,6 +146,6 @@ pub use kinematics::{
     TotalLagrangian, UpdatedLagrangian,
 };
 pub use memory::{MemSpace, MemoryReport};
-pub use model::{Analysis, Model};
+pub use model::{Analysis, Model, StepProcedure};
 pub use plugin::{Plugin, PluginManager};
 pub use sparsity::{CsrMatrix, CsrPattern};

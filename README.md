@@ -28,6 +28,7 @@ src/
   statics.rs      Statics                            – equilibrium of a solid under one load increment
                   LoadPath                           – equilibrium path beyond limit points
   contact/        Contact, Surface                   – contact of non-matching meshes with friction, mortar method
+  dynamics.rs     Dynamics                           – explicit and implicit solid dynamics with adaptive steps
   cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
   flow.rs         NavierStokes                       – fluid dynamics: time steps, steady flow, boundary conditions, forces
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
@@ -119,7 +120,7 @@ let (k, r) = (asm.stiffness(), asm.residual());
 asm.run_stage(&mut data, &plugins, Stage::PostProcess)?;
 ```
 
-The result is bit-identical for any number of threads. `RAYON_NUM_THREADS` sets their number (default: all). `cpu::assemble` is the serial reference that the tests compare with; it sets up the sparsity pattern in every call. `prisma --cpu`, `Statics` and `CahnHilliard` still use the serial one.
+The result is bit-identical for any number of threads. `RAYON_NUM_THREADS` sets their number (default: all). `cpu::assemble` is the serial reference that the tests compare with; it sets up the sparsity pattern in every call. `prisma --cpu`, `Statics`, `Dynamics` and `CahnHilliard` still use the serial one.
 
 ## Writing a plugin
 
@@ -1283,6 +1284,7 @@ cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchho
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--size, --crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
+cargo run --release -- -i examples/decks/dynamics.inp -o dynamics.vtk  # the same with a dynamic step
 cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi)
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
@@ -1362,9 +1364,12 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; hardening soil only | history of the elements |
 | `*GEOSTATIC` | the procedure of a first step before that with `*STATIC` | `Analysis::geostatic`: loads and constraints that act in full from the start |
 | `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
-| `*STEP`, `*STATIC` | one step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
+| `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
+| `*STEP`, `*DYNAMIC` | one implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time only | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density |
 | `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |
 | `*HEADING`, `*INCLUDE` | | |
+
+The Rust API is `Dynamics::new(&mut analysis.data, &analysis.plugins, &analysis.mass, &analysis.prescribed)?.solve(&options)?`. It adds `velocity`, `acceleration` and `time` fields to `GlobalData`; `Analysis::mass` is the HRZ-lumped diagonal mass of the solids (zero for shells). Dynamic force and displacement inputs are ramped linearly from zero over the step. Explicit time steps obey a conservative Gershgorin bound on the assembled tangent; implicit steps cut back on Newton failure and grow after easy convergence. Dynamic assembly currently runs on the CPU. `examples/decks/dynamics.inp` runs in the main CLI.
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
 * **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does so only with `BBAR` or `FBAR`, which Abaqus does not know; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; `S4` and `S4R` are both the MITC4 [`Shell`](#shells), where Abaqus has other elements; and the two neo-Hookean energies differ at large volume change.
@@ -1374,7 +1379,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 * **2-D decks** must lie in the plane z = 0 and cannot be mixed with 3-D elements.
 * **`CPE9`, `CPS9`, `CAX9`** and their `R` versions are an extension, as Abaqus has no 2-D solid elements with 9 nodes: the nodes of `CPE8`, then the centre. With `R` they have 2×2 points and [hourglass control](#quadratic-elements).
 * **Axisymmetric decks:** `*CLOAD` is the total force on the ring. `GRAV` must act along the axis. A node on the axis that is free to move radially gives a warning.
-* **Not covered:** other elements (among them triangles and wedges), pressure, amplitudes, several steps, constraints such as `*TIE`, contact.
+* **Not covered:** other elements (among them triangles and wedges), pressure, amplitudes, several steps, constraints such as `*TIE`, contact, and in dynamics shells, damping and mass scaling.
 
 ### Shells in input files
 

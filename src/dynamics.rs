@@ -1,0 +1,484 @@
+//! Explicit and implicit dynamics of solid elements with adaptive time steps.
+
+use crate::constitutive::COMMIT_STATE;
+use crate::cpu;
+use crate::data::{GlobalData, names};
+use crate::error::{Error, Result};
+use crate::field::FieldSpec;
+use crate::model::Increments;
+use crate::newton::{self, NewtonOptions, NewtonStats, NonlinearProblem};
+use crate::plugin::PluginManager;
+use crate::solver;
+use crate::sparsity::CsrMatrix;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DynamicsMethod {
+    /// Central difference with a stability-limited lumped-mass step.
+    Explicit,
+    /// Average-acceleration Newmark with Newton equilibrium iterations.
+    #[default]
+    Implicit,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DynamicsOptions {
+    /// Time integration procedure.
+    pub method: DynamicsMethod,
+    /// Initial, total, minimum and maximum time increments.
+    pub increments: Increments,
+    /// Newton settings for implicit steps.
+    pub newton: NewtonOptions,
+    /// Multiplier for the explicit stability limit.
+    pub critical_dt_safety_factor: f64,
+    /// Maximum step growth after an accepted step.
+    pub growth_factor: f64,
+}
+
+impl Default for DynamicsOptions {
+    fn default() -> Self {
+        Self {
+            method: DynamicsMethod::Implicit,
+            increments: Increments {
+                initial: 0.01,
+                period: 1.0,
+                min: 1e-6,
+                max: 0.1,
+            },
+            newton: NewtonOptions::default(),
+            critical_dt_safety_factor: 0.9,
+            growth_factor: 1.25,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DynamicsStats {
+    /// Accepted time steps.
+    pub steps: usize,
+    /// Implicit attempts rejected before cutting back.
+    pub rejected_steps: usize,
+    /// Reached step time.
+    pub final_time: f64,
+    /// Smallest accepted time increment.
+    pub smallest_step: f64,
+    /// Largest accepted time increment.
+    pub largest_step: f64,
+    /// Most Newton iterations in any accepted implicit step.
+    pub max_newton_iterations: usize,
+}
+
+/// A solid dynamics solve. The model supplies its HRZ-lumped mass and the
+/// prescribed displacements at the end of the step.
+pub struct Dynamics<'a> {
+    data: &'a mut GlobalData,
+    plugins: &'a PluginManager,
+    mass: Vec<f64>,
+    prescribed: Vec<(usize, f64)>,
+}
+
+impl<'a> Dynamics<'a> {
+    /// Create a solve from global data, its element plugins, the diagonal mass
+    /// from [`crate::Analysis::mass`], and final prescribed displacements.
+    pub fn new(
+        data: &'a mut GlobalData,
+        plugins: &'a PluginManager,
+        mass: &[f64],
+        prescribed: &[(usize, f64)],
+    ) -> Result<Self> {
+        if mass.len() != data.num_dofs() {
+            return Err(Error::Mesh(format!(
+                "mass has {} entries, expected {}",
+                mass.len(),
+                data.num_dofs()
+            )));
+        }
+        if let Some((i, _)) = mass
+            .iter()
+            .enumerate()
+            .find(|(_, m)| !(m.is_finite() && **m > 0.0))
+        {
+            return Err(Error::Mesh(format!(
+                "degree of freedom {i} has no positive mass; define a positive material density"
+            )));
+        }
+        if let Some(&(dof, value)) = prescribed
+            .iter()
+            .find(|&&(dof, value)| dof >= data.num_dofs() || !value.is_finite())
+        {
+            return Err(Error::Mesh(format!(
+                "invalid prescribed displacement ({dof}, {value})"
+            )));
+        }
+        for name in ["velocity", "acceleration"] {
+            data.register_field(FieldSpec::node(name, data.ndof_per_node))?;
+        }
+        data.register_field(FieldSpec::global("time", 1))?;
+        Ok(Self {
+            data,
+            plugins,
+            mass: mass.to_vec(),
+            prescribed: prescribed.to_vec(),
+        })
+    }
+
+    /// Advance a linearly ramped load and prescribed displacement to the end
+    /// of `options.increments.period`.
+    pub fn solve(&mut self, options: &DynamicsOptions) -> Result<DynamicsStats> {
+        validate_options(options)?;
+        let force = self.data.field(names::EXTERNAL_FORCE)?.data.clone();
+        if force.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Solver(
+                "dynamic external force contains a non-finite value".into(),
+            ));
+        }
+        match options.method {
+            DynamicsMethod::Explicit => self.explicit(options, &force),
+            DynamicsMethod::Implicit => self.implicit(options, &force),
+        }
+    }
+
+    fn implicit(&mut self, options: &DynamicsOptions, force: &[f64]) -> Result<DynamicsStats> {
+        let inc = options.increments;
+        let (beta, gamma) = (0.25, 0.5); // average-acceleration Newmark
+        let mut stats = DynamicsStats::default();
+        let mut time = 0.0;
+        let mut proposed = inc.initial.min(inc.max);
+        while time < inc.period {
+            let remaining = inc.period - time;
+            let mut dt = proposed.min(remaining);
+            let min_dt = inc.min.min(remaining);
+            loop {
+                let saved = self.data.clone();
+                let end = time + dt;
+                let attempt =
+                    self.implicit_step(dt, end, inc.period, force, beta, gamma, options.newton);
+                match attempt {
+                    Ok(newton) => {
+                        stats.steps += 1;
+                        stats.final_time = end;
+                        stats.smallest_step = if stats.steps == 1 {
+                            dt
+                        } else {
+                            stats.smallest_step.min(dt)
+                        };
+                        stats.largest_step = stats.largest_step.max(dt);
+                        stats.max_newton_iterations =
+                            stats.max_newton_iterations.max(newton.iterations);
+                        time = end;
+                        proposed = if newton.iterations <= 4 {
+                            (dt * options.growth_factor).min(inc.max)
+                        } else {
+                            dt
+                        };
+                        break;
+                    }
+                    Err(e) if matches!(&e, Error::Solver(_)) && dt > min_dt => {
+                        *self.data = saved;
+                        stats.rejected_steps += 1;
+                        dt = (dt * 0.5).max(min_dt);
+                    }
+                    Err(e) => {
+                        *self.data = saved;
+                        return match e {
+                            Error::Solver(message) => Err(Error::Solver(format!(
+                                "implicit dynamics failed at time {time:.6e} with dt {dt:.6e}: \
+                                 {message}"
+                            ))),
+                            other => Err(other),
+                        };
+                    }
+                }
+            }
+        }
+        self.set_load(force, inc.period, inc.period)?;
+        self.data.field_mut("time")?.data[0] = inc.period;
+        Ok(stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn implicit_step(
+        &mut self,
+        dt: f64,
+        end_time: f64,
+        period: f64,
+        force: &[f64],
+        beta: f64,
+        gamma: f64,
+        newton_options: NewtonOptions,
+    ) -> Result<NewtonStats> {
+        let u_old = self.data.field(names::DISPLACEMENT)?.data.clone();
+        let v_old = self.data.field("velocity")?.data.clone();
+        let a_old = self.data.field("acceleration")?.data.clone();
+        let dt2 = dt * dt;
+        let inv_beta_dt2 = 1.0 / (beta * dt2);
+        let predictor: Vec<f64> = u_old
+            .iter()
+            .zip(&v_old)
+            .zip(&a_old)
+            .map(|((&u, &v), &a)| u + dt * v + dt2 * (0.5 - beta) * a)
+            .collect();
+        let end_bc: Vec<_> = self
+            .prescribed
+            .iter()
+            .map(|&(d, v)| (d, v * end_time / period))
+            .collect();
+        let fixed: Vec<_> = end_bc.iter().map(|&(d, _)| (d, 0.0)).collect();
+        self.set_load(force, end_time, period)?;
+        let mut x = predictor.clone();
+        for &(d, value) in &end_bc {
+            x[d] = value;
+        }
+        let mut problem = ImplicitStep {
+            data: self.data,
+            plugins: self.plugins,
+            mass: &self.mass,
+            predictor: &predictor,
+            fixed,
+            inv_beta_dt2,
+            k: None,
+        };
+        let mut stats = NewtonStats::default();
+        newton::solve(&mut problem, &mut x, &newton_options, &mut stats)?;
+        let acceleration: Vec<f64> = x
+            .iter()
+            .zip(&predictor)
+            .map(|(&u, &p)| (u - p) * inv_beta_dt2)
+            .collect();
+        let velocity: Vec<f64> = v_old
+            .iter()
+            .zip(&a_old)
+            .zip(&acceleration)
+            .map(|((&v, &a0), &a1)| v + dt * ((1.0 - gamma) * a0 + gamma * a1))
+            .collect();
+        self.data.field_mut(names::DISPLACEMENT)?.data = x;
+        self.data.field_mut("velocity")?.data = velocity;
+        self.data.field_mut("acceleration")?.data = acceleration;
+        self.data.field_mut("time")?.data[0] = end_time;
+        cpu::run_stage(self.data, self.plugins, COMMIT_STATE)?;
+        Ok(stats)
+    }
+
+    fn explicit(&mut self, options: &DynamicsOptions, force: &[f64]) -> Result<DynamicsStats> {
+        let inc = options.increments;
+        let mut stats = DynamicsStats::default();
+        let mut time = 0.0;
+        let mut previous_dt = 0.0;
+        let mut proposed = inc.initial.min(inc.max);
+        let mut half_velocity: Option<Vec<f64>> = None;
+
+        while time < inc.period {
+            let saved = self.data.clone();
+            self.set_load(force, time, inc.period)?;
+            let (k, residual) = match cpu::assemble(self.data, self.plugins) {
+                Ok(v) => v,
+                Err(e) => {
+                    *self.data = saved;
+                    return Err(e);
+                }
+            };
+            let mut acceleration = self.acceleration_from_residual(&residual);
+            self.zero_constrained_acceleration(&mut acceleration);
+            let critical = explicit_critical_dt(&k, &self.mass) * options.critical_dt_safety_factor;
+            if critical.is_nan() || critical <= 0.0 {
+                *self.data = saved;
+                return Err(Error::Solver(format!(
+                    "explicit stability limit is invalid at time {time:.6e}"
+                )));
+            }
+            let remaining = inc.period - time;
+            let dt = proposed.min(critical).min(remaining);
+            let min_dt = inc.min.min(remaining);
+            if dt < min_dt {
+                *self.data = saved;
+                return Err(Error::Solver(format!(
+                    "explicit stability limit {critical:.6e} is below the minimum time step {min_dt:.6e}"
+                )));
+            }
+
+            let mut half = match half_velocity.take() {
+                Some(v) => v,
+                None => {
+                    let v = self.data.field("velocity")?.data.clone();
+                    v.iter()
+                        .zip(&acceleration)
+                        .map(|(&v, &a)| v - 0.5 * dt * a)
+                        .collect()
+                }
+            };
+            let half_interval = if previous_dt == 0.0 {
+                dt
+            } else {
+                0.5 * (previous_dt + dt)
+            };
+            half.iter_mut()
+                .zip(&acceleration)
+                .for_each(|(v, &a)| *v += half_interval * a);
+
+            let start = self.data.field(names::DISPLACEMENT)?.data.clone();
+            let end = time + dt;
+            let mut displacement: Vec<f64> =
+                start.iter().zip(&half).map(|(&u, &v)| u + dt * v).collect();
+            for &(d, value) in &self.prescribed {
+                displacement[d] = value * end / inc.period;
+            }
+            self.data.field_mut(names::DISPLACEMENT)?.data = displacement;
+            self.set_load(force, end, inc.period)?;
+            let (_, next_residual) = match cpu::assemble(self.data, self.plugins) {
+                Ok(v) => v,
+                Err(e) => {
+                    *self.data = saved;
+                    return Err(e);
+                }
+            };
+            let mut next_acceleration = self.acceleration_from_residual(&next_residual);
+            self.zero_constrained_acceleration(&mut next_acceleration);
+            let mut velocity: Vec<f64> = half
+                .iter()
+                .zip(&next_acceleration)
+                .map(|(&v, &a)| v + 0.5 * dt * a)
+                .collect();
+            for &(d, value) in &self.prescribed {
+                velocity[d] = value / inc.period;
+            }
+            self.data.field_mut("velocity")?.data = velocity;
+            self.data.field_mut("acceleration")?.data = next_acceleration;
+            self.data.field_mut("time")?.data[0] = end;
+            if let Err(e) = cpu::run_stage(self.data, self.plugins, COMMIT_STATE) {
+                *self.data = saved;
+                return Err(e);
+            }
+            stats.steps += 1;
+            stats.final_time = end;
+            stats.smallest_step = if stats.steps == 1 {
+                dt
+            } else {
+                stats.smallest_step.min(dt)
+            };
+            stats.largest_step = stats.largest_step.max(dt);
+            time = end;
+            previous_dt = dt;
+            proposed = (dt * options.growth_factor).min(inc.max);
+            half_velocity = Some(half);
+        }
+        self.set_load(force, inc.period, inc.period)?;
+        self.data.field_mut("time")?.data[0] = inc.period;
+        Ok(stats)
+    }
+
+    fn acceleration_from_residual(&self, residual: &[f64]) -> Vec<f64> {
+        residual
+            .iter()
+            .zip(&self.mass)
+            .map(|(&r, &m)| -r / m)
+            .collect()
+    }
+
+    fn zero_constrained_acceleration(&self, acceleration: &mut [f64]) {
+        for &(dof, _) in &self.prescribed {
+            acceleration[dof] = 0.0;
+        }
+    }
+
+    fn set_load(&mut self, force: &[f64], time: f64, period: f64) -> Result<()> {
+        let scale = (time / period).clamp(0.0, 1.0);
+        self.data
+            .field_mut(names::EXTERNAL_FORCE)?
+            .data
+            .iter_mut()
+            .zip(force)
+            .for_each(|(f, &base)| *f = scale * base);
+        Ok(())
+    }
+}
+
+struct ImplicitStep<'a> {
+    data: &'a mut GlobalData,
+    plugins: &'a PluginManager,
+    mass: &'a [f64],
+    predictor: &'a [f64],
+    fixed: Vec<(usize, f64)>,
+    inv_beta_dt2: f64,
+    k: Option<CsrMatrix>,
+}
+
+impl NonlinearProblem for ImplicitStep<'_> {
+    fn residual(&mut self, x: &[f64], r: &mut [f64]) -> Result<()> {
+        self.data
+            .field_mut(names::DISPLACEMENT)?
+            .data
+            .copy_from_slice(x);
+        let (mut k, mut residual) = cpu::assemble(self.data, self.plugins)?;
+        for i in 0..residual.len() {
+            residual[i] += self.mass[i] * (x[i] - self.predictor[i]) * self.inv_beta_dt2;
+        }
+        for (d, &mass) in self.mass.iter().enumerate() {
+            let diagonal = k
+                .pattern
+                .find(d, d)
+                .expect("diagonal is in the mesh pattern");
+            k.values[diagonal] += mass * self.inv_beta_dt2;
+        }
+        for &(d, _) in &self.fixed {
+            residual[d] = 0.0;
+        }
+        r.copy_from_slice(&residual);
+        self.k = Some(k);
+        Ok(())
+    }
+
+    fn solve_linear(&mut self, rhs: &[f64], dx: &mut [f64]) -> Result<usize> {
+        let mut k = self.k.take().expect("residual assembled before solve");
+        let mut rhs = rhs.to_vec();
+        solver::apply_dirichlet(&mut k, &mut rhs, &self.fixed);
+        Ok(solver::amg_pcg(&k, self.data, &rhs, dx, 1e-10, 2000)?.iterations)
+    }
+}
+
+fn explicit_critical_dt(k: &CsrMatrix, mass: &[f64]) -> f64 {
+    let p = &k.pattern;
+    let mut max_ratio: f64 = 0.0;
+    for i in 0..p.nrows {
+        let row_sum = (p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize)
+            .map(|slot| k.values[slot].abs())
+            .sum::<f64>();
+        max_ratio = max_ratio.max(row_sum / mass[i]);
+    }
+    if max_ratio > 0.0 {
+        2.0 / max_ratio.sqrt()
+    } else {
+        f64::INFINITY
+    }
+}
+
+fn validate_options(options: &DynamicsOptions) -> Result<()> {
+    let inc = options.increments;
+    if !(inc.initial.is_finite()
+        && inc.period.is_finite()
+        && inc.min.is_finite()
+        && inc.max.is_finite()
+        && inc.initial > 0.0
+        && inc.period > 0.0
+        && inc.min > 0.0
+        && inc.max >= inc.min
+        && inc.initial >= inc.min
+        && inc.initial <= inc.max
+        && inc.min <= inc.period
+        && inc.initial <= inc.period)
+    {
+        return Err(Error::Solver("invalid dynamic time increments".into()));
+    }
+    if !(options.growth_factor.is_finite() && options.growth_factor > 1.0) {
+        return Err(Error::Solver(
+            "dynamic time-step growth factor must be finite and greater than one".into(),
+        ));
+    }
+    if !(options.critical_dt_safety_factor.is_finite()
+        && options.critical_dt_safety_factor > 0.0
+        && options.critical_dt_safety_factor <= 1.0)
+    {
+        return Err(Error::Solver(
+            "explicit critical time-step safety factor must be in (0, 1]".into(),
+        ));
+    }
+    Ok(())
+}
