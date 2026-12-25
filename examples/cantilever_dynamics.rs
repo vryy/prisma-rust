@@ -2,8 +2,10 @@
 //!
 //! Run `cargo run --release --example cantilever_dynamics`; pass `--implicit`
 //! for Newmark integration, `--shape h20` to choose an element formulation,
-//! `--f64` for f64 GPU assembly, and optionally a CSV path. Tip displacement
-//! and velocity are sampled after each accepted step.
+//! `20 5 5` for the element counts along length, width and height, `--t 0.01`
+//! for the end time, `--dt 0.0001` for the nominal time increment, `--f64` for
+//! f64 GPU assembly, and optionally a CSV path. Tip displacement and velocity
+//! are sampled after each accepted step.
 
 use prisma::dynamics::{Dynamics, DynamicsMethod, DynamicsOptions};
 use prisma::elements::{Integration, Shape};
@@ -75,11 +77,13 @@ impl Element {
     }
 }
 
-fn cantilever_model(method: DynamicsMethod, element: Element) -> Result<(Model, Vec<u32>)> {
-    let cells = match element.shape {
-        Some(shape) if shape.is_quadratic() => [4, 1, 1],
-        _ => [8, 2, 2],
-    };
+fn cantilever_model(
+    method: DynamicsMethod,
+    element: Element,
+    cells: [usize; 3],
+    period: f64,
+    dt: f64,
+) -> Result<(Model, Vec<u32>)> {
     let (coordinates, connectivity) = element.mesh(cells, [LENGTH, WIDTH, HEIGHT]);
     let dim = element.dim();
     let coords: Vec<[f64; 3]> = coordinates
@@ -154,10 +158,10 @@ fn cantilever_model(method: DynamicsMethod, element: Element) -> Result<(Model, 
             },
             nlgeom: false,
             increments: Increments {
-                initial: 1.0e-4,
-                period: 2.0e-3,
-                min: 1.0e-7,
-                max: 2.0e-4,
+                initial: dt.min(period),
+                period,
+                min: (dt * 1.0e-3).min(period),
+                max: dt,
             },
             point_loads,
             gravity: Vec::new(),
@@ -171,40 +175,90 @@ fn cantilever_model(method: DynamicsMethod, element: Element) -> Result<(Model, 
 fn main() -> Result<()> {
     let mut implicit = false;
     let mut f64_mode = false;
+    let mut cells = None;
+    let mut period = 2.0e-3;
+    let mut dt = 1.0e-4;
     let mut csv_path = PathBuf::from("cantilever_dynamics.csv");
-    let mut output_seen = false;
     let element = Element::from_args()?;
     let mut args = std::env::args_os().skip(1);
+    let mut positional = Vec::new();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--implicit") => implicit = true,
             Some("--f64") => f64_mode = true,
             Some("--shape") => {
-                args.next();
+                if args.next().is_none() {
+                    return Err(Error::Input("--shape needs an element name".into()));
+                }
+            }
+            Some("--t") => {
+                period = parse_option_value("--t", args.next())?;
+            }
+            Some("--dt") => {
+                dt = parse_option_value("--dt", args.next())?;
             }
             Some(value) if value.starts_with('-') => {
                 return Err(Error::Input(format!(
-                    "unknown option {value}; usage: cantilever_dynamics [--implicit] [--shape <name>] [--f64] [output.csv]"
+                    "unknown option {value}; usage: cantilever_dynamics [--implicit] [--shape <name>] [nx ny nz] [--t <time>] [--dt <increment>] [--f64] [output.csv]"
                 )));
             }
-            _ if output_seen => {
-                return Err(Error::Input(
-                    "usage: cantilever_dynamics [--implicit] [--shape <name>] [--f64] [output.csv]"
-                        .into(),
-                ));
-            }
-            _ => {
-                csv_path = PathBuf::from(arg);
-                output_seen = true;
+            _ => positional.push(arg),
+        }
+    }
+    let mut counts = Vec::new();
+    let mut paths = Vec::new();
+    for arg in positional {
+        if let Some(text) = arg.to_str() {
+            if text.parse::<f64>().is_ok() {
+                let count = text.parse::<usize>().map_err(|_| {
+                    Error::Input(format!(
+                        "element counts must be positive integers; got '{text}'"
+                    ))
+                })?;
+                counts.push(count);
+                continue;
             }
         }
+        paths.push(PathBuf::from(arg));
+    }
+    if !counts.is_empty() {
+        if counts.len() != 3 {
+            return Err(Error::Input(
+                "provide exactly three element counts: nx ny nz".into(),
+            ));
+        }
+        if counts.contains(&0) {
+            return Err(Error::Input(
+                "element counts nx ny nz must all be positive".into(),
+            ));
+        }
+        cells = Some([counts[0], counts[1], counts[2]]);
+    }
+    if paths.len() > 1 {
+        return Err(Error::Input("provide at most one CSV output path".into()));
+    }
+    if let Some(path) = paths.pop() {
+        csv_path = path;
+    }
+    if !(period.is_finite() && period > 0.0) {
+        return Err(Error::Input("--t must be positive and finite".into()));
+    }
+    if !(dt.is_finite() && dt > 0.0) {
+        return Err(Error::Input("--dt must be positive and finite".into()));
     }
     let method = if implicit {
         DynamicsMethod::Implicit
     } else {
         DynamicsMethod::Explicit
     };
-    let (model, original_tip_nodes) = cantilever_model(method, element)?;
+    let cells = cells.unwrap_or_else(|| {
+        if element.shape.is_some_and(|shape| shape.is_quadratic()) {
+            [4, 1, 1]
+        } else {
+            [8, 2, 2]
+        }
+    });
+    let (model, original_tip_nodes) = cantilever_model(method, element, cells, period, dt)?;
     let increments = model
         .step
         .as_ref()
@@ -236,6 +290,11 @@ fn main() -> Result<()> {
         ));
     }
     let tip_node_count = tip_y_dofs.len() as f64;
+    let divisions = if element.dim() == 2 {
+        format!("{}x{} (2D)", cells[0], cells[2])
+    } else {
+        format!("{}x{}x{}", cells[0], cells[1], cells[2])
+    };
     let output = File::create(&csv_path)
         .map_err(|e| Error::Input(format!("cannot create {}: {e}", csv_path.display())))?;
     let mut output = BufWriter::new(output);
@@ -277,7 +336,7 @@ fn main() -> Result<()> {
 
     println!("GPU device: {} [{precision:?}]", ctx.describe());
     println!(
-        "mesh: {} {} elements, {} nodes, {} dofs (GPU setup {:.1} ms)",
+        "mesh: {} {} elements, {} nodes, {} dofs; divisions {divisions} (GPU setup {:.1} ms)",
         element.name(),
         analysis.data.num_elements(),
         analysis.data.num_nodes(),
@@ -318,4 +377,15 @@ fn main() -> Result<()> {
         csv_path.display()
     );
     Ok(())
+}
+
+fn parse_option_value(option: &str, value: Option<std::ffi::OsString>) -> Result<f64> {
+    let value = value
+        .and_then(|v| v.into_string().ok())
+        .ok_or_else(|| Error::Input(format!("{option} needs a positive finite number")))?;
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .ok_or_else(|| Error::Input(format!("{option} needs a positive finite number")))
 }
