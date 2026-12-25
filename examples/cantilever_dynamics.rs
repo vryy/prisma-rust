@@ -1,10 +1,12 @@
 //! Explicit or implicit GPU dynamics of a steel cantilever.
 //!
 //! Run `cargo run --release --example cantilever_dynamics`; pass `--implicit`
-//! for Newmark integration, `--f64` for f64 GPU assembly, and optionally a CSV
-//! path. Tip displacement and velocity are sampled after each accepted step.
+//! for Newmark integration, `--shape h20` to choose an element formulation,
+//! `--f64` for f64 GPU assembly, and optionally a CSV path. Tip displacement
+//! and velocity are sampled after each accepted step.
 
 use prisma::dynamics::{Dynamics, DynamicsMethod, DynamicsOptions};
+use prisma::elements::{Integration, Shape};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::memory::{MemoryReport, fmt_bytes};
 use prisma::model::{ElementType, Increments, Law, Material, Model, Section, Step, StepProcedure};
@@ -24,21 +26,77 @@ const POISSON: f64 = 0.3;
 const DENSITY: f64 = 7850.0;
 const LOAD: f64 = -1.0e4;
 
-fn cantilever_model(method: DynamicsMethod) -> Result<(Model, usize)> {
-    let (nx, ny, nz) = (8, 2, 2);
-    let (coordinates, connectivity) = mesh_gen::box_hex8(nx, ny, nz, LENGTH, WIDTH, HEIGHT);
+/// Element chosen on the command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Element {
+    /// `None` is `hex8`.
+    shape: Option<Shape>,
+    reduced: bool,
+}
+
+impl Element {
+    /// The value of `--shape`, `hex8` if it is not given.
+    fn from_args() -> Result<Self> {
+        use Shape::*;
+        let full = [None, Some(H20), Some(H27), Some(T4), Some(T10)].map(|s| (s, false));
+        let plane = [Some(Q4), Some(Q8), Some(Q9)].map(|s| (s, false));
+        let reduced =
+            [None, Some(H20), Some(H27), Some(T10), Some(Q8), Some(Q9)].map(|s| (s, true));
+        let all = (full.into_iter().chain(plane).chain(reduced))
+            .map(|(shape, reduced)| Self { shape, reduced });
+        let mut args = std::env::args().skip_while(|a| a != "--shape");
+        let value = match args.next() {
+            None => "hex8".into(),
+            Some(_) => args.next().unwrap_or_default().to_lowercase(),
+        };
+        all.clone().find(|e| e.name() == value).ok_or_else(|| {
+            let names = all.map(Self::name).collect::<Vec<_>>().join(", ");
+            Error::Input(format!("--shape needs one of {names}; got '{value}'"))
+        })
+    }
+    /// `h20`, `h20r`, ...: the start of the kernel name.
+    fn name(self) -> String {
+        let r = if self.reduced { "r" } else { "" };
+        format!("{}{r}", self.shape.map_or("hex8", |s| s.name()))
+    }
+    fn dim(self) -> usize {
+        self.shape.map_or(3, |s| s.dim())
+    }
+    fn num_nodes(self) -> usize {
+        self.shape.map_or(8, |s| s.num_nodes())
+    }
+    /// Beam along x of the given length, width and height; the last coordinate
+    /// is the height. In 2-D the width is the thickness, not part of the mesh.
+    fn mesh(self, n: [usize; 3], [l, b, h]: [f64; 3]) -> (Vec<f64>, Vec<u32>) {
+        match self.shape.unwrap_or(Shape::H8) {
+            s if s.dim() == 2 => mesh_gen::box_mesh(s, [n[0], n[2], 0], [l, h, 0.0]),
+            s => mesh_gen::box_mesh(s, n, [l, b, h]),
+        }
+    }
+}
+
+fn cantilever_model(method: DynamicsMethod, element: Element) -> Result<(Model, Vec<u32>)> {
+    let cells = match element.shape {
+        Some(shape) if shape.is_quadratic() => [4, 1, 1],
+        _ => [8, 2, 2],
+    };
+    let (coordinates, connectivity) = element.mesh(cells, [LENGTH, WIDTH, HEIGHT]);
+    let dim = element.dim();
     let coords: Vec<[f64; 3]> = coordinates
-        .chunks_exact(3)
-        .map(|x| [x[0], x[1], x[2]])
+        .chunks_exact(dim)
+        .map(|x| [x[0], x[1], if dim == 3 { x[2] } else { 0.0 }])
         .collect();
-    let elements: Vec<Vec<u32>> = connectivity.chunks_exact(8).map(<[u32]>::to_vec).collect();
+    let elements: Vec<Vec<u32>> = connectivity
+        .chunks_exact(element.num_nodes())
+        .map(<[u32]>::to_vec)
+        .collect();
     let node_labels: Vec<u32> = (1..=coords.len() as u32).collect();
     let elem_labels: Vec<u32> = (1..=elements.len() as u32).collect();
     let fixed: Vec<(u32, usize, f64)> = coords
         .iter()
         .enumerate()
         .filter(|(_, x)| x[0] == 0.0)
-        .flat_map(|(n, _)| (0..3).map(move |dof| (n as u32, dof, 0.0)))
+        .flat_map(|(n, _)| (0..dim).map(move |dof| (n as u32, dof, 0.0)))
         .collect();
     let tip_nodes: Vec<u32> = coords
         .iter()
@@ -46,19 +104,29 @@ fn cantilever_model(method: DynamicsMethod) -> Result<(Model, usize)> {
         .filter(|(_, x)| x[0] == LENGTH)
         .map(|(n, _)| n as u32)
         .collect();
-    let tip_node = coords
-        .iter()
-        .position(|x| x == &[LENGTH, WIDTH * 0.5, HEIGHT * 0.5])
-        .ok_or_else(|| Error::Mesh("cantilever centre tip node was not generated".into()))?;
+    if tip_nodes.is_empty() {
+        return Err(Error::Mesh(
+            "cantilever mesh has no nodes at its free tip".into(),
+        ));
+    }
     let load_per_node = LOAD / tip_nodes.len() as f64;
     let point_loads = tip_nodes.iter().map(|&n| (n, 1, load_per_node)).collect();
     let elem_set: Vec<u32> = (0..elements.len() as u32).collect();
+    let element_type = match element.shape {
+        None if element.reduced => ElementType::Hex8Reduced,
+        None => ElementType::Hex8,
+        Some(shape) => ElementType::solid(shape).with_integration(if element.reduced {
+            Integration::Reduced
+        } else {
+            Integration::Full
+        }),
+    };
     let mut model = Model {
-        title: "GPU cantilever dynamics".into(),
+        title: format!("GPU {} cantilever dynamics", element.name()),
         coords,
         node_labels,
         elements,
-        elem_types: vec![ElementType::Hex8; elem_labels.len()],
+        elem_types: vec![element_type; elem_labels.len()],
         elem_labels,
         elem_sets: BTreeMap::from([("SOLID".into(), elem_set)]),
         materials: BTreeMap::from([(
@@ -75,7 +143,7 @@ fn cantilever_model(method: DynamicsMethod) -> Result<(Model, usize)> {
         sections: vec![Section {
             elem_set: "SOLID".into(),
             material: "STEEL".into(),
-            thickness: 1.0,
+            thickness: WIDTH,
         }],
         constraints: fixed,
         step: Some(Step {
@@ -96,8 +164,8 @@ fn cantilever_model(method: DynamicsMethod) -> Result<(Model, usize)> {
         }),
         ..Model::default()
     };
-    model.node_sets.insert("TIP".into(), tip_nodes);
-    Ok((model, tip_node))
+    model.node_sets.insert("TIP".into(), tip_nodes.clone());
+    Ok((model, tip_nodes))
 }
 
 fn main() -> Result<()> {
@@ -105,18 +173,24 @@ fn main() -> Result<()> {
     let mut f64_mode = false;
     let mut csv_path = PathBuf::from("cantilever_dynamics.csv");
     let mut output_seen = false;
-    for arg in std::env::args_os().skip(1) {
+    let element = Element::from_args()?;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--implicit") => implicit = true,
             Some("--f64") => f64_mode = true,
+            Some("--shape") => {
+                args.next();
+            }
             Some(value) if value.starts_with('-') => {
                 return Err(Error::Input(format!(
-                    "unknown option {value}; usage: cantilever_dynamics [--implicit] [--f64] [output.csv]"
+                    "unknown option {value}; usage: cantilever_dynamics [--implicit] [--shape <name>] [--f64] [output.csv]"
                 )));
             }
             _ if output_seen => {
                 return Err(Error::Input(
-                    "usage: cantilever_dynamics [--implicit] [--f64] [output.csv]".into(),
+                    "usage: cantilever_dynamics [--implicit] [--shape <name>] [--f64] [output.csv]"
+                        .into(),
                 ));
             }
             _ => {
@@ -130,7 +204,7 @@ fn main() -> Result<()> {
     } else {
         DynamicsMethod::Explicit
     };
-    let (model, original_tip) = cantilever_model(method)?;
+    let (model, original_tip_nodes) = cantilever_model(method, element)?;
     let increments = model
         .step
         .as_ref()
@@ -151,10 +225,17 @@ fn main() -> Result<()> {
     let assembler =
         GpuAssembler::with_precision(&ctx, &analysis.data, &analysis.plugins, precision)?;
     let setup_time = setup.elapsed();
-    let tip = analysis.node_map[original_tip]
-        .ok_or_else(|| Error::Mesh("cantilever tip node is not used by an element".into()))?
-        as usize;
-    let tip_y = analysis.data.dof(tip, 1);
+    let tip_y_dofs: Vec<usize> = original_tip_nodes
+        .iter()
+        .filter_map(|&n| analysis.node_map[n as usize])
+        .map(|n| analysis.data.dof(n as usize, 1))
+        .collect();
+    if tip_y_dofs.is_empty() {
+        return Err(Error::Mesh(
+            "cantilever tip nodes are not used by elements".into(),
+        ));
+    }
+    let tip_node_count = tip_y_dofs.len() as f64;
     let output = File::create(&csv_path)
         .map_err(|e| Error::Input(format!("cannot create {}: {e}", csv_path.display())))?;
     let mut output = BufWriter::new(output);
@@ -179,10 +260,14 @@ fn main() -> Result<()> {
     )?
     .gpu(&assembler)
     .solve_with(&options, |time, displacement, velocity| {
+        let tip_displacement =
+            tip_y_dofs.iter().map(|&dof| displacement[dof]).sum::<f64>() / tip_node_count;
+        let tip_velocity =
+            tip_y_dofs.iter().map(|&dof| velocity[dof]).sum::<f64>() / tip_node_count;
         writeln!(
             output,
             "{time:.9e},{:.9e},{:.9e}",
-            displacement[tip_y], velocity[tip_y]
+            tip_displacement, tip_velocity
         )
         .map_err(|e| Error::Input(format!("cannot write {}: {e}", csv_path.display())))
     })?;
@@ -192,7 +277,8 @@ fn main() -> Result<()> {
 
     println!("GPU device: {} [{precision:?}]", ctx.describe());
     println!(
-        "mesh: {} Hex8 elements, {} nodes, {} dofs (GPU setup {:.1} ms)",
+        "mesh: {} {} elements, {} nodes, {} dofs (GPU setup {:.1} ms)",
+        element.name(),
         analysis.data.num_elements(),
         analysis.data.num_nodes(),
         analysis.data.num_dofs(),
