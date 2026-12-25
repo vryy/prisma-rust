@@ -1,7 +1,7 @@
 //! Run time on the CPU (one and all threads) and on the GPU (f32 and f64) for
 //!
 //! * `assembly`: K and R of a beam, for several elements and mesh sizes,
-//! * `stress`: the post-processing stage (von Mises stress),
+//! * `stress`: stress evaluation, i.e. von Mises stress from the element stresses,
 //! * `solver`: PCG with the smoothed-aggregation AMG preconditioner,
 //! * `analysis`: a complete linear analysis, from assembly to displacements.
 //!
@@ -24,8 +24,13 @@ use std::time::{Duration, Instant};
 const HELP: &str = "\
 Usage: cargo bench -- [group ...] [options]
 
-Groups: assembly, stress, solver, analysis (default: all)
+Groups (default: all):
+  assembly          stiffness matrix K and residual R
+  stress            stress evaluation: von Mises stress of every element
+  solver            PCG with AMG preconditioner, without its setup
+  analysis          a complete linear analysis
 
+Options:
   --quick           small meshes only, one to two minutes
   --large           adds a mesh of 256,000 Hex8 (4.3 GiB of memory without GPU)
   --threads 1,4,8   CPU thread counts (default: 1 and all)

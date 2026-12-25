@@ -80,7 +80,7 @@ A field is one contiguous `Vec<f64>` laid out `data[entity * ncomp + comp]`. Plu
 2. **Code generation.** For every field, the prelude generates `<name>_get(i, c)` and `<name>_set(i, c, v)`. It also generates `node_of(e, a)`, `add_r(e, i, v)` and `add_k(e, i, j, v)`. An element plugin writes only `fn element_kernel(e: u32)`.
 3. **Scatter map.** For each element entry `(i, j)`, the host precomputes its slot in the CSR value array, so `add_k` is a direct write on the device with no searching.
 4. **Coloring.** Elements are greedily colored so that no two elements of one color share a node. Each color is one dispatch, so scatter-adds need no atomics. WGSL has no portable float atomics, and this also makes results bit-reproducible.
-5. **Stages.** `assemble()` clears `K`, sets `R = −f_ext`, then runs all `Stage::Assemble` kernels. `run_stage(Stage::PostProcess)` runs the update kernels, such as stress recovery. `Stage::Custom("name")` is available for user stages.
+5. **Stages.** `assemble()` clears `K`, sets `R = −f_ext`, then runs all `Stage::Assemble` kernels. `run_stage(Stage::PostProcess)` runs the update kernels, such as stress evaluation. `Stage::Custom("name")` is available for user stages.
 
 **Precision.** Kernels are written against the generated alias `real`.
 
@@ -480,6 +480,8 @@ let stats = g.solve(&k, &rhs, &mut du, 1e-8, 1000)?;          // iteration: GPU
 
 ## Performance benchmarks
 
+`benches/cpu_vs_gpu.rs` measures how long the main steps of an analysis take on the CPU, with one and with all threads, and on the GPU, in f32 and, where supported, f64. Every backend gets the same problem, and the results are compared, so the suite also checks that CPU and GPU agree.
+
 ```
 cargo bench                                 # everything
 cargo bench -- --quick                      # small meshes, one to two minutes
@@ -487,22 +489,80 @@ cargo bench -- assembly solver --large      # some groups, with a mesh of 256,00
 cargo bench -- --threads 1,4,8,16 --csv results.csv
 ```
 
-`benches/cpu_vs_gpu.rs` prints the run time on the CPU, with one and with all threads, next to that on the GPU in f32 and, where supported, f64:
+### The test problem
 
-| Group | Measured | CPU | GPU |
+A steel beam of 10 × 1 × 1 m (E = 210 GPa, ν = 0.3), clamped at x = 0, with its weight as a uniform nodal load. For `assembly` and `stress` it has a given bent shape, so that the finite strain kernel does not run on an undeformed mesh. `solver` and `analysis` start from the straight beam.
+
+| Hex8 mesh | elements | dofs | scatter map on the GPU | run with |
+|---|---|---|---|---|
+| 20×5×5 | 500 | 2,268 | 1 MiB | `--quick` |
+| 40×10×10 | 4,000 | 14,883 | 9 MiB | always |
+| 80×20×20 | 32,000 | 107,163 | 70 MiB | default |
+| 120×30×30 | 108,000 | 348,843 | 237 MiB | default |
+| 160×40×40 | 256,000 | 811,923 | 563 MiB | `--large` |
+
+`--large` can be combined with `--quick`. The scatter map must fit into one buffer of the device; see `too large` below.
+
+### What is measured
+
+| Group | Timed | CPU | GPU |
 |---|---|---|---|
-| `assembly` | K and R: Hex8 in several sizes, neo-Hookean Hex8, H20, T10 | `CpuAssembler` | `GpuAssembler`, K stays on the device |
-| `stress` | von Mises stress from the element stresses | `CpuAssembler` | `GpuAssembler` |
-| `solver` | AMG-PCG to 1e-8 without the setup | `pcg_with` | `GpuPcg` |
-| `analysis` | assembly, boundary conditions, AMG setup and solution | all of the above | also the transfer of K; boundary conditions and AMG setup on the CPU |
+| `assembly` | K, R and the element stresses | `CpuAssembler::assemble` | `GpuAssembler::assemble` until the device has finished; the results stay there |
+| `stress` | stress evaluation: the von Mises stress of every element from its stress tensor | `CpuAssembler::run_stage` | `GpuAssembler::run_stage`, likewise |
+| `solver` | AMG-PCG from zero to a relative residual of 1e-8 | `solver::pcg_with` | `GpuPcg::solve`, with the transfer of the right-hand side and solution |
+| `analysis` | assembly, boundary conditions, AMG setup and solution | everything on the CPU | assembly and PCG on the GPU; boundary conditions and AMG setup on the CPU, so K goes to the host and back |
 
-* **Times** are medians after a warm-up run. Preparing the assembler (sparsity pattern, coloring, shaders) is not included.
-* **Checked.** Every GPU result is compared with that of the CPU: K, stress or displacement. If one deviates too much, the program names it and exits with 1.
-* **Precision.** The CPU always computes in f64, so the f64 column is the like-for-like comparison.
-* **Software renderers** such as lavapipe run the "GPU" kernels on the CPU. The program warns about that; such times say nothing about a real GPU. `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` select the device.
-* **`too large`** in the table: a buffer would exceed the limit of the device.
+* **`assembly`** runs all Hex8 meshes. On the second mesh size it also runs the neo-Hookean Hex8 (updated Lagrangian), and, with half as many cells per direction, H20 and T10 (six per cell). This shows the cost of a costlier material and of larger element matrices.
+* **`stress`** is a very cheap kernel. On small meshes its time is mostly the overhead of starting threads or GPU work. The stress tensor itself is computed at the Gauss points and averaged over the element during `assembly`, and its cost is included there.
+* **`solver`** is limited by memory bandwidth rather than arithmetic. In f32 the GPU needs several passes of iterative refinement to reach the same tolerance.
+* **`analysis`** is what a user waits for in one linear load case. The GPU can gain less here than in `assembly` and `solver`, because the AMG setup stays on the CPU and `GpuPcg` is built anew, with its shaders, in every run.
+* **Not timed:** mesh generation and the preparation of the assembler (sparsity pattern, scatter map, coloring, shaders), which is needed once per mesh. In `solver`, the AMG setup and the upload of K are not timed either.
 
-The tables are Markdown. `examples/solver_bench.rs` looks at the linear solver in more detail.
+### How it is measured
+
+* **Repetitions.** One warm-up run, then at least 3 runs, and up to 50 as long as they take less than a second in total. `--reps N` sets a fixed number. The table shows the median.
+* **Threads.** Each CPU column has its own thread pool of that size. The CPU part of the GPU columns uses the largest one.
+* **Precision.** The CPU always computes in f64, so GPU f64 is the like-for-like comparison. GPU f32 is what devices without `SHADER_F64` offer.
+* **Checked.** K, the von Mises stress or the displacement from the GPU is compared with that from the CPU. The largest deviation, relative to the largest entry, may be:
+
+| | `assembly` | `stress` | `solver` | `analysis` |
+|---|---|---|---|---|
+| f32 | 1e-4 | 1e-3 | 1e-5 | 3e-2 |
+| f64 | 1e-10 | 1e-10 | 1e-5 | 1e-5 |
+
+If a result deviates more, or a GPU run fails, the program names it and exits with 1. The limit for `analysis` in f32 is wide because rounding K to f32 changes the deflection of a slender beam by up to about 1 %.
+
+### Reading the output
+
+One table per group, in Markdown, with times in milliseconds. This row shows the format only; its "GPU" is lavapipe, a software renderer on a virtual machine with 2 cores:
+
+| assembly | elements | dofs | CPU 1 thr [ms] | CPU 2 thr [ms] | GPU f32 [ms] | GPU f64 [ms] | 2 thr vs 1 | GPU f32 vs 2 thr | GPU f64 vs 2 thr |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Hex8 80x20x20 | 32000 | 107163 | 348 | 207 | 126 | 190 | 1.68x | 1.65x | 1.09x |
+
+* **The last columns are speed-ups:** the time of the backend named second divided by that of the first. Above 1 the first is faster. `2 thr vs 1` is how well the CPU code scales, and `GPU ... vs 2 thr` compares the GPU with the largest number of CPU threads.
+* **`too large`:** a buffer would exceed the limit of the device. This is not a failure. Usually it is the scatter map; lavapipe and many phones allow 128 MiB.
+* **`failed`:** the GPU run ended with an error, which is printed below the tables.
+* **CSV.** `--csv FILE` writes one line per mesh and backend with the time in seconds and, for the GPU, the deviation from the CPU.
+
+### Options
+
+| | |
+|---|---|
+| `assembly`, `stress`, `solver`, `analysis` | run only these groups |
+| `--quick` | only the two smallest meshes |
+| `--large` | adds 160×40×40; needs 4.3 GiB of memory on the CPU alone, more with a GPU |
+| `--threads 1,4,8` | CPU thread counts, default 1 and all |
+| `--reps N` | number of timed runs |
+| `--cpu-only` | do not use a GPU, which also happens, with a message, if none is found |
+| `--csv FILE` | also write the results to a file |
+
+`WGPU_BACKEND` and `WGPU_ADAPTER_NAME` select the device, which is printed first. For timings that mean something:
+
+* **Use a real GPU.** Software renderers such as lavapipe run the "GPU" kernels on the CPU. The program warns about that.
+* **Leave the machine idle,** and on a laptop plug it in. Repeat the run to see how much the times vary.
+
+`examples/solver_bench.rs` looks at the linear solver in more detail: Jacobi against AMG, iterations, setup times and residuals.
 
 ## Running on Android
 
