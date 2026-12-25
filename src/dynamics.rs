@@ -6,6 +6,7 @@ use crate::cpu;
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
+use crate::gpu::GpuAssembler;
 use crate::model::Increments;
 use crate::newton::{self, NewtonOptions, NewtonStats, NonlinearProblem};
 use crate::plugin::PluginManager;
@@ -78,14 +79,25 @@ pub struct DynamicsStats {
 
 /// A solid dynamics solve. The model supplies its HRZ-lumped mass and the
 /// prescribed displacements at the end of the step.
-pub struct Dynamics<'a> {
+pub struct Dynamics<'a, 'g> {
     data: &'a mut GlobalData,
     plugins: &'a PluginManager,
     mass: &'a [f64],
     prescribed: Vec<(usize, f64)>,
+    gpu: Option<&'g GpuAssembler<'g>>,
 }
 
-impl<'a> Dynamics<'a> {
+impl<'a, 'g> Dynamics<'a, 'g> {
+    /// Register the nodal and global fields required by the dynamics solver.
+    /// Call before constructing a [`GpuAssembler`] for this model.
+    pub fn register_fields(data: &mut GlobalData) -> Result<()> {
+        for name in ["velocity", "acceleration"] {
+            data.register_field(FieldSpec::node(name, data.ndof_per_node))?;
+        }
+        data.register_field(FieldSpec::global("time", 1))?;
+        Ok(())
+    }
+
     /// Create a solve from global data, its element plugins, the diagonal mass
     /// from [`crate::Analysis::mass`], and final prescribed displacements.
     pub fn new(
@@ -118,21 +130,35 @@ impl<'a> Dynamics<'a> {
                 "invalid prescribed displacement ({dof}, {value})"
             )));
         }
-        for name in ["velocity", "acceleration"] {
-            data.register_field(FieldSpec::node(name, data.ndof_per_node))?;
-        }
-        data.register_field(FieldSpec::global("time", 1))?;
+        Self::register_fields(data)?;
         Ok(Self {
             data,
             plugins,
             mass,
             prescribed: prescribed.to_vec(),
+            gpu: None,
         })
+    }
+
+    /// Assemble solid element residuals and stiffness on the GPU.
+    pub fn gpu(mut self, assembler: &'g GpuAssembler<'g>) -> Self {
+        self.gpu = Some(assembler);
+        self
     }
 
     /// Advance a linearly ramped load and prescribed displacement to the end
     /// of `options.increments.period`.
     pub fn solve(&mut self, options: &DynamicsOptions) -> Result<DynamicsStats> {
+        self.solve_with(options, |_, _, _| Ok(()))
+    }
+
+    /// As [`solve`](Self::solve), calling `monitor` after each accepted step
+    /// with the current time, displacement and velocity in global dof order.
+    pub fn solve_with(
+        &mut self,
+        options: &DynamicsOptions,
+        mut monitor: impl FnMut(f64, &[f64], &[f64]) -> Result<()>,
+    ) -> Result<DynamicsStats> {
         validate_options(options)?;
         let force = self.data.field(names::EXTERNAL_FORCE)?.data.clone();
         if force.iter().any(|v| !v.is_finite()) {
@@ -141,12 +167,17 @@ impl<'a> Dynamics<'a> {
             ));
         }
         match options.method {
-            DynamicsMethod::Explicit => self.explicit(options, &force),
-            DynamicsMethod::Implicit => self.implicit(options, &force),
+            DynamicsMethod::Explicit => self.explicit(options, &force, &mut monitor),
+            DynamicsMethod::Implicit => self.implicit(options, &force, &mut monitor),
         }
     }
 
-    fn implicit(&mut self, options: &DynamicsOptions, force: &[f64]) -> Result<DynamicsStats> {
+    fn implicit(
+        &mut self,
+        options: &DynamicsOptions,
+        force: &[f64],
+        monitor: &mut dyn FnMut(f64, &[f64], &[f64]) -> Result<()>,
+    ) -> Result<DynamicsStats> {
         let inc = options.increments;
         let (beta, gamma) = (0.25, 0.5); // average-acceleration Newmark
         let mut stats = DynamicsStats::default();
@@ -183,6 +214,7 @@ impl<'a> Dynamics<'a> {
                         } else {
                             dt
                         };
+                        self.monitor(end, monitor)?;
                         break;
                     }
                     Err(e) if matches!(&e, Error::Solver(_)) && dt > min_dt => {
@@ -248,6 +280,7 @@ impl<'a> Dynamics<'a> {
             predictor: &predictor,
             fixed,
             inv_beta_dt2,
+            gpu: self.gpu,
             k: None,
             linear_solves: 0,
             linear_iterations: 0,
@@ -274,11 +307,16 @@ impl<'a> Dynamics<'a> {
         self.data.field_mut("velocity")?.data = velocity;
         self.data.field_mut("acceleration")?.data = acceleration;
         self.data.field_mut("time")?.data[0] = end_time;
-        cpu::run_stage(self.data, self.plugins, COMMIT_STATE)?;
+        self.commit_state()?;
         Ok((stats, linear_solves, linear_iterations, peak_solver_bytes))
     }
 
-    fn explicit(&mut self, options: &DynamicsOptions, force: &[f64]) -> Result<DynamicsStats> {
+    fn explicit(
+        &mut self,
+        options: &DynamicsOptions,
+        force: &[f64],
+        monitor: &mut dyn FnMut(f64, &[f64], &[f64]) -> Result<()>,
+    ) -> Result<DynamicsStats> {
         let inc = options.increments;
         let mut stats = DynamicsStats::default();
         let mut time = 0.0;
@@ -289,7 +327,7 @@ impl<'a> Dynamics<'a> {
         while time < inc.period {
             let saved = self.data.clone();
             self.set_load(force, time, inc.period)?;
-            let (k, residual) = match cpu::assemble(self.data, self.plugins) {
+            let (k, residual) = match self.assemble() {
                 Ok(v) => v,
                 Err(e) => {
                     *self.data = saved;
@@ -346,7 +384,7 @@ impl<'a> Dynamics<'a> {
             }
             self.data.field_mut(names::DISPLACEMENT)?.data = displacement;
             self.set_load(force, end, inc.period)?;
-            let (_, next_residual) = match cpu::assemble(self.data, self.plugins) {
+            let (_, next_residual) = match self.assemble() {
                 Ok(v) => v,
                 Err(e) => {
                     *self.data = saved;
@@ -366,7 +404,7 @@ impl<'a> Dynamics<'a> {
             self.data.field_mut("velocity")?.data = velocity;
             self.data.field_mut("acceleration")?.data = next_acceleration;
             self.data.field_mut("time")?.data[0] = end;
-            if let Err(e) = cpu::run_stage(self.data, self.plugins, COMMIT_STATE) {
+            if let Err(e) = self.commit_state() {
                 *self.data = saved;
                 return Err(e);
             }
@@ -382,6 +420,7 @@ impl<'a> Dynamics<'a> {
             previous_dt = dt;
             proposed = (dt * options.growth_factor).min(inc.max);
             half_velocity = Some(half);
+            self.monitor(end, monitor)?;
         }
         self.set_load(force, inc.period, inc.period)?;
         self.data.field_mut("time")?.data[0] = inc.period;
@@ -412,28 +451,77 @@ impl<'a> Dynamics<'a> {
             .for_each(|(f, &base)| *f = scale * base);
         Ok(())
     }
+
+    fn assemble(&mut self) -> Result<(CsrMatrix, Vec<f64>)> {
+        match self.gpu {
+            Some(assembler) => {
+                assembler.upload_field(self.data, names::DISPLACEMENT)?;
+                assembler.upload_field(self.data, names::EXTERNAL_FORCE)?;
+                assembler.assemble();
+                Ok((
+                    assembler.download_stiffness()?,
+                    assembler.download_residual()?,
+                ))
+            }
+            None => cpu::assemble(self.data, self.plugins),
+        }
+    }
+
+    fn commit_state(&mut self) -> Result<()> {
+        match self.gpu {
+            Some(assembler) => {
+                assembler.run_stage(COMMIT_STATE);
+                assembler.sync()
+            }
+            None => cpu::run_stage(self.data, self.plugins, COMMIT_STATE).map(|_| ()),
+        }
+    }
+
+    fn monitor(
+        &self,
+        time: f64,
+        monitor: &mut dyn FnMut(f64, &[f64], &[f64]) -> Result<()>,
+    ) -> Result<()> {
+        monitor(
+            time,
+            &self.data.field(names::DISPLACEMENT)?.data,
+            &self.data.field("velocity")?.data,
+        )
+    }
 }
 
-struct ImplicitStep<'a> {
+struct ImplicitStep<'a, 'g> {
     data: &'a mut GlobalData,
     plugins: &'a PluginManager,
     mass: &'a [f64],
     predictor: &'a [f64],
     fixed: Vec<(usize, f64)>,
     inv_beta_dt2: f64,
+    gpu: Option<&'g GpuAssembler<'g>>,
     k: Option<CsrMatrix>,
     linear_solves: usize,
     linear_iterations: usize,
     peak_solver_bytes: usize,
 }
 
-impl NonlinearProblem for ImplicitStep<'_> {
+impl NonlinearProblem for ImplicitStep<'_, '_> {
     fn residual(&mut self, x: &[f64], r: &mut [f64]) -> Result<()> {
         self.data
             .field_mut(names::DISPLACEMENT)?
             .data
             .copy_from_slice(x);
-        let (mut k, mut residual) = cpu::assemble(self.data, self.plugins)?;
+        let (mut k, mut residual) = match self.gpu {
+            Some(assembler) => {
+                assembler.upload_field(self.data, names::DISPLACEMENT)?;
+                assembler.upload_field(self.data, names::EXTERNAL_FORCE)?;
+                assembler.assemble();
+                (
+                    assembler.download_stiffness()?,
+                    assembler.download_residual()?,
+                )
+            }
+            None => cpu::assemble(self.data, self.plugins)?,
+        };
         for i in 0..residual.len() {
             residual[i] += self.mass[i] * (x[i] - self.predictor[i]) * self.inv_beta_dt2;
         }

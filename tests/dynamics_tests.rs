@@ -31,12 +31,21 @@ fn model_build_lumps_solid_mass_and_dynamics_advances_both_methods() {
             },
             ..Default::default()
         };
+        let mut samples = Vec::new();
         let stats = Dynamics::new(&mut data, &plugins, &mass, &prescribed)
             .unwrap()
-            .solve(&options)
+            .solve_with(&options, |time, displacement, velocity| {
+                samples.push((time, displacement.to_vec(), velocity.to_vec()));
+                Ok(())
+            })
             .unwrap();
         assert_eq!(stats.final_time, increments.period);
         assert!(stats.steps > 0);
+        assert_eq!(samples.len(), stats.steps);
+        assert_eq!(samples.last().unwrap().0, stats.final_time);
+        assert!(samples.iter().all(|(time, u, v)| {
+            time.is_finite() && u.iter().all(|x| x.is_finite()) && v.iter().all(|x| x.is_finite())
+        }));
         assert!(
             data.field(names::DISPLACEMENT)
                 .unwrap()
