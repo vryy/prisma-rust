@@ -187,6 +187,7 @@ impl Equilibrium<'_> {
         let options = NewtonOptions {
             tol: 0.0,
             dx_tol: opts.tol,
+            min_iter: 0,
             max_iter: match search {
                 true => opts.max_iter_line_search,
                 false => opts.max_iter,

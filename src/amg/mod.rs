@@ -29,6 +29,7 @@
 pub mod aggregate;
 pub mod dense;
 pub mod nullspace;
+pub mod schwarz;
 pub mod smoother;
 pub mod sparse;
 
