@@ -80,6 +80,9 @@
 //! `<case>.csv` has the forces over time, or the profile of the channel. Results of
 //! an earlier run of the same case are replaced.
 //!
+//! Newton's method always has a line search; the column `shortened` counts how often it
+//! shortened a step. If a time step still fails, it is divided.
+//!
 //! At the end it prints a summary of the linear solver, with the time that each part
 //! took, and the memory on the host and the GPU.
 //!
@@ -598,16 +601,20 @@ fn cylinder(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
         let steps = (a.end / dt).ceil() as usize;
         let mut history: Vec<Vec<f64>> = Vec::new();
         let every = (steps / 60).max(1);
-        println!("\n   step        t  Newton  GMRES        cd        cl");
+        let mut divided = 0;
+        println!("\n   step        t  Newton  shortened  GMRES        cd        cl");
         for i in 1..=steps {
-            let s = ns.step(dt)?.newton;
+            let (parts, s) = ns.advance(dt)?;
+            let s = s.newton;
+            divided += usize::from(parts > 1);
             let c = coefficients(ns);
             history.push(vec![ns.time(), c[0], c[1]]);
             if a.verbose || i % (4 * every) == 0 || i == steps {
                 println!(
-                    "{i:7} {:8.2}  {:6}  {:5}  {:8.4}  {:8.4}",
+                    "{i:7} {:8.2}  {:6}  {:9}  {:5}  {:8.4}  {:8.4}",
                     ns.time(),
                     s.iterations,
+                    s.backtracks,
                     s.linear_iterations,
                     c[0],
                     c[1]
@@ -618,6 +625,9 @@ fn cylinder(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
             }
         }
         out.csv("t,cd,cl", &history)?;
+        if divided > 0 {
+            println!("{divided} steps were divided, because Newton's method failed");
+        }
         // over the last periods: from one rising zero of the lift to another
         let last = &history[steps / 2..];
         let zeros: Vec<(usize, f64)> = (1..last.len())

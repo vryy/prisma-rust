@@ -90,6 +90,8 @@ const LINEAR_RTOL: [f64; 2] = [1e-4, 1e-2];
 const LINEAR_RTOL_F32: f64 = 1e-3;
 /// Systems in a row that multigrid may fail to solve before only the ILU is used.
 const MAX_FAILURES: usize = 3;
+/// Into how many parts [`NavierStokes::advance`] may divide a step.
+const MAX_SPLIT: usize = 64;
 /// More than this, and the ILU gets more fill or the multigrid method a new setup.
 const MAX_LINEAR_ITER: usize = 150;
 const MAX_FILL: usize = 15;
@@ -632,7 +634,9 @@ impl<'c> NavierStokes<'c> {
             newton: NewtonOptions {
                 tol,
                 min_iter: 1,
-                max_iter: 12,
+                // fluids with a yield stress need many, as the viscosity changes
+                // abruptly where they start to flow
+                max_iter: 40,
                 min_step: 1e-2,
                 ..Default::default()
             },
@@ -837,12 +841,9 @@ impl<'c> NavierStokes<'c> {
                 }
             }
         }
-        let change = (x.iter().zip(start).enumerate())
-            .map(|(i, (a, b))| ((a - b) / scale[i % m]).powi(2))
-            .sum::<f64>();
         Ok(StepStats {
             newton: total,
-            change: (change / x.len() as f64).sqrt(),
+            change: self.change(&x, start, &scale),
         })
     }
 
@@ -924,6 +925,49 @@ impl<'c> NavierStokes<'c> {
             capacity[0] * speed * speed + p,
             (capacity[1] * heat + p) * speed,
         ]
+    }
+
+    /// Advance by `dt` in one [`step`](Self::step), or in shorter ones if that fails:
+    /// each failure halves them, and they grow again after a success. Returns how many
+    /// it took and what they did together. After an error the state is that of the last
+    /// step that succeeded.
+    pub fn advance(&mut self, dt: f64) -> Result<(usize, StepStats)> {
+        let start = self.data.field(names::DISPLACEMENT)?.data.clone();
+        let mut all = NewtonStats::default();
+        // in parts of the shortest step allowed
+        let (mut done, mut size, mut steps) = (0, MAX_SPLIT, 0);
+        while done < MAX_SPLIT {
+            let result = self.step(dt * size as f64 / MAX_SPLIT as f64);
+            all.iterations += self.last_newton.iterations;
+            all.linear_iterations += self.last_newton.linear_iterations;
+            all.backtracks += self.last_newton.backtracks;
+            all.residuals.extend(&self.last_newton.residuals);
+            all.steps.extend(&self.last_newton.steps);
+            match result {
+                Ok(_) => {
+                    steps += 1;
+                    done += size;
+                    // only to a multiple of the next size, so that the end is met
+                    if done % (2 * size) == 0 {
+                        size *= 2;
+                    }
+                }
+                Err(e) if size == 1 => return Err(e),
+                Err(_) => size /= 2,
+            }
+        }
+        let now = &self.data.field(names::DISPLACEMENT)?.data;
+        let change = self.change(now, &start, &self.scales(&start));
+        let newton = all;
+        Ok((steps, StepStats { newton, change }))
+    }
+
+    /// Root mean square of the change, relative to the typical sizes.
+    fn change(&self, now: &[f64], start: &[f64], scale: &[f64]) -> f64 {
+        let change = (now.iter().zip(start).enumerate())
+            .map(|(i, (a, b))| ((a - b) / scale[i % scale.len()]).powi(2))
+            .sum::<f64>();
+        (change / now.len() as f64).sqrt()
     }
 
     /// Advance with growing time steps until the flow is steady. A step that fails

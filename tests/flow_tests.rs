@@ -1047,3 +1047,67 @@ fn solver_reports_its_work_and_memory() {
     // the ILU has at least the entries of K
     assert!(of("ILU factors") >= 8 * nnz && of("GMRES vectors") > 0);
 }
+
+/// A stream of a Bingham fluid that suddenly meets a cylinder. Newton's method needs
+/// its line search and more iterations than for other fluids, or shorter steps.
+#[test]
+fn bingham_flow_needs_line_search_or_divided_steps() {
+    let run = |limit: usize| {
+        let mesh = CylinderInBox {
+            radius: 0.5,
+            half: 1.0,
+            x: [-3.0, 6.0],
+            y: [-3.0, 3.0],
+            n_around: 32,
+            n_radial: 6,
+            growth: [1.1, 1.2],
+        };
+        let fields = [
+            ("consistency", 0.01),
+            ("yield_stress", 0.01),
+            ("regularization_rate", 1e-2),
+        ];
+        let mut ns = solver(
+            Shape::Q4,
+            mesh.mesh(Shape::Q4, 0, 0.0),
+            HerschelBulkley,
+            &fields,
+        );
+        ns.second_order = true;
+        ns.set_state(|_| FlowState {
+            velocity: [1.0, 0.0, 0.0],
+            temperature: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let at = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let inflow = ns.nodes_where(|x| at(x[0], -3.0));
+        let outflow = ns.nodes_where(|x| at(x[0], 6.0));
+        let sides = ns.nodes_where(|x| at(x[1].abs(), 3.0));
+        let body = ns.nodes_where(|x| at(x[0].hypot(x[1]), 0.5));
+        velocity(&mut ns, &inflow, |_| [1.0, 0.0]);
+        velocity(&mut ns, &body, |_| [0.0; 2]);
+        ns.prescribe(&sides, Unknown::Velocity(1), |_| 0.0).unwrap();
+        ns.prescribe(&inflow, Unknown::Temperature, |_| 1.0)
+            .unwrap();
+        ns.prescribe(&outflow, Unknown::Pressure, |_| 0.0).unwrap();
+        let mut backtracks = 0;
+        let mut parts = Vec::new();
+        for _ in 0..10 {
+            let (n, s) = ns.advance(0.2).unwrap();
+            parts.push(n);
+            // not in the first step: the jump at its start is the same for any size
+            ns.newton.max_iter = limit;
+            backtracks += s.newton.backtracks;
+        }
+        assert!((ns.time() - 2.0).abs() < 1e-12);
+        let drag = 2.0 * ns.force(&body)[0];
+        eprintln!("limit {limit}: {parts:?} parts, {backtracks} backtracks, drag {drag}");
+        (parts, backtracks, drag)
+    };
+    let (parts, backtracks, a) = run(40);
+    assert!(parts == [1; 10] && backtracks > 0);
+    let (parts, _, b) = run(5);
+    assert!(parts.iter().any(|n| *n > 1), "{parts:?}");
+    assert!((a / b - 1.0).abs() < 0.01, "{a} {b}");
+}

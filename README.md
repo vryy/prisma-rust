@@ -370,7 +370,7 @@ ns.set_state(|x| FlowState { temperature: 300.0, ..Default::default() })?;
 let wall = ns.nodes_where(|x| x[1] == 0.0);
 ns.prescribe(&wall, Unknown::Velocity(0), |_| 0.0)?;
 // ...
-ns.step(1e-3)?;                                                   // in time, or
+ns.step(1e-3)?;                                                   // in time; `advance` divides the step if it fails; or
 ns.steady(&SteadyOptions::new(1e-3))?;                            // until it is steady
 let drag = ns.force(&wall)[0];
 ns.write_vtk("flow.vtk")?;
@@ -388,7 +388,7 @@ ns.write_vtk("flow.vtk")?;
 * **Boundary conditions** are listed in the docs of `flow`: a subsonic inflow needs velocity and temperature, a supersonic one also the pressure, a subsonic outflow the pressure, a supersonic one nothing. Do not place an outflow along the stream, where fluid can come back in.
 * **Time:** implicit, backward Euler or BDF2 (`second_order`). The time step is not limited by the speed of sound.
 * **Linear solver:** GMRES with multigrid on the GPU, or with an ILU on the CPU; see [below](#solving-the-flow-on-the-gpu).
-* **Yield stress** fluids are the hardest: with a small `regularization_rate`, Newton's method needs small steps and the run many iterations.
+* **Yield stress** fluids are the hardest: with a small `regularization_rate`, Newton's method needs its line search, which is always on, and up to 40 iterations (`ns.newton`). `ns.advance(dt)` also divides a time step that fails.
 * **Shapes:** all of `Shape`, in 2-D and 3-D. In smooth flow the quadratic ones are more accurate for the same number of nodes: the error at the nodes fell like h⁴ in the velocity for Kovasznay flow, compared with h² for `Q4`. At a shock they overshoot more, so use `Q4` or `H8` there.
 * **Not included:** turbulence models, gravity, chemical reactions, real gases, and moving boundaries.
 
