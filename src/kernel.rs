@@ -33,7 +33,7 @@ pub enum Stage {
     /// Contributes to the global residual / stiffness. Run by
     /// [`GpuAssembler::assemble`](crate::gpu::GpuAssembler::assemble).
     Assemble,
-    /// Element-local update after a solve (stress recovery, state update, ...).
+    /// Element-local update after a solve (stress evaluation, state update, ...).
     PostProcess,
     /// Any user-defined stage, run with `run_stage(Stage::Custom("name"))`.
     Custom(&'static str),

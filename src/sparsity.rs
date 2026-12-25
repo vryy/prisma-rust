@@ -4,6 +4,7 @@
 
 use crate::data::GlobalData;
 use crate::memory::{MemSpace, MemoryReport, vec_bytes};
+use rayon::prelude::*;
 
 /// Compressed-sparse-row pattern (structure only).
 #[derive(Clone, Debug)]
@@ -129,6 +130,44 @@ impl CsrMatrix {
                 .sum();
         }
     }
+    /// Undo the main effect of f32 round-off on the stiffness of a solid: reset
+    /// the diagonal block of every node to minus the sum of the other blocks in
+    /// its row, so that a rigid translation causes no force.
+    ///
+    /// Rounding breaks this balance, which acts like weak springs to the ground,
+    /// positive or negative. On fine meshes of slender bodies they are not weak
+    /// compared to the bending stiffness.
+    ///
+    /// Call it before [`apply_dirichlet`](crate::solver::apply_dirichlet), and
+    /// only if translations are free of force: every dof is a displacement in a
+    /// Cartesian direction, and no kernel adds springs or mass terms. It would
+    /// remove those, and it is wrong for axisymmetric elements.
+    pub fn restore_translations(&mut self, ndof_per_node: usize) {
+        let (nd, p, values) = (ndof_per_node, &self.pattern, &self.values);
+        // position and new value of each entry of the diagonal blocks
+        let fixed: Vec<(usize, f64)> = (0..p.nrows)
+            .into_par_iter()
+            .flat_map_iter(|i| {
+                let row = p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize;
+                (0..nd).filter_map(move |c| {
+                    let (mut sum, mut slot) = (0.0, None);
+                    for s in row.clone() {
+                        let j = p.col_idx[s] as usize;
+                        if j == i / nd * nd + c {
+                            slot = Some(s);
+                        } else if j % nd == c {
+                            sum += values[s];
+                        }
+                    }
+                    slot.map(|s| (s, -sum))
+                })
+            })
+            .collect();
+        for (s, v) in fixed {
+            self.values[s] = v;
+        }
+    }
+
     /// Host bytes held by this matrix (pattern + values).
     pub fn memory_bytes(&self) -> usize {
         vec_bytes(&self.pattern.row_ptr)
