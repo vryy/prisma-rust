@@ -19,6 +19,7 @@
 //! couplings, but it need not be rebuilt when that changes a little.
 
 use super::sparse::CsrRef;
+use crate::memory::vec_bytes;
 
 /// Nodes that a patch updates; it also contains their neighbours.
 pub const OWNED: usize = 4;
@@ -60,6 +61,10 @@ impl Lists {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// Host memory.
+    pub fn memory_bytes(&self) -> usize {
+        vec_bytes(&self.ptr) + vec_bytes(&self.idx)
     }
     pub fn get(&self, i: usize) -> &[u32] {
         &self.idx[self.ptr[i] as usize..self.ptr[i + 1] as usize]
@@ -244,6 +249,55 @@ fn patches(a: &Blocks, strength: &[f64], part: f64) -> (Lists, Vec<u32>) {
 }
 
 impl SchwarzPlan {
+    /// Host memory.
+    pub fn memory_bytes(&self) -> usize {
+        let level = |l: &PlanLevel| {
+            let coarser = l.coarser.as_ref().map_or(0, |c| {
+                vec_bytes(&c.aggregate) + c.members.memory_bytes() + c.blocks.memory_bytes()
+            });
+            l.pattern.memory_bytes() + l.patches.memory_bytes() + vec_bytes(&l.owned) + coarser
+        };
+        self.levels.iter().map(level).sum()
+    }
+
+    /// The levels as a table, like that of [`Amg::report`](super::Amg::report).
+    pub fn report(&self) -> String {
+        let m = self.block;
+        let nnz = |l: &PlanLevel| l.pattern.idx.len() * m * m;
+        let fine = &self.levels[0];
+        let part = |f: &dyn Fn(&PlanLevel) -> usize| {
+            self.levels.iter().map(f).sum::<usize>() as f64 / f(fine).max(1) as f64
+        };
+        let mut s = format!(
+            "Schwarz AMG: {} levels, operator complexity {:.3}, grid complexity {:.3}\n",
+            self.levels.len(),
+            part(&nnz),
+            part(&PlanLevel::nodes)
+        );
+        s += "  level       rows      nodes          nnz   nnz/row    patches  nodes/patch\n";
+        for (i, l) in self.levels.iter().enumerate() {
+            s += &format!(
+                "  {i:>5} {:>10} {:>10} {:>12} {:>9.1} {:>10} {:>12.1}\n",
+                l.nodes() * m,
+                l.nodes(),
+                nnz(l),
+                nnz(l) as f64 / (l.nodes() * m).max(1) as f64,
+                l.patches.len(),
+                l.patches.idx.len() as f64 / l.patches.len().max(1) as f64
+            );
+        }
+        let last = self.levels.last().expect("there is at least one level");
+        let coarse = match last.patches.len() {
+            1 => "exact",
+            _ => "smoother only, as it does not get coarser",
+        };
+        s += &format!(
+            "  smoother: overlapping patches with {OWNED} own nodes, damping {DAMPING}; \
+             W-cycle; coarse solve: {coarse}\n"
+        );
+        s
+    }
+
     /// `a` must consist of dense blocks of `block` rows and columns, like a matrix
     /// from [`CsrPattern::from_mesh`](crate::CsrPattern::from_mesh), with the
     /// Dirichlet conditions applied.

@@ -80,6 +80,9 @@
 //! `<case>.csv` has the forces over time, or the profile of the channel. Results of
 //! an earlier run of the same case are replaced.
 //!
+//! At the end it prints a summary of the linear solver, with the time that each part
+//! took, and the memory on the host and the GPU.
+//!
 //! The GPU assembles and solves the linear systems; without one, or with `--cpu`, the
 //! CPU does both, with another solver.
 
@@ -87,6 +90,7 @@ use prisma::elements::{FlowPlugin, Shape};
 use prisma::flow::*;
 use prisma::gpu::{GpuContext, Precision};
 use prisma::materials::{CarreauYasuda, HerschelBulkley, Newtonian, Sutherland, ViscosityLaw};
+use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -813,6 +817,120 @@ fn wedge(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
     Ok(())
 }
 
+/// What the linear solver did, and where the time went.
+fn print_solver(ns: &NavierStokes, seconds: f64) {
+    let l = ns.linear_stats();
+    let on_gpu = l.setups > 0;
+    println!(
+        "\nsolve     : {} GMRES with {}, {} linear systems, {} iterations ({:.1} per system)",
+        if on_gpu { "GPU" } else { "CPU" },
+        if on_gpu { "multigrid" } else { "block ILU" },
+        l.solves,
+        l.iterations,
+        l.iterations as f64 / l.solves.max(1) as f64
+    );
+    let other = seconds - l.assembly_seconds - l.setup_seconds - l.iteration_seconds;
+    println!(
+        "            {seconds:.2} s: {} assemblies {:.2} s, solver setup {:.2} s, iterations \
+         {:.2} s, other {:.2} s",
+        l.assemblies,
+        l.assembly_seconds,
+        l.setup_seconds,
+        l.iteration_seconds,
+        other.max(0.0)
+    );
+    if on_gpu {
+        println!(
+            "            {} multigrid setups, {} systems left to the CPU",
+            l.setups, l.fallbacks
+        );
+    }
+    if let Some(reason) = &l.unavailable {
+        println!("            multigrid not used any more: {reason}");
+    }
+    if let Some(fill) = ns.ilu_fill() {
+        println!("            block ILU({fill}) on the CPU");
+    }
+    for line in l.hierarchy.lines() {
+        println!("            {line}");
+    }
+}
+
+/// Where the host and device memory goes.
+fn print_memory(ns: &NavierStokes) {
+    println!("\n================ memory footprint ================\n");
+    let data = ns.data();
+    let host = data.memory_report();
+    let gpu = ns
+        .assembler()
+        .map(|a| (a.memory_report(), a.device_bytes()));
+    let solver = ns.solver_memory();
+    println!("{host}");
+    if let Some((m, _)) = &gpu {
+        println!("{m}");
+    }
+    println!("{solver}");
+    if let Some(m) = ns.gpu_solver_memory() {
+        println!("{m}");
+    }
+
+    let mut all = MemoryReport::new("Summary");
+    let persistent = gpu.as_ref().map_or(0, |g| g.1);
+    let total = |space| gpu.as_ref().map_or(0, |g| g.0.total(space));
+    let solver_gpu = ns
+        .gpu_solver_memory()
+        .map_or(0, |m| m.total(MemSpace::Device));
+    for (name, space, bytes) in [
+        ("global data", MemSpace::Host, host.total(MemSpace::Host)),
+        (
+            "assembler (host side)",
+            MemSpace::Host,
+            total(MemSpace::Host),
+        ),
+        (
+            "linear systems + solver",
+            MemSpace::Host,
+            solver.total(MemSpace::Host),
+        ),
+        ("persistent GPU buffers", MemSpace::Device, persistent),
+        ("GPU solver buffers", MemSpace::Device, solver_gpu),
+        (
+            "transient staging (peak)",
+            MemSpace::Device,
+            total(MemSpace::Device) - persistent,
+        ),
+    ] {
+        if bytes > 0 {
+            all.add(name, space, bytes, "");
+        }
+    }
+    print!("{all}");
+    let per = |count: usize| {
+        let host = fmt_bytes(all.total(MemSpace::Host) / count);
+        match all.total(MemSpace::Device) {
+            0 => format!("host {host}"),
+            device => format!("host {host} | GPU {}", fmt_bytes(device / count)),
+        }
+    };
+    println!(
+        "  per element: {}    per dof: {}",
+        per(data.num_elements()),
+        per(data.num_dofs())
+    );
+    if let Some((rss, peak)) = process_rss() {
+        let driver = if gpu.is_some() {
+            "  (includes the GPU driver)"
+        } else {
+            ""
+        };
+        println!(
+            "  process RSS: current {}, peak {}{driver}",
+            fmt_bytes(rss),
+            fmt_bytes(peak)
+        );
+    }
+}
+
 fn main() -> Result<()> {
     let a = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -923,29 +1041,9 @@ fn main() -> Result<()> {
         Case::Channel => channel(&mut ns, &a, &mut out)?,
         Case::Wedge => wedge(&mut ns, &a, &mut out)?,
     }
-    let l = ns.linear_stats();
-    if let Some(reason) = &l.unavailable {
-        println!("multigrid not used any more: {reason}");
-    }
-    match l.setups {
-        0 => println!(
-            "linear solver: GMRES with ILU on the CPU, {} systems",
-            l.solves
-        ),
-        _ => println!(
-            "linear solver: GMRES with multigrid on the GPU, levels of {:?} nodes; {} systems, \
-             {:.1} iterations each, {} setups, {} left to the CPU",
-            l.levels,
-            l.solves,
-            l.iterations as f64 / l.solves as f64,
-            l.setups,
-            l.fallbacks
-        ),
-    }
-    println!(
-        "{:.1} s; results in {}",
-        timer.elapsed().as_secs_f64(),
-        out.dir.display()
-    );
+    let seconds = timer.elapsed().as_secs_f64();
+    print_solver(&ns, seconds);
+    println!("results   : {}", out.dir.display());
+    print_memory(&ns);
     Ok(())
 }

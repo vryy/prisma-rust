@@ -11,6 +11,7 @@
 //! runs across the narrow side, which is what the fill needs.
 
 use crate::error::{Error, Result};
+use crate::memory::vec_bytes;
 use crate::solver::Preconditioner;
 use crate::sparsity::{CsrMatrix, CsrPattern};
 
@@ -25,6 +26,19 @@ pub struct IluPattern {
     /// Sorted in each row.
     col_idx: Vec<u32>,
     diagonal: Vec<usize>,
+}
+
+impl IluPattern {
+    /// Host memory of the pattern, and of the [`BlockIlu`] made with it.
+    pub fn memory_bytes(&self) -> (usize, usize) {
+        let pattern = vec_bytes(&self.order)
+            + vec_bytes(&self.position)
+            + vec_bytes(&self.row_ptr)
+            + vec_bytes(&self.col_idx)
+            + vec_bytes(&self.diagonal);
+        let values = self.col_idx.len() * self.block * self.block + self.order.len() * self.block;
+        (pattern, values * std::mem::size_of::<f64>())
+    }
 }
 
 /// Reverse Cuthill-McKee order: breadth first from a node at the end of the graph.

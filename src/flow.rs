@@ -75,12 +75,14 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::gpu::{GpuAssembler, GpuContext, GpuGmres, Precision};
 use crate::ilu::{BlockIlu, IluPattern};
+use crate::memory::{MemSpace, MemoryReport, vec_bytes};
 use crate::newton::{self, NewtonOptions, NewtonStats, NonlinearProblem};
 use crate::plugin::PluginManager;
-use crate::solver::{apply_dirichlet, gmres_with};
+use crate::solver::{GMRES_RESTART, apply_dirichlet, gmres_with};
 use crate::sparsity::CsrMatrix;
 use crate::{cpu, io};
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 /// Relative tolerance of the linear solves is between these.
 const LINEAR_RTOL: [f64; 2] = [1e-4, 1e-2];
@@ -119,6 +121,21 @@ pub struct LinearStats {
     pub fallbacks: usize,
     /// Why multigrid is not used any more, such as a too small GPU or repeated failure.
     pub unavailable: Option<String>,
+    /// Assemblies of the residual and tangent, and the time that they took, with the
+    /// transfer of the residual from the GPU.
+    pub assemblies: usize,
+    pub assembly_seconds: f64,
+    /// Time to plan and set up the preconditioners, on the CPU and the GPU.
+    pub setup_seconds: f64,
+    /// Time in GMRES.
+    pub iteration_seconds: f64,
+    /// Table of the multigrid levels; empty if there was no multigrid.
+    pub hierarchy: String,
+    /// Most basis vectors that GMRES had on the CPU.
+    basis: usize,
+    /// Of the last multigrid plan.
+    plan_bytes: usize,
+    nnz: usize,
 }
 
 /// The multigrid solver and the iterations that it needed with a new setup.
@@ -305,12 +322,20 @@ impl<'c> Step<'_, 'c> {
         let m = self.scale.len();
         // fill pays off in 2-D, but is expensive in 3-D
         let first = if m == 4 { 1 } else { 0 };
+        let mut setup = Instant::now();
         let (mut fill, mut pattern) =
             (self.fill.take()).unwrap_or_else(|| (first, IluPattern::new(&k.pattern, m, first)));
         let mut iterations = 0;
         let result = loop {
-            let solved = BlockIlu::new(&pattern, &k)
-                .and_then(|mut ilu| gmres_with(&k, &b, dx, &mut ilu, rtol, MAX_LINEAR_ITER));
+            let ilu = BlockIlu::new(&pattern, &k);
+            self.linear.setup_seconds += setup.elapsed().as_secs_f64();
+            let solve = Instant::now();
+            let solved =
+                ilu.and_then(|mut ilu| gmres_with(&k, &b, dx, &mut ilu, rtol, MAX_LINEAR_ITER));
+            self.linear.iteration_seconds += solve.elapsed().as_secs_f64();
+            setup = Instant::now();
+            let vectors = solved.as_ref().map_or(MAX_LINEAR_ITER, |s| s.iterations);
+            self.linear.basis = self.linear.basis.max(vectors.min(GMRES_RESTART) + 1);
             match solved {
                 Ok(s) => break Ok(iterations + s.iterations),
                 Err(e) if fill >= MAX_FILL => break Err(e),
@@ -342,6 +367,7 @@ impl<'c> Step<'_, 'c> {
         while attempt < if failed { 2 } else { 3 + usize::from(solid) } {
             let wide = attempt == 3 || self.multigrid.as_ref().is_some_and(|mg| mg.wide);
             if attempt >= 2 || self.multigrid.is_none() {
+                let start = Instant::now();
                 let (k, _) = self.scaled_system(rhs)?;
                 let plan = match wide {
                     true => SchwarzPlan::wide(&k, self.scale.len()),
@@ -353,6 +379,9 @@ impl<'c> Step<'_, 'c> {
                 let matrix = asm.device_buffers().0;
                 let solver = GpuGmres::new(ctx, &k.pattern, &plan, Some(matrix), asm.precision())?;
                 self.linear.levels = solver.levels().to_vec();
+                self.linear.hierarchy = plan.report();
+                self.linear.plan_bytes = plan.memory_bytes();
+                self.linear.setup_seconds += start.elapsed().as_secs_f64();
                 *self.multigrid = Some(Multigrid {
                     solver,
                     fresh: None,
@@ -372,15 +401,20 @@ impl<'c> Step<'_, 'c> {
             let most = match old {
                 Some(fresh) => (2 * fresh + 10).min(MAX_LINEAR_ITER),
                 None => {
+                    let start = Instant::now();
                     mg.solver.factorise();
+                    asm.sync()?;
+                    self.linear.setup_seconds += start.elapsed().as_secs_f64();
                     self.linear.setups += 1;
                     MAX_LINEAR_ITER
                 }
             };
             let expected = mg.last * 3 / 4;
+            let start = Instant::now();
             let solved = mg
                 .solver
                 .solve(&self.weight, &self.scale, rhs, dx, rtol, most, expected);
+            self.linear.iteration_seconds += start.elapsed().as_secs_f64();
             match solved {
                 Ok(s) => {
                     iterations += s.iterations;
@@ -424,6 +458,7 @@ impl NonlinearProblem for Step<'_, '_> {
             return Ok(());
         }
         (self.data.field_mut(names::DISPLACEMENT)?.data).copy_from_slice(x);
+        let start = Instant::now();
         match self.gpu {
             Some(asm) => {
                 asm.upload_field(self.data, names::DISPLACEMENT)?;
@@ -433,10 +468,13 @@ impl NonlinearProblem for Step<'_, '_> {
             }
             None => {
                 let (k, res) = cpu::assemble(self.data, self.plugins)?;
+                self.linear.nnz = k.pattern.nnz();
                 self.k = Some(k);
                 r.copy_from_slice(&res);
             }
         }
+        self.linear.assemblies += 1;
+        self.linear.assembly_seconds += start.elapsed().as_secs_f64();
         self.reaction.copy_from_slice(r);
         self.fixed.iter().for_each(|&(d, _)| r[d] = 0.0);
         if self.weight.is_empty() {
@@ -945,6 +983,62 @@ impl<'c> NavierStokes<'c> {
     /// What the linear solver did so far.
     pub fn linear_stats(&self) -> &LinearStats {
         &self.linear
+    }
+    /// The assembler on the GPU, if there is one.
+    pub fn assembler(&self) -> Option<&GpuAssembler<'c>> {
+        self.gpu.as_ref()
+    }
+    /// Host memory of the linear systems and their solver, with what is only needed
+    /// at times. [`GlobalData::memory_report`] has the fields.
+    pub fn solver_memory(&self) -> MemoryReport {
+        let mut m = MemoryReport::new("Linear systems + solver (host)");
+        let mut add = |name: &str, bytes: usize, note: String| {
+            if bytes > 0 {
+                m.add(name, MemSpace::Host, bytes, note);
+            }
+        };
+        let n = self.data.num_dofs();
+        let l = &self.linear;
+        let nnz = self.gpu.as_ref().map_or(l.nnz, |g| g.pattern().nnz());
+        let note = match self.gpu {
+            Some(_) => "for the plan and the ILU only, freed afterwards",
+            None => "f64 + u32",
+        };
+        if self.gpu.is_none() || self.fill.is_some() || l.plan_bytes > 0 {
+            let bytes = 12 * nnz + 4 * (n + 1);
+            add("K", bytes, format!("nnz = {nnz}, {note}"));
+        }
+        let vectors = "f64: x, R, dx, trial state";
+        add("Newton vectors", 4 * 8 * n, format!("{vectors} (4 x {n})"));
+        let history = self.previous.as_ref().map_or(0, |p| vec_bytes(&p.1))
+            + vec_bytes(&self.last_flux)
+            + vec_bytes(&self.reaction);
+        let note = "f64: last state, viscous flux, reactions";
+        add("history", history, note.into());
+        let fixed = self.prescribed.len();
+        let bytes = 2 * fixed * std::mem::size_of::<(usize, f64)>();
+        add("Dirichlet list", bytes, format!("{fixed} dofs"));
+        add(
+            "multigrid plan",
+            l.plan_bytes,
+            "u32, freed afterwards".into(),
+        );
+        if let Some((fill, ilu)) = &self.fill {
+            let (pattern, values) = ilu.memory_bytes();
+            add("ILU pattern", pattern, format!("fill {fill}"));
+            let note = format!("f64: nnz = {}, freed after each system", ilu.nnz());
+            add("ILU factors", values, note);
+        }
+        if l.basis > 0 {
+            let count = l.basis + 3;
+            let note = format!("f64: basis, r, z, b (up to {count} x {n})");
+            add("GMRES vectors", count * 8 * n, note);
+        }
+        m
+    }
+    /// Device memory of the multigrid solver, if it is used.
+    pub fn gpu_solver_memory(&self) -> Option<&MemoryReport> {
+        self.multigrid.as_ref().map(|mg| mg.solver.memory_report())
     }
     /// Level of fill of the ILU, which rises when GMRES needs it; `None` if it has not
     /// been used.

@@ -416,7 +416,7 @@ Developed and verified on Mesa lavapipe, which runs GPU kernels on the CPU. Ther
 | `channel` | compared with the exact profile of any fluid | rectangle | extruded |
 | `wedge` | compared with the exact oblique shock | rectangle | extruded |
 
-`--shape` takes `q4` (default), `q8`, `q9`, or `h8` (default with `--dim 3`), `h20`, `h27`, `t4`, `t10`, which imply `--dim 3`. Quadratic shapes use half as many cells per direction by default, so that the nodes are as dense. The example writes VTK files and prints forces.
+`--shape` takes `q4` (default), `q8`, `q9`, or `h8` (default with `--dim 3`), `h20`, `h27`, `t4`, `t10`, which imply `--dim 3`. Quadratic shapes use half as many cells per direction by default, so that the nodes are as dense. The example writes VTK files and prints forces, a summary of the linear solver with the time of each part, and the memory on the host and the GPU (`ns.linear_stats()`, `ns.solver_memory()`, `ns.gpu_solver_memory()`).
 
 For your own meshes, `mesh_gen::CylinderInBox` makes the rectangle with a cylinder in any shape, and `mesh_gen::convert` turns any mesh of `Q4` or `H8` elements into the other shapes.
 

@@ -1020,6 +1020,7 @@ fn gpu_multigrid_and_ilu_give_the_same_flow() {
         assert!(multigrid.setups > 0 && multigrid.setups < multigrid.solves);
         assert!(multigrid.fallbacks == 0 && multigrid.unavailable.is_none());
         assert!(ilu.setups == 0 && cpu.setups == 0);
+        assert!(!multigrid.hierarchy.is_empty() && multigrid.setup_seconds > 0.0);
         for (a, other) in a.iter().zip(&b).chain(a.iter().zip(&c)) {
             assert!((0..3).all(|i| (a.velocity[i] - other.velocity[i]).abs() < 2e-3));
             assert!(
@@ -1028,4 +1029,21 @@ fn gpu_multigrid_and_ilu_give_the_same_flow() {
             );
         }
     }
+}
+
+#[test]
+fn solver_reports_its_work_and_memory() {
+    let mut ns = cavity(8, 10.0, &[], 1.0);
+    ns.steady(&SteadyOptions::new(0.5)).unwrap();
+    let l = ns.linear_stats();
+    assert!(l.solves > 0 && l.assemblies > l.solves && l.hierarchy.is_empty());
+    assert!(l.assembly_seconds > 0.0 && l.setup_seconds > 0.0 && l.iteration_seconds > 0.0);
+    assert!(ns.assembler().is_none() && ns.gpu_solver_memory().is_none());
+    // each node is coupled to those of the elements around it
+    let nnz = (3 * 8 + 1) * (3 * 8 + 1) * 16;
+    let m = ns.solver_memory();
+    let of = |name: &str| m.items.iter().find(|i| i.name == name).unwrap().bytes;
+    assert_eq!(of("K"), 12 * nnz + 4 * (9 * 9 * 4 + 1));
+    // the ILU has at least the entries of K
+    assert!(of("ILU factors") >= 8 * nnz && of("GMRES vectors") > 0);
 }
