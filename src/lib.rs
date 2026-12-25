@@ -25,6 +25,8 @@
 //! * **Nonlinear solver** ([`newton`]): Newton-Raphson with line search;
 //!   [`statics`] applies it to the equilibrium of solids.
 //! * **Phase field** ([`cahn_hilliard`]): the Cahn-Hilliard equation.
+//! * **Fluid dynamics** ([`flow`]): the Navier-Stokes equations for liquids and
+//!   gases, Newtonian or not, from low to supersonic Mach numbers.
 //!
 //! ```no_run
 //! use prisma::*;
@@ -54,7 +56,9 @@ pub mod cpu;
 pub mod data;
 pub mod error;
 pub mod field;
+pub mod flow;
 pub mod gpu;
+pub mod ilu;
 pub mod io;
 pub mod kernel;
 pub mod kinematics;
@@ -71,10 +75,12 @@ mod tensor;
 pub mod elements {
     pub mod cahn_hilliard;
     mod common;
+    pub mod flow;
     pub mod hex8;
     pub mod shape;
     pub mod solid;
     pub use cahn_hilliard::{CahnHilliard, CahnHilliardPlugin};
+    pub use flow::{Flow, FlowPlugin};
     pub use hex8::{ElasticityPlugin, Hex8, Hex8Plugin};
     pub use shape::Shape;
     pub use solid::{Integration, Solid, SolidPlugin, StressState};
@@ -84,9 +90,11 @@ pub mod materials {
     pub mod linear_elastic;
     pub mod neo_hookean;
     pub mod st_venant_kirchhoff;
+    pub mod viscosity;
     pub use linear_elastic::LinearElastic;
     pub use neo_hookean::NeoHookean;
     pub use st_venant_kirchhoff::StVenantKirchhoff;
+    pub use viscosity::{CarreauYasuda, HerschelBulkley, Newtonian, Sutherland, ViscosityLaw};
 }
 
 pub mod plugins {

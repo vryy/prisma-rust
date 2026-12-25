@@ -46,6 +46,9 @@ pub struct NewtonOptions {
     /// Also converged after a full step `dx` with `‖dx‖ <= dx_tol ‖x‖`. For
     /// residuals without a natural scale, or with round-off. 0 turns it off.
     pub dx_tol: f64,
+    /// Linear solves done even if `R` is small enough from the start. For a
+    /// sequence of problems that differ by less than `tol`, whose errors would add up.
+    pub min_iter: usize,
     /// Linear solves before giving up.
     pub max_iter: usize,
     /// Shorten steps that fail the `criterion`. If off, every step is taken in
@@ -61,6 +64,7 @@ impl Default for NewtonOptions {
         Self {
             tol: 1e-10,
             dx_tol: 0.0,
+            min_iter: 0,
             max_iter: 20,
             line_search: true,
             criterion: Criterion::Residual,
@@ -107,7 +111,7 @@ pub fn solve(
         return Err(Error::Solver("Newton: R is not finite at the start".into()));
     }
     stats.residuals.push(norm);
-    while norm > opts.tol {
+    while norm > opts.tol || stats.iterations < opts.min_iter {
         if stats.iterations == opts.max_iter {
             return Err(Error::Solver(format!(
                 "Newton did not converge in {} iterations, |R| = {norm:.1e}",

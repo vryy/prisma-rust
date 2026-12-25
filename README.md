@@ -18,18 +18,24 @@ src/
   plugin.rs       Plugin, PluginManager              – registers fields and kernels
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
                   GpuPcg (gpu/solver.rs)             – PCG + AMG V-cycle on the device
+                  GpuGmres (gpu/gmres.rs)            – GMRES + multigrid for unsymmetric systems, setup and solution on the device
   cpu.rs          host assembly: serial reference and CpuAssembler (multithreaded)
   solver.rs       Dirichlet elimination, PCG and GMRES with pluggable preconditioner (f64)
   newton.rs       Newton-Raphson with line search
   statics.rs      Statics                            – equilibrium of a solid under one load increment
   cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
+  flow.rs         NavierStokes                       – fluid dynamics: time steps, steady flow, boundary conditions, forces
+  ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
+                  schwarz       (plan of the multigrid method of GpuGmres)
   elements/       hex8          (8-node hex, 2×2×2 Gauss or reduced integration with hourglass control,
                                  any kinematics and constitutive law)
                   shape, solid  (Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H8, H20, H27,
                                  also with reduced integration or incompatible modes; the same generality)
                   cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
+                  flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
+                  viscosity     (Newtonian, Sutherland, Carreau-Yasuda, Herschel-Bulkley)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
   io.rs           legacy VTK export of every field
@@ -344,6 +350,76 @@ let stats = ch.step(dt)?;                                          // on failure
 
 `examples/cahn_hilliard.rs` is spinodal decomposition in 2-D or, with `--dim 3`, in 3-D, with adaptive time steps. It writes a series of VTK files and the energy over time, and prints what the line search did; `--verbose` lists every Newton iteration.
 
+## Fluid dynamics
+
+`flow::NavierStokes` solves the Navier–Stokes equations for mass, momentum and energy, in 2-D and 3-D. One element covers liquids and gases, Newtonian or not, from Mach 0 to supersonic flow:
+
+```rust
+use prisma::{elements::FlowPlugin, flow::*, materials::CarreauYasuda};
+
+let mut data = GlobalData::new(2, 4, coords)?;                    // dim + 2 dofs per node: p, u, v, T
+data.add_block("fluid", 4, &conn, &["q4_flow_carreau"])?;
+plugins.add(FlowPlugin::new(Shape::Q4, CarreauYasuda))?;
+plugins.setup(&mut data)?;
+data.field_mut("gas_constant")?.fill(287.0);                      // 0 (default): liquid with the field `density`
+data.field_mut("reference_pressure")?.fill(101325.0);             // `p` is relative to it
+// heat_capacity (c, or cv of a gas), prandtl_number or conductivity, and the fields of the law
+
+let mut ns = NavierStokes::new(data, plugins, Some((&ctx, Precision::F32)))?;   // None: run on the CPU
+ns.set_state(|x| FlowState { temperature: 300.0, ..Default::default() })?;
+let wall = ns.nodes_where(|x| x[1] == 0.0);
+ns.prescribe(&wall, Unknown::Velocity(0), |_| 0.0)?;
+// ...
+ns.step(1e-3)?;                                                   // in time; `advance` divides the step if it fails; or
+ns.steady(&SteadyOptions::new(1e-3))?;                            // until it is steady
+let drag = ns.force(&wall)[0];
+ns.write_vtk("flow.vtk")?;
+```
+
+| Fluid | Law | Fields |
+|---|---|---|
+| Newtonian | `Newtonian` | `viscosity` |
+| gas, viscosity rises with temperature | `Sutherland` | `viscosity`, `sutherland_reference`, `sutherland_temperature` |
+| shear thinning or thickening with plateaus | `CarreauYasuda` | `viscosity`, `viscosity_infinite`, `relaxation_time`, `flow_index`, `yasuda_exponent` |
+| power law, Bingham, Herschel–Bulkley | `HerschelBulkley` | `yield_stress`, `consistency`, `flow_index`, `regularization_rate` |
+
+* **Own fluids:** implement `materials::ViscosityLaw`, the viscosity for a shear rate and temperature with its derivatives. The stress has no memory, so viscoelastic fluids do not fit.
+* **Low and high Mach numbers.** Pressure, velocity and temperature stay meaningful at Mach 0, unlike the conserved quantities. The stabilisation (SUPG/PSPG with grad-div) uses the speed of sound only where the flow is fast. The scheme is conservative and has residual-based shock capturing, which fades out in slow flow (`shock_capturing` scales it).
+* **Boundary conditions** are listed in the docs of `flow`: a subsonic inflow needs velocity and temperature, a supersonic one also the pressure, a subsonic outflow the pressure, a supersonic one nothing. Do not place an outflow along the stream, where fluid can come back in.
+* **Time:** implicit, backward Euler or BDF2 (`second_order`). The time step is not limited by the speed of sound.
+* **Linear solver:** GMRES with multigrid on the GPU, or with an ILU on the CPU; see [below](#solving-the-flow-on-the-gpu).
+* **Yield stress** fluids are the hardest: with a small `regularization_rate`, Newton's method needs its line search, which is always on, and up to 40 iterations (`ns.newton`). `ns.advance(dt)` also divides a time step that fails.
+* **Shapes:** all of `Shape`, in 2-D and 3-D. In smooth flow the quadratic ones are more accurate for the same number of nodes: the error at the nodes fell like h⁴ in the velocity for Kovasznay flow, compared with h² for `Q4`. At a shock they overshoot more, so use `Q4` or `H8` there.
+* **Not included:** turbulence models, gravity, chemical reactions, real gases, and moving boundaries.
+
+### Solving the flow on the GPU
+
+Assembly, setup of the preconditioner and solution all run on the device. Only the residual and the correction of each Newton step go to the host. The tangent is downloaded once, to plan the multigrid method, and when multigrid fails.
+
+* **GMRES** (`gpu::GpuGmres`) with an algebraic multigrid preconditioner (`amg::schwarz`). The SA-AMG for solids does not apply, as the tangent is neither symmetric nor definite. All unknowns of a node stay together, and nodes are aggregated along strong couplings.
+* **Smoother:** overlapping patches of four nodes and their neighbours are solved exactly (restricted additive Schwarz). Pointwise smoothers and coloured incomplete factorisations failed on closed flows, because pressure and velocity are coupled between nodes.
+* **Setup on the device:** coarse matrices are sums of fine blocks, and the patches are inverted in parallel. A setup is used again as long as the iterations stay low.
+* **Iterations** hardly depend on the mesh: 14.5 per system for the sphere with 51,170 and 14.4 with 82,270 dofs, in f32.
+* **Precision:** f32 is enough, as Newton's method corrects the rest. The exception is a gas that is enclosed at a Mach number of about 0.01 or less; use f64 there.
+* **Fallback:** systems that multigrid does not solve, or for which the device has too little memory, go to the CPU solver: GMRES with a sequential block ILU, which is also used without a GPU or with `ns.linear_solver = LinearSolver::Ilu`. `ns.linear_stats()` counts them. After three failures in a row only the CPU solver is used. On strongly stretched meshes, such as that of the sphere, multigrid needs many iterations for `H20` or fails; `H27` and `T10` work there.
+* **Memory** on the device beyond that of the assembler is about 3 times that of `K` in 3-D and 5 times in 2-D, plus up to 32 MiB of workspace.
+
+Developed and verified on Mesa lavapipe, which runs GPU kernels on the CPU. There multigrid takes up to 11 times as long as the ILU in 2-D, as inverting the patches is made for many threads, and about as long in 3-D (sphere with 51,170 dofs: 60 s against 49 s). How they compare on a real GPU has not been measured.
+
+`examples/navier_stokes.rs` has five flows, each for any Mach number and fluid that makes sense:
+
+| `--case` | Flow | Domain | `--dim 3` |
+|---|---|---|---|
+| `cylinder` | vortex street, bow shock | circle, or a rectangle without friction at the sides with `--domain box` | sphere; with `--domain box` a cylinder across a box |
+| `tunnel` | cylinder between walls, benchmark of Schäfer and Turek | rectangle, 22 × 4.1 diameters | square section |
+| `cavity` | driven by a sliding lid | square | cube |
+| `channel` | compared with the exact profile of any fluid | rectangle | extruded |
+| `wedge` | compared with the exact oblique shock | rectangle | extruded |
+
+`--shape` takes `q4` (default), `q8`, `q9`, or `h8` (default with `--dim 3`), `h20`, `h27`, `t4`, `t10`, which imply `--dim 3`. Quadratic shapes use half as many cells per direction by default, so that the nodes are as dense. The example writes VTK files and prints forces, a summary of the linear solver with the time of each part, and the memory on the host and the GPU (`ns.linear_stats()`, `ns.solver_memory()`, `ns.gpu_solver_memory()`).
+
+For your own meshes, `mesh_gen::CylinderInBox` makes the rectangle with a cylinder in any shape, and `mesh_gen::convert` turns any mesh of `Q4` or `H8` elements into the other shapes.
+
 ## Usage
 
 ```rust
@@ -372,6 +448,13 @@ cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
+cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
+cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
+cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock
+cargo run --release --example navier_stokes -- --re 100 --domain box     # vortex street in a rectangle
+cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylinder between walls, quadratic elements
+cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
+cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
@@ -645,6 +728,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
+| Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4, above 3 for Q8, Q9, T10 and H20; cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -679,4 +763,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). The Cahn–Hilliard element is not coupled to them. Missing are triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes.
