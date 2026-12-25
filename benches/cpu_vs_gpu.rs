@@ -291,7 +291,10 @@ impl Bench {
                     errors.push(Some(e));
                 }
                 // a buffer above the limit of the device is no failure
-                Err(Error::Gpu(m)) if m.contains("storage buffer limit") => {
+                Err(Error::Gpu(m))
+                    if m.contains("storage buffer limit")
+                        || m.contains("storage binding limit") =>
+                {
                     times.push(Err("too large".into()));
                     errors.push(None);
                 }
@@ -402,11 +405,10 @@ impl Bench {
     /// K is assembled on the device, and the AMG hierarchy set up on the host in
     /// both cases. Sparsity, coloring and shaders of the assembler are reused.
     fn analysis(&mut self, beam: Beam) -> Result<()> {
-        // K in f32 changes the deflection by up to 1 % (see "Usage" in the README)
         self.row(
             "analysis",
             beam,
-            [3e-2, 1e-5],
+            [1e-3, 1e-5],
             |b, m| {
                 let mut data = m.data.clone();
                 let mut asm = CpuAssembler::new(&data);
@@ -425,7 +427,12 @@ impl Bench {
                 let mut u = vec![0.0; m.data.num_dofs()];
                 let t = b.time(|| {
                     asm.assemble();
-                    let (k, rhs) = system(&m, asm.download_stiffness()?, asm.download_residual()?);
+                    let mut k = asm.download_stiffness()?;
+                    if p == Precision::F32 {
+                        // without this the deflection is off by 11 % on 80x20x20
+                        k.restore_translations(3);
+                    }
+                    let (k, rhs) = system(&m, k, asm.download_residual()?);
                     let amg = Amg::for_model(&k, &m.data, &AmgOptions::default())?;
                     let pcg = GpuPcg::new(ctx, &k, GpuPreconditioner::Amg(&amg), p)?;
                     u.fill(0.0);

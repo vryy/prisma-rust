@@ -86,6 +86,7 @@ A field is one contiguous `Vec<f64>` laid out `data[entity * ncomp + comp]`. Plu
 
 * **`Precision::F32` (default):** runs everywhere.
 * **`Precision::F64`:** for adapters with `SHADER_F64` (most desktop Vulkan and DX12 GPUs; not Metal or WebGPU). Use it when residual accuracy matters: on the cantilever example, f32 leaves ~50 N of round-off in the free-dof residual and a 0.55 % error in the support reaction, while f64 leaves 7e-7 N and an exact reaction.
+* **Linear analysis with K in f32:** call `k.restore_translations(3)` on the downloaded matrix, before `apply_dirichlet`. Rounding makes the rows of K no longer sum to zero, which acts like weak springs to the ground. On fine meshes of slender bodies this is a large error: 2 % in the deflection of a 10:1 beam of 40×10×10 Hex8, 11 % with 80×20×20, and more with every refinement. The function resets the diagonal blocks, after which the error is about 2e-5 on all meshes up to 160×40×40. It must not be used with springs, mass terms or axisymmetric elements. Newton's method does not need it, because it converges on the residual.
 
 In WGSL, write `real(1.0)` rather than a bare literal inside `select(...)`.
 
@@ -379,7 +380,7 @@ cargo bench                                         # run time on the CPU and th
 
 Both cantilever examples take `--shape` with `hex8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `q4`, `q8`, `q9`, and `hex8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `nx ny nz` are cells along the length, width and height; a cell has six tetrahedra, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
 
-Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %.
+Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %, and by much more on finer meshes, because the example does not use `restore_translations` (see [GPU assembly](#gpu-assembly)).
 
 ## Abaqus input files
 
@@ -510,7 +511,7 @@ A steel beam of 10 × 1 × 1 m (E = 210 GPa, ν = 0.3), clamped at x = 0, with i
 | `assembly` | K, R and the element stresses | `CpuAssembler::assemble` | `GpuAssembler::assemble` until the device has finished; the results stay there |
 | `stress` | stress evaluation: the von Mises stress of every element from its stress tensor | `CpuAssembler::run_stage` | `GpuAssembler::run_stage`, likewise |
 | `solver` | AMG-PCG from zero to a relative residual of 1e-8 | `solver::pcg_with` | `GpuPcg::solve`, with the transfer of the right-hand side and solution |
-| `analysis` | assembly, boundary conditions, AMG setup and solution | everything on the CPU | assembly and PCG on the GPU; boundary conditions and AMG setup on the CPU, so K goes to the host and back |
+| `analysis` | assembly, boundary conditions, AMG setup and solution | everything on the CPU | assembly and PCG on the GPU; boundary conditions and AMG setup on the CPU, so K goes to the host and back; in f32 with `restore_translations` |
 
 * **`assembly`** runs all Hex8 meshes. On the second mesh size it also runs the neo-Hookean Hex8 (updated Lagrangian), and, with half as many cells per direction, H20 and T10 (six per cell). This shows the cost of a costlier material and of larger element matrices.
 * **`stress`** is a very cheap kernel. On small meshes its time is mostly the overhead of starting threads or GPU work. The stress tensor itself is computed at the Gauss points and averaged over the element during `assembly`, and its cost is included there.
@@ -527,10 +528,10 @@ A steel beam of 10 × 1 × 1 m (E = 210 GPa, ν = 0.3), clamped at x = 0, with i
 
 | | `assembly` | `stress` | `solver` | `analysis` |
 |---|---|---|---|---|
-| f32 | 1e-4 | 1e-3 | 1e-5 | 3e-2 |
+| f32 | 1e-4 | 1e-3 | 1e-5 | 1e-3 |
 | f64 | 1e-10 | 1e-10 | 1e-5 | 1e-5 |
 
-If a result deviates more, or a GPU run fails, the program names it and exits with 1. The limit for `analysis` in f32 is wide because rounding K to f32 changes the deflection of a slender beam by up to about 1 %.
+If a result deviates more, or a GPU run fails, the program names it and exits with 1.
 
 ### Reading the output
 
@@ -643,6 +644,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
+| K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |

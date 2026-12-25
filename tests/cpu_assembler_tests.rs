@@ -100,3 +100,50 @@ fn changed_mesh_is_an_error() {
     data.add_block("more", 4, &[0, 1, 2, 3], &kernels).unwrap();
     assert!(asm.assemble(&mut data, &plugins).is_err());
 }
+
+/// Largest displacement of a clamped 10:1 beam under a uniform load.
+fn deflection(data: &GlobalData, mut k: CsrMatrix) -> f64 {
+    let n = data.num_nodes();
+    let fixed: Vec<_> = (0..n)
+        .filter(|&n| data.coords().get(n, 0) < 1e-12)
+        .flat_map(|n| (0..3).map(move |c| (3 * n + c, 0.0)))
+        .collect();
+    let mut rhs = [0.0, 0.0, 1.0].repeat(n);
+    solver::apply_dirichlet(&mut k, &mut rhs, &fixed);
+    let mut u = vec![0.0; 3 * n];
+    solver::amg_pcg(&k, data, &rhs, &mut u, 1e-10, 500).unwrap();
+    u.iter().fold(0.0, |m, u| u.abs().max(m))
+}
+
+#[test]
+fn stiffness_in_f32_needs_restored_translations() {
+    let (coords, conn) = mesh_gen::box_hex8(40, 10, 10, 10.0, 1.0, 1.0);
+    let mut data = GlobalData::new(3, 3, coords).unwrap();
+    data.add_block("beam", 8, &conn, &["hex8_elastic"]).unwrap();
+    let mut plugins = PluginManager::new();
+    plugins.add(elements::ElasticityPlugin).unwrap();
+    plugins.setup(&mut data).unwrap();
+    data.field_mut("youngs_modulus").unwrap().fill(210e9);
+    data.field_mut("poisson_ratio").unwrap().fill(0.3);
+    let mut asm = CpuAssembler::new(&data);
+    asm.assemble(&mut data, &plugins).unwrap();
+    let k = asm.stiffness();
+    let exact = deflection(&data, k.clone());
+
+    let mut rounded = k.clone();
+    (rounded.values.iter_mut()).for_each(|v| *v = *v as f32 as f64);
+    let e = (deflection(&data, rounded.clone()) / exact - 1.0).abs();
+    assert!(e > 1e-2, "rounding is harmless: {e:e}");
+    rounded.restore_translations(3);
+    let e = (deflection(&data, rounded.clone()) / exact - 1.0).abs();
+    assert!(e < 1e-4, "error {e:e}");
+
+    let mut force = vec![0.0; k.nrows()];
+    rounded.spmv(&[1.0, -2.0, 0.5].repeat(data.num_nodes()), &mut force);
+    let largest = force.iter().fold(0.0f64, |m, f| m.max(f.abs()));
+    assert!(largest < 1e-12 * 210e9, "force {largest:e}");
+
+    let mut same = k.clone();
+    same.restore_translations(3);
+    assert!(rel_err(&same.values, &k.values) < 1e-12);
+}
