@@ -198,6 +198,277 @@ pub fn shell_h8(
     (coords, conn)
 }
 
+/// Mesh of a rectangle around a cylinder at the origin with Q4 elements, for flow in
+/// the direction x.
+#[derive(Clone, Copy, Debug)]
+pub struct CylinderInBox {
+    pub radius: f64,
+    /// Half the edge of the square around the cylinder in which the mesh is made of
+    /// rings; outside it is a grid of rectangles.
+    pub half: f64,
+    pub x: [f64; 2],
+    pub y: [f64; 2],
+    /// Elements around the cylinder, a multiple of 4.
+    pub n_around: usize,
+    /// Rings between the cylinder and the square. The first is a third as thick as its
+    /// elements are wide.
+    pub n_radial: usize,
+    /// How much longer each cell outside the square is than its inner neighbour, at
+    /// most: downstream, and in the other directions.
+    pub growth: [f64; 2],
+}
+
+impl CylinderInBox {
+    /// Returns `(coords, connectivity)`. The first `n_around` nodes are on the
+    /// cylinder.
+    pub fn q4(&self) -> (Vec<f64>, Vec<u32>) {
+        let n = self.n_around / 4;
+        assert!(n > 0 && self.n_around.is_multiple_of(4) && self.n_radial > 0);
+        let (r, half) = (self.radius, self.half);
+        let cell = 2.0 * half / n as f64;
+        assert!(r < half, "the cylinder must be inside the square");
+        // positions outside the square, from its edge to the distance `end`
+        let outside = |end: f64, growth: f64| {
+            assert!(end >= half, "the square must be inside the rectangle");
+            let mut at = vec![0.0];
+            let mut step = cell;
+            while at[at.len() - 1] < (end - half) * (1.0 - 1e-9) {
+                at.push(at[at.len() - 1] + step);
+                step *= growth;
+            }
+            let last = at[at.len() - 1].max(f64::MIN_POSITIVE);
+            let place = |v: &f64| half + v * (end - half) / last;
+            at[1..].iter().map(place).collect::<Vec<f64>>()
+        };
+        let axis = |[low, high]: [f64; 2], [after, before]: [f64; 2]| {
+            let mut v: Vec<f64> = outside(-low, before).iter().rev().map(|v| -v).collect();
+            let start = v.len();
+            v.extend((0..=n).map(|i| -half + cell * i as f64));
+            v.extend(outside(high, after));
+            (v, start)
+        };
+        let (xs, i0) = axis(self.x, self.growth);
+        let (ys, j0) = axis(self.y, [self.growth[1]; 2]);
+
+        // distance from the cylinder as a part of that to the square
+        let first = std::f64::consts::TAU * r / self.n_around as f64 / 3.0 / (half - r);
+        let sum = |g: f64, j: usize| (0..j).map(|k| g.powi(k as i32)).sum::<f64>();
+        let (mut low, mut high) = (0.01, 100.0);
+        for _ in 0..80 {
+            let mid = f64::sqrt(low * high);
+            if first * sum(mid, self.n_radial) < 1.0 {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        let mut coords = Vec::new();
+        let around = self.n_around;
+        for j in 0..self.n_radial {
+            let t = sum(low, j) / sum(low, self.n_radial);
+            for i in 0..around {
+                // from the lower right corner of the square, counter-clockwise
+                let angle = std::f64::consts::TAU * (i as f64 / around as f64 - 0.125);
+                let (side, k) = (i / n, (i % n) as f64);
+                let along = -half + cell * k;
+                let edge = match side {
+                    0 => [half, along],
+                    1 => [-along, half],
+                    2 => [-half, -along],
+                    _ => [along, -half],
+                };
+                let (sin, cos) = angle.sin_cos();
+                coords.push((1.0 - t) * r * cos + t * edge[0]);
+                coords.push((1.0 - t) * r * sin + t * edge[1]);
+            }
+        }
+        // grid, without the inside of the square
+        let mut id = vec![u32::MAX; xs.len() * ys.len()];
+        let inside = |i: usize, start: usize| i > start && i < start + n;
+        for (j, y) in ys.iter().enumerate() {
+            for (i, x) in xs.iter().enumerate() {
+                if !(inside(i, i0) && inside(j, j0)) {
+                    id[i + xs.len() * j] = (coords.len() / 2) as u32;
+                    coords.extend([x, y]);
+                }
+            }
+        }
+        let grid = |i: usize, j: usize| id[i + xs.len() * j];
+        let ring = |i: usize, j: usize| {
+            let i = i % around;
+            if j < self.n_radial {
+                return (i + around * j) as u32;
+            }
+            let k = i % n;
+            match i / n {
+                0 => grid(i0 + n, j0 + k),
+                1 => grid(i0 + n - k, j0 + n),
+                2 => grid(i0, j0 + n - k),
+                _ => grid(i0 + k, j0),
+            }
+        };
+        let mut conn = Vec::new();
+        for j in 0..self.n_radial {
+            for i in 0..around {
+                conn.extend([
+                    ring(i, j),
+                    ring(i, j + 1),
+                    ring(i + 1, j + 1),
+                    ring(i + 1, j),
+                ]);
+            }
+        }
+        let hole = |i: usize, start: usize| (start..start + n).contains(&i);
+        for j in 0..ys.len() - 1 {
+            for i in (0..xs.len() - 1).filter(|i| !(hole(*i, i0) && hole(j, j0))) {
+                conn.extend([
+                    grid(i, j),
+                    grid(i + 1, j),
+                    grid(i + 1, j + 1),
+                    grid(i, j + 1),
+                ]);
+            }
+        }
+        (coords, conn)
+    }
+
+    /// Any shape; for those in 3-D in `layers` from `z = 0` to `depth`. The nodes on
+    /// the cylinder are on the circle, also those between the corners.
+    pub fn mesh(&self, shape: Shape, layers: usize, depth: f64) -> (Vec<f64>, Vec<u32>) {
+        let (x, conn) = self.q4();
+        let corners = match shape.dim() {
+            2 => (x, conn),
+            _ => extrude_q4(&x, &conn, layers, depth),
+        };
+        let on_body = |x: &&[f64]| (x[0].hypot(x[1]) - self.radius).abs() < 1e-9 * self.radius;
+        convert(shape, corners, |corners| {
+            let mut x = midpoint(corners);
+            if corners.iter().all(on_body) {
+                let factor = self.radius / x[0].hypot(x[1]);
+                x[0] *= factor;
+                x[1] *= factor;
+            }
+            x
+        })
+    }
+}
+
+/// H8 elements from a mesh of Q4 elements, in `n` layers from `z = 0` to `depth`.
+pub fn extrude_q4(coords: &[f64], conn: &[u32], n: usize, depth: f64) -> (Vec<f64>, Vec<u32>) {
+    let layer = (coords.len() / 2) as u32;
+    let mut x = Vec::with_capacity(3 * layer as usize * (n + 1));
+    for k in 0..=n {
+        let z = depth * k as f64 / n as f64;
+        x.extend(coords.chunks(2).flat_map(|c| [c[0], c[1], z]));
+    }
+    let mut c = Vec::with_capacity(2 * conn.len() * n);
+    for k in 0..n as u32 {
+        for q in conn.chunks(4) {
+            c.extend(q.iter().map(|n| n + k * layer));
+            c.extend(q.iter().map(|n| n + (k + 1) * layer));
+        }
+    }
+    (x, c)
+}
+
+/// Other elements from a mesh of Q4 or H8 elements: the shapes of the same dimension,
+/// with six tetrahedra for each H8.
+///
+/// `place` gives the position of an additional node from those of the corners that it
+/// lies between; [`midpoint`] is their mean, and [`on_circles`] suits meshes of rings
+/// and shells. For tetrahedra the numbers of the nodes must ascend in the same order on
+/// the lower and upper faces of all H8, as they do in layered meshes.
+pub fn convert(
+    shape: Shape,
+    (mut coords, conn): (Vec<f64>, Vec<u32>),
+    place: impl Fn(&[&[f64]]) -> Vec<f64>,
+) -> (Vec<f64>, Vec<u32>) {
+    let dim = shape.dim();
+    let (corners, conn) = match shape {
+        Shape::T4 | Shape::T10 => (Shape::T4, tetrahedra(&coords, &conn)),
+        Shape::H8 | Shape::H20 | Shape::H27 => (Shape::H8, conn),
+        _ => (Shape::Q4, conn),
+    };
+    if shape == corners {
+        return (coords, conn);
+    }
+    // corners around each additional node: those whose shape functions are not zero
+    let parents: Vec<Vec<usize>> = (shape.node_coords()[corners.num_nodes()..].iter())
+        .map(|x| {
+            let n = corners.eval(*x).0;
+            (0..n.len()).filter(|&a| n[a] > 1e-9).collect()
+        })
+        .collect();
+    let mut ids = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(conn.len() / corners.num_nodes() * shape.num_nodes());
+    for e in conn.chunks(corners.num_nodes()) {
+        out.extend_from_slice(e);
+        for p in &parents {
+            let mut key: Vec<u32> = p.iter().map(|&a| e[a]).collect();
+            key.sort_unstable();
+            let next = (coords.len() / dim) as u32;
+            let id = *ids.entry(key.clone()).or_insert(next);
+            if id == next {
+                let at = |n: &u32| &coords[*n as usize * dim..(*n as usize + 1) * dim];
+                let x = place(&key.iter().map(at).collect::<Vec<_>>());
+                coords.extend(x);
+            }
+            out.push(id);
+        }
+    }
+    (coords, out)
+}
+
+/// Six tetrahedra for each H8. Every quadrilateral is divided by the diagonal at its
+/// node with the lowest number, so neighbours fit.
+fn tetrahedra(coords: &[f64], conn: &[u32]) -> Vec<u32> {
+    let x = |n: u32| {
+        let n = 3 * n as usize;
+        [coords[n], coords[n + 1], coords[n + 2]]
+    };
+    let mut out = Vec::with_capacity(conn.len() * 3);
+    for e in conn.chunks(8) {
+        let first = (0..4).min_by_key(|&a| e[a]).expect("four corners");
+        let c = |k: usize| (first + k) % 4;
+        for mut t in [[c(0), c(1), c(2)], [c(0), c(2), c(3)]] {
+            t.sort_by_key(|&a| e[a]);
+            let [a, b, c] = t;
+            let ([a0, b0, c0], [a1, b1, c1]) = (t.map(|k| e[k]), [a, b, c].map(|k| e[k + 4]));
+            for mut tet in [[a0, b0, c0, c1], [a0, b0, b1, c1], [a0, a1, b1, c1]] {
+                let p = tet.map(x);
+                let d = |k: usize| [0, 1, 2].map(|i| p[k][i] - p[0][i]);
+                let (u, v, w) = (d(1), d(2), d(3));
+                let volume = u[0] * (v[1] * w[2] - v[2] * w[1])
+                    + u[1] * (v[2] * w[0] - v[0] * w[2])
+                    + u[2] * (v[0] * w[1] - v[1] * w[0]);
+                if volume < 0.0 {
+                    tet.swap(2, 3);
+                }
+                out.extend(tet);
+            }
+        }
+    }
+    out
+}
+
+/// Mean of some positions, for [`convert`].
+pub fn midpoint(x: &[&[f64]]) -> Vec<f64> {
+    let n = x.len() as f64;
+    (0..x[0].len())
+        .map(|i| x.iter().map(|x| x[i]).sum::<f64>() / n)
+        .collect()
+}
+
+/// Mean direction from the origin with the mean distance, for [`convert`]. Curved
+/// boundaries then stay curved.
+pub fn on_circles(x: &[&[f64]]) -> Vec<f64> {
+    let length = |x: &[f64]| x.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let mean = midpoint(x);
+    let distance = x.iter().map(|x| length(x)).sum::<f64>() / x.len() as f64;
+    let factor = distance / length(&mean);
+    mean.iter().map(|x| x * factor).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +499,98 @@ mod tests {
         let exact = 4.0 / 3.0 * std::f64::consts::PI * 7.0;
         let error = volumes.iter().sum::<f64>() / exact - 1.0;
         assert!(error < 0.0 && error > -0.05, "{error}");
+    }
+
+    /// Volume of a mesh; fails if an element is inverted.
+    fn volume(shape: Shape, (x, conn): (Vec<f64>, Vec<u32>)) -> f64 {
+        let at = |n: &u32| {
+            let x = x.chunks(shape.dim()).nth(*n as usize).unwrap();
+            [0, 1, 2].map(|i| x.get(i).copied().unwrap_or(0.0))
+        };
+        (conn.chunks(shape.num_nodes()))
+            .map(|e| {
+                let x: Vec<[f64; 3]> = e.iter().map(at).collect();
+                let v = shape.nodal_volumes(&x, false).expect("inverted element");
+                v.iter().sum::<f64>()
+            })
+            .sum()
+    }
+
+    /// Faces that belong to one element only must be on the boundary.
+    fn is_conforming(shape: Shape, (x, conn): &(Vec<f64>, Vec<u32>), on: &dyn Fn(&[f64]) -> bool) {
+        let faces: &[&[usize]] = match shape {
+            Shape::Q4 | Shape::Q8 | Shape::Q9 => &[&[0, 1], &[1, 2], &[2, 3], &[3, 0]],
+            Shape::T4 | Shape::T10 => &[&[0, 1, 2], &[0, 1, 3], &[1, 2, 3], &[0, 2, 3]],
+            _ => &[
+                &[0, 1, 2, 3],
+                &[4, 5, 6, 7],
+                &[0, 1, 5, 4],
+                &[1, 2, 6, 5],
+                &[2, 3, 7, 6],
+                &[3, 0, 4, 7],
+            ],
+        };
+        let mut count = std::collections::HashMap::new();
+        for e in conn.chunks(shape.num_nodes()) {
+            for f in faces {
+                let mut f: Vec<u32> = f.iter().map(|&a| e[a]).collect();
+                f.sort_unstable();
+                *count.entry(f).or_insert(0) += 1;
+            }
+        }
+        for (f, n) in count {
+            let dim = shape.dim();
+            let outer = (f.iter()).all(|&n| on(&x[n as usize * dim..(n as usize + 1) * dim]));
+            assert!(
+                n == 2 || (n == 1 && outer),
+                "{shape:?}: {n} elements at face {f:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cylinder_in_a_box_is_conforming_for_every_shape() {
+        let c = CylinderInBox {
+            radius: 0.5,
+            half: 1.0,
+            x: [-2.0, 6.0],
+            y: [-2.0, 2.1],
+            n_around: 24,
+            n_radial: 4,
+            growth: [1.1, 1.3],
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let circle = |x: &[f64]| near(x[0].hypot(x[1]), 0.5);
+        for shape in Shape::ALL {
+            let mesh = c.mesh(shape, 3, 1.5);
+            is_conforming(shape, &mesh, &|x| {
+                circle(x)
+                    || near(x[0], -2.0)
+                    || near(x[0], 6.0)
+                    || near(x[1], -2.0)
+                    || near(x[1], 2.1)
+                    || x.get(2).is_some_and(|z| near(*z, 0.0) || near(*z, 1.5))
+            });
+            let depth = if shape.dim() == 2 { 1.0 } else { 1.5 };
+            let hole = 8.0 * 4.1 - volume(shape, mesh) / depth;
+            let error = hole / (0.25 * std::f64::consts::PI) - 1.0;
+            let limit = if shape.is_quadratic() { 1e-3 } else { 0.02 };
+            assert!(error.abs() < limit, "{shape:?} {error}");
+        }
+    }
+
+    #[test]
+    fn sphere_mesh_is_conforming_for_every_shape() {
+        let exact = 4.0 / 3.0 * std::f64::consts::PI * 7.0;
+        for shape in Shape::ALL.into_iter().filter(|s| s.dim() == 3) {
+            let mesh = convert(shape, shell_h8(4, 3, [1.0, 2.0], 1.2), on_circles);
+            is_conforming(shape, &mesh, &|x| {
+                let r = x.iter().map(|x| x * x).sum::<f64>().sqrt();
+                (r - 1.0).abs() < 1e-9 || (r - 2.0).abs() < 1e-9
+            });
+            let error = volume(shape, mesh) / exact - 1.0;
+            let limit = if shape.is_quadratic() { 3e-3 } else { 0.12 };
+            assert!(error.abs() < limit, "{shape:?} {error}");
+        }
     }
 }

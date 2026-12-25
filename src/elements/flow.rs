@@ -23,7 +23,11 @@
 //!
 //! # Discretisation
 //!
-//! * **Q4 and H8** with the same interpolation for all unknowns.
+//! * **Every [`Shape`]**, with the same interpolation for all unknowns. Quadratic ones
+//!   need fewer nodes in smooth flow. Linear ones are better for shocks, next to which
+//!   the others overshoot more.
+//!   Tetrahedra have more integration points than in [`Solid`](super::Solid), because
+//!   there is a mass matrix.
 //! * **Fluxes and conserved quantities** are interpolated from their nodal values
 //!   (group finite elements). The scheme is then conservative, as shocks require,
 //!   while the equations are not integrated by parts, except for the viscous part.
@@ -34,9 +38,9 @@
 //!   the residual. The sound speed in `tau` is replaced by the flow speed at low
 //!   Mach numbers, as in low Mach number preconditioning. Without that the scheme
 //!   would be far too dissipative there.
-//!   The viscous part of the residual needs second derivatives, which vanish in
-//!   these elements. It is found from nodal averages of the viscous flux instead,
-//!   field `flow_viscous` (Jansen et al., 1999).
+//!   Lengths in `tau` are those between nodes. The viscous part of the residual needs
+//!   second derivatives, which are zero in linear elements. It is found from nodal
+//!   averages of the viscous flux instead, field `flow_viscous` (Jansen et al., 1999).
 //! * **Shock capturing** adds the diffusivity
 //!   `|residual| / |gradient|`, limited to that of upwinding and multiplied by
 //!   `shock_capturing` (default 1). A sensor fades it out like `M^3` in slow flow
@@ -62,16 +66,16 @@
 //! | `conductivity` | element | `k`; if 0 (default), `k = cp mu / Pr` |
 //! | `prandtl_number` | element | `Pr`, default 1 |
 //! | `shock_capturing` | element | coefficient, default 1 |
-//! | `viscous_flux` | element, (dim + 1) dim | output of the assembly, mean of `tau` and then `tau u + k grad T`, row by row |
+//! | `viscous_flux` | element, (dim + 1) dim | output of the assembly, `tau` and then `tau u + k grad T`, row by row: the mean value in linear elements, that at each node (one after the other) in quadratic ones |
 //! | `shear_rate`, `apparent_viscosity` | element | output of the assembly, mean values |
 //!
 //! The rest are those of the viscosity law.
 
 use super::Shape;
-use super::common::{cross, dot};
+use super::common::dot;
 use super::shape::gradients;
 use crate::data::{GlobalData, names};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::field::FieldSpec;
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
 use crate::materials::viscosity::ViscosityLaw;
@@ -225,11 +229,10 @@ fn element_kernel(e: u32) {
             }
         }
     }
-    var mean_flux: array<vec3<real>, DIM + 1u>;
     var mean_rate = real(0.0);
     var mean_viscosity = real(0.0);
+    var mean_flux: array<vec3<real>, DIM + 1u>;
     var r: array<array<real, M>, NEN>;
-    var ke: array<array<real, NEN * M>, NEN * M>;
     for (var q = 0u; q < NQP; q++) {
         // ---- geometry ----
         var j0 = vec3<real>(0.0);   // columns of J
@@ -297,7 +300,12 @@ fn element_kernel(e: u32) {
         // ---- stabilisation, from the frozen state ----
         let lawf = viscosity_law(e, flow_rate2(flow_strain(gradf)), f.t);
         let heatf = select(f.cp * lawf.x / prandtl, conductivity, conductivity > 0.0);
-        let metric = jit * transpose(jit);      // with natural coordinates in [-1, 1]
+        var metric = jit * transpose(jit);
+        if (TETRAHEDRON) {      // so that all corners are equal
+            let sum = jit[0] + jit[1] + jit[2];
+            metric += mat3x3<real>(sum * sum.x, sum * sum.y, sum * sum.z);
+        }
+        metric = metric * real(METRIC);
         var trace = metric[0][0] + metric[1][1];
         var gg = dot(metric[0].xy, metric[0].xy) + dot(metric[1].xy, metric[1].xy);
         if (DIM == 3u) {
@@ -373,11 +381,12 @@ fn element_kernel(e: u32) {
             for (var b = 0u; b < NEN; b++) {
                 let gab = dot(g[a], g[b]);
                 let cap = flow_jacobian(now[b], nudc * gab, vec3<real>(0.0));
+                var k_ab: array<array<real, M>, M>;
                 for (var i = 0u; i < M; i++) {
                     for (var j = 0u; j < M; j++) {
                         var v = w * cap[i][j];
                         for (var k = 0u; k < M; k++) { v += test[i][k] * dz[b][k][j]; }
-                        ke[a * M + i][b * M + j] += v;
+                        k_ab[i][j] += v;
                     }
                 }
                 let sb = 2.0 * law.y * (sd * g[b]);
@@ -387,23 +396,57 @@ fn element_kernel(e: u32) {
                         var v = law.x * (g[b][i] * g[a][k] - 2.0 / 3.0 * g[a][i] * g[b][k]) + sg[i] * sb[k];
                         if (i == k) { v += law.x * gab; }
                         power += s.u[i] * v;
-                        ke[a * M + i + 1u][b * M + k + 1u] += w * v;
+                        k_ab[i + 1u][k + 1u] += w * v;
                     }
-                    ke[a * M + EQ_E][b * M + k + 1u] += w * (power + n[b] * law.x * sg[k] + gt * dheat * sb[k]);
-                    ke[a * M + k + 1u][b * M + EQ_E] += w * n[b] * law.z * sg[k];
+                    k_ab[EQ_E][k + 1u] += w * (power + n[b] * law.x * sg[k] + gt * dheat * sb[k]);
+                    k_ab[k + 1u][EQ_E] += w * n[b] * law.z * sg[k];
                 }
-                ke[a * M + EQ_E][b * M + EQ_E] += w * (n[b] * law.z * (ut + gt * dheat) + heat * gab);
+                k_ab[EQ_E][EQ_E] += w * (n[b] * law.z * (ut + gt * dheat) + heat * gab);
+                for (var i = 0u; i < M; i++) {
+                    for (var j = 0u; j < M; j++) { add_k(e, a * M + i, b * M + j, k_ab[i][j]); }
+                }
             }
         }
     }
-    for (var i = 0u; i < DIM + 1u; i++) {
-        for (var j = 0u; j < DIM; j++) { viscous_flux_set(e, i * DIM + j, mean_flux[i][j]); }
+    if (QUADRATIC) {
+        for (var c = 0u; c < NEN; c++) { flow_nodal_flux(e, c, x, y, prandtl, conductivity); }
+    } else {
+        for (var i = 0u; i < DIM + 1u; i++) {
+            for (var j = 0u; j < DIM; j++) { viscous_flux_set(e, i * DIM + j, mean_flux[i][j]); }
+        }
     }
     shear_rate_set(e, 0u, mean_rate);
     apparent_viscosity_set(e, 0u, mean_viscosity);
-    for (var i = 0u; i < NEN * M; i++) {
-        add_r(e, i, r[i / M][i % M]);
-        for (var j = 0u; j < NEN * M; j++) { add_k(e, i, j, ke[i][j]); }
+    for (var i = 0u; i < NEN * M; i++) { add_r(e, i, r[i / M][i % M]); }
+}
+
+// viscous stress and heat flux at node c
+fn flow_nodal_flux(e: u32, c: u32, x: array<vec3<real>, NEN>, y: array<array<real, M>, NEN>,
+                   prandtl: real, conductivity: real) {
+    var j0 = vec3<real>(0.0);
+    var j1 = vec3<real>(0.0);
+    var j2 = vec3<real>(0.0);
+    if (DIM == 2u) { j2.z = 1.0; }
+    var g: array<vec3<real>, NEN>;
+    for (var a = 0u; a < NEN; a++) {
+        g[a] = vec3<real>(0.0);
+        for (var i = 0u; i < DIM; i++) { g[a][i] = SHAPE_nodal_get(0u, (c * NEN + a) * DIM + i); }
+        j0 += x[a] * g[a].x;  j1 += x[a] * g[a].y;  j2 += x[a] * g[a].z;
+    }
+    let jit = mat3x3<real>(cross(j1, j2), cross(j2, j0), cross(j0, j1)) * (1.0 / dot(j0, cross(j1, j2)));
+    var grad: array<vec3<real>, M>;
+    for (var a = 0u; a < NEN; a++) {
+        let ga = jit * g[a];
+        for (var i = 0u; i < M; i++) { grad[i] += ga * y[a][i]; }
+    }
+    let s = flow_state(e, y[c]);
+    let sd = flow_strain(grad);
+    let mu = viscosity_law(e, flow_rate2(sd), s.t).x;
+    let heat = select(s.cp * mu / prandtl, conductivity, conductivity > 0.0);
+    let q = mu * (sd * s.u) + heat * grad[EQ_E];
+    for (var j = 0u; j < DIM; j++) {
+        for (var i = 0u; i < DIM; i++) { viscous_flux_set(e, (c * (DIM + 1u) + i) * DIM + j, mu * sd[i][j]); }
+        viscous_flux_set(e, (c * (DIM + 1u) + DIM) * DIM + j, q[j]);
     }
 }
 
@@ -594,49 +637,150 @@ fn positions(data: &GlobalData, e: usize) -> Vec<[f64; 3]> {
         .collect()
 }
 
-/// Volume, or area in 2-D, of the Q4 or H8 element `e`.
+/// The shape with this many nodes.
+fn shape_of(data: &GlobalData, e: usize) -> Shape {
+    let n = data.element_nodes(e).len();
+    (Shape::ALL.into_iter())
+        .find(|s| s.dim() == data.dim && s.num_nodes() == n)
+        .expect("the element kernel has checked the number of nodes")
+}
+
+/// Volume, or area in 2-D, of element `e`.
 pub(crate) fn volume(data: &GlobalData, e: usize) -> f64 {
-    let shape = if data.dim == 2 { Shape::Q4 } else { Shape::H8 };
-    let nodal = shape.nodal_volumes(&positions(data, e), false);
+    let nodal = shape_of(data, e).nodal_volumes(&positions(data, e), false);
     nodal.map_or(0.0, |v| v.iter().sum())
 }
 
-/// Corners of the faces of Q4 and H8, counter-clockwise seen from outside.
-const EDGES: [[usize; 2]; 4] = [[0, 1], [1, 2], [2, 3], [3, 0]];
-const FACES: [[usize; 4]; 6] = [
-    [0, 3, 2, 1],
-    [4, 5, 6, 7],
-    [0, 1, 5, 4],
-    [1, 2, 6, 5],
-    [2, 3, 7, 6],
-    [3, 0, 4, 7],
-];
+/// Integration points: those of [`Shape::quadrature`], but exact to order 2 for T4
+/// and to order 5 for T10.
+fn quadrature(shape: Shape) -> Vec<([f64; 3], f64)> {
+    match shape {
+        Shape::T4 => Shape::T10.quadrature(),
+        Shape::T10 => {
+            // 14 points, Walkington (2000), in barycentric coordinates
+            let mut points = Vec::new();
+            for (a, w) in [
+                (0.310_885_919_263_300_6, 0.112_687_925_718_015_85),
+                (0.092_735_250_310_891_23, 0.073_493_043_116_361_95),
+            ] {
+                points.extend((0..4).map(|q| {
+                    let x = |i: usize| if i + 1 == q { 1.0 - 3.0 * a } else { a };
+                    ([x(0), x(1), x(2)], w / 6.0)
+                }));
+            }
+            let (a, w) = (0.045_503_704_125_649_65, 0.042_546_020_777_081_466);
+            for i in 0..4 {
+                for j in 0..i {
+                    let x = |k: usize| if k + 1 == i + 1 || k == j { a } else { 0.5 - a };
+                    points.push(([x(1), x(2), x(3)], w / 6.0));
+                }
+            }
+            points
+        }
+        _ => shape.quadrature(),
+    }
+}
+
+/// Faces of an element, edges in 2-D: for each the integration points with the
+/// outward normal in natural coordinates, times the weight.
+fn faces(shape: Shape) -> Vec<Vec<([f64; 3], [f64; 3])>> {
+    let unit = |k: usize, v: f64| [0, 1, 2].map(|i| if i == k { v } else { 0.0 });
+    if is_tetrahedron(shape) {
+        // 6 points, exact to order 4
+        let mut triangle = Vec::new();
+        for (a, w) in [
+            (0.445_948_490_915_964_9, 0.223_381_589_678_011_47),
+            (0.091_576_213_509_770_74, 0.109_951_743_655_321_87),
+        ] {
+            let b = 1.0 - 2.0 * a;
+            triangle.extend([[a, a], [a, b], [b, a]].map(|x| (x, 0.5 * w)));
+        }
+        let side = |k: usize| {
+            let place = move |[a, b]: [f64; 2]| match k {
+                0 => [0.0, a, b],
+                1 => [a, 0.0, b],
+                _ => [a, b, 0.0],
+            };
+            (triangle.iter())
+                .map(|(x, w)| (place(*x), unit(k, -w)))
+                .collect()
+        };
+        let slanted = (triangle.iter())
+            .map(|(x, w)| ([x[0], x[1], 1.0 - x[0] - x[1]], [*w; 3]))
+            .collect();
+        return vec![side(0), side(1), side(2), slanted];
+    }
+    let g = 0.6f64.sqrt();
+    let line = [(-g, 5.0 / 9.0), (0.0, 8.0 / 9.0), (g, 5.0 / 9.0)];
+    let mut faces = Vec::new();
+    for k in 0..shape.dim() {
+        for s in [-1.0, 1.0] {
+            let mut face = Vec::new();
+            for (a, wa) in line {
+                let across: &[(f64, f64)] = if shape.dim() == 3 {
+                    &line
+                } else {
+                    &[(0.0, 1.0)]
+                };
+                for &(b, wb) in across {
+                    let mut x = [0.0; 3];
+                    let others = [(k + 1) % shape.dim(), (k + 2) % 3];
+                    if shape.dim() == 3 {
+                        x[others[1]] = b;
+                    }
+                    x[others[0]] = a;
+                    x[k] = s;
+                    face.push((x, unit(k, s * wa * wb)));
+                }
+            }
+            faces.push(face);
+        }
+    }
+    faces
+}
 
 /// `integral p n` over the faces of element `e` whose nodes are all `selected`, with
 /// the outward normal `n`. A face between two elements cancels.
 pub(crate) fn pressure_force(data: &GlobalData, e: usize, selected: &[bool]) -> [f64; 3] {
     let nodes = data.element_nodes(e);
-    let y = data.field(names::DISPLACEMENT).expect("always registered");
-    let p = |a: usize| y.get(nodes[a] as usize, 0);
-    let on = |a: &usize| selected[nodes[*a] as usize];
-    let x = positions(data, e);
     let mut force = [0.0; 3];
-    if data.dim == 2 {
-        for [a, b] in EDGES.iter().filter(|f| f.iter().all(on)) {
-            let mean = 0.5 * (p(*a) + p(*b));
-            force[0] += mean * (x[*b][1] - x[*a][1]);
-            force[1] -= mean * (x[*b][0] - x[*a][0]);
-        }
+    if nodes.iter().filter(|n| selected[**n as usize]).count() < data.dim {
         return force;
     }
-    for face in FACES.iter().filter(|f| f.iter().all(on)) {
-        for (xi, w) in Shape::Q4.quadrature() {
-            let (n, dn) = Shape::Q4.eval(xi);
-            let sum = |f: &dyn Fn(usize) -> f64| -> f64 { (0..4).map(f).sum() };
-            let ph = sum(&|a| n[a] * p(face[a]));
-            let tangent = |d: usize| [0, 1, 2].map(|i| sum(&|a| dn[a][d] * x[face[a]][i]));
-            let normal = cross(tangent(0), tangent(1));
-            (0..3).for_each(|i| force[i] += w * ph * normal[i]);
+    let shape = shape_of(data, e);
+    let y = data.field(names::DISPLACEMENT).expect("always registered");
+    let x = positions(data, e);
+    let mut g = vec![[0.0; 3]; nodes.len()];
+    for face in faces(shape) {
+        // a face contains the nodes at zero distance along its normal
+        let (at, normal) = face[0];
+        let on = |x: &[f64; 3]| {
+            (0..3)
+                .map(|i| (x[i] - at[i]) * normal[i])
+                .sum::<f64>()
+                .abs()
+                < 1e-12
+        };
+        let whole =
+            (shape.node_coords().iter().zip(nodes)).all(|(x, n)| !on(x) || selected[*n as usize]);
+        if !whole {
+            continue;
+        }
+        for (xi, normal) in face {
+            let (n, dn) = shape.eval(xi);
+            let p: f64 = (n.iter().zip(nodes))
+                .map(|(n, &node)| n * y.get(node as usize, 0))
+                .sum();
+            // n dA = det(J) J^-T N dA, and N is the gradient of a linear function
+            let det = gradients(data.dim, &x, &dn, &mut g);
+            let linear = shape.node_coords();
+            for i in 0..3 {
+                force[i] += p
+                    * det
+                    * (g.iter().zip(&linear))
+                        .map(|(g, x)| g[i] * dot(*x, normal))
+                        .sum::<f64>();
+            }
         }
     }
     force
@@ -650,37 +794,45 @@ pub struct Flow {
 }
 
 impl Flow {
-    /// `shape` must be Q4 or H8: the stabilisation leaves out second derivatives
-    /// of the velocity, which would cost quadratic elements their accuracy, and
-    /// the quadrature of T4 has too few points.
-    pub fn new(shape: Shape, law: impl ViscosityLaw + 'static) -> Result<Self> {
+    pub fn new(shape: Shape, law: impl ViscosityLaw + 'static) -> Self {
         Self::from_box(shape, Box::new(law))
     }
     /// [`new`](Self::new) for a law that is chosen at run time.
-    pub fn from_box(shape: Shape, law: Box<dyn ViscosityLaw>) -> Result<Self> {
+    pub fn from_box(shape: Shape, law: Box<dyn ViscosityLaw>) -> Self {
         let name = format!("{}_flow_{}", shape.name(), law.name());
-        if !matches!(shape, Shape::Q4 | Shape::H8) {
-            return Err(Error::Mesh(format!("{name}: only Q4 and H8 are supported")));
-        }
-        Ok(Self { name, shape, law })
+        Self { name, shape, law }
     }
 
-    /// Shape functions, their derivatives and the weights. Name and layout are
-    /// those of the tables of [`Solid`](super::Solid), so both can share them.
-    fn tables(&self) -> [(String, Vec<f64>); 3] {
+    /// Of the field `viscous_flux`.
+    fn flux_components(&self) -> usize {
+        let dim = self.shape.dim();
+        let places = match self.shape.is_quadratic() {
+            true => self.shape.num_nodes(),
+            false => 1,
+        };
+        places * (dim + 1) * dim
+    }
+
+    /// Shape functions, their derivatives and the weights at the integration points,
+    /// and the derivatives at the nodes.
+    fn tables(&self) -> [(String, Vec<f64>); 4] {
         let dim = self.shape.dim();
         let (mut n, mut dn, mut w) = (Vec::new(), Vec::new(), Vec::new());
-        for (x, weight) in self.shape.quadrature() {
+        let flat = |d: Vec<[f64; 3]>| d.into_iter().flat_map(move |d| d.into_iter().take(dim));
+        for (x, weight) in quadrature(self.shape) {
             let (shape, dshape) = self.shape.eval(x);
             n.extend(shape);
-            dn.extend(dshape.iter().flat_map(|d| d[..dim].to_vec()));
+            dn.extend(flat(dshape));
             w.push(weight);
         }
+        let nodes = self.shape.node_coords().into_iter();
+        let nodal = nodes.flat_map(|x| flat(self.shape.eval(x).1)).collect();
         let s = self.shape.name();
         [
-            (format!("{s}_shape"), n),
-            (format!("{s}_dshape"), dn),
-            (format!("{s}_weight"), w),
+            (format!("{s}_flow_shape"), n),
+            (format!("{s}_flow_dshape"), dn),
+            (format!("{s}_flow_weight"), w),
+            (format!("{s}_flow_nodal"), nodal),
         ]
     }
 }
@@ -706,7 +858,7 @@ impl ElementKernel for Flow {
             FieldSpec::node("flow_viscous", (m - 1) * (m - 2)),
             FieldSpec::global("time_weights", 3),
             FieldSpec::global("reference_pressure", 1),
-            FieldSpec::element("viscous_flux", (m - 1) * (m - 2)),
+            FieldSpec::element("viscous_flux", self.flux_components()),
             FieldSpec::element("shear_rate", 1),
             FieldSpec::element("apparent_viscosity", 1),
         ];
@@ -733,12 +885,17 @@ impl ElementKernel for Flow {
     fn wgsl(&self) -> String {
         format!(
             "const NEN: u32 = {}u;\nconst NQP: u32 = {}u;\n\
+             const QUADRATIC: bool = {};\nconst TETRAHEDRON: bool = {};\n\
+             const METRIC: f32 = {:?};\n\
              const SMOOTH_JUMP: real = {SMOOTH_JUMP:?};\n{POW_WGSL}\n\
              // ---- viscosity law ----\n{}\n{}",
             self.shape.num_nodes(),
-            self.shape.quadrature().len(),
+            quadrature(self.shape).len(),
+            self.shape.is_quadratic(),
+            is_tetrahedron(self.shape),
+            metric_factor(self.shape),
             self.law.wgsl(),
-            WGSL.replace("SHAPE", self.shape.name()),
+            WGSL.replace("SHAPE", &format!("{}_flow", self.shape.name())),
         )
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
@@ -782,9 +939,22 @@ impl CpuElementKernel for Flow {
         out.re = vec![0.0; nd];
         let mut g = vec![[0.0; 3]; nen];
         let viscous = nodal("flow_viscous");
-        let mut mean_flux = vec![0.0; (dim + 1) * dim];
+        // of the stress and heat flux in `fluxes`, for a state and its gradient
+        let add_flux = |fluxes: &mut [f64], w: f64, s: &State, grad: &[[f64; 3]; MAX]| {
+            let sd = strain(dim, grad);
+            let mu = self.law.evaluate(data, e, rate2(&sd), s.t).mu;
+            let heat = conduct(s.cp, mu).0;
+            let su = mul(&sd, s.u);
+            for j in 0..dim {
+                for i in 0..dim {
+                    fluxes[i * dim + j] += w * mu * sd[i][j];
+                }
+                fluxes[dim * dim + j] += w * (mu * su[j] + heat * grad[en][j]);
+            }
+        };
+        let mut fluxes = vec![0.0; self.flux_components()];
         let (mut mean_rate, mut mean_viscosity) = (0.0, 0.0);
-        let points = self.shape.quadrature();
+        let points = quadrature(self.shape);
         for &(xi, weight) in &points {
             let (n, dn) = self.shape.eval(xi);
             let w = weight * gradients(dim, &x, &dn, &mut g);
@@ -825,20 +995,15 @@ impl CpuElementKernel for Flow {
             let (heat, dheat) = conduct(s.cp, law.mu);
             mean_rate += rate2(&sd).sqrt() / points.len() as f64;
             mean_viscosity += law.mu / points.len() as f64;
-            let su = mul(&sd, s.u);
-            for j in 0..dim {
-                for i in 0..dim {
-                    mean_flux[i * dim + j] += law.mu * sd[i][j] / points.len() as f64;
-                }
-                let q = law.mu * su[j] + heat * grad[en][j];
-                mean_flux[dim * dim + j] += q / points.len() as f64;
+            if !self.shape.is_quadratic() {
+                add_flux(&mut fluxes, 1.0 / points.len() as f64, &s, &grad);
             }
 
             // stabilisation, from the frozen state
             let muf = (self.law)
                 .evaluate(data, e, rate2(&strain(dim, &gradf)), f.t)
                 .mu;
-            let metric = metric(dim, &x, &dn);
+            let metric = metric(self.shape, &x, &dn);
             let trace: f64 = (0..dim).map(|i| metric[i][i]).sum();
             let gg: f64 = metric.iter().map(|r| dot(*r, *r)).sum();
             let speed2 = dot(f.u, f.u);
@@ -940,14 +1105,39 @@ impl CpuElementKernel for Flow {
                 }
             }
         }
-        (out.field_writes).push(("viscous_flux".into(), mean_flux));
+        if self.shape.is_quadratic() {
+            let nodes = self.shape.node_coords();
+            for (c, fluxes) in fluxes.chunks_mut((dim + 1) * dim).enumerate() {
+                gradients(dim, &x, &self.shape.eval(nodes[c]).1, &mut g);
+                let mut grad = [[0.0; 3]; MAX];
+                for (g, y) in g.iter().zip(&y) {
+                    for i in 0..m {
+                        (0..dim).for_each(|j| grad[i][j] += g[j] * y[i]);
+                    }
+                }
+                add_flux(fluxes, 1.0, &now[c], &grad);
+            }
+        }
+        (out.field_writes).push(("viscous_flux".into(), fluxes));
         (out.field_writes).push(("shear_rate".into(), vec![mean_rate]));
         (out.field_writes).push(("apparent_viscosity".into(), vec![mean_viscosity]));
     }
 }
 
-/// `sum_k dxi_k/dx_i dxi_k/dx_j`; the element is about `2 / sqrt(metric)` long.
-fn metric(dim: usize, x: &[[f64; 3]], dn: &[[f64; 3]]) -> [[f64; 3]; 3] {
+/// Factor for natural coordinates that are not from -1 to 1 or have nodes between.
+fn metric_factor(shape: Shape) -> f64 {
+    let tet = if is_tetrahedron(shape) { 2.0 } else { 1.0 };
+    let quadratic = if shape.is_quadratic() { 4.0 } else { 1.0 };
+    tet * quadratic
+}
+fn is_tetrahedron(shape: Shape) -> bool {
+    matches!(shape, Shape::T4 | Shape::T10)
+}
+
+/// `sum_k dxi_k/dx_i dxi_k/dx_j` over the natural coordinates, or all four barycentric
+/// ones, times the [factor](metric_factor): nodes are about `2 / sqrt(metric)` apart.
+fn metric(shape: Shape, x: &[[f64; 3]], dn: &[[f64; 3]]) -> [[f64; 3]; 3] {
+    let dim = shape.dim();
     // the gradients of functions with the natural derivatives e_k
     let unit = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let mut inverse = [[0.0; 3]; 3];
@@ -958,10 +1148,14 @@ fn metric(dim: usize, x: &[[f64; 3]], dn: &[[f64; 3]]) -> [[f64; 3]; 3] {
         }
     }
     gradients(dim, &columns, &unit, &mut inverse);
+    let mut rows = inverse[..dim].to_vec();
+    if is_tetrahedron(shape) {
+        rows.push([0, 1, 2].map(|i| inverse.iter().map(|r| r[i]).sum()));
+    }
     let mut m = [[0.0; 3]; 3];
-    for r in inverse.iter().take(dim) {
+    for r in rows {
         for i in 0..dim {
-            (0..dim).for_each(|l| m[i][l] += r[i] * r[l]);
+            (0..dim).for_each(|l| m[i][l] += metric_factor(shape) * r[i] * r[l]);
         }
     }
     m
@@ -972,12 +1166,12 @@ pub struct FlowPlugin(Arc<Flow>);
 
 impl FlowPlugin {
     /// See [`Flow::new`].
-    pub fn new(shape: Shape, law: impl ViscosityLaw + 'static) -> Result<Self> {
-        Ok(Self(Arc::new(Flow::new(shape, law)?)))
+    pub fn new(shape: Shape, law: impl ViscosityLaw + 'static) -> Self {
+        Self(Arc::new(Flow::new(shape, law)))
     }
     /// See [`Flow::from_box`].
-    pub fn from_box(shape: Shape, law: Box<dyn ViscosityLaw>) -> Result<Self> {
-        Ok(Self(Arc::new(Flow::from_box(shape, law)?)))
+    pub fn from_box(shape: Shape, law: Box<dyn ViscosityLaw>) -> Self {
+        Self(Arc::new(Flow::from_box(shape, law)))
     }
 }
 
@@ -987,5 +1181,73 @@ impl Plugin for FlowPlugin {
     }
     fn kernels(&self) -> Vec<Arc<dyn ElementKernel>> {
         vec![self.0.clone()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tetrahedra_are_integrated_exactly() {
+        let factorial = |n: i32| (1..=n).map(f64::from).product::<f64>();
+        for (shape, order) in [(Shape::T4, 2), (Shape::T10, 5)] {
+            for i in 0..=order {
+                for j in 0..=order - i {
+                    for k in 0..=order - i - j {
+                        let q: f64 = (quadrature(shape).iter())
+                            .map(|(x, w)| w * x[0].powi(i) * x[1].powi(j) * x[2].powi(k))
+                            .sum();
+                        let exact =
+                            factorial(i) * factorial(j) * factorial(k) / factorial(i + j + k + 3);
+                        assert!(
+                            (q - exact).abs() < 1e-14,
+                            "{shape:?} {i}{j}{k}: {q} {exact}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Divergence theorem: the pressure force on the whole surface is the integral of
+    /// the pressure gradient. One face alone has its own area.
+    #[test]
+    fn pressure_force_is_exact_on_every_face() {
+        for shape in Shape::ALL {
+            let dim = shape.dim();
+            let (mut x, conn) = crate::mesh_gen::box_mesh(shape, [2; 3], [1.0, 2.0, 3.0]);
+            let slope = [0.7, -0.4, 0.3];
+            for x in x.chunks_mut(dim) {
+                x[0] += 0.2 * x[1]; // sheared
+            }
+            let mut data = GlobalData::new(dim, dim + 2, x.clone()).unwrap();
+            data.add_block("m", shape.num_nodes(), &conn, &[]).unwrap();
+            let y = data.field_mut(names::DISPLACEMENT).unwrap();
+            for (n, x) in x.chunks(dim).enumerate() {
+                y.entity_mut(n)[0] = 5.0 + x.iter().zip(slope).map(|(x, s)| x * s).sum::<f64>();
+            }
+            let total = |on: &dyn Fn(&[f64]) -> bool| {
+                let selected: Vec<bool> = x.chunks(dim).map(on).collect();
+                let forces = (0..data.num_elements()).map(|e| pressure_force(&data, e, &selected));
+                forces.fold([0.0; 3], |a, b| [0, 1, 2].map(|i| a[i] + b[i]))
+            };
+            let volume = if dim == 2 { 2.0 } else { 6.0 };
+            let all = total(&|_| true);
+            for i in 0..dim {
+                assert!(
+                    (all[i] - slope[i] * volume).abs() < 1e-12,
+                    "{shape:?} {all:?}"
+                );
+            }
+            let bottom = total(&|x| x[1] == 0.0);
+            let depth = if dim == 2 { 1.0 } else { 3.0 };
+            let mean = 5.0 + 0.5 * slope[0] + if dim == 2 { 0.0 } else { 1.5 * slope[2] };
+            assert!(
+                (bottom[1] + mean * depth).abs() < 1e-12,
+                "{shape:?} {bottom:?}"
+            );
+            assert!(bottom[0].abs() < 1e-12 && bottom[2].abs() < 1e-12);
+        }
     }
 }

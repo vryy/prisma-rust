@@ -49,7 +49,7 @@
 //! let mut data = GlobalData::new(2, 4, coords)?;   // four dofs per node: p, u, v, T
 //! data.add_block("liquid", 4, &conn, &["q4_flow_newtonian"])?;
 //! let mut plugins = PluginManager::new();
-//! plugins.add(FlowPlugin::new(Shape::Q4, Newtonian)?)?;
+//! plugins.add(FlowPlugin::new(Shape::Q4, Newtonian))?;
 //! plugins.setup(&mut data)?;
 //! data.field_mut("viscosity")?.fill(0.01);
 //!
@@ -86,6 +86,8 @@ use std::collections::BTreeMap;
 const LINEAR_RTOL: [f64; 2] = [1e-4, 1e-2];
 /// Smallest one in f32, well above round-off.
 const LINEAR_RTOL_F32: f64 = 1e-3;
+/// Systems in a row that multigrid may fail to solve before only the ILU is used.
+const MAX_FAILURES: usize = 3;
 /// More than this, and the ILU gets more fill or the multigrid method a new setup.
 const MAX_LINEAR_ITER: usize = 150;
 const MAX_FILL: usize = 15;
@@ -115,7 +117,7 @@ pub struct LinearStats {
     pub levels: Vec<usize>,
     /// Systems for which multigrid failed and the ILU was used.
     pub fallbacks: usize,
-    /// Why multigrid cannot be used at all, such as a too small GPU.
+    /// Why multigrid is not used any more, such as a too small GPU or repeated failure.
     pub unavailable: Option<String>,
 }
 
@@ -124,8 +126,11 @@ struct Multigrid<'c> {
     solver: GpuGmres<'c>,
     fresh: Option<usize>,
     last: usize,
-    /// It could not solve the last system, so a new plan is not worth trying.
-    failed: bool,
+    /// The patches contain all neighbours.
+    wide: bool,
+    /// How many systems in a row it could not solve. A new plan is not worth trying
+    /// then.
+    failures: usize,
 }
 
 /// The primary unknowns at a point.
@@ -329,12 +334,20 @@ impl<'c> Step<'_, 'c> {
         rtol: f64,
     ) -> Result<Option<usize>> {
         let mut iterations = 0;
-        let failed = self.multigrid.as_ref().is_some_and(|mg| mg.failed);
-        // the last attempt has aggregates and patches made for this very matrix
-        for attempt in 0..if failed { 2 } else { 3 } {
-            if attempt == 2 || self.multigrid.is_none() {
+        let failed = self.multigrid.as_ref().is_some_and(|mg| mg.failures > 0);
+        let solid = self.scale.len() == 5;
+        // Attempt 2 has aggregates and patches made for this very matrix, and 3 wide
+        // patches. In 2-D those do not help.
+        let (mut attempt, mut planned) = (0, false);
+        while attempt < if failed { 2 } else { 3 + usize::from(solid) } {
+            let wide = attempt == 3 || self.multigrid.as_ref().is_some_and(|mg| mg.wide);
+            if attempt >= 2 || self.multigrid.is_none() {
                 let (k, _) = self.scaled_system(rhs)?;
-                let plan = SchwarzPlan::new(&k, self.scale.len());
+                let plan = match wide {
+                    true => SchwarzPlan::wide(&k, self.scale.len()),
+                    false => SchwarzPlan::new(&k, self.scale.len()),
+                };
+                planned = true;
                 // free the memory first
                 *self.multigrid = None;
                 let matrix = asm.device_buffers().0;
@@ -344,7 +357,8 @@ impl<'c> Step<'_, 'c> {
                     solver,
                     fresh: None,
                     last: 10,
-                    failed: false,
+                    wide,
+                    failures: 0,
                 });
             }
             let mg = self.multigrid.as_mut().expect("made above");
@@ -375,7 +389,7 @@ impl<'c> Step<'_, 'c> {
                         mg.fresh = Some(s.iterations);
                     }
                     if s.converged {
-                        mg.failed = false;
+                        mg.failures = 0;
                         return Ok(Some(iterations));
                     }
                 }
@@ -383,9 +397,19 @@ impl<'c> Step<'_, 'c> {
                 Err(e) => return Err(e),
             }
             mg.fresh = None;
+            attempt = match (planned && solid, wide) {
+                (true, false) => 3,
+                (true, true) => break,
+                _ => attempt + 1,
+            };
         }
         if let Some(mg) = self.multigrid {
-            mg.failed = true;
+            mg.failures += 1;
+            if mg.failures >= MAX_FAILURES {
+                let reason = format!("it failed for {MAX_FAILURES} systems in a row");
+                self.linear.unavailable = Some(reason);
+                self.context = None;
+            }
         }
         Ok(None)
     }
@@ -798,15 +822,17 @@ impl<'c> NavierStokes<'c> {
     /// node.
     fn average_viscous_flux(&self) -> Result<Vec<f64>> {
         let flux = self.data.field("viscous_flux")?;
-        let n = flux.ncomp();
+        let n = self.data.field("flow_viscous")?.ncomp();
         let mut sum = vec![0.0; self.data.num_nodes() * n];
         let mut count = vec![0.0; self.data.num_nodes()];
         for e in 0..self.data.num_elements() {
             let nodes = self.data.element_nodes(e).iter().map(|&n| n as usize);
-            for node in nodes {
+            // one value for the element, or one for each node
+            let values = flux.entity(e).chunks(n).cycle();
+            for (node, values) in nodes.zip(values) {
                 count[node] += self.size[e];
                 let sum = sum[node * n..].iter_mut();
-                (sum.zip(flux.entity(e))).for_each(|(s, f)| *s += self.size[e] * f);
+                (sum.zip(values)).for_each(|(s, f)| *s += self.size[e] * f);
             }
         }
         for (s, c) in sum.chunks_exact_mut(n).zip(&count) {

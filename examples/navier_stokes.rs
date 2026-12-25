@@ -1,20 +1,38 @@
 //! Fluid dynamics with the Navier-Stokes equations: liquids and gases, Newtonian or
 //! not, at low and high Mach numbers, all with the same element and solver.
 //!
-//! Run: `cargo run --release --example navier_stokes [--case <name>] [--dim 3]
-//! [--mach <M>] [--re <Re>] [--fluid <name>] [--index <n>] [--bingham <Bn>]
-//! [--time <lambda>] [nx ny] [--end <t>] [--dt <step>] [--f64] [--cpu] [--verbose]`
+//! Run: `cargo run --release --example navier_stokes [--case <name>] [--domain box]
+//! [--dim 3] [--shape <name>] [--mach <M>] [--re <Re>] [--fluid <name>] [--index <n>]
+//! [--bingham <Bn>] [--time <lambda>] [nx ny [nz]] [--end <t>] [--dt <step>] [--f64]
+//! [--cpu] [--verbose]`
 //!
 //! | `--case` | flow | compared with | cells |
 //! |---|---|---|---|
 //! | `cylinder` (default) | around a cylinder: vortex street, bow shock | stagnation pressure | 80x60, around and away from it |
+//! | `tunnel` | around a cylinder in a channel with walls | benchmark of Schaefer and Turek | 64x10, around it and to the square mesh |
 //! | `cavity` | driven by a sliding lid | – | 64x64 |
 //! | `channel` | between plates, driven by pressure | exact profile, any fluid | 8x32 |
 //! | `wedge` | supersonic, turned by 15 degrees, no friction | exact oblique shock | 90x60 |
 //!
+//! The domain is a rectangle, except for `cylinder`: there it is a circle of 40
+//! diameters, or with `--domain box` the rectangle from (-8, -8) to (20, 8), whose sides
+//! have no friction, with the cylinder at (0, 0) and 64x10 cells as in `tunnel`.
+//!
 //! With `--dim 3` the cylinder becomes a sphere, by default with 6x10x10 cells around
 //! it and 16 away from it (`nx ny` are the 10 and the 16), and the cavity a cube of
-//! 20x20x20 cells. The others are 2-D.
+//! 20x20x20 cells. The others, and the cylinder with `--domain box`, are extruded in the
+//! direction z in `nz` layers. The sides there have no friction, but are walls in
+//! `tunnel`, whose section is a square.
+//!
+//! | `--shape` | element |
+//! |---|---|
+//! | `q4` (default), `q8`, `q9` | quadrilaterals |
+//! | `h8` (default with `--dim 3`), `h20`, `h27` | hexahedra |
+//! | `t4`, `t10` | tetrahedra, six for each hexahedron |
+//!
+//! The shape implies `--dim`. The quadratic ones (all but `q4`, `h8` and `t4`) have by
+//! default half as many cells in each direction, so about as many nodes. They are more
+//! accurate in smooth flow, but overshoot more at a shock.
 //!
 //! `--mach 0` (default, but 2.5 for `wedge`) is an incompressible liquid. Everything
 //! above is an ideal gas with `gamma = 1.4` and the Prandtl number 0.72.
@@ -33,6 +51,10 @@
 //! -- --re 100                                     vortex street in a liquid, drag 1.35, Strouhal number 0.166
 //! -- --re 100 --mach 0.2                          nearly the same in a gas
 //! -- --re 500 --mach 3                            bow shock
+//! -- --re 100 --domain box                        vortex street in a rectangle
+//! -- --case tunnel                                drag 5.5795 in the benchmark
+//! -- --case tunnel --shape q9                     the same with quadratic elements
+//! -- --case tunnel --re 100                       vortex street between walls
 //! -- --re 500 --mach 3 --fluid power-law          the same in a shear thinning gas
 //! -- --re 40 --fluid carreau --index 0.4          shear thinning reduces the drag
 //! -- --case channel --fluid bingham --bingham 4   a plug that moves like a solid
@@ -40,13 +62,14 @@
 //! -- --dim 3 --re 100                             sphere, drag about 1.09
 //! -- --dim 3 --re 100 --mach 2                    bow shock of a sphere
 //! -- --dim 3 --case cavity --re 400
+//! -- --case tunnel --dim 3
 //! -- --case wedge --mach 4
 //! ```
 //!
 //! # Units
 //!
-//! The density and temperature of the stream, its speed (or that of the lid, or the
-//! largest one in the channel) and the size of the body or domain are 1. So the viscosity is `1 / Re`, the sound speed
+//! The density and temperature of the stream, its speed (or that of the lid, the
+//! largest one in the channel, or the mean one in the tunnel) and the size of the body or domain are 1. So the viscosity is `1 / Re`, the sound speed
 //! `1 / M`, and the forces on the cylinder are `Cd / 2` and `Cl / 2`. `p` is relative
 //! to the stream.
 //!
@@ -77,6 +100,7 @@ const TURN: f64 = 15.0;
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
     Cylinder,
+    Tunnel,
     Cavity,
     Channel,
     Wedge,
@@ -92,7 +116,10 @@ enum Fluid {
 
 struct Args {
     case: Case,
+    /// Rectangular domain around the cylinder.
+    boxed: bool,
     dim: usize,
+    shape: Shape,
     name: String,
     fluid: Fluid,
     mach: f64,
@@ -100,7 +127,7 @@ struct Args {
     index: f64,
     bingham: f64,
     lambda: f64,
-    cells: [usize; 2],
+    cells: [usize; 3],
     end: f64,
     dt: Option<f64>,
     f64: bool,
@@ -111,7 +138,9 @@ struct Args {
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         case: Case::Cylinder,
+        boxed: false,
         dim: 2,
+        shape: Shape::Q4,
         name: "cylinder".into(),
         fluid: Fluid::Newtonian,
         mach: 0.0,
@@ -119,7 +148,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         index: 0.5,
         bingham: 1.0,
         lambda: 1.0,
-        cells: [0; 2],
+        cells: [0; 3],
         end: 120.0,
         dt: None,
         f64: false,
@@ -127,6 +156,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         verbose: false,
     };
     let (mut cells, mut mach, mut re) = (Vec::new(), None, None);
+    let (mut dim, mut shape, mut domain) = (None, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -139,6 +169,7 @@ fn parse_args() -> std::result::Result<Args, String> {
                 a.name = value()?;
                 a.case = match a.name.as_str() {
                     "cylinder" => Case::Cylinder,
+                    "tunnel" => Case::Tunnel,
                     "cavity" => Case::Cavity,
                     "channel" => Case::Channel,
                     "wedge" => Case::Wedge,
@@ -156,10 +187,25 @@ fn parse_args() -> std::result::Result<Args, String> {
                 }
             }
             "--dim" => {
-                a.dim = match value()?.as_str() {
-                    "2" => 2,
-                    "3" => 3,
+                dim = match value()?.as_str() {
+                    "2" => Some(2),
+                    "3" => Some(3),
                     s => return Err(format!("--dim {s}: must be 2 or 3")),
+                }
+            }
+            "--shape" => {
+                let name = value()?.replace("hex8", "h8");
+                let found = (Shape::ALL.into_iter()).find(|s| s.name().eq_ignore_ascii_case(&name));
+                shape = Some(found.ok_or_else(|| {
+                    let names = Shape::ALL.map(|s| s.name()).join(", ");
+                    format!("unknown shape {name}, there are {names}")
+                })?);
+            }
+            "--domain" => {
+                domain = match value()?.as_str() {
+                    "round" => Some(false),
+                    "box" => Some(true),
+                    s => return Err(format!("--domain {s}: must be round or box")),
                 }
             }
             "--mach" => mach = Some(number(value()?)?),
@@ -178,39 +224,66 @@ fn parse_args() -> std::result::Result<Args, String> {
             },
         }
     }
-    if a.dim == 3 && !matches!(a.case, Case::Cylinder | Case::Cavity) {
-        return Err("--dim 3 is for the cases cylinder and cavity".into());
+    a.dim = dim.or(shape.map(Shape::dim)).unwrap_or(2);
+    a.shape = shape.unwrap_or(if a.dim == 3 { Shape::H8 } else { Shape::Q4 });
+    if a.shape.dim() != a.dim {
+        return Err(format!("{} is not a shape in {}-D", a.shape.name(), a.dim));
     }
+    if domain.is_some() && a.case != Case::Cylinder {
+        return Err("--domain is for the case cylinder; the others are rectangles".into());
+    }
+    a.boxed = domain == Some(true) || a.case == Case::Tunnel;
+    let solid = a.dim == 3;
+    let sphere = solid && a.case == Case::Cylinder && !a.boxed;
     let (default_mach, default_re, default_cells) = match a.case {
-        Case::Cylinder if a.dim == 3 => (0.0, 40.0, [10, 16]),
-        Case::Cylinder => (0.0, 40.0, [80, 60]),
-        Case::Cavity if a.dim == 3 => (0.0, 100.0, [20, 20]),
-        Case::Cavity => (0.0, 100.0, [64, 64]),
-        Case::Channel => (0.0, 10.0, [8, 32]),
-        Case::Wedge => (2.5, 1.0, [90, 60]),
+        Case::Cylinder if sphere => (0.0, 40.0, [10, 16, 0]),
+        Case::Cylinder if solid => (0.0, 40.0, [32, 6, 4]),
+        Case::Cylinder if a.boxed => (0.0, 40.0, [64, 10, 0]),
+        Case::Cylinder => (0.0, 40.0, [80, 60, 0]),
+        Case::Tunnel if solid => (0.0, 20.0, [32, 6, 12]),
+        Case::Tunnel => (0.0, 20.0, [64, 10, 0]),
+        Case::Cavity if solid => (0.0, 100.0, [20; 3]),
+        Case::Cavity => (0.0, 100.0, [64, 64, 0]),
+        Case::Channel => (0.0, 10.0, [8, 32, 2]),
+        Case::Wedge if solid => (2.5, 1.0, [60, 40, 2]),
+        Case::Wedge => (2.5, 1.0, [90, 60, 0]),
     };
     a.mach = mach.unwrap_or(default_mach);
     a.re = re.unwrap_or(default_re);
+    let default_cells = match a.shape.is_quadratic() {
+        true => default_cells.map(|n| n / 2),
+        false => default_cells,
+    };
     a.cells = match cells[..] {
         [] => default_cells,
-        [nx, ny] => [nx, ny],
+        [nx, ny] if a.case == Case::Cavity => [nx, ny, nx],
+        [nx, ny] => [nx, ny, default_cells[2]],
+        [nx, ny, nz] if solid && !sphere => [nx, ny, nz],
+        _ if solid && !sphere => return Err("give two or three numbers of cells".into()),
         _ => return Err("give two numbers of cells".into()),
     };
     if a.re <= 0.0 || a.index <= 0.0 || a.lambda <= 0.0 || a.dt == Some(0.0) {
         return Err("--re, --index, --time and --dt must be positive".into());
     }
-    if a.case == Case::Channel && a.mach > 0.0 {
-        return Err("the exact profile of the channel is for a liquid, --mach 0".into());
+    if matches!(a.case, Case::Channel | Case::Tunnel) && a.mach > 0.0 {
+        return Err(format!("the {} is for a liquid, --mach 0", a.name));
     }
-    let least = if a.dim == 3 { 2 } else { 8 };
-    if a.case == Case::Cylinder && (a.cells[0] < least || a.cells[1] < 4) {
-        return Err(format!("the body needs at least {least}x4 cells"));
+    if matches!(a.case, Case::Cylinder | Case::Tunnel) {
+        let [around, away, _] = a.cells;
+        let least = if sphere { 2 } else { 8 };
+        if around < least || away < 2 {
+            return Err(format!("the body needs at least {least}x2 cells"));
+        }
+        if a.boxed && !around.is_multiple_of(4) {
+            return Err("the number of cells around the body must be a multiple of 4".into());
+        }
     }
-    if a.dim == 3 && a.case == Case::Cylinder {
-        a.name = "sphere".into();
-    }
-    if a.dim == 3 && a.case == Case::Cavity {
-        a.name = "cube".into();
+    if solid {
+        a.name = match a.case {
+            Case::Cylinder if sphere => "sphere".into(),
+            Case::Cavity => "cube".into(),
+            _ => format!("{}_3d", a.name),
+        };
     }
     if a.case == Case::Wedge {
         if a.fluid != Fluid::Newtonian || re.is_some() {
@@ -292,15 +365,38 @@ fn channel_speed(a: &Args, g: f64, y: f64) -> f64 {
         .sum()
 }
 
+/// Rectangle around the cylinder: the ranges of x and y, and the depth in 3-D.
+fn domain(a: &Args) -> ([f64; 2], [f64; 2], f64) {
+    match (a.case, a.dim) {
+        (Case::Tunnel, 2) => ([-2.0, 20.0], [-2.0, 2.1], 0.0),
+        (Case::Tunnel, _) => ([-5.0, 20.0], [-2.0, 2.1], 4.1),
+        _ => ([-8.0, 20.0], [-8.0, 8.0], 2.0),
+    }
+}
+
 fn mesh(a: &Args) -> (Vec<f64>, Vec<u32>) {
-    let [nx, ny] = a.cells;
+    let [nx, ny, nz] = a.cells;
+    if a.boxed {
+        let (x, y, depth) = domain(a);
+        let growth = if a.case == Case::Tunnel { 1.0 } else { 1.2 };
+        let mesh = mesh_gen::CylinderInBox {
+            radius: 0.5,
+            half: 1.0,
+            x,
+            y,
+            n_around: nx,
+            n_radial: ny,
+            growth: [1.04, growth],
+        };
+        return mesh.mesh(a.shape, nz, depth);
+    }
     let size = match a.case {
-        Case::Cylinder => {
+        Case::Cylinder | Case::Tunnel => {
             // elements next to the body a third as long as they are wide
             let around = if a.dim == 3 { 4 * nx } else { nx };
             let first = std::f64::consts::PI / around as f64 / 3.0;
             let length = |g: f64| first * (0..ny).map(|j| g.powi(j as i32)).sum::<f64>();
-            let (mut low, mut high) = (1.0, 3.0);
+            let (mut low, mut high) = (1.0, 1e3);
             for _ in 0..60 {
                 let mid = 0.5 * (low + high);
                 if length(mid) < FAR - 0.5 {
@@ -309,19 +405,17 @@ fn mesh(a: &Args) -> (Vec<f64>, Vec<u32>) {
                     high = mid;
                 }
             }
-            return match a.dim {
+            let corners = match a.dim {
                 3 => mesh_gen::shell_h8(nx, ny, [0.5, FAR], low),
                 _ => mesh_gen::ring_q4(nx, ny, [0.5, FAR], low),
             };
+            return mesh_gen::convert(a.shape, corners, mesh_gen::on_circles);
         }
-        Case::Cavity if a.dim == 3 => {
-            return mesh_gen::box_mesh(Shape::H8, [nx, ny, nx], [1.0; 3]);
-        }
-        Case::Cavity => [1.0, 1.0, 0.0],
-        Case::Channel => [2.0, 1.0, 0.0],
-        Case::Wedge => [1.5, 1.0, 0.0],
+        Case::Cavity => [1.0; 3],
+        Case::Channel => [2.0, 1.0, nz as f64 / ny as f64],
+        Case::Wedge => [1.5, 1.0, nz as f64 / ny as f64],
     };
-    mesh_gen::box_mesh(Shape::Q4, [nx, ny, 0], size)
+    mesh_gen::box_mesh(a.shape, a.cells, size)
 }
 
 struct Output {
@@ -387,45 +481,109 @@ fn prescribe_velocity(ns: &mut NavierStokes, nodes: &[usize], u: [f64; 2]) -> Re
     Ok(())
 }
 
-/// Or a sphere.
+/// `a == b` for coordinates.
+fn at(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+/// Largest coordinate in the direction z, 0 in 2-D.
+fn depth(ns: &NavierStokes) -> f64 {
+    let x = ns.data().coords();
+    (x.data.chunks(ns.data().dim)).fold(0.0, |m: f64, x| m.max(x.get(2).map_or(0.0, |z| *z)))
+}
+
+/// In 3-D, no flow through the sides at the lowest and highest z, and no friction.
+fn slip_sides(ns: &mut NavierStokes) -> Result<()> {
+    if ns.data().dim == 3 {
+        let end = depth(ns);
+        let sides = ns.nodes_where(|x| at(x[2], 0.0) || at(x[2], end));
+        ns.prescribe(&sides, Unknown::Velocity(2), |_| 0.0)?;
+    }
+    Ok(())
+}
+
+/// Nodes with the coordinates x and, in 3-D, z, and their y, ascending.
+fn column(ns: &NavierStokes, x: f64, z: f64) -> Vec<(f64, usize)> {
+    let coords = ns.data().coords();
+    let on = |p: &[f64]| at(p[0], x) && p.get(2).is_none_or(|p| at(*p, z));
+    let mut nodes: Vec<(f64, usize)> = (ns.nodes_where(on).into_iter())
+        .map(|i| (coords.get(i, 1), i))
+        .collect();
+    nodes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    nodes
+}
+
+/// Around a cylinder or a sphere, in a round or rectangular domain or between walls.
 fn cylinder(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
-    // nodes on the body, and its area seen from the front
-    let (n, front) = match a.dim {
-        3 => (6 * a.cells[0].pow(2) + 2, std::f64::consts::FRAC_PI_4),
-        _ => (a.cells[0], 1.0),
+    let tunnel = a.case == Case::Tunnel;
+    let ([left, right], [bottom, top], deep) = domain(a);
+    // the axis of a cylinder has the direction z
+    let axes = if a.boxed { 2 } else { a.dim };
+    let radius = |x: &[f64]| x[..axes].iter().map(|x| x * x).sum::<f64>().sqrt();
+    let body = ns.nodes_where(|x| at(radius(x), 0.5));
+    // area seen from the front
+    let front = match (a.boxed, a.dim) {
+        (_, 2) => 1.0,
+        (true, _) => deep,
+        _ => std::f64::consts::FRAC_PI_4,
     };
-    let body: Vec<usize> = (0..n).collect();
-    let far = a.cells[1] * n..(a.cells[1] + 1) * n;
-    let x = |i: usize| ns.data().coords().get(i, 0);
-    // at the sides the stream runs along the boundary; that must not be an outflow,
-    // as fluid could enter there without a prescribed temperature
-    let end = if a.mach > 1.0 { 0.0 } else { 0.5 * FAR };
-    let (inflow, outflow): (Vec<usize>, Vec<usize>) = far.partition(|&i| x(i) < end);
+    let (inflow, outflow) = if a.boxed {
+        let inflow = ns.nodes_where(|x| at(x[0], left));
+        (inflow, ns.nodes_where(|x| at(x[0], right)))
+    } else {
+        // at the sides the stream runs along the boundary; that must not be an outflow,
+        // as fluid could enter there without a prescribed temperature
+        let end = if a.mach > 1.0 { 0.0 } else { 0.5 * FAR };
+        let far = |x: &[f64]| (radius(x) - FAR).abs() < 1e-6;
+        let inflow = ns.nodes_where(|x| far(x) && x[0] < end);
+        (inflow, ns.nodes_where(|x| far(x) && x[0] >= end))
+    };
+    let stream = |x: &[f64]| {
+        let part = |x: f64, size: f64| 6.0 * x * (size - x) / (size * size);
+        match tunnel {
+            true => part(x[1] - bottom, top - bottom) * x.get(2).map_or(1.0, |z| part(*z, deep)),
+            false => 1.0,
+        }
+    };
     // a small asymmetry starts the vortex street sooner
     ns.set_state(|x| FlowState {
         velocity: [
-            1.0,
+            stream(x),
             0.2 * (-(x[0] - 1.5).powi(2) - x[1..].iter().map(|x| x * x).sum::<f64>()).exp(),
             0.0,
         ],
         temperature: 1.0,
         ..Default::default()
     })?;
-    prescribe_velocity(ns, &body, [0.0; 2])?;
+    if a.boxed {
+        let sides = ns.nodes_where(|x| at(x[1], bottom) || at(x[1], top));
+        ns.prescribe(&sides, Unknown::Velocity(1), |_| 0.0)?;
+        slip_sides(ns)?;
+    }
     prescribe_velocity(ns, &inflow, [1.0, 0.0])?;
+    ns.prescribe(&inflow, Unknown::Velocity(0), stream)?;
+    if tunnel {
+        let walls = ns.nodes_where(|x| {
+            let side = |z: &f64| at(*z, 0.0) || at(*z, deep);
+            at(x[1], bottom) || at(x[1], top) || x.get(2).is_some_and(side)
+        });
+        prescribe_velocity(ns, &walls, [0.0; 2])?;
+    }
+    prescribe_velocity(ns, &body, [0.0; 2])?;
     ns.prescribe(&inflow, Unknown::Temperature, |_| 1.0)?;
     let p_nodes = if a.mach > 1.0 { &inflow } else { &outflow };
     ns.prescribe(p_nodes, Unknown::Pressure, |_| 0.0)?;
 
     let coefficients = |ns: &NavierStokes| ns.force(&body).map(|f| 2.0 * f / front);
     // the wake of a liquid becomes unsteady at Re = 47, that of a sphere at about 270
-    let critical = if a.dim == 3 { 250.0 } else { 45.0 };
+    let sphere = axes == 3;
+    let critical = if sphere { 250.0 } else { 45.0 };
     if a.mach > 1.0 || a.re <= critical {
         steady(ns, a.dt.unwrap_or(0.05))?;
         out.vtk(ns)?;
         let c = coefficients(ns);
         println!("drag coefficient {:.4}, lift coefficient {:.4}", c[0], c[1]);
-        if a.dim == 3 && a.mach == 0.0 && a.fluid == Fluid::Newtonian {
+        if sphere && a.mach == 0.0 && a.fluid == Fluid::Newtonian {
             let fit = 24.0 / a.re * (1.0 + 0.15 * a.re.powf(0.687));
             println!("drag of a sphere after Schiller and Naumann {fit:.4}");
         }
@@ -480,12 +638,30 @@ fn cylinder(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
             _ => println!("no vortex street so far; a longer --end may show one"),
         }
     }
-    // the node that faces the stream, if there is one
-    let ahead = |x: &[f64]| x[0] < 0.0 && x[1..].iter().all(|x| x.abs() < 1e-9);
-    if let Some(i) = ns.nodes_where(ahead).into_iter().find(|i| *i < n) {
+    // at the nodes in front of the body and behind it, if there are some
+    let state = ns.state();
+    let middle = depth(ns) / 2.0;
+    let pressure = |x: f64| {
+        let on = |p: &[f64]| {
+            let z = p.get(2).copied().unwrap_or(0.0);
+            at(p[0], x) && at(p[1], 0.0) && (sphere || at(z, middle))
+        };
+        ns.nodes_where(on).first().map(|i| state[*i].pressure)
+    };
+    if tunnel {
+        if let (Some(front), Some(back)) = (pressure(-0.5), pressure(0.5)) {
+            println!("pressure difference from front to back {:.4}", front - back);
+        }
+        if a.re == 20.0 && a.fluid == Fluid::Newtonian {
+            let known = match a.dim {
+                2 => "drag 5.5795, lift 0.0106, pressure difference 2.9380",
+                _ => "drag 6.1853, lift 0.0094",
+            };
+            println!("benchmark: {known}");
+        }
+    } else if let Some(front) = pressure(-0.5) {
         println!(
-            "pressure at the front {:.4}, without friction {:.4}",
-            ns.state()[i].pressure,
+            "pressure at the front {front:.4}, without friction {:.4}",
             stagnation_pressure(a.mach)
         );
     }
@@ -501,11 +677,11 @@ fn cavity(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
         temperature: 1.0,
         ..Default::default()
     })?;
-    let walls = ns.nodes_where(|x| x.iter().any(|&x| x == 0.0 || x == 1.0));
+    let walls = ns.nodes_where(|x| x.iter().any(|&x| at(x, 0.0) || at(x, 1.0)));
     // without the edges, where fluid would leak
     let lid = ns.nodes_where(|x| {
-        let edge = |x: f64| x == 0.0 || x == 1.0;
-        x[1] == 1.0 && !edge(x[0]) && !x.get(2).is_some_and(|z| edge(*z))
+        let edge = |x: f64| at(x, 0.0) || at(x, 1.0);
+        at(x[1], 1.0) && !edge(x[0]) && !x.get(2).is_some_and(|z| edge(*z))
     });
     prescribe_velocity(ns, &walls, [0.0; 2])?;
     prescribe_velocity(ns, &lid, [1.0, 0.0])?;
@@ -515,26 +691,21 @@ fn cavity(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
     }
     steady(ns, a.dt.unwrap_or(0.2))?;
     out.vtk(ns)?;
-    let [nx, ny] = a.cells;
+    let [x, z] = [a.cells[0], a.cells[2]].map(|n| (n / 2) as f64 / n.max(1) as f64);
     let state = ns.state();
-    let rows: Vec<Vec<f64>> = (0..=ny)
-        .map(|j| {
-            let plane = if a.dim == 3 {
-                nx / 2 * (nx + 1) * (ny + 1)
-            } else {
-                0
-            };
-            let s = state[plane + nx / 2 + (nx + 1) * j];
-            vec![j as f64 / ny as f64, s.velocity[0], s.velocity[1]]
-        })
+    let rows: Vec<Vec<f64>> = (column(ns, x, z).into_iter())
+        .map(|(y, i)| vec![y, state[i].velocity[0], state[i].velocity[1]])
         .collect();
     out.csv("y,u,v", &rows)?;
     let lowest = rows.iter().min_by(|a, b| a[1].total_cmp(&b[1]));
     let lowest = lowest.expect("the mesh has nodes");
     println!(
-        "on the vertical line at {} = {}: lowest u {:.4} at y = {:.3}",
-        if a.dim == 3 { "x = z" } else { "x" },
-        (nx / 2) as f64 / nx as f64,
+        "on the vertical line at x = {x}{}: lowest u {:.4} at y = {:.3}",
+        if a.dim == 3 {
+            format!(", z = {z}")
+        } else {
+            String::new()
+        },
         lowest[1],
         lowest[0]
     );
@@ -561,30 +732,27 @@ fn channel(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
         temperature: 1.0,
         ..Default::default()
     })?;
-    let walls = ns.nodes_where(|x| x[1] == 0.0 || x[1] == 1.0);
-    let inlet = ns.nodes_where(|x| x[0] == 0.0);
-    let outlet = ns.nodes_where(|x| x[0] == 2.0);
+    let walls = ns.nodes_where(|x| at(x[1], 0.0) || at(x[1], 1.0));
+    let inlet = ns.nodes_where(|x| at(x[0], 0.0));
+    let outlet = ns.nodes_where(|x| at(x[0], 2.0));
     for ends in [&inlet, &outlet] {
         ns.prescribe(ends, Unknown::Velocity(1), |_| 0.0)?;
     }
     prescribe_velocity(ns, &walls, [0.0; 2])?;
+    slip_sides(ns)?;
     ns.prescribe(&inlet, Unknown::Pressure, |_| 2.0 * gradient)?;
     ns.prescribe(&outlet, Unknown::Pressure, |_| 0.0)?;
     ns.prescribe(&inlet, Unknown::Temperature, |_| 1.0)?;
     steady(ns, a.dt.unwrap_or(0.5))?;
     out.vtk(ns)?;
-    let [nx, ny] = a.cells;
+    let middle = 2.0 * (a.cells[0] / 2) as f64 / a.cells[0] as f64;
     let state = ns.state();
-    let rows: Vec<Vec<f64>> = (0..=ny)
-        .map(|j| {
-            let y = j as f64 / ny as f64;
-            let u = state[nx / 2 + (nx + 1) * j].velocity[0];
-            vec![y, u, channel_speed(a, gradient, y - 0.5)]
-        })
+    let rows: Vec<Vec<f64>> = (column(ns, middle, 0.0).into_iter())
+        .map(|(y, i)| vec![y, state[i].velocity[0], channel_speed(a, gradient, y - 0.5)])
         .collect();
     out.csv("y,u,exact", &rows)?;
     println!("\n      y         u     exact");
-    for r in rows.iter().step_by((ny / 16).max(1)) {
+    for r in rows.iter().step_by((rows.len() / 16).max(1)) {
         println!("{:7.4}  {:8.5}  {:8.5}", r[0], r[1], r[2]);
     }
     let error = (rows.iter()).fold(0.0, |m: f64, r| m.max((r[1] - r[2]).abs()));
@@ -595,7 +763,7 @@ fn channel(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
     println!(
         "friction on the walls {:.5}, driving force {:.5}",
         ns.force(&walls)[0],
-        2.0 * gradient
+        2.0 * gradient * if a.dim == 3 { depth(ns) } else { 1.0 }
     );
     Ok(())
 }
@@ -609,35 +777,33 @@ fn wedge(ns: &mut NavierStokes, a: &Args, out: &mut Output) -> Result<()> {
         temperature: 1.0,
         ..Default::default()
     })?;
-    let wall = ns.nodes_where(|x| x[1] == 0.0);
-    let inflow = ns.nodes_where(|x| x[0] == 0.0 || x[1] == 1.0);
+    let wall = ns.nodes_where(|x| at(x[1], 0.0));
+    let inflow = ns.nodes_where(|x| at(x[0], 0.0) || at(x[1], 1.0));
     ns.prescribe(&wall, Unknown::Velocity(1), |_| 0.0)?;
+    slip_sides(ns)?;
     prescribe_velocity(ns, &inflow, stream)?;
     ns.prescribe(&inflow, Unknown::Pressure, |_| 0.0)?;
     ns.prescribe(&inflow, Unknown::Temperature, |_| 1.0)?;
     steady(ns, a.dt.unwrap_or(0.05))?;
     out.vtk(ns)?;
     let (angle, jump) = oblique_shock(a.mach).expect("checked with the arguments");
-    let [nx, ny] = a.cells;
-    let i = 5 * nx / 6; // a column of nodes that crosses the shock
+    // a column of nodes that crosses the shock
+    let x = 1.5 * (5 * a.cells[0] / 6) as f64 / a.cells[0] as f64;
     let state = ns.state();
     let reference = 1.0 / (GAMMA * a.mach * a.mach);
-    let rows: Vec<Vec<f64>> = (0..=ny)
-        .map(|j| {
-            let p = 1.0 + state[i + (nx + 1) * j].pressure / reference;
-            vec![j as f64 / ny as f64, p]
-        })
+    let rows: Vec<Vec<f64>> = (column(ns, x, 0.0).into_iter())
+        .map(|(y, i)| vec![y, 1.0 + state[i].pressure / reference])
         .collect();
     out.csv("y,p", &rows)?;
     let half = 0.5 * (1.0 + jump);
     let crossing = (rows.windows(2)).find(|r| r[0][1] >= half && r[1][1] < half);
     let Some([l, r]) = crossing else {
-        println!("no shock at x = {}", 1.5 * i as f64 / nx as f64);
+        println!("no shock at x = {x}");
         return Ok(());
     };
     let y = l[0] + (r[0] - l[0]) * (l[1] - half) / (l[1] - r[1]);
-    let found = (y / (1.5 * i as f64 / nx as f64)).atan().to_degrees();
-    let behind = rows[(0.25 * y * ny as f64) as usize][1];
+    let found = (y / x).atan().to_degrees();
+    let behind = rows[rows.partition_point(|r| r[0] < 0.25 * y)][1];
     println!(
         "shock angle to the stream {:.2} degrees, exact {:.2}",
         found + TURN,
@@ -658,12 +824,12 @@ fn main() -> Result<()> {
         1.0 / a.re
     };
 
-    let shape = if a.dim == 3 { Shape::H8 } else { Shape::Q4 };
+    let shape = a.shape;
     let mut plugins = PluginManager::new();
     let mut values = Vec::new();
     let mut add = |law: Box<dyn ViscosityLaw>, v: &[(&'static str, f64)]| {
         values.extend_from_slice(v);
-        plugins.add(FlowPlugin::from_box(shape, law)?)?;
+        plugins.add(FlowPlugin::from_box(shape, law))?;
         Ok::<_, Error>(())
     };
     let law = match a.fluid {
@@ -752,14 +918,14 @@ fn main() -> Result<()> {
     let mut ns = NavierStokes::new(data, plugins, ctx.as_ref().map(|c| (c, precision)))?;
     let timer = Instant::now();
     match a.case {
-        Case::Cylinder => cylinder(&mut ns, &a, &mut out)?,
+        Case::Cylinder | Case::Tunnel => cylinder(&mut ns, &a, &mut out)?,
         Case::Cavity => cavity(&mut ns, &a, &mut out)?,
         Case::Channel => channel(&mut ns, &a, &mut out)?,
         Case::Wedge => wedge(&mut ns, &a, &mut out)?,
     }
     let l = ns.linear_stats();
     if let Some(reason) = &l.unavailable {
-        println!("multigrid not available: {reason}");
+        println!("multigrid not used any more: {reason}");
     }
     match l.setups {
         0 => println!(

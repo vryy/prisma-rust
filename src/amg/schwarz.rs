@@ -26,7 +26,8 @@ pub const OWNED: usize = 4;
 pub const DAMPING: f64 = 0.7;
 /// Couplings of at least this part of the strongest one of the node are strong.
 const STRONG: f64 = 0.25;
-/// The same for the neighbours in a patch, where nodes have many of them (3-D).
+/// The same for the neighbours in a patch, where nodes have many of them (3-D and
+/// quadratic elements).
 const PATCH_STRONG: f64 = 0.6;
 const MANY: usize = 12;
 /// A level with at most this many nodes is solved exactly.
@@ -186,7 +187,7 @@ fn strong_neighbours(a: &Blocks, strength: &[f64], part: f64) -> Vec<Vec<(u32, f
 }
 
 /// Grow patches along the strongest couplings.
-fn patches(a: &Blocks, strength: &[f64]) -> (Lists, Vec<u32>) {
+fn patches(a: &Blocks, strength: &[f64], part: f64) -> (Lists, Vec<u32>) {
     let n = a.pattern.len();
     let m = a.size;
     let mut taken = vec![false; n];
@@ -219,7 +220,7 @@ fn patches(a: &Blocks, strength: &[f64]) -> (Lists, Vec<u32>) {
         let mut around: Vec<(u32, f64)> = Vec::new();
         for &o in &patch {
             let row = a.row(o as usize);
-            let part = if row.len() > MANY { PATCH_STRONG } else { 0.0 };
+            let part = if row.len() > MANY { part } else { 0.0 };
             let most = row.clone().fold(0.0, |m: f64, s| m.max(strength[s]));
             for s in row {
                 let j = a.pattern.idx[s];
@@ -247,6 +248,16 @@ impl SchwarzPlan {
     /// from [`CsrPattern::from_mesh`](crate::CsrPattern::from_mesh), with the
     /// Dirichlet conditions applied.
     pub fn new<'a>(a: impl Into<CsrRef<'a>>, block: usize) -> Self {
+        Self::with_part(a, block, PATCH_STRONG)
+    }
+
+    /// With all neighbours in the patches, also those with a weak coupling. The setup
+    /// takes several times as long and needs more memory, but H20 elements require it.
+    pub fn wide<'a>(a: impl Into<CsrRef<'a>>, block: usize) -> Self {
+        Self::with_part(a, block, 0.0)
+    }
+
+    fn with_part<'a>(a: impl Into<CsrRef<'a>>, block: usize, part: f64) -> Self {
         let a: CsrRef<'a> = a.into();
         let m = block;
         let n = a.nrows / m;
@@ -303,7 +314,7 @@ impl SchwarzPlan {
                 *g = count as u32; // a node without neighbours
                 count += 1;
             }
-            (coarsest.patches, coarsest.owned) = patches(&a, &strength);
+            (coarsest.patches, coarsest.owned) = patches(&a, &strength, part);
             if count as f64 > 0.7 * n as f64 || levels.len() + 1 >= MAX_LEVELS {
                 // does not get smaller; smooth only
                 levels.push(coarsest);

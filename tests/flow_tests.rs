@@ -6,7 +6,7 @@ use prisma::elements::{FlowPlugin, Shape};
 use prisma::flow::*;
 use prisma::gpu::{GpuAssembler, GpuContext, GpuGmres, Precision};
 use prisma::materials::{CarreauYasuda, HerschelBulkley, Newtonian, Sutherland, ViscosityLaw};
-use prisma::mesh_gen::{box_mesh, ring_q4};
+use prisma::mesh_gen::{CylinderInBox, box_mesh, ring_q4};
 use prisma::*;
 
 /// Deterministic pseudo random number in [-1, 1).
@@ -37,9 +37,7 @@ fn setup(
     data.add_block("fluid", shape.num_nodes(), &conn, &[&kernel])
         .unwrap();
     let mut plugins = PluginManager::new();
-    plugins
-        .add(FlowPlugin::from_box(shape, law).unwrap())
-        .unwrap();
+    plugins.add(FlowPlugin::from_box(shape, law)).unwrap();
     plugins.setup(&mut data).unwrap();
     for (name, v) in fields {
         data.field_mut(name).unwrap().fill(*v);
@@ -59,7 +57,15 @@ fn solver(
 /// Distorted mesh, different material in every element, arbitrary state with a Mach
 /// number of the order of 1 for a gas.
 fn arbitrary(shape: Shape, law: Box<dyn ViscosityLaw>, gas: bool) -> (GlobalData, PluginManager) {
-    let (mut data, plugins) = setup(shape, box_mesh(shape, [2; 3], [1.0; 3]), law, &[]);
+    let (mut data, plugins) = {
+        // large elements need no second one: every pair of nodes is in one of them
+        let n = if shape.dim() == 3 && shape.is_quadratic() {
+            1
+        } else {
+            2
+        };
+        setup(shape, box_mesh(shape, [n; 3], [1.0; 3]), law, &[])
+    };
     let x = &mut data.field_mut("coords").unwrap().data;
     (x.iter_mut().enumerate()).for_each(|(i, x)| *x += 0.05 * rnd(i));
     let m = shape.dim() + 2;
@@ -114,7 +120,7 @@ fn arbitrary(shape: Shape, law: Box<dyn ViscosityLaw>, gas: bool) -> (GlobalData
 
 #[test]
 fn tangent_is_the_derivative_of_the_residual() {
-    for shape in [Shape::Q4, Shape::H8] {
+    for shape in Shape::ALL {
         for (i, gas) in (0..4).flat_map(|i| [(i, false), (i, true)]) {
             let law = laws().into_iter().nth(i).unwrap();
             let what = format!("{shape:?} {} gas: {gas}", law.name());
@@ -158,10 +164,14 @@ fn gpu_matches_cpu() {
             assert!((a - b).abs() <= tol * scale, "{what}: {a} {b}");
         }
     };
-    for shape in [Shape::Q4, Shape::H8] {
+    for shape in Shape::ALL {
         // every law once, and both fluids; compiling the shaders takes most of the time
         for (i, law) in laws().into_iter().enumerate() {
             let gas = i < 2;
+            // one law is enough for the other shapes
+            if !matches!(shape, Shape::Q4 | Shape::H8) && i != shape.num_nodes() % 4 {
+                continue;
+            }
             let name = law.name().to_string();
             let (mut data, plugins) = arbitrary(shape, law, gas);
             let (k, r) = cpu::assemble(&mut data, &plugins).unwrap();
@@ -187,7 +197,7 @@ fn gpu_matches_cpu() {
 /// Without walls a uniform flow must not notice the mesh.
 #[test]
 fn uniform_flow_is_preserved_on_a_distorted_mesh() {
-    for (shape, gas) in [(Shape::Q4, true), (Shape::H8, true), (Shape::Q4, false)] {
+    for (shape, gas) in Shape::ALL.into_iter().flat_map(|s| [(s, true), (s, false)]) {
         let (mut data, plugins) = arbitrary(shape, Box::new(CarreauYasuda), gas);
         let m = shape.dim() + 2;
         for name in ["displacement", "flow_old", "flow_old2", "flow_frozen"] {
@@ -240,8 +250,9 @@ fn at_rest(temperature: f64) -> impl Fn(&[f64]) -> FlowState {
 }
 
 /// Exact solution of the steady Navier-Stokes equations (Kovasznay, 1948).
-#[test]
-fn converges_with_second_order() {
+/// Kovasznay's exact flow behind a grid at Re = 40, on `n` x `2 n` cells, one deep in
+/// 3-D: the errors of the velocity and the pressure.
+fn kovasznay(shape: Shape, n: usize) -> [f64; 2] {
     let (re, pi2) = (40.0, 2.0 * std::f64::consts::PI);
     let l = 0.5 * re - (0.25 * re * re + pi2 * pi2).sqrt();
     let u = move |x: &[f64]| {
@@ -249,36 +260,102 @@ fn converges_with_second_order() {
         let e = (l * x[0]).exp();
         [1.0 - e * c, l / pi2 * e * s]
     };
-    let error = [16, 32].map(|n| {
-        let (mut coords, conn) = box_mesh(Shape::Q4, [n, 2 * n, 0], [1.0, 2.0, 0.0]);
-        coords.iter_mut().for_each(|x| *x -= 0.5);
-        let fields = [("viscosity", 1.0 / re)];
-        let mut ns = solver(Shape::Q4, (coords, conn), Newtonian, &fields);
-        ns.set_state(at_rest(1.0)).unwrap();
-        let edge = |v: f64, a: f64, b: f64| (v - a).abs() < 1e-9 || (v - b).abs() < 1e-9;
-        let rim = ns.nodes_where(|x| edge(x[0], -0.5, 0.5) || edge(x[1], -0.5, 1.5));
-        velocity(&mut ns, &rim, u);
-        ns.prescribe(&rim, Unknown::Temperature, |_| 1.0).unwrap();
-        ns.prescribe(&rim[..1], Unknown::Pressure, |_| 0.0).unwrap();
-        ns.steady(&SteadyOptions::new(1.0)).unwrap();
-        let p = |x: &[f64]| -0.5 * (2.0 * l * x[0]).exp();
-        let (mut eu, mut ep) = (0.0, 0.0);
-        let state = ns.state();
-        // the pressure is unique up to a constant
-        let x = || ns.data().coords().data.chunks(2);
-        let shift =
-            (x().zip(&state).map(|(x, s)| s.pressure - p(x)).sum::<f64>()) / state.len() as f64;
-        for (x, s) in x().zip(&state) {
-            let e = u(x);
-            eu += (s.velocity[0] - e[0]).powi(2) + (s.velocity[1] - e[1]).powi(2);
-            ep += (s.pressure - p(x) - shift).powi(2);
+    let (dim, depth) = (shape.dim(), 1.0 / n as f64);
+    let (mut coords, conn) = box_mesh(shape, [n, 2 * n, 1], [1.0, 2.0, depth]);
+    for x in coords.chunks_mut(dim) {
+        x[..2].iter_mut().for_each(|x| *x -= 0.5);
+    }
+    let mut ns = solver(shape, (coords, conn), Newtonian, &[("viscosity", 1.0 / re)]);
+    ns.set_state(at_rest(1.0)).unwrap();
+    let edge = |v: f64, a: f64, b: f64| (v - a).abs() < 1e-9 || (v - b).abs() < 1e-9;
+    let rim = ns.nodes_where(|x| edge(x[0], -0.5, 0.5) || edge(x[1], -0.5, 1.5));
+    velocity(&mut ns, &rim, u);
+    if dim == 3 {
+        let sides = ns.nodes_where(|x| edge(x[2], 0.0, depth));
+        for nodes in [&rim, &sides] {
+            ns.prescribe(nodes, Unknown::Velocity(2), |_| 0.0).unwrap();
         }
-        [eu, ep].map(|e: f64| (e / state.len() as f64).sqrt())
-    });
-    let order = [0, 1].map(|i| (error[0][i] / error[1][i]).log2());
-    assert!(order[0] > 1.9, "velocity: {error:?}");
-    assert!(order[1] > 1.8, "pressure: {error:?}");
-    assert!(error[1][0] < 1e-3, "{error:?}");
+    }
+    ns.prescribe(&rim, Unknown::Temperature, |_| 1.0).unwrap();
+    ns.prescribe(&rim[..1], Unknown::Pressure, |_| 0.0).unwrap();
+    ns.steady(&SteadyOptions::new(1.0)).unwrap();
+    let p = |x: &[f64]| -0.5 * (2.0 * l * x[0]).exp();
+    let (mut eu, mut ep) = (0.0, 0.0);
+    let state = ns.state();
+    // the pressure is unique up to a constant
+    let x = || ns.data().coords().data.chunks(dim);
+    let shift = (x().zip(&state).map(|(x, s)| s.pressure - p(x)).sum::<f64>()) / state.len() as f64;
+    for (x, s) in x().zip(&state) {
+        let e = u(x);
+        eu += (s.velocity[0] - e[0]).powi(2) + (s.velocity[1] - e[1]).powi(2);
+        ep += (s.pressure - p(x) - shift).powi(2);
+    }
+    [eu, ep].map(|e: f64| (e / state.len() as f64).sqrt())
+}
+
+#[test]
+fn converges_with_the_order_of_the_shape() {
+    for (shape, n, least, largest) in [
+        (Shape::Q4, 16, [1.9, 1.8], 1e-3),
+        (Shape::Q8, 8, [3.0, 3.0], 1.5e-4),
+        (Shape::Q9, 8, [3.0, 3.0], 1.5e-4),
+        (Shape::T10, 4, [3.0, 3.0], 4e-3),
+        (Shape::H20, 4, [3.0, 3.0], 3e-3),
+    ] {
+        let error = [n, 2 * n].map(|n| kovasznay(shape, n));
+        let order = [0, 1].map(|i| (error[0][i] / error[1][i]).log2());
+        eprintln!("{shape:?}: {error:?}, order {order:?}");
+        assert!(order[0] > least[0], "{shape:?} velocity: {error:?}");
+        assert!(order[1] > least[1], "{shape:?} pressure: {error:?}");
+        assert!(error[1][0] < largest, "{shape:?} {error:?}");
+    }
+}
+
+/// Benchmark 2D-1 of Schaefer and Turek (1996), in units of the diameter and the mean
+/// speed: drag 5.5795, lift 0.0106.
+#[test]
+fn cylinder_in_a_channel_matches_the_benchmark() {
+    for (shape, n, tol) in [
+        (Shape::Q4, [48, 8], 0.04),
+        (Shape::Q8, [24, 4], 0.03),
+        (Shape::Q9, [24, 4], 0.03),
+    ] {
+        let mesh = CylinderInBox {
+            radius: 0.5,
+            half: 1.0,
+            x: [-2.0, 20.0],
+            y: [-2.0, 2.1],
+            n_around: n[0],
+            n_radial: n[1],
+            growth: [1.05, 1.0],
+        };
+        let mesh = mesh.mesh(shape, 0, 0.0);
+        let mut ns = solver(shape, mesh, Newtonian, &[("viscosity", 0.05)]);
+        let at = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let inflow = ns.nodes_where(|x| at(x[0], -2.0));
+        let outflow = ns.nodes_where(|x| at(x[0], 20.0));
+        let walls = ns.nodes_where(|x| at(x[1], -2.0) || at(x[1], 2.1));
+        let body = ns.nodes_where(|x| at(x[0].hypot(x[1]), 0.5));
+        assert_eq!(body.len(), 48);
+        let speed = |x: &[f64]| 6.0 * (x[1] + 2.0) * (2.1 - x[1]) / 4.1f64.powi(2);
+        ns.set_state(|x| FlowState {
+            velocity: [speed(x), 0.0, 0.0],
+            temperature: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        velocity(&mut ns, &inflow, |x| [speed(x), 0.0]);
+        velocity(&mut ns, &walls, |_| [0.0; 2]);
+        velocity(&mut ns, &body, |_| [0.0; 2]);
+        ns.prescribe(&inflow, Unknown::Temperature, |_| 1.0)
+            .unwrap();
+        ns.prescribe(&outflow, Unknown::Pressure, |_| 0.0).unwrap();
+        ns.steady(&SteadyOptions::new(0.1)).unwrap();
+        let [drag, lift, _] = ns.force(&body).map(|f| 2.0 * f);
+        eprintln!("{shape:?}: drag {drag:.4}, lift {lift:.4}");
+        assert!((drag - 5.5795).abs() < tol, "{shape:?} {drag}");
+        assert!((lift - 0.0106).abs() < 2e-3, "{shape:?} {lift}");
+    }
 }
 
 fn cavity(n: usize, re: f64, fields: &[(&str, f64)], temperature: f64) -> NavierStokes<'static> {
@@ -748,9 +825,6 @@ fn failed_step_leaves_the_state_unchanged() {
 
 #[test]
 fn unsuitable_models_are_rejected() {
-    for shape in [Shape::T4, Shape::T10, Shape::Q8, Shape::Q9, Shape::H20] {
-        assert!(FlowPlugin::new(shape, Newtonian).is_err());
-    }
     let mesh = || box_mesh(Shape::Q4, [2, 2, 0], [1.0; 3]);
     for (name, v) in [
         ("density", 0.0),
@@ -769,9 +843,7 @@ fn unsuitable_models_are_rejected() {
     data.add_block("fluid", 4, &conn, &["q4_flow_newtonian"])
         .unwrap();
     let mut plugins = PluginManager::new();
-    plugins
-        .add(FlowPlugin::new(Shape::Q4, Newtonian).unwrap())
-        .unwrap();
+    plugins.add(FlowPlugin::new(Shape::Q4, Newtonian)).unwrap();
     assert!(plugins.setup(&mut data).is_err());
 }
 
@@ -849,11 +921,23 @@ fn gpu_multigrid_solves_with_few_iterations_on_any_mesh() {
         precisions.push((Precision::F64, 1e-8));
     }
     for (precision, rtol) in precisions {
-        for (shape, sizes) in [(Shape::Q4, [16, 32, 64]), (Shape::H8, [4, 6, 8])] {
+        for (shape, sizes) in [
+            (Shape::Q4, [16, 32, 64]),
+            (Shape::Q8, [8, 16, 32]),
+            (Shape::Q9, [8, 16, 32]),
+            (Shape::H8, [4, 6, 8]),
+            (Shape::T4, [4, 6, 8]),
+            (Shape::T10, [2, 3, 4]),
+            (Shape::H20, [2, 3, 4]),
+            (Shape::H27, [2, 3, 4]),
+        ] {
             let iterations = sizes.map(|n| {
                 let (k, b) = linear_system(shape, n);
                 let m = shape.dim() + 2;
-                let plan = SchwarzPlan::new(&k, m);
+                let plan = match shape {
+                    Shape::H20 => SchwarzPlan::wide(&k, m),
+                    _ => SchwarzPlan::new(&k, m),
+                };
                 let g = GpuGmres::new(&ctx, &k.pattern, &plan, None, precision).unwrap();
                 g.upload_matrix(&k.values).unwrap();
                 // any scaling gives the solution of the same system
@@ -886,11 +970,17 @@ fn gpu_multigrid_solves_with_few_iterations_on_any_mesh() {
                 s.iterations
             });
             eprintln!("{precision:?} {shape:?} {sizes:?}: {iterations:?} iterations");
+            // aggregates are less suited to elements without a node in the middle
+            let (growth, most) = if shape == Shape::Q8 {
+                (3, 100)
+            } else {
+                (2, 60)
+            };
             assert!(
-                iterations[2] < 2 * iterations[0] + 5,
+                iterations[2] < growth * iterations[0] + 5,
                 "{shape:?} {iterations:?}"
             );
-            assert!(iterations[2] < 60, "{shape:?} {iterations:?}");
+            assert!(iterations[2] < most, "{shape:?} {iterations:?}");
         }
     }
 }
