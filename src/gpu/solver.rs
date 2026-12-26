@@ -1,9 +1,10 @@
-//! Preconditioned conjugate gradients on the GPU, with point-Jacobi or
-//! smoothed-aggregation AMG preconditioning.
+//! Preconditioned conjugate gradients ([`GpuPcg`]) and MINRES ([`GpuMinres`]) on
+//! the GPU, with point-Jacobi or smoothed-aggregation AMG preconditioning. MINRES is
+//! for symmetric matrices that are not positive definite.
 //!
 //! The AMG hierarchy is built on the host ([`Amg`]) and uploaded once; every
-//! PCG iteration then runs on the device: SpMV, the Chebyshev / Jacobi V-cycle,
-//! dot products and even the CG scalars `α`, `β`. Iterations are submitted in
+//! iteration then runs on the device: SpMV, the Chebyshev / Jacobi V-cycle,
+//! dot products and even the scalars, such as `α` and `β` of CG. Iterations are submitted in
 //! batches; the host only reads back a few scalars per batch to test
 //! convergence.
 //!
@@ -15,8 +16,8 @@
 //! @binding(1) storage  index arena   u32: row pointers + column indices of every matrix
 //! @binding(2) storage  value arena   real: matrix values, D⁻¹ per level, smoother
 //!                                    coefficients, dense coarse inverse
-//! @binding(3) storage  vector arena  real: PCG vectors and V-cycle work vectors
-//! @binding(4) storage  scalars       real: rz, pᵀAp, rᵀr, α, β, tolerance, status
+//! @binding(3) storage  vector arena  real: PCG or MINRES vectors and V-cycle work vectors
+//! @binding(4) storage  scalars       real: dot products, coefficients, tolerance, status
 //! @binding(5) storage  partial sums  real: per-workgroup dot-product partials
 //! ```
 //!
@@ -62,7 +63,12 @@ const S_DONE: usize = 7;
 const S_ITER: usize = 8;
 const S_BB: u32 = 9;
 const S_RTOL2: usize = 10;
-const N_SCALARS: usize = 16;
+// MINRES uses the slots 7, 8 and 10 in the same way, and
+const S_GAMMA2: u32 = 0;
+const S_DELTA: u32 = 1;
+const S_ETA: usize = 14;
+const S_ETA0: usize = 25;
+const N_SCALARS: usize = 32;
 
 /// Uniform block of one dispatch.
 #[repr(C)]
@@ -100,9 +106,15 @@ enum Kernel {
     CgUpdateXr,
     CgBeta,
     CgUpdateP,
+    MrInit,
+    MrDirection,
+    MrCoefficients,
+    MrLanczos,
+    MrRotate,
+    MrUpdate,
 }
 
-const KERNELS: [(Kernel, &str); 14] = [
+const KERNELS: [(Kernel, &str); 20] = [
     (Kernel::SpmvRow, "spmv_row"),
     (Kernel::SpmvVec, "spmv_vec"),
     (Kernel::DenseMv, "dense_mv"),
@@ -117,6 +129,12 @@ const KERNELS: [(Kernel, &str); 14] = [
     (Kernel::CgUpdateXr, "cg_update_xr"),
     (Kernel::CgBeta, "cg_beta"),
     (Kernel::CgUpdateP, "cg_update_p"),
+    (Kernel::MrInit, "mr_init"),
+    (Kernel::MrDirection, "mr_direction"),
+    (Kernel::MrCoefficients, "mr_coefficients"),
+    (Kernel::MrLanczos, "mr_lanczos"),
+    (Kernel::MrRotate, "mr_rotate"),
+    (Kernel::MrUpdate, "mr_update"),
 ];
 
 const SHADER: &str = r#"
@@ -309,7 +327,108 @@ fn cg_update_p(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= p.n) { return; }
     vv[p.v1 + i] = vv[p.v0 + i] + sc[5] * vv[p.v1 + i];
 }
+
+// MINRES, as in `solver::minres_with`. Scalars: 0 γ² = z·v from the last dot product,
+// 1 δ = u·Au, 7 status and 8 iterations as for CG, 10 tolerance², 11 γ, 12 γ of the
+// last iteration, 13 status before this iteration, 14 η, 15 c, 16 c_old, 17 s,
+// 18 s_old, 19 δ/γ, 20 γ/γ_old, 21 a1, 22 a2, 23 a3, 24 step of x, 25 η at the start.
+// |η| is the residual in the norm of the preconditioner.
+@compute @workgroup_size(1)
+fn mr_init() {
+    let g2 = sc[0];
+    sc[7] = real(0.0);
+    if (!(g2 > real(0.0))) { sc[7] = real(2.0); }
+    let g = sqrt(max(g2, real(0.0)));
+    sc[11] = g;
+    sc[12] = real(1.0);
+    sc[14] = g;
+    sc[25] = g;
+    sc[15] = real(1.0);
+    sc[16] = real(1.0);
+    sc[17] = real(0.0);
+    sc[18] = real(0.0);
+    sc[8] = real(0.0);
+}
+
+// u = z / γ      (z = v0, u = v1)
+@compute @workgroup_size(256)
+fn mr_direction(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n || sc[7] != real(0.0)) { return; }
+    vv[p.v1 + i] = vv[p.v0 + i] / sc[11];
+}
+
+@compute @workgroup_size(1)
+fn mr_coefficients() {
+    sc[13] = sc[7];
+    if (sc[7] != real(0.0)) { return; }
+    sc[19] = sc[1] / sc[11];
+    sc[20] = sc[11] / sc[12];
+}
+
+// v, v_old = Au - δ/γ v - γ/γ_old v_old, v      (Au = v0, v = v1, v_old = v2)
+@compute @workgroup_size(256)
+fn mr_lanczos(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n || sc[13] != real(0.0)) { return; }
+    let v = vv[p.v1 + i];
+    vv[p.v1 + i] = vv[p.v0 + i] - sc[19] * v - sc[20] * vv[p.v2 + i];
+    vv[p.v2 + i] = v;
+}
+
+@compute @workgroup_size(1)
+fn mr_rotate() {
+    if (sc[13] != real(0.0)) { return; }
+    let delta = sc[1];
+    let gamma = sc[11];
+    let next = sqrt(max(sc[0], real(0.0)));
+    let a0 = sc[15] * delta - sc[16] * sc[17] * gamma;
+    let a1 = sqrt(a0 * a0 + next * next);
+    if (!(a1 > real(0.0))) { sc[7] = real(2.0); sc[13] = real(2.0); return; }
+    sc[21] = a1;
+    sc[22] = sc[17] * delta + sc[16] * sc[15] * gamma;
+    sc[23] = sc[18] * gamma;
+    sc[16] = sc[15];
+    sc[15] = a0 / a1;
+    sc[18] = sc[17];
+    sc[17] = next / a1;
+    sc[24] = sc[15] * sc[14];
+    sc[14] = -sc[17] * sc[14];
+    sc[12] = gamma;
+    sc[11] = next;
+    sc[8] = sc[8] + real(1.0);
+    if (sc[14] * sc[14] <= sc[10] * sc[25] * sc[25] || next == real(0.0)) { sc[7] = real(1.0); }
+}
+
+// w, w_old = (u - a3 w_old - a2 w) / a1, w ; x += step w
+// (u = v0, w = v1, w_old = v2, x = v3)
+@compute @workgroup_size(256)
+fn mr_update(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n || sc[13] != real(0.0)) { return; }
+    let w = vv[p.v1 + i];
+    let next = (vv[p.v0 + i] - sc[23] * vv[p.v2 + i] - sc[22] * w) / sc[21];
+    vv[p.v1 + i] = next;
+    vv[p.v2 + i] = w;
+    vv[p.v3 + i] = vv[p.v3 + i] + sc[24] * next;
+}
 "#;
+
+/// The iteration recorded for the device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Method {
+    Cg,
+    Minres,
+}
+
+impl Method {
+    fn name(self) -> &'static str {
+        match self {
+            Method::Cg => "PCG",
+            Method::Minres => "MINRES",
+        }
+    }
+}
 
 /// Preconditioner applied on the device.
 pub enum GpuPreconditioner<'h> {
@@ -320,19 +439,20 @@ pub enum GpuPreconditioner<'h> {
     Amg(&'h Amg<'h>),
 }
 
-/// Result of one device PCG run.
+/// Result of one device PCG or MINRES run.
 #[derive(Clone, Copy, Debug)]
 pub struct GpuCgStats {
     pub iterations: usize,
-    /// Recursively updated residual ‖r‖/‖b‖ (in device precision).
+    /// Recursively updated residual ‖r‖/‖b‖ (in device precision). For MINRES,
+    /// relative to the initial residual, in the norm of the preconditioner.
     pub rel_residual: f64,
     pub converged: bool,
 }
 
-/// Result of [`GpuPcg::solve`].
+/// Result of [`GpuPcg::solve`] and [`GpuMinres::solve`].
 #[derive(Clone, Copy, Debug)]
 pub struct GpuSolveStats {
-    /// PCG iterations on the device, summed over all refinement steps.
+    /// Iterations on the device, summed over all refinement steps.
     pub iterations: usize,
     /// Device solves (1 in f64; usually 2–3 in f32).
     pub refinements: usize,
@@ -616,6 +736,7 @@ enum DevCoarse {
 /// PCG on the GPU. Build once per matrix (and hierarchy), solve many times.
 pub struct GpuPcg<'c> {
     ctx: &'c GpuContext,
+    method: Method,
     precision: Precision,
     n: usize,
     vec_buf: wgpu::Buffer,
@@ -626,6 +747,8 @@ pub struct GpuPcg<'c> {
     iter: Vec<Cmd>,
     x_off: u32,
     b_off: u32,
+    /// Vectors that are zero at the start.
+    zeroed: Vec<u32>,
     batch: usize,
     inner_rtol: f64,
     setup_seconds: f64,
@@ -642,6 +765,16 @@ impl<'c> GpuPcg<'c> {
         k: &CsrMatrix,
         pre: GpuPreconditioner<'_>,
         precision: Precision,
+    ) -> Result<Self> {
+        Self::with_method(ctx, k, pre, precision, Method::Cg)
+    }
+
+    fn with_method(
+        ctx: &'c GpuContext,
+        k: &CsrMatrix,
+        pre: GpuPreconditioner<'_>,
+        precision: Precision,
+        method: Method,
     ) -> Result<Self> {
         if precision == Precision::F64 && !ctx.supports_f64() {
             return Err(Error::Gpu(format!(
@@ -823,23 +956,49 @@ impl<'c> GpuPcg<'c> {
         // ---- record: initialisation and one iteration ----
         let mut init = Vec::new();
         let mut iter = Vec::new();
-        bld.spmv(&mut init, &kmat, x, r, b, 2);
-        Self::record_precond(&mut bld, &mut init, &prec, r, z, nu)?;
-        bld.vec_op(&mut init, Kernel::Copy, nu, [z, pv, 0, 0], 0, 0, 0);
-        bld.dot(&mut init, nu, r, z, S_RZ);
-        bld.dot(&mut init, nu, b, b, S_BB);
-        bld.dot(&mut init, nu, r, r, S_RR);
-        bld.scalar(&mut init, Kernel::CgInit);
+        let mut zeroed = Vec::new();
+        match method {
+            Method::Cg => {
+                bld.spmv(&mut init, &kmat, x, r, b, 2);
+                Self::record_precond(&mut bld, &mut init, &prec, r, z, nu)?;
+                bld.vec_op(&mut init, Kernel::Copy, nu, [z, pv, 0, 0], 0, 0, 0);
+                bld.dot(&mut init, nu, r, z, S_RZ);
+                bld.dot(&mut init, nu, b, b, S_BB);
+                bld.dot(&mut init, nu, r, r, S_RR);
+                bld.scalar(&mut init, Kernel::CgInit);
 
-        bld.spmv(&mut iter, &kmat, pv, ap, 0, 0);
-        bld.dot(&mut iter, nu, pv, ap, S_PAP);
-        bld.scalar(&mut iter, Kernel::CgAlpha);
-        bld.vec_op(&mut iter, Kernel::CgUpdateXr, nu, [x, r, pv, ap], 0, 0, 0);
-        bld.dot(&mut iter, nu, r, r, S_RR);
-        Self::record_precond(&mut bld, &mut iter, &prec, r, z, nu)?;
-        bld.dot(&mut iter, nu, r, z, S_RZ_NEW);
-        bld.scalar(&mut iter, Kernel::CgBeta);
-        bld.vec_op(&mut iter, Kernel::CgUpdateP, nu, [z, pv, 0, 0], 0, 0, 0);
+                bld.spmv(&mut iter, &kmat, pv, ap, 0, 0);
+                bld.dot(&mut iter, nu, pv, ap, S_PAP);
+                bld.scalar(&mut iter, Kernel::CgAlpha);
+                bld.vec_op(&mut iter, Kernel::CgUpdateXr, nu, [x, r, pv, ap], 0, 0, 0);
+                bld.dot(&mut iter, nu, r, r, S_RR);
+                Self::record_precond(&mut bld, &mut iter, &prec, r, z, nu)?;
+                bld.dot(&mut iter, nu, r, z, S_RZ_NEW);
+                bld.scalar(&mut iter, Kernel::CgBeta);
+                bld.vec_op(&mut iter, Kernel::CgUpdateP, nu, [z, pv, 0, 0], 0, 0, 0);
+            }
+            Method::Minres => {
+                // the preconditioner reads v from r
+                let (v, u, au) = (r, pv, ap);
+                let [v_old, w, w_old] = std::array::from_fn(|_| bld.vector(n));
+                zeroed = vec![v_old, w, w_old];
+                bld.spmv(&mut init, &kmat, x, v, b, 2);
+                Self::record_precond(&mut bld, &mut init, &prec, v, z, nu)?;
+                bld.dot(&mut init, nu, z, v, S_GAMMA2);
+                bld.scalar(&mut init, Kernel::MrInit);
+
+                let ops = &mut iter;
+                bld.vec_op(ops, Kernel::MrDirection, nu, [z, u, 0, 0], 0, 0, 0);
+                bld.spmv(ops, &kmat, u, au, 0, 0);
+                bld.dot(ops, nu, u, au, S_DELTA);
+                bld.scalar(ops, Kernel::MrCoefficients);
+                bld.vec_op(ops, Kernel::MrLanczos, nu, [au, v, v_old, 0], 0, 0, 0);
+                Self::record_precond(&mut bld, ops, &prec, v, z, nu)?;
+                bld.dot(ops, nu, z, v, S_GAMMA2);
+                bld.scalar(ops, Kernel::MrRotate);
+                bld.vec_op(ops, Kernel::MrUpdate, nu, [u, w, w_old, x], 0, 0, 0);
+            }
+        }
 
         // ---- buffers ----
         let pb = precision.bytes();
@@ -1016,7 +1175,11 @@ impl<'c> GpuPcg<'c> {
             MemSpace::Device,
             vec_buf.size() as usize,
             format!(
-                "{real}: PCG x, b, r, z, p, Ap + V-cycle work vectors ({} entries)",
+                "{real}: {} + V-cycle work vectors ({} entries)",
+                match method {
+                    Method::Cg => "PCG x, b, r, z, p, Ap",
+                    Method::Minres => "MINRES x, b, z, u, Au, v (2), w (2)",
+                },
                 bld.vec_len
             ),
         );
@@ -1045,6 +1208,8 @@ impl<'c> GpuPcg<'c> {
 
         Ok(Self {
             ctx,
+            method,
+            zeroed,
             precision,
             n,
             vec_buf,
@@ -1187,6 +1352,10 @@ impl<'c> GpuPcg<'c> {
             self.x_off as u64 * pb,
             &self.precision.encode(x.iter().copied()),
         );
+        let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+        for &v in &self.zeroed {
+            enc.clear_buffer(&self.vec_buf, v as u64 * pb, Some(self.n as u64 * pb));
+        }
         let mut sc = [0.0; N_SCALARS];
         sc[S_RTOL2] = rtol * rtol;
         q.write_buffer(
@@ -1195,7 +1364,6 @@ impl<'c> GpuPcg<'c> {
             &self.precision.encode(sc.iter().copied()),
         );
 
-        let mut enc = self.ctx.device.create_command_encoder(&Default::default());
         self.encode_pass(&mut enc, &self.init, 1);
         q.submit([enc.finish()]);
         let mut status;
@@ -1214,18 +1382,26 @@ impl<'c> GpuPcg<'c> {
             q.submit([enc.finish()]);
         }
         if status == 2.0 {
+            let why = match self.method {
+                Method::Cg => "pᵀAp ≤ 0: matrix or preconditioner not SPD",
+                Method::Minres => "singular matrix or preconditioner not SPD",
+            };
             return Err(Error::Solver(format!(
-                "GPU PCG breakdown after {iters} iterations (pᵀAp ≤ 0: matrix or preconditioner not SPD)"
+                "GPU {} breakdown after {iters} iterations ({why})",
+                self.method.name()
             )));
         }
         let raw =
             self.ctx
                 .read_buffer(&self.vec_buf, self.x_off as u64 * pb, self.n as u64 * pb)?;
         x.copy_from_slice(&self.precision.decode(&raw));
-        let bb = sc_now[S_BB as usize].max(f64::MIN_POSITIVE);
+        let ratio = |a: f64, b: f64| a / b.max(f64::MIN_POSITIVE);
         Ok(GpuCgStats {
             iterations: iters,
-            rel_residual: (sc_now[S_RR as usize] / bb).sqrt(),
+            rel_residual: match self.method {
+                Method::Cg => ratio(sc_now[S_RR as usize], sc_now[S_BB as usize]).sqrt(),
+                Method::Minres => ratio(sc_now[S_ETA].abs(), sc_now[S_ETA0]),
+            },
             converged: status == 1.0,
         })
     }
@@ -1276,7 +1452,8 @@ impl<'c> GpuPcg<'c> {
             }
             if total >= max_iter || solves >= 100 {
                 return Err(Error::Solver(format!(
-                    "GPU PCG did not converge: ‖r‖/‖b‖ = {rel:.2e} after {total} iterations, {solves} device solves"
+                    "GPU {} did not converge: ‖r‖/‖b‖ = {rel:.2e} after {total} iterations, {solves} device solves",
+                    self.method.name()
                 )));
             }
             let inner = match self.precision {
@@ -1289,5 +1466,66 @@ impl<'c> GpuPcg<'c> {
             solves += 1;
             crate::amg::sparse::axpy(1.0, &c, x);
         }
+    }
+}
+
+/// MINRES on the GPU, for symmetric matrices with eigenvalues of both signs, on which
+/// [`GpuPcg`] breaks down. The device counterpart of
+/// [`solver::minres_with`](crate::solver::minres_with); everything else is as for
+/// [`GpuPcg`].
+///
+/// The preconditioner must be positive definite: [`GpuPreconditioner::Amg`] with
+/// [`AmgOptions::indefinite`](crate::amg::AmgOptions::indefinite), or Jacobi if the
+/// diagonal is positive.
+pub struct GpuMinres<'c>(GpuPcg<'c>);
+
+impl<'c> GpuMinres<'c> {
+    /// Upload `k` (and the AMG hierarchy) and record the iteration. `k` must be the
+    /// matrix the hierarchy was built from.
+    pub fn new(
+        ctx: &'c GpuContext,
+        k: &CsrMatrix,
+        pre: GpuPreconditioner<'_>,
+        precision: Precision,
+    ) -> Result<Self> {
+        GpuPcg::with_method(ctx, k, pre, precision, Method::Minres).map(Self)
+    }
+
+    /// Solve `k x = b` to `‖b − k x‖ ≤ rtol‖b‖`, measured in f64 on the host, with
+    /// iterative refinement as in [`GpuPcg::solve`]. Near a singular matrix, as at a
+    /// limit point, round-off can stop it earlier, so check `rel_residual`.
+    pub fn solve(
+        &self,
+        k: &CsrMatrix,
+        b: &[f64],
+        x: &mut [f64],
+        rtol: f64,
+        max_iter: usize,
+    ) -> Result<GpuSolveStats> {
+        self.0.solve(k, b, x, rtol, max_iter)
+    }
+    /// See [`GpuPcg::set_batch`].
+    pub fn set_batch(&mut self, iterations: usize) {
+        self.0.set_batch(iterations);
+    }
+    /// See [`GpuPcg::set_f32_inner_rtol`].
+    pub fn set_f32_inner_rtol(&mut self, rtol: f64) {
+        self.0.set_f32_inner_rtol(rtol);
+    }
+    pub fn precision(&self) -> Precision {
+        self.0.precision()
+    }
+    pub fn setup_seconds(&self) -> f64 {
+        self.0.setup_seconds()
+    }
+    pub fn description(&self) -> &str {
+        self.0.description()
+    }
+    pub fn memory_report(&self) -> MemoryReport {
+        self.0.memory_report()
+    }
+    /// Persistent device memory of the solver in bytes.
+    pub fn device_bytes(&self) -> usize {
+        self.0.device_bytes()
     }
 }

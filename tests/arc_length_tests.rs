@@ -302,6 +302,15 @@ fn arch_on_the_gpu() {
         let e = difference(&limits(&path), &limits(&host));
         eprintln!("{precision:?}: {} steps, {e:.1e}", path.len());
         assert!(e < max_error, "{precision:?}: {e:e}");
+        if precision == Precision::F64 {
+            // the linear solver on the GPU too
+            let mut minres = statics::solve_amg_minres_gpu(&ctx, precision);
+            let path = arch().follow(1.0, &opts, Some(&asm), &mut minres);
+            assert!(path.iter().all(|p| p.0.linear_iterations > 0));
+            let e = difference(&limits(&path), &limits(&host));
+            eprintln!("MINRES on the GPU: {} steps, {e:.1e}", path.len());
+            assert!(e < 1e-5, "{e:e}");
+        }
     }
 }
 

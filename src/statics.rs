@@ -18,7 +18,7 @@ use crate::arc_length::{ArcLength, ArcLengthOptions, PathProblem, PathStep, Solv
 use crate::cpu;
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
-use crate::gpu::GpuAssembler;
+use crate::gpu::{GpuAssembler, GpuContext, GpuMinres, GpuPreconditioner, Precision};
 use crate::ldl::SparseLdl;
 use crate::newton::{self, Criterion, NewtonOptions, NewtonStats, NonlinearProblem};
 use crate::plugin::PluginManager;
@@ -294,27 +294,64 @@ pub fn solve_direct(
 
 /// MINRES with SA-AMG, for [`LoadPath::linear_solver`]. For symmetric `K`. Needs less
 /// memory than [`solve_direct`] on large compact meshes, but does not count the negative
-/// eigenvalues.
+/// eigenvalues. [`solve_amg_minres_gpu`] does the same on the GPU.
 pub fn solve_amg_minres(
     k: &CsrMatrix,
     data: &GlobalData,
     rhs: &[Vec<f64>],
     x: &mut [Vec<f64>],
 ) -> Result<Solved> {
-    let options = AmgOptions {
+    let mut amg = Amg::for_model(k, data, &indefinite_options())?;
+    each(rhs, x, |b, x| {
+        let s = solver::minres_with(k, b, x, &mut amg, MINRES_RTOL, MINRES_ITERATIONS)?;
+        Ok((s.iterations, s.rel_residual))
+    })
+}
+
+/// [`solve_amg_minres`] with the iteration on the GPU ([`GpuMinres`]) and the AMG setup
+/// on the CPU, for [`LoadPath::linear_solver`]. In f32, iterative refinement can fail
+/// close to a limit point, because rounding changes the smallest eigenvalue of `K`; the
+/// path then has to be followed in f64 or with another solver.
+#[allow(clippy::type_complexity)] // the arguments of `PathSolver`
+pub fn solve_amg_minres_gpu<'a>(
+    ctx: &'a GpuContext,
+    precision: Precision,
+) -> impl FnMut(&CsrMatrix, &GlobalData, &[Vec<f64>], &mut [Vec<f64>]) -> Result<Solved> + 'a {
+    move |k, data, rhs, x| {
+        let amg = Amg::for_model(k, data, &indefinite_options())?;
+        let minres = GpuMinres::new(ctx, k, GpuPreconditioner::Amg(&amg), precision)?;
+        each(rhs, x, |b, x| {
+            let s = minres.solve(k, b, x, MINRES_RTOL, MINRES_ITERATIONS)?;
+            Ok((s.iterations, s.rel_residual))
+        })
+    }
+}
+
+const MINRES_RTOL: f64 = 1e-9;
+const MINRES_ITERATIONS: usize = 5000;
+
+fn indefinite_options() -> AmgOptions {
+    AmgOptions {
         indefinite: true,
         ..Default::default()
-    };
-    let mut amg = Amg::for_model(k, data, &options)?;
+    }
+}
+
+/// Solve for every right-hand side with `solve`, which returns the iterations and the
+/// relative residual.
+fn each(
+    rhs: &[Vec<f64>],
+    x: &mut [Vec<f64>],
+    mut solve: impl FnMut(&[f64], &mut [f64]) -> Result<(usize, f64)>,
+) -> Result<Solved> {
     let mut iterations = 0;
     for (b, x) in rhs.iter().zip(x) {
-        let s = solver::minres_with(k, b, x, &mut amg, 1e-9, 5000)?;
-        iterations += s.iterations;
+        let (its, residual) = solve(b, x)?;
+        iterations += its;
         // round-off near a limit point is no problem, anything more is
-        if s.rel_residual > 1e-5 {
-            let r = s.rel_residual;
+        if residual > 1e-5 {
             return Err(Error::Solver(format!(
-                "MINRES stopped at a residual of {r:.1e}"
+                "MINRES stopped at a residual of {residual:.1e}"
             )));
         }
     }

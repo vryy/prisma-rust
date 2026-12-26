@@ -13,7 +13,8 @@ pub struct Args {
     pub cells: usize,
     /// Assemble on the CPU even if there is a GPU.
     cpu: bool,
-    /// Solve with MINRES and SA-AMG instead of the direct solver.
+    /// Solve with MINRES and SA-AMG instead of the direct solver, on the GPU if it
+    /// is used.
     minres: bool,
     /// Write a VTK file for every step.
     vtk: bool,
@@ -113,9 +114,10 @@ pub fn follow(
     println!("assembly  : {device}");
     println!(
         "solver    : {}",
-        match args.minres {
-            true => "MINRES with SA-AMG on the CPU",
-            false => "direct (LDL) on the CPU",
+        match (args.minres, &ctx) {
+            (true, Some(_)) => "MINRES with SA-AMG on the GPU, AMG setup on the CPU",
+            (true, None) => "MINRES with SA-AMG on the CPU",
+            (false, _) => "direct (LDL) on the CPU",
         }
     );
     println!(
@@ -142,9 +144,10 @@ an equilibrium, so Newton's method corrects displacement and load together.
         u: vec![0.0; dofs.len()],
     }];
     let mut steps: Vec<PathStep> = Vec::new();
-    let mut solver: Box<PathSolver> = match args.minres {
-        true => Box::new(statics::solve_amg_minres),
-        false => Box::new(statics::solve_direct),
+    let mut solver: Box<PathSolver> = match (args.minres, &ctx) {
+        (true, Some(ctx)) => Box::new(statics::solve_amg_minres_gpu(ctx, Precision::F64)),
+        (true, None) => Box::new(statics::solve_amg_minres),
+        (false, _) => Box::new(statics::solve_direct),
     };
     let mut path = LoadPath::new(data, plugins, fixed)?
         .gpu(asm.as_ref())
