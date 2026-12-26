@@ -181,7 +181,7 @@ pub struct Amg<'a> {
 impl<'a> Amg<'a> {
     /// Hierarchy for the stiffness of `data`'s model, with the near-nullspace
     /// chosen from the problem: rigid body modes when `ndof_per_node == dim`
-    /// (2-D/3-D elasticity), otherwise one constant per dof component.
+    /// (2-D/3-D elasticity) and with six dofs per node in 3-D (shells), otherwise one constant per dof component.
     ///
     /// Works on the full dof numbering as produced by
     /// [`apply_dirichlet`](crate::solver::apply_dirichlet): constrained rows,
@@ -192,6 +192,8 @@ impl<'a> Amg<'a> {
         let ndof = data.ndof_per_node;
         let ns = if ndof == data.dim && (ndof == 2 || ndof == 3) {
             NearNullspace::rigid_body_modes(&data.coords().data, data.dim)
+        } else if ndof == 6 && data.dim == 3 {
+            NearNullspace::shell_rigid_body_modes(&data.coords().data)
         } else {
             NearNullspace::constant(n, ndof)
         };

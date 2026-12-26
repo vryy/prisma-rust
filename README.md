@@ -38,6 +38,7 @@ src/
                   cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
                   embedded_crack (3-node triangle, plane stress; cohesive crack inside the element, SKON)
                   cracked_solid (the same for Q4 in plane stress, T4 and H8)
+                  shell         (4-node Reissner-Mindlin shell, MITC4, six dofs per node)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
                   plasticity    (von Mises with isotropic hardening, Johnson-Cook; small and finite strain)
@@ -207,6 +208,36 @@ plugins.add(SolidPlugin::from(Solid::new(Shape::Q4, LinearElastic).incompatible(
 * **Condensed.** The amplitudes are solved for within the element, always from zero. Nothing is stored, and `R` and `K` depend on the nodal displacement only.
 * **Accuracy.** A 16×2×2 cantilever reaches 0.98 × beam theory, against 0.87 for the plain hexahedron; with ν = 0.4999 and 32×4×4 elements 0.91 against 0.30. On rectangular meshes pure bending is exact. The gain shrinks with distortion.
 * **Strong compression** can trigger hourglass patterns that are not physical, a known weakness of these elements.
+
+### Shells
+
+`Shell` is a four-node Reissner–Mindlin shell for thin and moderately thick shells, plates and folded structures: the MITC4 of Dvorkin and Bathe, which does not lock in shear. Each node has six dofs, the displacement and then the rotation vector, both in global axes:
+
+```rust
+use prisma::elements::{ShellPlugin, shell::add_area_load};
+let (coords, conn) = mesh_gen::surface_q4([32, 32], |u, v| [u, v, 0.1 * u * u]);   // any surface
+let mut data = GlobalData::new(3, 6, coords)?;
+let elems = data.add_block("roof", 4, &conn, &["shell4_elastic"])?;
+plugins.add(ShellPlugin)?;
+plugins.setup(&mut data)?;                                  // also computes the normals at the nodes
+data.field_mut("thickness")?.fill(0.01);
+add_area_load(&mut data, elems, [0.0, 0.0, -90.0])?;        // force per area
+```
+
+`examples/shell.rs` runs the three shells of the "obstacle course". Deflection relative to the reference value, on n×n elements:
+
+| | reference | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|
+| Scordelis-Lo roof | 0.3024 | 0.947 | 0.974 | 0.989 | 0.995 | 0.997 |
+| pinched cylinder | 1.8248e-5 | 0.380 | 0.748 | 0.930 | 0.989 | 1.007 |
+| hemisphere with a hole | 0.094 | 1.030 | 0.997 | 0.991 | 0.993 | 0.995 |
+
+* **Assemble in f64**, on the CPU if the GPU has none. The bending stiffness of a thin shell is a small difference of large numbers: with `K` in f32 the hemisphere (radius / thickness = 250, 32×32) deflects 2.3 times too much, and nothing warns of it.
+* **Solver.** SA-AMG-PCG with the rigid body modes of shells, which `Amg::for_model` chooses for six dofs per node in 3-D. The three shells take 160 to 330 iterations to 1e-8, many more than solids, but no more on finer meshes. Jacobi needs 2400 to 4000 on 32×32.
+* **Material:** isotropic linear elasticity in plane stress, small strain. `stress_top` and `stress_bottom` hold the stress on both faces at the centre of the element; the top is on the side of the normal.
+* **Folds.** Normals are averaged between elements that meet at less than 30°. Neighbours must be numbered in the same sense.
+* **Rotation about the normal** has a small artificial stiffness, `drilling_stiffness` (default 1e-3 of the shear modulus). Without it `K` would be singular on flat parts. Smaller values cost iterations, and 1 instead of 1e-3 makes the hemisphere 3 % stiffer on 16×16 elements.
+* **Not covered:** large rotations, layers, other materials, shells in Abaqus input files, and shells and solids in one model.
 
 ## Writing a constitutive law
 
@@ -899,6 +930,7 @@ cargo run --release --example cahn_hilliard        # spinodal decomposition, 128
 cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
 cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --finite-strain, --small-strain, --press, --slide, --steps 7 10, --shape, --cpu)
+cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
@@ -1209,6 +1241,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
 | Embedded crack (`tests/embedded_crack_tests.rs`) | separation under uniform stress exact on a distorted mesh, mode I and mixed mode, loading and unloading (1e-9); traction balances the stress; K, unsymmetric, matches finite differences of R for opening, unloading and closed cracks; GPU matches CPU (2e-4 in f32, 1e-11 in f64) |
 | Embedded crack in Q4, T4, H8 (`tests/cracked_solid_tests.rs`) | without a crack equal to the elastic element; separation under uniform stress exact on distorted meshes; Q4 and H8 open like a hinge without stress; an H8 slab with ν = 0 equals Q4 in plane stress; K matches finite differences of R; GPU matches CPU (1e-3 in f32, 1e-9 in f64) |
+| Reissner–Mindlin shell (`tests/shell_tests.rs`) | patch tests for membrane, bending and transverse shear on distorted meshes in an inclined plane; exactly 6 modes without energy; no force under rigid motion of a curved, warped mesh; clamped plate within 0.3 % of Kirchhoff for thickness / length from 1e-2 to 1e-4 on the same mesh, and of the shear-flexible solution for 0.1 within 1 %; pinched cylinder 0.988 of the reference on 32×32; GPU matches CPU (1e-6 in f32, 1e-15 in f64) |
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4, above 3 for Q8, Q9, T10 and H20; cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
@@ -1225,7 +1258,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 Every major container reports its own allocation as a `MemoryReport`, which prints as a table:
 
 * `data.memory_report()`: connectivity and every field, including plugin fields (host, f64, allocated capacity).
-* `asm.memory_report()`: every GPU buffer, with one line per field in the field arena, the transient readback staging buffer and the assembler's host copy of the CSR pattern. `asm.device_bytes()` gives persistent device memory.
+* `asm.memory_report()`: every GPU buffer, with one line per field in the field arena, the transient readback staging buffer and the assembler's host copy of the CSR pattern. `asm.device_bytes()` gives persistent device memory. `CpuAssembler` has a `memory_report()` as well.
 * `k.memory_report("K")`: the downloaded CSR matrix.
 * `path.memory_report()`: everything a `LoadPath` holds, including its linear solver.
 * `memory::process_rss()`: current and peak resident memory of the process (Linux).
@@ -1250,4 +1283,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman) and [Mohr–Coulomb](#soils-mohrcoulomb). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman) and [Mohr–Coulomb](#soils-mohrcoulomb). The [shell](#shells) has its own linear elastic material, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.

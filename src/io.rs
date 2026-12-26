@@ -4,13 +4,15 @@
 
 pub mod abaqus;
 
-use crate::data::GlobalData;
+use crate::data::{GlobalData, names};
 use crate::field::Location;
 use std::io::{BufWriter, Write};
 
 /// Mesh and fields. In 2-D, nodal fields with two components, such as the
 /// displacement, get a third one, zero: ParaView takes only fields with three
-/// components as vectors, to warp the mesh or to draw arrows.
+/// components as vectors, to warp the mesh or to draw arrows. For the same reason,
+/// the six dofs of shells are written as `displacement` and `rotation`, and their
+/// loads as `external_force` and `external_moment`.
 pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
     let mut w = BufWriter::new(std::fs::File::create(path)?);
     writeln!(
@@ -23,6 +25,7 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
         let z = if data.dim > 2 { p[2] } else { 0.0 };
         writeln!(w, "{} {} {}", p[0], p.get(1).copied().unwrap_or(0.0), z)?;
     }
+    let shell = data.dim == 3 && data.ndof_per_node == 6;
     let ne = data.num_elements();
     writeln!(w, "CELLS {ne} {}", ne + data.connectivity.len())?;
     for e in 0..ne {
@@ -36,16 +39,17 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
     writeln!(w, "CELL_TYPES {ne}")?;
     for e in 0..ne {
         let t = match (data.dim, data.element_nodes(e).len()) {
-            (3, 8) => 12,  // hexahedron
-            (3, 4) => 10,  // tetra
-            (2, 4) => 9,   // quad
-            (2, 3) => 5,   // triangle
-            (2, 8) => 23,  // quadratic quad
-            (2, 9) => 28,  // biquadratic quad
-            (3, 10) => 24, // quadratic tetra
-            (3, 20) => 25, // quadratic hexahedron
-            (3, 27) => 29, // triquadratic hexahedron
-            _ => 2,        // poly-vertex fallback
+            (3, 4) if shell => 9, // quad
+            (3, 8) => 12,         // hexahedron
+            (3, 4) => 10,         // tetra
+            (2, 4) => 9,          // quad
+            (2, 3) => 5,          // triangle
+            (2, 8) => 23,         // quadratic quad
+            (2, 9) => 28,         // biquadratic quad
+            (3, 10) => 24,        // quadratic tetra
+            (3, 20) => 25,        // quadratic hexahedron
+            (3, 27) => 29,        // triquadratic hexahedron
+            _ => 2,               // poly-vertex fallback
         };
         writeln!(w, "{t}")?;
     }
@@ -55,6 +59,21 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
     ] {
         writeln!(w, "{header} {}", data.count(loc))?;
         for (_, f) in data.fields.iter().filter(|(_, f)| f.spec.location == loc) {
+            let rotational = match f.spec.name.as_str() {
+                names::DISPLACEMENT => "rotation",
+                names::EXTERNAL_FORCE => "external_moment",
+                _ => "",
+            };
+            if shell && !rotational.is_empty() {
+                for (name, first) in [(f.spec.name.as_str(), 0), (rotational, 3)] {
+                    writeln!(w, "FIELD {name} 1\n{name} 3 {} double", f.len_entities())?;
+                    for v in f.data.chunks(6) {
+                        let v = &v[first..first + 3];
+                        writeln!(w, "{:e} {:e} {:e}", v[0], v[1], v[2])?;
+                    }
+                }
+                continue;
+            }
             let pad = usize::from(loc == Location::Node && data.dim == 2 && f.ncomp() == 2);
             writeln!(
                 w,

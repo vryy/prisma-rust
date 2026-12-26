@@ -139,6 +139,27 @@ pub fn ring_q4(
     (coords, conn)
 }
 
+/// Surface of `n[0] x n[1]` quadrilaterals for shells: `map` gives the point for
+/// parameters from 0 to 1. The normal is that of `dx/du x dx/dv`; node `(i, j)` has
+/// number `i + j (n[0] + 1)`.
+pub fn surface_q4(n: [usize; 2], map: impl Fn(f64, f64) -> [f64; 3]) -> (Vec<f64>, Vec<u32>) {
+    let mut coords = Vec::with_capacity(3 * (n[0] + 1) * (n[1] + 1));
+    for j in 0..=n[1] {
+        for i in 0..=n[0] {
+            coords.extend(map(i as f64 / n[0] as f64, j as f64 / n[1] as f64));
+        }
+    }
+    let mut conn = Vec::with_capacity(4 * n[0] * n[1]);
+    let row = n[0] as u32 + 1;
+    for j in 0..n[1] as u32 {
+        for i in 0..n[0] as u32 {
+            let a = i + j * row;
+            conn.extend([a, a + 1, a + 1 + row, a + row]);
+        }
+    }
+    (coords, conn)
+}
+
 /// Shell between two spheres around the origin, meshed with `6 n^2 n_radial` H8
 /// elements: the six faces of a cube, each with `n * n` cells, projected onto spheres.
 /// Every element is `growth` times as long in the radial direction as its inner
