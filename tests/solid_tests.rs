@@ -161,9 +161,11 @@ fn names_and_generated_meshes() {
     assert_eq!(small(Kind(Shape::T10, RED)).name(), "t10r_elastic");
     let twice = neo_ul(Kind(Shape::H20, RED)).reduced_with(0.1).unwrap();
     assert_eq!(twice.name(), "h20r_ul_neo_hooke");
-    for s in [Shape::Q4, Shape::T4, Shape::H8] {
+    for s in [Shape::Q4, Shape::T4] {
         assert!(Solid::new(s, LinearElastic).reduced().is_err());
     }
+    assert_eq!(small(Kind(Shape::H8, FULL)).name(), "hex8_elastic");
+    assert_eq!(small(Kind(Shape::H8, RED)).name(), "hex8r_elastic");
     assert_eq!(neo_ul(Kind(Shape::H8, INC)).name(), "h8i_ul_neo_hooke");
     for s in [Shape::Q8, Shape::T4, Shape::H20] {
         assert!(Solid::new(s, LinearElastic).incompatible().is_err());
@@ -450,38 +452,23 @@ fn q4_is_a_slice_of_hex8() {
             .collect();
         close(&rf, &sum, 1e-12, "force");
         let stress = |d: &GlobalData| d.field("stress").unwrap().data.clone();
-        if distort == 0.0 {
-            // Solid averages by volume, Hex8 over the points
-            close(&stress(&flat), &stress(&d), 1e-12, "stress");
-        }
+        close(&stress(&flat), &stress(&d), 1e-12, "stress");
     }
 }
 
-/// The fully integrated H8 is another implementation of `Hex8`.
+/// The integration chosen last counts, and leaves nothing of the one before.
 #[test]
-fn h8_is_hex8() {
-    for finite in [false, true] {
-        let element = if finite { neo_ul } else { small };
-        let (mut a, pa) = model(2, 0.05, element(full(Shape::H8)));
-        deform(&mut a, &STRETCH, 1.0, 0.02);
-        let (ka, ra) = cpu::assemble(&mut a, &pa).unwrap();
-        let plugin = match finite {
-            false => Hex8Plugin::new(LinearElastic),
-            true => Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial).unwrap(),
-        };
-        let mut b = GlobalData::new(3, 3, a.coords().data.clone()).unwrap();
-        b.add_block("b", 8, &a.connectivity, &[plugin.name()])
-            .unwrap();
-        let mut pb = PluginManager::new();
-        pb.add(plugin).unwrap();
-        pb.setup(&mut b).unwrap();
-        for f in ["youngs_modulus", "poisson_ratio", names::DISPLACEMENT] {
-            b.field_mut(f).unwrap().data = a.field(f).unwrap().data.clone();
-        }
-        let (kb, rb) = cpu::assemble(&mut b, &pb).unwrap();
-        close(&ka.values, &kb.values, 1e-12, "K");
-        close(&ra, &rb, 1e-12, "R");
-    }
+fn integration_of_h8_can_be_changed() {
+    let assemble = |e: Solid| {
+        let (mut d, p) = model(2, 0.05, e);
+        deform(&mut d, &STRETCH, 1.0, 0.02);
+        let (k, r) = cpu::assemble(&mut d, &p).unwrap();
+        (k.values, r)
+    };
+    let reduced = || neo_ul(Kind(Shape::H8, RED));
+    let modes = || neo_ul(Kind(Shape::H8, INC));
+    assert!(assemble(reduced().incompatible().unwrap()) == assemble(modes()));
+    assert!(assemble(modes().reduced().unwrap()) == assemble(reduced()));
 }
 
 /// Stress grows with a history variable that counts committed steps.

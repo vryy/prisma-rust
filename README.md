@@ -28,10 +28,10 @@ src/
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
                   schwarz       (plan of the multigrid method of GpuGmres)
-  elements/       hex8          (8-node hex, 2×2×2 Gauss or reduced integration with hourglass control,
-                                 any kinematics and constitutive law)
+  elements/       hex8          (Hex8, a short form of solid with the 8-node hexahedron)
                   shape, solid  (Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H8, H20, H27,
-                                 also with reduced integration or incompatible modes; the same generality)
+                                 also with reduced integration or incompatible modes; any kinematics and
+                                 constitutive law)
                   cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
@@ -145,7 +145,7 @@ The version in `examples/cantilever.rs` works for every shape, with tables fille
 | `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9`, `CPE9R` in input files) | `q9_elastic` |
 | `Shape::T4` | 4 | 1 | linear tetrahedron | `C3D4` | `t4_elastic` |
 | `Shape::T10` | 10 | 4 | quadratic tetrahedron | `C3D10` | `t10_elastic` |
-| `Shape::H8` | 8 | 2×2×2, also with [incompatible modes](#incompatible-modes) | trilinear hexahedron | `C3D8I` | `h8i_elastic` |
+| `Shape::H8` | 8 | 2×2×2, also with [incompatible modes](#incompatible-modes) | trilinear hexahedron; `Hex8` is a short form of it | `C3D8I` | `hex8_elastic`, `h8i_elastic` |
 | `Shape::H20` | 20 | 3×3×3 | serendipity hexahedron | `C3D20` | `h20_elastic` |
 | `Shape::H27` | 27 | 3×3×3 | triquadratic hexahedron | `C3D27` | `h27_elastic` |
 
@@ -234,7 +234,7 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 
 ### Hex8
 
-`Hex8::reduced()` turns any Hex8 into the uniform strain element of Flanagan and Belytschko: one material point, average shape function gradients and hourglass stiffness. The kernel is named `hex8r_...` instead of `hex8_...`.
+`Hex8::reduced()` turns any Hex8 into the uniform strain element of Flanagan and Belytschko: one material point, average shape function gradients and hourglass stiffness. The kernel is named `hex8r_...` instead of `hex8_...`. `Solid::new(Shape::H8, law).reduced()?` is the same element.
 
 ```rust
 plugins.add(Hex8Plugin::from(Hex8::new(LinearElastic).reduced()))?;                  // "hex8r_elastic"

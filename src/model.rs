@@ -7,9 +7,7 @@
 //! the numbers used in the input file are kept as labels.
 
 use crate::data::{GlobalData, names};
-use crate::elements::{
-    Hex8, Hex8Plugin, Integration, Shape, Solid, SolidPlugin, StressState, hex8,
-};
+use crate::elements::{Hex8, Hex8Plugin, Integration, Shape, Solid, SolidPlugin, StressState};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
@@ -82,9 +80,7 @@ impl ElementType {
     /// `integral(N_a) dV` (area in plane strain and stress); `None` if the element is inverted.
     fn nodal_volumes(self, x: &[[f64; 3]]) -> Option<Vec<f64>> {
         match self {
-            Self::Hex8 | Self::Hex8Reduced => {
-                hex8::nodal_volumes(x.try_into().ok()?).map(|v| v.to_vec())
-            }
+            Self::Hex8 | Self::Hex8Reduced => Shape::H8.nodal_volumes(x, false),
             Self::Solid { shape, .. } => shape.nodal_volumes(x, self.is_axisymmetric()),
         }
     }

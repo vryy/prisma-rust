@@ -51,8 +51,7 @@ pub enum Shape {
     Q9,
     T4,
     T10,
-    /// The same interpolation and quadrature as [`Hex8`](super::Hex8), there
-    /// for [`Solid::incompatible`](super::Solid::incompatible).
+    /// [`Hex8`](super::Hex8) is a short form for elasticity.
     H8,
     H20,
     H27,
@@ -195,7 +194,8 @@ impl Shape {
         self.tensor_rule(line)
     }
 
-    /// Integration points of the reduced element, `None` for Q4, T4 and H8.
+    /// Integration points of the reduced element, `None` for Q4 and T4, and for
+    /// H8, which averages over the element instead.
     pub fn reduced_quadrature(self) -> Option<Vec<([f64; 3], f64)>> {
         match self {
             Shape::Q4 | Shape::T4 | Shape::H8 => None,
@@ -221,6 +221,7 @@ impl Shape {
         match self {
             Shape::Q9 | Shape::H27 => 0.1,
             Shape::T10 => 1.0,
+            Shape::H8 => super::hex8::HOURGLASS,
             _ => 0.0,
         }
     }
