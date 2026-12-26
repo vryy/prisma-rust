@@ -44,10 +44,11 @@ build="$PWD/target/shared"
 package="$build/package"
 rm -rf "$package"
 mkdir -p "$package"
-cp Cargo.toml "$package/"
+awk '{ print } /^\[lib\]/ { print "crate-type = [\"dylib\"]"; n++ } END { exit n != 1 }' \
+  Cargo.toml > "$package/Cargo.toml" || fail "Cargo.toml must have one [lib] section"
+printf '\n[workspace]\n' >> "$package/Cargo.toml"
 [ ! -f Cargo.lock ] || cp Cargo.lock "$package/"
-printf '\n[lib]\ncrate-type = ["dylib"]\n\n[workspace]\n' >> "$package/Cargo.toml"
-ln -s "$PWD/src" "$package/src"
+ln -s "$PWD/src" "$PWD/benches" "$package/" # Cargo.toml names a benchmark
 unset CARGO_BUILD_TARGET CARGO_ENCODED_RUSTFLAGS
 # search paths: between the libraries, and from the program to them
 RUSTFLAGS="-C prefer-dynamic -C link-arg=-Wl,-rpath,$origin -C link-arg=-Wl,-rpath,$origin/../lib/prisma" \
