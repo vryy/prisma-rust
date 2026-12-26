@@ -1,6 +1,6 @@
 //! Model input ([`abaqus`]) and legacy-VTK export of the mesh and *every*
 //! registered field, including fields added by plugins (open with ParaView /
-//! VisIt).
+//! VisIt). [`write_vtk_line`] exports a line, such as a crack.
 
 pub mod abaqus;
 
@@ -67,4 +67,46 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
         }
     }
     Ok(())
+}
+
+/// Values of one field on the segments of a line: name, components per segment, data.
+pub type LineField<'a> = (&'a str, usize, Vec<f64>);
+
+/// Legacy-VTK export of a line through `points`, with a cell for each segment. No
+/// points make a valid, empty file, so that a series of files has no gaps.
+pub fn write_vtk_line(
+    points: &[[f64; 3]],
+    fields: &[LineField],
+    path: impl AsRef<std::path::Path>,
+) -> std::io::Result<()> {
+    let segments = points.len().saturating_sub(1);
+    if let Some((name, ..)) = (fields.iter()).find(|(_, n, v)| v.len() != n * segments) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("field '{name}' does not have a value for each of {segments} segments"),
+        ));
+    }
+    let mut w = BufWriter::new(std::fs::File::create(path)?);
+    writeln!(
+        w,
+        "# vtk DataFile Version 3.0\nprisma\nASCII\nDATASET POLYDATA"
+    )?;
+    writeln!(w, "POINTS {} double", points.len())?;
+    for [x, y, z] in points {
+        writeln!(w, "{x} {y} {z}")?;
+    }
+    writeln!(w, "LINES {segments} {}", 3 * segments)?;
+    for i in 0..segments {
+        writeln!(w, "2 {i} {}", i + 1)?;
+    }
+    writeln!(w, "CELL_DATA {segments}")?;
+    writeln!(w, "FIELD fields {}", fields.len())?;
+    for (name, ncomp, values) in fields {
+        writeln!(w, "{name} {ncomp} {segments} double")?;
+        for v in values.chunks(*ncomp) {
+            let v: Vec<String> = v.iter().map(|v| format!("{v:e}")).collect();
+            writeln!(w, "{}", v.join(" "))?;
+        }
+    }
+    w.flush()
 }

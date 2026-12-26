@@ -32,12 +32,13 @@ src/
                                  and H8, for which Hex8 is a short form; also with reduced integration or
                                  incompatible modes; any kinematics and constitutive law)
                   cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
+                  embedded_crack (3-node triangle, plane stress; cohesive crack inside the element, SKON)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
                   viscosity     (Newtonian, Sutherland, Carreau-Yasuda, Herschel-Bulkley)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
-  io.rs           legacy VTK export of every field
+  io.rs           legacy VTK export of every field, and of lines such as cracks
   io/abaqus/      Abaqus .inp reader                 – input deck → Model
   main.rs         the prisma program                 – input deck → VTK
 benches/
@@ -349,6 +350,31 @@ let stats = ch.step(dt)?;                                          // on failure
 
 `examples/cahn_hilliard.rs` is spinodal decomposition in 2-D or, with `--dim 3`, in 3-D, with adaptive time steps. It writes a series of VTK files and the energy over time, and prints what the line search did; `--verbose` lists every Newton iteration.
 
+## Embedded cracks
+
+`elements::EmbeddedCrack` is a 3-node triangle (plane stress, small strain) that can crack inside, so the mesh stays as it is when a crack grows and no dofs are added. The formulation is SKON, statically and kinematically optimal and nonsymmetric:
+
+```
+ε = B d − sym(∇φ ⊗ w)      the parts of the element move apart without strain   (kinematics)
+n·σ = t(w)                 the traction balances the stress next to the crack    (equilibrium)
+K = A h Bᵀ (D B − D G (Q + ∂t/∂w)⁻¹ Pᵀ D B),   Q = Pᵀ D G,   Pᵀσ = n·σ,   G w = sym(∇φ ⊗ w)
+```
+
+φ is the sum of the shape functions of the nodes on the positive side. The opening `w` is eliminated within the element. The cohesive law is rigid up to `tensile_strength`, then softens exponentially with `fracture_energy`, unloads to the origin and closes in compression.
+
+* **Where cracks are** is input: set `crack_normal` and `crack_side` of an element. After each converged step call `elements::embedded_crack::commit`.
+* **`K` is not symmetric**: use `solver::gmres_with`, not conjugate gradients.
+* **Use nearly equilateral triangles.** If the normal and ∇φ are far from parallel, as in right triangles cut at a bad angle, the opening need not be unique.
+
+`examples/l_panel_crack.rs` simulates the L-shaped concrete panel of Winkler et al. (2001), with a crack path that follows the largest hoop stress. Assembly and linear solver (`GpuGmres`) run on the GPU, in f64 or f32, or both on the CPU with `--cpu`. It writes the panel and the crack line, with opening and traction, as two series of VTK files. Results with the default material, up to u = 1 mm:
+
+| h | dofs | largest force | force at u = 0.3 mm | work − elastic energy | cohesive law |
+|---|---|---|---|---|---|
+| 10 mm | 4,470 | 6.97 kN | 2.07 kN | 1615 N mm | 1603 N mm |
+| 5 mm | 17,950 | 6.89 kN | 2.04 kN | 1592 N mm | 1588 N mm |
+
+The path has one numerical parameter, the length of 30 mm over which the stress is averaged and the crack turns. It has little effect up to u = 0.3 mm. After that, a crack that turns faster can stick near the left edge, and the force is then too high.
+
 ## Fluid dynamics
 
 `flow::NavierStokes` solves the Navier–Stokes equations for mass, momentum and energy, in 2-D and 3-D. One element covers liquids and gases, Newtonian or not, from Mach 0 to supersonic flow:
@@ -455,6 +481,7 @@ cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylin
 cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
+cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
@@ -725,6 +752,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
+| Embedded crack (`tests/embedded_crack_tests.rs`) | separation under uniform stress exact on a distorted mesh, mode I and mixed mode, loading and unloading (1e-9); traction balances the stress; K, unsymmetric, matches finite differences of R for opening, unloading and closed cracks; GPU matches CPU (2e-4 in f32, 1e-11 in f64) |
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4, above 3 for Q8, Q9, T10 and H20; cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
@@ -762,4 +790,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes.
