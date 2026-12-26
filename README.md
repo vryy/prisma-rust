@@ -388,9 +388,27 @@ R = K_el (d − H R α)          K = K_el (I − H R (S H R + T)⁻¹ S)
 * **No crack tracking in 3-D.** The elements are tested, but there is no 3-D fracture analysis yet.
 * **One shape per model**, as the fields of the crack differ.
 
+### Crack tracking
+
+The elements only model a crack that they are given. Where it goes is decided by the caller. `examples/l_panel_crack.rs` has a local tracking algorithm for 2-D, which works for T3 and Q4. It is part of the example, not of the library.
+
+The crack is one continuous line with a straight segment in each element, and starts at a given place. After each equilibrium the crack may enter the next element, and the equilibrium is then computed again at the same load, until it stops:
+
+1. **Ready?** The crack in the last element must have opened.
+2. **Direction.** Turn to where the hoop stress around the tip is largest, within 45° to each side. It is averaged over the elements ahead that are closer than R = 20 mm. The crack makes the turn gradually, over the length R. If there is no maximum in this range, it goes straight on. The first segment is perpendicular to the largest principal stress.
+3. **Strength.** With the stress of the next element, the traction on the plane of the crack must exceed the strength: √(⟨tₙ⟩² + tₛ²/b²) > fₜ, with b the `shear_ratio`.
+4. **Insert.** The element gets the crack, from the tip to the edge through which it leaves. Its normal stays fixed. The element across that edge is the next one.
+
+Why not simply the principal stress? Ahead of a tip the two principal stresses are nearly equal, so their directions are mostly noise. The hoop stress still has a maximum as long as there is one direction that is better than others.
+
+* **Limits:** one crack, no branching, a given start, and no correction of earlier segments.
+* **3-D needs another algorithm**, because plane segments of neighbouring elements do not fit together there.
+
+The formulas are in the documentation at the top of the example.
+
 ### Example
 
-`examples/l_panel_crack.rs` simulates the L-shaped concrete panel of Winkler et al. (2001), with a crack path that follows the largest hoop stress. Assembly and linear solver (`GpuGmres`) run on the GPU, in f64 or f32, or both on the CPU with `--cpu`. It writes the panel and the crack line, with opening and traction, as two series of VTK files; in ParaView, *Warp By Vector* with `displacement` and a factor of about 50 deforms both. `--shape q4` uses squares instead of triangles. Results with the default material, up to u = 1 mm:
+`examples/l_panel_crack.rs` simulates the L-shaped concrete panel of Winkler et al. (2001), with the [crack tracking](#crack-tracking) above. Assembly and linear solver (`GpuGmres`) run on the GPU, in f64 or f32, or both on the CPU with `--cpu`. It writes the panel and the crack line, with opening and traction, as two series of VTK files; in ParaView, *Warp By Vector* with `displacement` and a factor of about 50 deforms both. `--shape q4` uses squares instead of triangles. Results with the default material, up to u = 1 mm:
 
 | | dofs | largest force | force at u = 0.3 mm | work − elastic energy | cohesive law |
 |---|---|---|---|---|---|
@@ -410,7 +428,7 @@ Height y of the crack in mm (the inner corner is at x = y = 250), compared with 
 | phase field, length 10 mm | 255 | 260 | 262 | 264 | 264 | 264 | 264 | 264 |
 | phase field, length 5 mm | 258 | 264 | 267 | 268 | 268 | 268 | 267 | 268 |
 
-Its largest force is 6.92 kN. The left third of the path is uncertain: the two principal stresses ahead of the tip are equal there, so nothing defines a direction, and the crack goes straight on. A comparison with the measured crack is still missing.
+Its largest force is 6.92 kN. The path to the left of about x = 140 mm is uncertain: the two principal stresses ahead of the tip are nearly equal there, so nothing defines a direction, and the crack goes straight on. A comparison with the measured crack is still missing.
 
 ## Fluid dynamics
 

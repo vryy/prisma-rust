@@ -38,13 +38,8 @@
 //!   a square the two parts can also turn against each other. The triangles are nearly
 //!   equilateral, because the opening of a crack that cuts a right triangle at a bad
 //!   angle need not be unique.
-//! * **Crack path:** one continuous line, straight within an element. When it reaches
-//!   an element, it turns towards the direction ahead with the largest hoop stress,
-//!   from averages over 20 mm, and it does so gradually, over the same length. Where
-//!   the two principal stresses are equal there is no such direction, and the crack
-//!   goes straight on. That is so in the left third of the panel. The crack enters
-//!   the element when the traction on its plane reaches the strength, and keeps this
-//!   direction.
+//! * **Crack path:** one continuous line that grows element by element, see
+//!   [Crack tracking](#crack-tracking).
 //! * **Solution:** the displacement `u` is prescribed in steps. In each, Newton's
 //!   method finds the equilibrium, then the crack may grow by an element, and so on
 //!   until it stops. Histories are committed after that. `K` is not symmetric, so
@@ -52,6 +47,58 @@
 //!   method of [`GpuGmres`], set up for each `K`, which never leaves the device. On
 //!   the CPU it is AMG for a symmetric approximation, a panel with soft elements in
 //!   place of the crack.
+//!
+//! # Crack tracking
+//!
+//! The elements do not decide where a crack goes. `Path` does, on the host, for both
+//! shapes. It is a local tracking algorithm: it knows the tip, the direction of the last
+//! segment and the element that the crack enters next, and looks only at the stress
+//! near the tip.
+//!
+//! **Start.** The place is given, not found: the vertical boundary just below the inner
+//! corner (`Path::new`).
+//!
+//! **Growth** (`Path::grow`). It is tried after each equilibrium. If the crack enters an
+//! element, the equilibrium is computed again at the same `u`, and so on until it
+//! stops. One step can thus crack several elements, but always one at a time.
+//!
+//! 1. The crack in the last element must have opened. Otherwise it stops here.
+//! 2. Find the direction beyond the tip, as below. If it does not lead into the next
+//!    element, keep the old one.
+//! 3. With the stress of the next element, compute the traction on the plane with this
+//!    direction. Stop if `sqrt(<t_n>^2 + t_s^2 / b^2) <= f_t`, with `b` from `--shear`.
+//! 4. Put a straight crack into the element, from the tip to the edge through which it
+//!    leaves. Its normal never changes again.
+//! 5. The tip moves to that edge. The element on the other side is the next one. If
+//!    there is none, the crack has cut through the panel.
+//!
+//! **Direction** (`Path::direct`). The crack turns to where the stress across its path,
+//! the hoop stress around the tip, is largest (Erdogan and Sih 1963):
+//!
+//! ```text
+//! hoop(a) = sum_e w_e n(a) . sigma_e n(a) / sum_e w_e        a: angle from straight on
+//! w_e     = area_e (r/R)^2 exp(-4 (r/R)^2) exp(-(a_e - a)^2 / (2 S^2))
+//! turn    = a_max (1 - exp(-l / R))                          l: length of the last segment
+//! ```
+//!
+//! over the elements ahead of the tip whose centre, at the distance `r` and the angle
+//! `a_e`, is closer than `R` = 20 mm (`RADIUS`), with `S` = 25 degrees (`SPREAD`).
+//!
+//! * `a_max` is searched in steps of 1 degree up to 45 degrees (`LIMIT`) to each side.
+//!   A maximum at the end of this range is none, and the crack goes straight on. That
+//!   happens where the two principal stresses ahead of the tip are nearly equal, here
+//!   to the left of about x = 140 mm.
+//! * The factor `(r/R)^2` keeps the element next to the tip from drawing the crack to its
+//!   own centre.
+//! * The crack turns over the length `R`, not at once in each element. Otherwise a finer
+//!   mesh would follow the noise of the stress more closely.
+//! * The first element has no crack to turn from. There the crack is perpendicular to the
+//!   largest principal stress of the average ahead.
+//!
+//! **Limits.** One crack, which cannot branch, and a segment in the wrong direction is
+//! never corrected. Where the crack goes straight on, its path depends on the direction
+//! it had before, so that part differs between meshes. In 3-D the plane segments of
+//! neighbouring elements would not fit together, so this algorithm is for 2-D only.
 //!
 //! # Output
 //!

@@ -1,4 +1,7 @@
 //! Q4, T4 and H8 with an embedded crack (SKON).
+//!
+//! The cracks here are given. The tracking that finds the path of a growing crack is part
+//! of `examples/l_panel_crack.rs` and described there.
 
 use prisma::elements::cracked_solid::{ONSET, alignment, faces, insert};
 use prisma::elements::embedded_crack::commit;
