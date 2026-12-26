@@ -366,7 +366,7 @@ K = A h Bᵀ (D B − D G (Q + ∂t/∂w)⁻¹ Pᵀ D B),   Q = Pᵀ D G,   Pᵀ
 * **`K` is not symmetric**: use `solver::gmres_with`, not conjugate gradients.
 * **Use nearly equilateral triangles.** If the normal and ∇φ are far from parallel, as in right triangles cut at a bad angle, the opening need not be unique.
 
-`examples/l_panel_crack.rs` simulates the L-shaped concrete panel of Winkler et al. (2001), with a crack path that follows the largest hoop stress. Assembly and linear solver (`GpuGmres`) run on the GPU, in f64 or f32, or both on the CPU with `--cpu`. It writes the panel and the crack line, with opening and traction, as two series of VTK files. Results with the default material, up to u = 1 mm:
+`examples/l_panel_crack.rs` simulates the L-shaped concrete panel of Winkler et al. (2001), with a crack path that follows the largest hoop stress. Assembly and linear solver (`GpuGmres`) run on the GPU, in f64 or f32, or both on the CPU with `--cpu`. It writes the panel and the crack line, with opening and traction, as two series of VTK files; in ParaView, *Warp By Vector* with `displacement` and a factor of about 50 deforms both. Results with the default material, up to u = 1 mm:
 
 | h | dofs | largest force | force at u = 0.3 mm | work − elastic energy | cohesive law |
 |---|---|---|---|---|---|

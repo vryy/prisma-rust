@@ -8,6 +8,9 @@ use crate::data::GlobalData;
 use crate::field::Location;
 use std::io::{BufWriter, Write};
 
+/// Mesh and fields. In 2-D, nodal fields with two components, such as the
+/// displacement, get a third one, zero: ParaView takes only fields with three
+/// components as vectors, to warp the mesh or to draw arrows.
 pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
     let mut w = BufWriter::new(std::fs::File::create(path)?);
     writeln!(
@@ -52,16 +55,18 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
     ] {
         writeln!(w, "{header} {}", data.count(loc))?;
         for (_, f) in data.fields.iter().filter(|(_, f)| f.spec.location == loc) {
+            let pad = usize::from(loc == Location::Node && data.dim == 2 && f.ncomp() == 2);
             writeln!(
                 w,
                 "FIELD {} 1\n{} {} {} double",
                 f.spec.name,
                 f.spec.name,
-                f.ncomp(),
+                f.ncomp() + pad,
                 f.len_entities()
             )?;
             for chunk in f.data.chunks(f.ncomp()) {
-                let s: Vec<String> = chunk.iter().map(|v| format!("{v:e}")).collect();
+                let values = chunk.iter().chain(&[0.0][..pad]);
+                let s: Vec<String> = values.map(|v| format!("{v:e}")).collect();
                 writeln!(w, "{}", s.join(" "))?;
             }
         }
@@ -69,22 +74,30 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
     Ok(())
 }
 
-/// Values of one field on the segments of a line: name, components per segment, data.
+/// Values of one field of a line: name, components, and data for all points or
+/// segments.
 pub type LineField<'a> = (&'a str, usize, Vec<f64>);
 
 /// Legacy-VTK export of a line through `points`, with a cell for each segment. No
 /// points make a valid, empty file, so that a series of files has no gaps.
 pub fn write_vtk_line(
     points: &[[f64; 3]],
-    fields: &[LineField],
+    point_fields: &[LineField],
+    segment_fields: &[LineField],
     path: impl AsRef<std::path::Path>,
 ) -> std::io::Result<()> {
     let segments = points.len().saturating_sub(1);
-    if let Some((name, ..)) = (fields.iter()).find(|(_, n, v)| v.len() != n * segments) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("field '{name}' does not have a value for each of {segments} segments"),
-        ));
+    let parts = [
+        ("POINT_DATA", points.len(), point_fields),
+        ("CELL_DATA", segments, segment_fields),
+    ];
+    for (_, count, fields) in parts {
+        if let Some((name, n, v)) = fields.iter().find(|(_, n, v)| v.len() != n * count) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("field '{name}' has {} values, not {n} x {count}", v.len()),
+            ));
+        }
     }
     let mut w = BufWriter::new(std::fs::File::create(path)?);
     writeln!(
@@ -99,13 +112,15 @@ pub fn write_vtk_line(
     for i in 0..segments {
         writeln!(w, "2 {i} {}", i + 1)?;
     }
-    writeln!(w, "CELL_DATA {segments}")?;
-    writeln!(w, "FIELD fields {}", fields.len())?;
-    for (name, ncomp, values) in fields {
-        writeln!(w, "{name} {ncomp} {segments} double")?;
-        for v in values.chunks(*ncomp) {
-            let v: Vec<String> = v.iter().map(|v| format!("{v:e}")).collect();
-            writeln!(w, "{}", v.join(" "))?;
+    for (header, count, fields) in parts {
+        writeln!(w, "{header} {count}")?;
+        writeln!(w, "FIELD fields {}", fields.len())?;
+        for (name, ncomp, values) in fields {
+            writeln!(w, "{name} {ncomp} {count} double")?;
+            for v in values.chunks(*ncomp) {
+                let v: Vec<String> = v.iter().map(|v| format!("{v:e}")).collect();
+                writeln!(w, "{}", v.join(" "))?;
+            }
         }
     }
     w.flush()

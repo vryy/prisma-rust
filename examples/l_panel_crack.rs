@@ -53,6 +53,8 @@
 //! * `panel_*.vtk`: the panel with all fields, a series for ParaView;
 //! * `crack_*.vtk`: the crack line at the same times. Its segments have the opening and
 //!   the traction, normal and along the crack, the largest opening, and the normal;
+//!   In ParaView, *Warp By Vector* with `displacement` and a factor of about 50
+//!   deforms both series. The mesh is not cut, so cracked elements look stretched;
 //! * `crack.csv`: the same line and its state at the end.
 //!
 //! At the end it prints a summary of the fracture, of the linear solver with the time
@@ -550,6 +552,26 @@ impl Path {
         Ok(true)
     }
 
+    /// Displacement of the crack at the point `p` of a segment: the mean of its two
+    /// faces.
+    fn displacement(data: &GlobalData, s: &Segment, p: P2) -> P2 {
+        let value = |name: &str| data.field(name).expect("a field of the element");
+        let (u, side) = (value("displacement"), value("crack_side").entity(s.elem));
+        let n = value("crack_normal").entity(s.elem);
+        let w = value("crack_opening").entity(s.elem);
+        let jump = [w[0] * n[0] - w[1] * n[1], w[0] * n[1] + w[1] * n[0]];
+        let (nodes, x) = (data.element_nodes(s.elem), corners(data, s.elem));
+        let mut mean = [0.5 * jump[0], 0.5 * jump[1]];
+        for a in 0..3 {
+            let mut part = x;
+            part[a] = p;
+            let shape = area(&part) / area(&x);
+            let u = u.entity(nodes[a] as usize);
+            (0..2).for_each(|i| mean[i] += shape * (u[i] - side[a] * jump[i]));
+        }
+        mean
+    }
+
     /// The crack line with its state.
     fn write_vtk(&self, data: &GlobalData, file: std::path::PathBuf) -> std::io::Result<()> {
         let point = |p: P2| [p[0], p[1], 0.0];
@@ -565,13 +587,26 @@ impl Path {
         };
         let normals = values("crack_normal");
         let normals = normals.chunks(2).flat_map(|n| [n[0], n[1], 0.0]).collect();
+        // the mean of the two segments at a point
+        let displacement = (0..points.len())
+            .flat_map(|i| {
+                let before = i.checked_sub(1).map(|i| &self.segments[i]);
+                let after = self.segments.get(i);
+                let p = [points[i][0], points[i][1]];
+                let u: Vec<P2> = (before.into_iter().chain(after))
+                    .map(|s| Self::displacement(data, s, p))
+                    .collect();
+                let mean = |c: usize| u.iter().map(|u| u[c]).sum::<f64>() / u.len() as f64;
+                [mean(0), mean(1), 0.0]
+            })
+            .collect();
         let fields = [
             ("crack_opening", 2, values("crack_opening")),
             ("crack_traction", 2, values("crack_traction")),
             ("crack_max_opening", 1, values("crack_max_opening")),
             ("crack_normal", 3, normals),
         ];
-        io::write_vtk_line(&points, &fields, file)
+        io::write_vtk_line(&points, &[("displacement", 3, displacement)], &fields, file)
     }
 
     fn length(&self) -> f64 {

@@ -272,17 +272,37 @@ fn gpu_matches_cpu() {
 #[test]
 fn vtk_line_has_a_cell_for_each_segment() {
     let file = std::env::temp_dir().join(format!("prisma_line_{}.vtk", std::process::id()));
-    let points = [[0.0, 0.0, 0.0], [1.0, 0.5, 0.0], [2.0, 0.5, 0.0]];
     let read = || std::fs::read_to_string(&file).unwrap();
-    io::write_vtk_line(&points, &[("opening", 2, vec![1.0, 2.0, 3.0, 4.0])], &file).unwrap();
+    let points = [[0.0, 0.0, 0.0], [1.0, 0.5, 0.0], [2.0, 0.5, 0.0]];
+    let heat = [("heat", 1, vec![5.0, 6.0, 7.0])];
+    let opening = [("opening", 2, vec![1.0, 2.0, 3.0, 4.0])];
+    io::write_vtk_line(&points, &heat, &opening, &file).unwrap();
     let text = read();
     assert!(text.contains("POINTS 3 double\n0 0 0\n1 0.5 0\n2 0.5 0\n"));
-    assert!(text.contains("LINES 2 6\n2 0 1\n2 1 2\nCELL_DATA 2\n"));
+    assert!(text.contains("LINES 2 6\n2 0 1\n2 1 2\nPOINT_DATA 3\n"));
+    assert!(text.contains("heat 1 3 double\n5e0\n6e0\n7e0\nCELL_DATA 2\n"));
     assert!(text.ends_with("opening 2 2 double\n1e0 2e0\n3e0 4e0\n"));
     // a crack that has not started
-    io::write_vtk_line(&[], &[("opening", 2, vec![])], &file).unwrap();
-    assert!(read().contains("POINTS 0 double\nLINES 0 0\nCELL_DATA 0\n"));
+    io::write_vtk_line(&[], &[], &[("opening", 2, vec![])], &file).unwrap();
+    assert!(read().contains("POINTS 0 double\nLINES 0 0\nPOINT_DATA 0\n"));
     // one value too few
-    assert!(io::write_vtk_line(&points, &[("opening", 1, vec![1.0])], &file).is_err());
+    assert!(io::write_vtk_line(&points, &opening, &[], &file).is_err());
+    assert!(io::write_vtk_line(&points, &[], &heat, &file).is_err());
     std::fs::remove_file(&file).unwrap();
+}
+
+/// ParaView warps a mesh only by a field with three components.
+#[test]
+fn vtk_displacement_in_2d_has_three_components() {
+    let file = std::env::temp_dir().join(format!("prisma_2d_{}.vtk", std::process::id()));
+    let (mut data, _) = strip(0.2, [1.0, 0.0]);
+    data.field_mut("displacement").unwrap().set(0, 0, 0.25);
+    data.field_mut("displacement").unwrap().set(0, 1, 0.5);
+    io::write_vtk(&data, &file).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let n = data.num_nodes();
+    assert!(text.contains(&format!("displacement 3 {n} double\n2.5e-1 5e-1 0e0\n")));
+    // not a vector in space
+    assert!(text.contains(&format!("crack_opening 2 {} double\n", data.num_elements())));
 }
