@@ -688,7 +688,7 @@ Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` t
 
 ## Tests on pull requests
 
-`.github/workflows/tests.yml` runs the test suite on Mesa software Vulkan (lavapipe) for every pull request, and again on `master` after a merge. It uses the same script as the nightly tests, so a skipped GPU test counts as a failure. It also runs the small [benchmarks](#performance-benchmarks) once, to check the results and not the times.
+`.github/workflows/tests.yml` runs the test suite on Mesa software Vulkan (lavapipe) for every pull request, and again on `master` after a merge. It uses the same script as the nightly tests, so a skipped GPU test counts as a failure. It also runs the small [benchmarks](#performance-benchmarks) once, to check the results and not the times, and installs the program with `scripts/install.sh` and runs it.
 
 ## Nightly tests
 
