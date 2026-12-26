@@ -1,8 +1,8 @@
 //! Fracture of an L-shaped concrete panel with an embedded crack (SKON).
 //!
-//! The test of Winkler, Hofstetter and Niederwanger (2001): the lower edge is
-//! clamped, and the right arm is pushed upwards 30 mm from its end. A crack starts
-//! at the inner corner and curves through the left part of the panel.
+//! The test of [1] and [2]: the lower edge is clamped, and the right arm is pushed
+//! upwards 30 mm from its end. A crack starts at the inner corner and curves through
+//! the left part of the panel.
 //!
 //! ```text
 //!    500  +-----------------------+      thickness 100 mm, plane stress
@@ -15,6 +15,11 @@
 //!        ///////////////
 //!         0          250         500 mm
 //! ```
+//!
+//! [1] Winkler, Hofstetter and Niederwanger, Experimental verification of a constitutive
+//!     model for concrete cracking, (2001)
+//! [2] Winkler et al, Application of a constitutive model for concrete to the analysis
+//!     of a precast segmental tunnel lining, (2024)
 //!
 //! Run: `cargo run --release --example l_panel_crack [element size in mm]
 //! [--end <u>] [--step <du>] [--shear <b>] [--energy <G_f>] [--out <folder>] [--f32] [--cpu]`
