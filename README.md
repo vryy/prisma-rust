@@ -281,6 +281,19 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 
 `examples/upsetting.rs` squeezes a steel cylinder between two plates, with Johnson–Cook and adiabatic heating. With `--slide` there is no friction and the force follows the closed form to within 0.2 %.
 
+`examples/necking.rs` is the benchmark of Simo and co-workers for plasticity at finite strain: a round bar in tension that forms a neck. It uses Newton's method with line search and SA-AMG-PCG on the GPU, or with `--cpu` on the CPU, and ends with a summary of both solvers and the memory footprint. Compared with the same mesh (100 axisymmetric Q8 with reduced integration) and the same 100 increments in CalculiX 2.21, `CAX8R`:
+
+| elongation | force | CalculiX | neck radius / initial radius | CalculiX |
+|---|---|---|---|---|
+| 5.6 mm (largest force) | 77.23 kN | 77.38 kN | 0.9191 | 0.9191 |
+| 8.4 mm | 69.00 kN | 69.18 kN | 0.7980 | 0.7983 |
+| 11.2 mm | 49.89 kN | 50.14 kN | 0.6076 | 0.6084 |
+| 14.0 mm | 22.50 kN | 22.80 kN | 0.3490 | 0.3508 |
+
+* **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
+* **Increments and mesh:** with 1600 increments the force at 14 mm is 0.7 to 0.8 kN larger in both codes (23.3 and 23.5 kN); with four times as many elements Prisma gets 21.3 kN instead of 22.5 kN. Up to the largest force neither matters.
+* **Extrapolate the last increment** as the start of the next one, as the example does. Once the neck forms, only part of the bar goes on yielding. Without that information `K` is not positive definite, and PCG stops.
+
 ## Reduced integration
 
 ### Hex8
@@ -533,6 +546,7 @@ cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --steps, --elongation, --no-line-search, --f32, --cpu)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--rate, --reduction, --slide, --isothermal, --mises, --f32, --cpu)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
