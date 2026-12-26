@@ -118,6 +118,20 @@ pub fn follow(
             false => "direct (LDL) on the CPU",
         }
     );
+    println!(
+        "
+Every step starts along the tangent of the path, with a given length. That is not yet
+an equilibrium, so Newton's method corrects displacement and load together.
+  negative     negative eigenvalues of K: 0 is a stable state, 1 or more an unstable
+               one; `-` if the solver does not count them
+  corrections  Newton corrections until the last one is below {:.0e} of the displacement;
+               each needs a new K. The next step is longer after fewer than {}, and
+               shorter after more, up to {} times the first step
+  cuts         how often the step was halved and tried again, because there was no
+               convergence in {} corrections or the path turned by more than {} degrees;
+               0 if the first try succeeded",
+        opts.tol, opts.target_iter, opts.max_step, opts.max_iter, opts.max_turn
+    );
     print!("\nstep        load");
     header.iter().for_each(|h| print!("  {h:>10}"));
     println!("  negative  corrections  cuts");
@@ -165,8 +179,14 @@ pub fn follow(
 
     let sum = |f: fn(&PathStep) -> usize| steps.iter().map(f).sum::<usize>();
     println!(
-        "\nsolve     : {} steps, {} matrices{}, {:.1} s",
+        "\nsolve     : {} steps, {} corrections, {} cuts",
         steps.len(),
+        sum(|s| s.iterations),
+        sum(|s| s.cuts)
+    );
+    println!(
+        "            {} matrices (one per correction, one for the tangent at every point, \
+         and those of failed tries){}, {:.1} s",
         sum(|s| s.solves),
         match sum(|s| s.linear_iterations) {
             0 => String::new(),

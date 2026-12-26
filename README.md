@@ -419,6 +419,7 @@ while path.load() < 1.0 {
 * **History** is not committed; do that after every step, with `path.data_mut()`.
 * **f32.** Thin structures need `Precision::F64`. In f32, use `tol: 1e-4`; the limit loads of the arch in the tests are then off by 0.15 %.
 * **Limits.** Damage and other local softening may need a constraint on selected dofs, such as the crack opening; it is not included. The `prisma` program does not use the arc-length method, and `*STATIC, RIKS` is not read.
+* **Corrections and cuts.** Each step starts along the tangent, which is not yet an equilibrium. `step.iterations` counts the Newton corrections of displacement and load that follow, each with a new `K`; 3 to 5 are normal. `step.cuts` counts how often the step was halved and tried again, because it did not converge in `max_iter` corrections or turned by more than `max_turn`; 0 is normal. Many cuts mean that `first_load` or `max_step` is too large. The examples explain these columns in their output.
 
 Two classic benchmarks are included. Both write the path to `target/<example>/path.csv`:
 
