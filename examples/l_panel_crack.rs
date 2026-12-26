@@ -22,19 +22,22 @@
 //!     of a precast segmental tunnel lining, (2024)
 //!
 //! Run: `cargo run --release --example l_panel_crack [element size in mm]
-//! [--end <u>] [--step <du>] [--shear <b>] [--energy <G_f>] [--out <folder>] [--f32] [--cpu]`
+//! [--shape t3|q4] [--end <u>] [--step <du>] [--shear <b>] [--energy <G_f>]
+//! [--out <folder>] [--f32] [--cpu]`
 //!
-//! The defaults are 10 mm, `--end 1`, `--step 0.005` and `--shear 1`. The size has to
+//! The defaults are 10 mm, `--shape t3`, `--end 1`, `--step 0.005` and `--shear 1`. The size has to
 //! divide 10 mm, so that there is a node under the load. Assembly and
 //! linear solver run on the GPU, in f64 if it can (`--f32` turns that off). Without a
 //! GPU, or with `--cpu`, the CPU does both.
 //!
 //! # Method
 //!
-//! * **Element:** [`prisma::elements::embedded_crack`]. The mesh does not change when
-//!   the crack grows, and no dofs are added. Its triangles are nearly equilateral,
-//!   because the opening of a crack that cuts a right triangle at a bad angle need
-//!   not be unique.
+//! * **Element:** triangles, [`prisma::elements::embedded_crack`], or with `--shape q4`
+//!   squares, [`prisma::elements::cracked_solid`]. The mesh does not change when the
+//!   crack grows, and no dofs are added. The opening is constant in a triangle, while in
+//!   a square the two parts can also turn against each other. The triangles are nearly
+//!   equilateral, because the opening of a crack that cuts a right triangle at a bad
+//!   angle need not be unique.
 //! * **Crack path:** one continuous line, straight within an element. When it reaches
 //!   an element, it turns towards the direction ahead with the largest hoop stress,
 //!   from averages over 20 mm, and it does so gradually, over the same length. Where
@@ -52,7 +55,7 @@
 //!
 //! # Output
 //!
-//! In `target/l_panel_crack`:
+//! In `target/l_panel_crack`, or `target/l_panel_crack_q4`:
 //!
 //! * `load.csv`: the force over `u`;
 //! * `panel_*.vtk`: the panel with all fields, a series for ParaView;
@@ -72,8 +75,9 @@
 
 use prisma::amg::schwarz::SchwarzPlan;
 use prisma::amg::{Amg, AmgOptions};
-use prisma::elements::EmbeddedCrackPlugin;
+use prisma::elements::cracked_solid::{faces, insert};
 use prisma::elements::embedded_crack::commit;
+use prisma::elements::{CrackedSolidPlugin, EmbeddedCrackPlugin, Shape};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuGmres, Precision};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::newton::{self, NewtonOptions, NewtonStats, NonlinearProblem};
@@ -100,7 +104,16 @@ const SPREAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
 /// Largest angle at which the crack looks for a new direction, in degrees.
 const LIMIT: i32 = 45;
 
-/// Fields the element writes and the host needs.
+/// Fields that change on the host, and the more that a Q4 has.
+const INPUT: [&str; 4] = [
+    "displacement",
+    "crack_normal",
+    "crack_side",
+    "crack_history",
+];
+const INPUT_Q4: [&str; 2] = ["crack_points", "crack_rotation"];
+/// Fields the element writes and the host needs, and the more that a Q4 has.
+const OUTPUT_Q4: [&str; 1] = ["crack_modes"];
 const OUTPUT: [&str; 4] = [
     "stress",
     "crack_opening",
@@ -110,6 +123,7 @@ const OUTPUT: [&str; 4] = [
 
 struct Args {
     h: f64,
+    q4: bool,
     end: f64,
     step: f64,
     shear: f64,
@@ -122,11 +136,12 @@ struct Args {
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         h: 10.0,
+        q4: false,
         end: 1.0,
         step: 0.005,
         shear: 1.0,
         energy: 0.065,
-        out: "target/l_panel_crack".into(),
+        out: std::path::PathBuf::new(),
         cpu: false,
         f32: false,
     };
@@ -138,6 +153,13 @@ fn parse_args() -> std::result::Result<Args, String> {
             _ => Err(format!("{v}: not a positive number")),
         };
         match arg.as_str() {
+            "--shape" => {
+                a.q4 = match value()?.to_lowercase().as_str() {
+                    "t3" => false,
+                    "q4" => true,
+                    other => return Err(format!("--shape needs t3 or q4, not {other}")),
+                }
+            }
             "--end" => a.end = number(value()?)?,
             "--step" => a.step = number(value()?)?,
             "--shear" => a.shear = number(value()?)?,
@@ -148,6 +170,12 @@ fn parse_args() -> std::result::Result<Args, String> {
             _ => a.h = number(arg)?,
         }
     }
+    if a.out.as_os_str().is_empty() {
+        a.out = match a.q4 {
+            true => "target/l_panel_crack_q4".into(),
+            false => "target/l_panel_crack".into(),
+        };
+    }
     let n = 10.0 / a.h;
     if n < 0.999 || (n - n.round()).abs() > 1e-9 {
         return Err("the element size has to divide 10 mm".into());
@@ -155,9 +183,30 @@ fn parse_args() -> std::result::Result<Args, String> {
     Ok(a)
 }
 
-/// Rows of nodes a little less than `h` apart. Every other row is shifted by
+/// Squares.
+fn squares(h: f64) -> (Vec<f64>, Vec<u32>) {
+    let half = (CORNER / h).round() as usize;
+    let n = 2 * half;
+    let (mut coords, mut ids) = (Vec::new(), vec![u32::MAX; (n + 1) * (n + 1)]);
+    for j in 0..=n {
+        for i in (0..=n).filter(|&i| i <= half || j >= half) {
+            ids[j * (n + 1) + i] = (coords.len() / 2) as u32;
+            coords.extend([i as f64 * h, j as f64 * h]);
+        }
+    }
+    let mut conn = Vec::new();
+    for j in 0..n {
+        for i in (0..n).filter(|&i| i < half || j >= half) {
+            let a = j * (n + 1) + i;
+            conn.extend([a, a + 1, a + n + 2, a + n + 1].map(|a| ids[a]));
+        }
+    }
+    (coords, conn)
+}
+
+/// Triangles. Rows of nodes a little less than `h` apart. Every other row is shifted by
 /// `h / 2`, except for its ends.
-fn mesh(h: f64) -> (Vec<f64>, Vec<u32>) {
+fn triangles(h: f64) -> (Vec<f64>, Vec<u32>) {
     let half = 2 * (CORNER / (h * 3f64.sqrt())).round() as usize; // even: no shift at the corner
     let row = |j: usize, width: f64| -> Vec<f64> {
         let n = (width / h).round() as usize;
@@ -224,6 +273,7 @@ struct Linear {
 }
 
 struct Panel<'a> {
+    q4: bool,
     data: GlobalData,
     plugins: &'a PluginManager,
     cpu: cpu::CpuAssembler,
@@ -248,12 +298,8 @@ impl NonlinearProblem for Panel<'_> {
         self.data.field_mut("displacement")?.data.copy_from_slice(x);
         let res = match &self.gpu {
             Some(Device { assembler, .. }) => {
-                for name in [
-                    "displacement",
-                    "crack_normal",
-                    "crack_side",
-                    "crack_history",
-                ] {
+                let more = if self.q4 { &INPUT_Q4[..] } else { &[] };
+                for name in INPUT.iter().chain(more) {
                     assembler.upload_field(&self.data, name)?;
                 }
                 assembler.assemble();
@@ -321,7 +367,7 @@ impl Panel<'_> {
         let mut soft = self.data.clone();
         soft.field_mut("crack_normal")?.fill(0.0);
         for e in 0..soft.num_elements() {
-            let k = soft.field("crack_max_opening")?.get(e, 0);
+            let k = largest(&soft, e);
             if k > 0.0 {
                 // springs in series: the element, and the crack with its secant stiffness
                 let energy = soft.field("fracture_energy")?.get(e, 0);
@@ -347,7 +393,8 @@ impl Panel<'_> {
         };
         newton::solve(self, x, &opts, stats)?;
         if let Some(gpu) = &self.gpu {
-            for name in OUTPUT {
+            let more = if self.q4 { &OUTPUT_Q4[..] } else { &[] };
+            for name in OUTPUT.iter().chain(more) {
                 gpu.assembler.download_field(&mut self.data, name)?;
             }
         }
@@ -390,13 +437,27 @@ fn node(data: &GlobalData, n: u32) -> P2 {
     let x = data.coords().entity(n as usize);
     [x[0], x[1]]
 }
-fn corners(data: &GlobalData, e: usize) -> [P2; 3] {
-    let n = data.element_nodes(e);
-    [node(data, n[0]), node(data, n[1]), node(data, n[2])]
+fn corners(data: &GlobalData, e: usize) -> Vec<P2> {
+    let nodes = data.element_nodes(e).iter();
+    nodes.map(|&n| node(data, n)).collect()
 }
-fn area(x: &[P2; 3]) -> f64 {
-    let (a, b) = (sub(x[1], x[0]), sub(x[2], x[0]));
-    0.5 * (a[0] * b[1] - a[1] * b[0])
+fn area(x: &[P2]) -> f64 {
+    let next = x.iter().cycle().skip(1);
+    0.5 * (x.iter().zip(next))
+        .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+        .sum::<f64>()
+}
+fn centre(x: &[P2]) -> P2 {
+    [0, 1].map(|i| x.iter().map(|x| x[i]).sum::<f64>() / x.len() as f64)
+}
+/// Pairs of neighbouring corners.
+fn sides(n: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..n).map(move |i| (i, (i + 1) % n))
+}
+/// Largest opening of the crack in an element so far, 0 if it has not opened.
+fn largest(data: &GlobalData, e: usize) -> f64 {
+    let k = data.field("crack_max_opening").expect("always there");
+    k.entity(e).iter().fold(0.0, |m, k| m.max(*k))
 }
 fn edge(a: u32, b: u32) -> (u32, u32) {
     (a.min(b), a.max(b))
@@ -410,15 +471,18 @@ fn normal(direction: P2) -> P2 {
 /// How a crack from `from` on the boundary of element `e` cuts it: `crack_side` of
 /// the nodes, and where and through which edge it leaves. `None` if it does not
 /// lead into the element.
-fn cut(data: &GlobalData, e: usize, from: P2, direction: P2) -> Option<([f64; 3], P2, (u32, u32))> {
+fn cut(data: &GlobalData, e: usize, from: P2, direction: P2) -> Option<(Vec<f64>, P2, (u32, u32))> {
     let nodes = data.element_nodes(e);
     let x = corners(data, e);
-    let level = x.map(|x| dot(sub(x, from), normal(direction)));
-    let side = level.map(|l| f64::from(u8::from(l > 0.0)));
+    let level: Vec<f64> = (x.iter())
+        .map(|&x| dot(sub(x, from), normal(direction)))
+        .collect();
+    let side: Vec<f64> = (level.iter())
+        .map(|&l| f64::from(u8::from(l > 0.0)))
+        .collect();
     let size = area(&x).sqrt();
     // of the two edges on its line, the crack leaves through the one further on
-    [(0, 1), (1, 2), (2, 0)]
-        .into_iter()
+    let exit = sides(x.len())
         .filter(|&(a, b)| side[a] != side[b])
         .map(|(a, b)| {
             let s = level[a] / (level[a] - level[b]);
@@ -426,8 +490,8 @@ fn cut(data: &GlobalData, e: usize, from: P2, direction: P2) -> Option<([f64; 3]
             (dot(sub(p, from), direction), p, edge(nodes[a], nodes[b]))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
-        .filter(|c| c.0 > 1e-6 * size)
-        .map(|(_, p, through)| (side, p, through))
+        .filter(|c| c.0 > 1e-6 * size);
+    exit.map(|(_, p, through)| (side, p, through))
 }
 
 impl Path {
@@ -437,8 +501,8 @@ impl Path {
         let mut edges: HashMap<_, Vec<usize>> = HashMap::new();
         for e in 0..data.num_elements() {
             let n = data.element_nodes(e);
-            for i in 0..3 {
-                edges.entry(edge(n[i], n[(i + 1) % 3])).or_default().push(e);
+            for (a, b) in sides(n.len()) {
+                edges.entry(edge(n[a], n[b])).or_default().push(e);
             }
         }
         let start = [CORNER, CORNER - 0.02 * h];
@@ -466,8 +530,7 @@ impl Path {
         let mut near: Vec<(f64, f64, [f64; 3])> = Vec::new();
         for e in 0..data.num_elements() {
             let x = corners(data, e);
-            let centre = [0, 1].map(|i| (x[0][i] + x[1][i] + x[2][i]) / 3.0);
-            let d = sub(centre, tip);
+            let d = sub(centre(&x), tip);
             let r2 = dot(d, d) / (RADIUS * RADIUS);
             if r2 < 1.0 && dot(d, ahead) > 0.0 {
                 let angle = (ahead[0] * d[1] - ahead[1] * d[0]).atan2(dot(d, ahead));
@@ -523,8 +586,7 @@ impl Path {
         let Some((e, from)) = self.next else {
             return Ok(false);
         };
-        let last_is_closed = (self.segments.last())
-            .is_some_and(|s| data.field("crack_max_opening").unwrap().get(s.elem, 0) == 0.0);
+        let last_is_closed = (self.segments.last()).is_some_and(|s| largest(data, s.elem) == 0.0);
         if last_is_closed {
             return Ok(false);
         }
@@ -543,12 +605,16 @@ impl Path {
         if tn.max(0.0).hypot(ts / shear) <= STRENGTH {
             return Ok(false);
         }
-        data.field_mut("crack_normal")?
-            .entity_mut(e)
-            .copy_from_slice(&n);
-        data.field_mut("crack_side")?
-            .entity_mut(e)
-            .copy_from_slice(&side);
+        if side.len() == 4 {
+            insert(data, Shape::Q4, e, &from, &n)?;
+        } else {
+            let mut set = |name: &str, v: &[f64]| -> Result<()> {
+                data.field_mut(name)?.entity_mut(e).copy_from_slice(v);
+                Ok(())
+            };
+            set("crack_normal", &n)?;
+            set("crack_side", &side)?;
+        }
         self.segments.push(Segment { elem: e, from, to });
         self.direction = direction;
         self.next = (self.edges[&through].iter())
@@ -560,6 +626,10 @@ impl Path {
     /// Displacement of the crack at the point `p` of a segment: the mean of its two
     /// faces.
     fn displacement(data: &GlobalData, s: &Segment, p: P2) -> P2 {
+        if data.element_nodes(s.elem).len() == 4 {
+            let f = faces(data, Shape::Q4, s.elem, &p).expect("a cracked element");
+            return [0, 1].map(|i| 0.5 * (f[0][i] + f[1][i]));
+        }
         let value = |name: &str| data.field(name).expect("a field of the element");
         let (u, side) = (value("displacement"), value("crack_side").entity(s.elem));
         let n = value("crack_normal").entity(s.elem);
@@ -568,7 +638,7 @@ impl Path {
         let (nodes, x) = (data.element_nodes(s.elem), corners(data, s.elem));
         let mut mean = [0.5 * jump[0], 0.5 * jump[1]];
         for a in 0..3 {
-            let mut part = x;
+            let mut part = x.clone();
             part[a] = p;
             let shape = area(&part) / area(&x);
             let u = u.entity(nodes[a] as usize);
@@ -590,6 +660,11 @@ impl Path {
                 .flat_map(|s| field.entity(s.elem).to_vec())
                 .collect()
         };
+        let largest = self
+            .segments
+            .iter()
+            .map(|s| largest(data, s.elem))
+            .collect();
         let normals = values("crack_normal");
         let normals = normals.chunks(2).flat_map(|n| [n[0], n[1], 0.0]).collect();
         // the mean of the two segments at a point
@@ -608,7 +683,7 @@ impl Path {
         let fields = [
             ("crack_opening", 2, values("crack_opening")),
             ("crack_traction", 2, values("crack_traction")),
-            ("crack_max_opening", 1, values("crack_max_opening")),
+            ("crack_max_opening", 1, largest),
             ("crack_normal", 3, normals),
         ];
         io::write_vtk_line(&points, &[("displacement", 3, displacement)], &fields, file)
@@ -634,9 +709,10 @@ fn energies(data: &GlobalData, path: &Path, energy: f64) -> Result<(f64, f64)> {
     }
     let mut crack = 0.0;
     for s in &path.segments {
-        let k = data.field("crack_max_opening")?.get(s.elem, 0);
-        let d = sub(s.to, s.from);
-        crack += energy * (1.0 - (-STRENGTH * k / energy).exp()) * dot(d, d).sqrt() * THICKNESS;
+        // mean over the points on the crack
+        let k = data.field("crack_max_opening")?.entity(s.elem);
+        let taken = |k: &f64| energy * (1.0 - (-STRENGTH * k / energy).exp());
+        crack += k.iter().map(taken).sum::<f64>() / k.len() as f64 * s.length() * THICKNESS;
     }
     Ok((elastic, crack))
 }
@@ -715,11 +791,21 @@ fn main() -> Result<()> {
         std::process::exit(2);
     });
     let timer = Instant::now();
-    let (coords, conn) = mesh(args.h);
+    let (name, elements, nodes) = match args.q4 {
+        true => ("q4_embedded_crack", "squares", 4),
+        false => ("t3_embedded_crack", "triangles", 3),
+    };
+    let (coords, conn) = match args.q4 {
+        true => squares(args.h),
+        false => triangles(args.h),
+    };
     let mut data = GlobalData::new(2, 2, coords)?;
-    data.add_block("panel", 3, &conn, &["t3_embedded_crack"])?;
+    data.add_block("panel", nodes, &conn, &[name])?;
     let mut plugins = PluginManager::new();
-    plugins.add(EmbeddedCrackPlugin)?;
+    match args.q4 {
+        true => plugins.add(CrackedSolidPlugin::new(Shape::Q4)?)?,
+        false => plugins.add(EmbeddedCrackPlugin)?,
+    };
     plugins.setup(&mut data)?;
     for (name, v) in [
         ("youngs_modulus", YOUNG),
@@ -781,7 +867,7 @@ fn main() -> Result<()> {
     let device = ctx.as_ref().map_or("CPU".into(), GpuContext::describe);
     println!("device    : {device}  [{precision:?}]");
     println!(
-        "model     : L-shaped panel, h = {} mm, {} triangles, {} dofs",
+        "model     : L-shaped panel, h = {} mm, {} {elements}, {} dofs",
         args.h,
         data.num_elements(),
         data.num_dofs()
@@ -805,6 +891,7 @@ fn main() -> Result<()> {
 
     let mut path = Path::new(&data, args.h)?;
     let mut panel = Panel {
+        q4: args.q4,
         data,
         plugins: &plugins,
         cpu,
