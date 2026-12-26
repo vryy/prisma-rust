@@ -21,9 +21,10 @@
 //!   1-2, 2-3, 3-4, 4-1; centre.
 //! * **T4, T10:** corners, 4 on the side that 1-2-3 circle counter-clockwise;
 //!   midside nodes of 1-2, 2-3, 3-1, 1-4, 2-4, 3-4.
-//! * **H8, H20, H27:** corners as in [`Hex8`](super::Hex8); midside nodes of the
-//!   bottom edges 1-2, 2-3, 3-4, 4-1, of the top edges 5-6, 6-7, 7-8, 8-5 and of
-//!   the vertical edges 1-5, 2-6, 3-7, 4-8; then for H27 the centres of the
+//! * **H8, H20, H27:** corners `(-,-,-) (+,-,-) (+,+,-) (-,+,-) (-,-,+) (+,-,+)
+//!   (+,+,+) (-,+,+)` in natural coordinates; midside nodes of the bottom edges
+//!   1-2, 2-3, 3-4, 4-1, of the top edges 5-6, 6-7, 7-8, 8-5 and of the
+//!   vertical edges 1-5, 2-6, 3-7, 4-8; then for H27 the centres of the
 //!   faces -x, +x, -y, +y, -z, +z and of the element.
 //!
 //! # Reduced integration
@@ -33,6 +34,7 @@
 //! | Q8 | 2x2 | 1 | none |
 //! | Q9 | 2x2 | 3 | 0.1 |
 //! | T10 | 1 | 18 | 1 |
+//! | H8 | 1, average | 12 | 0.005 |
 //! | H20 | 2x2x2 | 6 | none |
 //! | H27 | 2x2x2 | 27 | 0.1 |
 //!
@@ -51,8 +53,7 @@ pub enum Shape {
     Q9,
     T4,
     T10,
-    /// The same interpolation and quadrature as [`Hex8`](super::Hex8), there
-    /// for [`Solid::incompatible`](super::Solid::incompatible).
+    /// [`Hex8`](super::Hex8) is a short form for elasticity.
     H8,
     H20,
     H27,
@@ -195,7 +196,8 @@ impl Shape {
         self.tensor_rule(line)
     }
 
-    /// Integration points of the reduced element, `None` for Q4, T4 and H8.
+    /// Integration points of the reduced element, `None` for Q4 and T4, and for
+    /// H8, which averages over the element instead.
     pub fn reduced_quadrature(self) -> Option<Vec<([f64; 3], f64)>> {
         match self {
             Shape::Q4 | Shape::T4 | Shape::H8 => None,
@@ -221,6 +223,7 @@ impl Shape {
         match self {
             Shape::Q9 | Shape::H27 => 0.1,
             Shape::T10 => 1.0,
+            Shape::H8 => 0.005,
             _ => 0.0,
         }
     }

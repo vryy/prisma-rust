@@ -1,7 +1,7 @@
 //! Solid elements of any [`Shape`] with any [`Kinematics`]
 //! and [`ConstitutiveLaw`]: Q4, Q8, Q9 (plane strain, plane stress or
 //! axisymmetric), T4, T10, H8, H20, H27, with full integration, reduced
-//! integration (Q8, Q9, T10, H20, H27; [`Solid::reduced`]) or incompatible
+//! integration (Q8, Q9, T10, H8, H20, H27; [`Solid::reduced`]) or incompatible
 //! modes (Q4, H8; [`Solid::incompatible`]).
 //!
 //! Node order and quadrature are described in [`shape`](super::shape). For a
@@ -11,6 +11,7 @@
 //!
 //! | | |
 //! |---|---|
+//! | H8 | `hex8_foo`, reduced `hex8r_foo`, but `h8i_foo` |
 //! | reduced integration | `q8r_foo` |
 //! | incompatible modes | `q4i_foo` |
 //! | plane stress | `q8_ps_foo`, `q8r_ps_foo` |
@@ -22,8 +23,10 @@
 //! Writes: `R += f_int`, `K += k_e`, `stress` (elem, Voigt xx yy zz xy yz xz,
 //!         volume average; the measure the law returns), `h20_foo_state`
 //!
-//! History works as for [`Hex8`](super::Hex8): if there is any, the block also
-//! needs the kernel `h20_foo_commit`.
+//! The two state fields (elem, integration point major, the kinematics' history
+//! before the law's) exist only if either has history. The block then also
+//! needs the kernel `h20_foo_commit`, which copies `state` to `state_old` in
+//! the [`COMMIT_STATE`](crate::COMMIT_STATE) stage.
 //!
 //! # Two dimensions
 //!
@@ -87,6 +90,21 @@
 //! Q8, Q9, H20 and H27 it also vanishes for quadratic displacements, so the
 //! coefficient `c` matters little.
 //!
+//! **H8 is different:** it becomes the uniform strain element of Flanagan and
+//! Belytschko (IJNME 17, 1981). Its one point sees the volume average `G_a` of
+//! the gradients. It is cheap and does not lock. The 12 modes without strain are
+//! held by
+//!
+//! ```text
+//! K_ab = c mu V (sum_c G_c . G_c) (gamma_a . gamma_b) I
+//! gamma_a = h_a - sum_c h_c (x_c . G_a),   h_a = (s2 s3, s3 s1, s1 s2, s1 s2 s3)
+//! ```
+//!
+//! with the corner signs `s` of node `a` and the volume `V`. `gamma` is
+//! orthogonal to every linear displacement field, so this term too vanishes for
+//! homogeneous deformation and is invariant under rigid rotation. Use at least
+//! four elements through a thickness that bends.
+//!
 //! **T10 is different:** with one point, everything beyond constant strain is
 //! carried by this term, so its bending stiffness is set by `c`. It converges,
 //! but needs at least two elements through a thickness that bends; the full
@@ -107,6 +125,7 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
 use crate::kinematics::{Kinematics, SmallStrain};
+use crate::materials::LinearElastic;
 use crate::plugin::Plugin;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -146,6 +165,14 @@ fn solid_solve(m: ptr<function, array<array<real, NAUG>, NA1>>) {
     }
 }
 
+SOLID_MEAN
+
+// what gmap[q] maps to the gradient of shape function a
+fn solid_natural(q: u32, a: u32, mean: ptr<function, array<vec3<real>, NEN_MEAN>>) -> vec3<real> {
+    if (MEAN) { return (*mean)[a % NEN_MEAN]; }
+    return solid_dshape(q, a);
+}
+
 fn element_kernel(e: u32) {
     var x: array<vec3<real>, NEN>;
     var u: array<vec3<real>, NEN>;
@@ -156,6 +183,10 @@ fn element_kernel(e: u32) {
             u[a][c] = displacement_get(n, c);
         }
     }
+
+    // one point with gradients averaged over the element, instead of J^{-T} dN
+    var mean: array<vec3<real>, NEN_MEAN>;
+    let vmean = solid_mean(&x, &mean);
 
     var gmap: array<mat3x3<real>, NQP>;      // g_a = gmap * dN_a: grad_map * J^{-T}
     var wsig: array<mat3x3<real>, NQP_GEO>;  // w * stress
@@ -186,7 +217,7 @@ fn element_kernel(e: u32) {
         if (AXISYMMETRIC) { r0 = 0.0; }
         for (var q = 0u; q < NQP; q++) {
             for (var a = 0u; a < NEN; a++) {
-                let d = solid_dshape(q, a) * (1.0 / real(NQP));
+                let d = solid_natural(q, a, &mean) * (1.0 / real(NQP));
                 c0 += x[a] * d.x;  c1 += x[a] * d.y;  c2 += x[a] * d.z;
                 if (AXISYMMETRIC) { r0 += x[a].x * solid_shape(q, a) / real(NQP); }
             }
@@ -212,13 +243,14 @@ fn element_kernel(e: u32) {
                 var d1 = vec3<real>(0.0);
                 var d2 = vec3<real>(0.0);
                 for (var a = 0u; a < NEN; a++) {
-                    let d = solid_dshape(q, a);
+                    let d = solid_natural(q, a, &mean);
                     c0 += x[a] * d.x;  c1 += x[a] * d.y;  c2 += x[a] * d.z;
                     d0 += u[a] * d.x;  d1 += u[a] * d.y;  d2 += u[a] * d.z;
                 }
                 let det = dot(c0, cross(c1, c2));
                 let jit = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * (1.0 / det);
-                var dvol = det * SHAPE_weight_get(0u, q) * THICKNESS;
+                var dvol = det * THICKNESS;
+                if (MEAN) { dvol *= vmean; } else { dvol *= SHAPE_weight_get(0u, q); }
                 var grad_u = mat3x3<real>(d0, d1, d2) * transpose(jit);
                 if (AXISYMMETRIC) {
                     var r = real(0.0);
@@ -262,7 +294,7 @@ fn element_kernel(e: u32) {
                 if (USE_DISP_MAP) { amap[q] = kp.disp_map; }
                 var fmap = ws * gmap[q];
                 if (USE_DISP_MAP) { fmap = kp.disp_map * fmap; }
-                for (var a = 0u; a < NEN; a++) { fint[a] += fmap * solid_dshape(q, a); }
+                for (var a = 0u; a < NEN; a++) { fint[a] += fmap * solid_natural(q, a, &mean); }
                 if (INCOMPATIBLE) {
                     for (var m = 0u; m < NIM; m++) {
                         var f = ws * ginc[q][m];
@@ -289,7 +321,7 @@ fn element_kernel(e: u32) {
         }
 
         if (USE_HOURGLASS) {
-            solid_hourglass(e, &x, &jred, &khg);
+            solid_hourglass(e, &x, &jred, &mean, vmean, &khg);
             for (var a = 0u; a < NEN; a++) {
                 for (var b = 0u; b < NEN; b++) { fint[a] += khg[NEN * a + b] * u[b]; }
             }
@@ -301,7 +333,7 @@ fn element_kernel(e: u32) {
         for (var b = first; b < NT; b++) {
             for (var q = 0u; q < NQP; q++) {
                 var gb: vec3<real>;
-                if (b < NEN) { gb = gmap[q] * solid_dshape(q, b); } else { gb = ginc[q % NQP_INC][(b - NEN) % NIM1]; }
+                if (b < NEN) { gb = gmap[q] * solid_natural(q, b, &mean); } else { gb = ginc[q % NQP_INC][(b - NEN) % NIM1]; }
                 if (USE_GEOMETRIC) { sg[q] = wsig[q] * gb; }
                 for (var i = 0u; i < 6u; i++) {
                     let r = 6u * i;
@@ -319,7 +351,7 @@ fn element_kernel(e: u32) {
                 var k2 = vec3<real>(0.0);
                 for (var q = 0u; q < NQP; q++) {
                     var ga: vec3<real>;
-                    if (a < NEN) { ga = gmap[q] * solid_dshape(q, a); } else { ga = ginc[q % NQP_INC][(a - NEN) % NIM1]; }
+                    if (a < NEN) { ga = gmap[q] * solid_natural(q, a, &mean); } else { ga = ginc[q % NQP_INC][(a - NEN) % NIM1]; }
                     let r0 = ga.x * cb[q][0] + ga.y * cb[q][3] + ga.z * cb[q][5];
                     let r1 = ga.y * cb[q][1] + ga.x * cb[q][3] + ga.z * cb[q][4];
                     let r2 = ga.z * cb[q][2] + ga.y * cb[q][4] + ga.x * cb[q][5];
@@ -424,6 +456,7 @@ fn element_kernel(e: u32) {
 const HOURGLASS_WGSL: &str = r#"
 fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
                    jred: ptr<function, array<mat3x3<real>, NQP_HG>>,
+                   mean: ptr<function, array<vec3<real>, NEN_MEAN>>, vmean: real,
                    khg: ptr<function, array<real, NEN2_HG>>) {
     let cmu = HOURGLASS * solid_shear_modulus(e);
     for (var p = 0u; p < NFULL; p++) {
@@ -458,6 +491,62 @@ fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
     }
 }
 "#;
+// Volume average of the gradients, and the volume. Their Jacobian is the unit
+// matrix, so that the rest of the element needs no distinction.
+const MEAN_WGSL: &str = "
+fn solid_mean(x: ptr<function, array<vec3<real>, NEN>>,
+              g: ptr<function, array<vec3<real>, NEN_MEAN>>) -> real {
+    var volume = real(0.0);
+    for (var p = 0u; p < NFULL; p++) {
+        var c0 = vec3<real>(0.0);   // columns of J
+        var c1 = vec3<real>(0.0);
+        var c2 = vec3<real>(0.0);
+        for (var a = 0u; a < NEN; a++) {
+            let d = solid_dshape(p, a);
+            c0 += (*x)[a] * d.x;  c1 += (*x)[a] * d.y;  c2 += (*x)[a] * d.z;
+        }
+        let w = FULL_weight_get(0u, p);
+        let cof = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * w;
+        for (var a = 0u; a < NEN; a++) { (*g)[a] += cof * solid_dshape(p, a); }
+        volume += w * dot(c0, cross(c1, c2));
+    }
+    for (var a = 0u; a < NEN; a++) { (*g)[a] *= 1.0 / volume; }
+    return volume;
+}
+";
+const NO_MEAN_WGSL: &str = "
+fn solid_mean(x: ptr<function, array<vec3<real>, NEN>>,
+              g: ptr<function, array<vec3<real>, NEN_MEAN>>) -> real { return 1.0; }
+";
+/// Hourglass control of the H8 with averaged gradients (Flanagan, Belytschko).
+const GAMMA_WGSL: &str = "
+fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
+                   jred: ptr<function, array<mat3x3<real>, NQP_HG>>,
+                   mean: ptr<function, array<vec3<real>, NEN_MEAN>>, vmean: real,
+                   khg: ptr<function, array<real, NEN2_HG>>) {
+    var gamma: array<vec4<real>, NEN>;
+    var hx0 = vec4<real>(0.0);   // hxi = sum_a h_a x_a[i]
+    var hx1 = vec4<real>(0.0);
+    var hx2 = vec4<real>(0.0);
+    var gg = real(0.0);
+    for (var a = 0u; a < NEN; a++) {
+        let s = vec3<real>(
+            select(real(-1.0), real(1.0), ((a + 1u) & 2u) != 0u),
+            select(real(-1.0), real(1.0), (a & 2u) != 0u),
+            select(real(-1.0), real(1.0), a >= 4u));
+        gamma[a] = vec4<real>(s.y * s.z, s.z * s.x, s.x * s.y, s.x * s.y * s.z);
+        hx0 += gamma[a] * (*x)[a].x;  hx1 += gamma[a] * (*x)[a].y;  hx2 += gamma[a] * (*x)[a].z;
+        gg += dot((*mean)[a], (*mean)[a]);
+    }
+    for (var a = 0u; a < NEN; a++) {
+        gamma[a] -= hx0 * (*mean)[a].x + hx1 * (*mean)[a].y + hx2 * (*mean)[a].z;
+    }
+    let k = HOURGLASS * solid_shear_modulus(e) * vmean * gg;
+    for (var a = 0u; a < NEN; a++) {
+        for (var b = 0u; b < NEN; b++) { (*khg)[NEN * a + b] = k * dot(gamma[a], gamma[b]); }
+    }
+}
+";
 // The two-point rule numbers its points with the first coordinate fastest.
 const XI_WGSL: &str = "
 // natural coordinate m of integration point q of a Q4 or H8
@@ -478,6 +567,7 @@ fn solid_hoop(q: u32, a: u32, rinv: ptr<function, array<real, NQP_AX>>,
 const NO_HOURGLASS_WGSL: &str = "
 fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
                    jred: ptr<function, array<mat3x3<real>, NQP_HG>>,
+                   mean: ptr<function, array<vec3<real>, NEN_MEAN>>, vmean: real,
                    khg: ptr<function, array<real, NEN2_HG>>) {}
 ";
 
@@ -523,6 +613,52 @@ pub enum Integration {
 
 /// Iterations for the amplitudes of the incompatible modes.
 const MAX_MODE_ITER: usize = 25;
+
+/// Volume average of the gradients `dN_a/dx`, and the volume.
+fn mean_gradients(x: &[[f64; 3]], full: &[Point]) -> (Vec<[f64; 3]>, f64) {
+    let mut g = vec![[0.0; 3]; x.len()];
+    let (mut mean, mut volume) = (g.clone(), 0.0);
+    for p in full {
+        let w = p.weight * gradients(3, x, &p.dn, &mut g);
+        for (m, g) in mean.as_flattened_mut().iter_mut().zip(g.as_flattened()) {
+            *m += w * g;
+        }
+        volume += w;
+    }
+    mean.as_flattened_mut()
+        .iter_mut()
+        .for_each(|m| *m /= volume);
+    (mean, volume)
+}
+
+/// Hourglass control of the reduced H8: `k` is coefficient times shear modulus
+/// times volume, `g` the average gradients.
+fn add_gamma_stabilization(
+    k: f64,
+    x: &[[f64; 3]],
+    u: &[[f64; 3]],
+    g: &[[f64; 3]],
+    out: &mut ElementOutput,
+) {
+    let k = k * g.as_flattened().iter().map(|v| v * v).sum::<f64>();
+    let h: Vec<[f64; 4]> = (Shape::H8.node_coords().iter())
+        .map(|s| [s[1] * s[2], s[2] * s[0], s[0] * s[1], s[0] * s[1] * s[2]])
+        .collect();
+    let gamma: Vec<[f64; 4]> = (0..8)
+        .map(|a| {
+            [0, 1, 2, 3].map(|m| h[a][m] - (0..8).map(|b| h[b][m] * dot(x[b], g[a])).sum::<f64>())
+        })
+        .collect();
+    for a in 0..8 {
+        for b in 0..8 {
+            let k = k * (0..4).map(|m| gamma[a][m] * gamma[b][m]).sum::<f64>();
+            for i in 0..3 {
+                out.re[3 * a + i] += k * u[b][i];
+                out.ke[(3 * a + i) * 24 + 3 * b + i] += k;
+            }
+        }
+    }
+}
 
 /// Hourglass control of a reduced element.
 struct Hourglass {
@@ -585,6 +721,8 @@ pub struct Solid {
     integration: Integration,
     state: StressState,
     hourglass: Option<Hourglass>,
+    /// Points over which the gradients are averaged, for the reduced H8.
+    mean: Option<Vec<Point>>,
 }
 
 impl Solid {
@@ -624,6 +762,7 @@ impl Solid {
             integration: Integration::Full,
             state: StressState::PlaneStrain,
             hourglass: None,
+            mean: None,
         };
         e.rename();
         Ok(e)
@@ -639,7 +778,12 @@ impl Solid {
             StressState::PlaneStress => "_ps",
             StressState::Axisymmetric => "_ax",
         };
-        let (shape, suffix) = (self.shape.name(), &self.suffix);
+        let shape = match (self.shape, self.integration) {
+            // the names of `Hex8`, which users refer to
+            (Shape::H8, Integration::Full | Integration::Reduced) => "hex8",
+            _ => self.shape.name(),
+        };
+        let suffix = &self.suffix;
         self.name = format!("{shape}{integration}{state}_{suffix}");
     }
     fn invalid<T>(&self, what: &str) -> Result<T> {
@@ -647,9 +791,8 @@ impl Solid {
     }
     /// The same element with reduced integration and the default hourglass
     /// control of its shape; `h20r_...` instead of `h20_...`. See the
-    /// [module docs](self). Fails for Q4, T4 and H8, and with incompatible
-    /// modes; the reduced hexahedron with 8 nodes is
-    /// [`Hex8::reduced`](super::Hex8::reduced).
+    /// [module docs](self). Fails for Q4 and T4. Replaces incompatible
+    /// modes.
     pub fn reduced(self) -> Result<Self> {
         let c = self.shape.hourglass();
         self.reduced_with(c)
@@ -657,6 +800,18 @@ impl Solid {
     /// [`Solid::reduced`] with another hourglass coefficient, zero for none.
     pub fn reduced_with(mut self, hourglass: f64) -> Result<Self> {
         let shape = self.shape;
+        if shape == Shape::H8 {
+            self.integration = Integration::Reduced;
+            self.rename();
+            self.points = tabulate(shape, vec![([0.0; 3], 8.0)]);
+            self.mean = Some(tabulate(shape, shape.quadrature()));
+            self.hourglass = (hourglass != 0.0).then(|| Hourglass {
+                coefficient: hourglass,
+                full: Vec::new(),
+                project: Vec::new(),
+            });
+            return Ok(self);
+        }
         let Some(quadrature) = shape.reduced_quadrature() else {
             return self.invalid("there is no reduced integration for this shape");
         };
@@ -673,12 +828,15 @@ impl Solid {
         Ok(self)
     }
     /// The same element with incompatible modes; `q4i_...` instead of `q4_...`.
-    /// See the [module docs](self). Only for Q4 and H8.
+    /// See the [module docs](self). Only for Q4 and H8. Replaces reduced
+    /// integration.
     pub fn incompatible(mut self) -> Result<Self> {
         if !matches!(self.shape, Shape::Q4 | Shape::H8) {
             return self.invalid("there are no incompatible modes for this shape");
         }
         self.integration = Integration::Incompatible;
+        self.points = tabulate(self.shape, self.shape.quadrature());
+        (self.hourglass, self.mean) = (None, None);
         self.rename();
         Ok(self)
     }
@@ -746,6 +904,10 @@ impl Solid {
                 t.push((format!("{prefix}_shape"), shape));
             }
         };
+        if let Some(full) = &self.mean {
+            add(self.prefix(false), full);
+            return t;
+        }
         let reduced = self.integration == Integration::Reduced;
         add(self.prefix(reduced), &self.points);
         if let Some(h) = &self.hourglass {
@@ -806,23 +968,34 @@ impl ElementKernel for Solid {
             _ => "1.0",
         };
         let hourglass = match self.hourglass {
+            Some(_) if self.mean.is_some() => GAMMA_WGSL,
             Some(_) => HOURGLASS_WGSL,
             None => NO_HOURGLASS_WGSL,
         };
         let nen = self.shape.num_nodes();
         let on = self.hourglass.is_some();
-        let reduced = self.integration == Integration::Reduced;
+        let (mean, mean_wgsl) = match self.mean {
+            Some(_) => (true, MEAN_WGSL),
+            None => (false, NO_MEAN_WGSL),
+        };
+        let reduced = self.integration == Integration::Reduced && !mean;
+        let nfull = match (&self.mean, &self.hourglass) {
+            (Some(full), _) => full.len(),
+            (_, h) => h.as_ref().map_or(0, |h| h.full.len()),
+        };
         let (nim, na) = self.num_modes();
         let nd = nen * self.shape.dim();
         let modes = nim > 0;
         // [K_aa | K_au | R_a]
         let naug = if modes { na + nd + 1 } else { 1 };
         let mut helpers = format!(
-            "const INCOMPATIBLE: bool = {modes};\nconst AXISYMMETRIC: bool = {axisymmetric};\n\
+            "const MEAN: bool = {mean};\nconst NEN_MEAN: u32 = {}u;\n\
+             const INCOMPATIBLE: bool = {modes};\nconst AXISYMMETRIC: bool = {axisymmetric};\n\
              const TAU: real = {TAU:?};\nconst MAX_MODE_ITER: u32 = {MAX_MODE_ITER}u;\n\
              const NIM: u32 = {nim}u;\nconst NIM1: u32 = {}u;\nconst NA: u32 = {na}u;\nconst NA1: u32 = {}u;\n\
              const NT: u32 = {}u;\nconst ND: u32 = {nd}u;\nconst ND_INC: u32 = {}u;\nconst NAUG: u32 = {naug}u;\n\
              const NQP_INC: u32 = {}u;\nconst NQP_AX: u32 = {}u;\n{XI_WGSL}",
+            if mean { nen } else { 1 },
             nim.max(1),
             na.max(1),
             nen + nim,
@@ -851,11 +1024,12 @@ impl ElementKernel for Solid {
             size(terms.geometric),
             size(terms.disp_map),
             self.hourglass.as_ref().map_or(0.0, |h| h.coefficient),
-            self.hourglass.as_ref().map_or(0, |h| h.full.len()),
+            nfull,
             size(on),
             if on { nen * nen } else { 1 },
             self.form.wgsl(&self.name, "solid"),
             WGSL.replace("SOLID_HOURGLASS", hourglass)
+                .replace("SOLID_MEAN", mean_wgsl)
                 .replace("SHAPE", &self.prefix(reduced))
                 .replace("FULL_", &format!("{}_", self.prefix(false)))
                 .replace("THICKNESS", thickness),
@@ -896,6 +1070,8 @@ impl CpuElementKernel for Solid {
         u.resize(nt, [0.0; 3]);
         let modes = (nim > 0).then(|| Modes::new(self.shape, &x, &self.points, axisymmetric));
 
+        let mean = self.mean.as_ref().map(|full| mean_gradients(&x, full));
+
         let mut last = 0.0;
         let (mut state, mut sig, mut volume);
         for iter in 0.. {
@@ -906,8 +1082,14 @@ impl CpuElementKernel for Solid {
             let mut g = vec![[0.0; 3]; nt];
             let mut reduced = Vec::new(); // gradients at the reduced points
             for (q, point) in self.points.iter().enumerate() {
-                let det = gradients(dim, &x, &point.dn, &mut g[..nen]);
-                let mut vol = det * point.weight * thickness;
+                let (det, weight) = match &mean {
+                    Some((mean, volume)) => {
+                        g.copy_from_slice(mean);
+                        (1.0, *volume)
+                    }
+                    None => (gradients(dim, &x, &point.dn, &mut g[..nen]), point.weight),
+                };
+                let mut vol = det * weight * thickness;
                 let mut hoop = Vec::new();
                 let mut r = 1.0;
                 if axisymmetric {
@@ -918,7 +1100,7 @@ impl CpuElementKernel for Solid {
                 if let Some(m) = &modes {
                     m.add(&point.xi, det * r, &mut g[nen..], &mut hoop);
                 }
-                if self.hourglass.is_some() {
+                if self.hourglass.is_some() && mean.is_none() {
                     reduced.push(g.clone());
                 }
                 let stress = self.form.add_point(
@@ -941,7 +1123,12 @@ impl CpuElementKernel for Solid {
             }
             if let Some(h) = &self.hourglass {
                 let mu = self.form.shear_modulus(data, e) * thickness;
-                h.add(mu, dim, axisymmetric, &x, &u, &reduced, out);
+                match &mean {
+                    Some((g, volume)) => {
+                        add_gamma_stabilization(h.coefficient * mu * volume, &x, &u, g, out)
+                    }
+                    None => h.add(mu, dim, axisymmetric, &x, &u, &reduced, out),
+                }
             }
             if nim > 0 {
                 let step = condense(nen * dim, na, nt * dim, out);
@@ -1083,5 +1270,87 @@ impl Plugin for SolidPlugin {
             k.push(Arc::new(c));
         }
         k
+    }
+}
+
+/// Short form of [`Solid`] with [`Shape::H8`], the 8-node hexahedron.
+pub struct Hex8(Solid);
+
+impl Hex8 {
+    /// Small-strain element `hex8_<law>`; see [`Solid::new`].
+    pub fn new(law: impl ConstitutiveLaw + 'static) -> Self {
+        Self(Solid::new(Shape::H8, law))
+    }
+    /// Element `hex8_<kinematics>_<law>`; see [`Solid::with_kinematics`].
+    pub fn with_kinematics(
+        kin: impl Kinematics + 'static,
+        law: impl ConstitutiveLaw + 'static,
+    ) -> Result<Self> {
+        Ok(Self(Solid::with_kinematics(Shape::H8, kin, law)?))
+    }
+    /// The same element with reduced integration and the default hourglass
+    /// coefficient; `hex8r_...` instead of `hex8_...`. See the
+    /// [module docs](self).
+    pub fn reduced(self) -> Self {
+        self.reduced_with(Shape::H8.hourglass())
+    }
+    /// [`Hex8::reduced`] with another hourglass coefficient. Zero turns the
+    /// control off, which usually makes `K` singular.
+    pub fn reduced_with(self, hourglass: f64) -> Self {
+        Self(self.0.reduced_with(hourglass).expect("H8 can be reduced"))
+    }
+    /// Name of the kernel.
+    pub fn name(&self) -> &str {
+        self.0.name()
+    }
+}
+
+/// [`SolidPlugin`] with [`Shape::H8`].
+pub struct Hex8Plugin(SolidPlugin);
+
+impl Hex8Plugin {
+    /// See [`Hex8::new`].
+    pub fn new(law: impl ConstitutiveLaw + 'static) -> Self {
+        Hex8::new(law).into()
+    }
+    /// See [`Hex8::with_kinematics`].
+    pub fn with_kinematics(
+        kin: impl Kinematics + 'static,
+        law: impl ConstitutiveLaw + 'static,
+    ) -> Result<Self> {
+        Ok(Hex8::with_kinematics(kin, law)?.into())
+    }
+}
+
+impl From<Hex8> for Solid {
+    fn from(e: Hex8) -> Self {
+        e.0
+    }
+}
+
+impl From<Hex8> for Hex8Plugin {
+    fn from(e: Hex8) -> Self {
+        Self(e.0.into())
+    }
+}
+
+impl Plugin for Hex8Plugin {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn kernels(&self) -> Vec<Arc<dyn ElementKernel>> {
+        self.0.kernels()
+    }
+}
+
+/// Plugin providing `hex8_elastic`.
+pub struct ElasticityPlugin;
+
+impl Plugin for ElasticityPlugin {
+    fn name(&self) -> &str {
+        "linear-elasticity"
+    }
+    fn kernels(&self) -> Vec<Arc<dyn ElementKernel>> {
+        vec![Arc::new(Solid::new(Shape::H8, LinearElastic))]
     }
 }

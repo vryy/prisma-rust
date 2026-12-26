@@ -6,7 +6,7 @@ use prisma::*;
 /// Element chosen on the command line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Element {
-    /// `None` is [`Hex8`], which has its own implementation.
+    /// `None` is [`Hex8`].
     pub shape: Option<Shape>,
     pub reduced: bool,
 }
