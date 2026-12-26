@@ -32,6 +32,7 @@
 //! dof in `external_force`.
 
 use super::Shape;
+use super::common::dot;
 use super::shape::gradients;
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
@@ -235,7 +236,6 @@ impl CpuElementKernel for CahnHilliard {
             let value = |v: &[f64]| n.iter().zip(v).map(|(n, v)| n * v).sum::<f64>();
             let grad =
                 |v: &[f64]| [0, 1, 2].map(|i| g.iter().zip(v).map(|(g, v)| g[i] * v).sum::<f64>());
-            let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
             let (c, mu, dc) = (value(&ca), value(&mua), value(&ca) - value(&old));
             let (grad_c, grad_mu) = (grad(&ca), grad(&mua));
             let s = c * c - 1.0;

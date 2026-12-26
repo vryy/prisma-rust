@@ -43,6 +43,7 @@
 //! Quadrature points of quadrilaterals and hexahedra are numbered with the
 //! first natural coordinate running fastest.
 
+use super::common::{cross, dot};
 use std::f64::consts::TAU;
 
 /// Element shape and interpolation; see the [module docs](self).
@@ -327,7 +328,6 @@ pub(crate) fn radius(n: &[f64], x: &[[f64; 3]]) -> f64 {
 /// Gradients `dN_a/dx` from the derivatives `dn` in natural coordinates;
 /// returns the Jacobian determinant. In 2-D the third direction is unit.
 pub(crate) fn gradients(dim: usize, x: &[[f64; 3]], dn: &[[f64; 3]], g: &mut [[f64; 3]]) -> f64 {
-    use super::common::{cross, dot};
     let mut c = [[0.0; 3]; 3]; // columns of J
     if dim == 2 {
         c[2][2] = 1.0;
