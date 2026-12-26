@@ -91,10 +91,14 @@ pub mod elements {
 pub mod materials {
     pub mod linear_elastic;
     pub mod neo_hookean;
+    pub mod plasticity;
     pub mod st_venant_kirchhoff;
     pub mod viscosity;
     pub use linear_elastic::LinearElastic;
     pub use neo_hookean::NeoHookean;
+    pub use plasticity::{
+        FlowStress, IsotropicHardening, JohnsonCook, JohnsonCookParameters, MetalPlasticity,
+    };
     pub use st_venant_kirchhoff::StVenantKirchhoff;
     pub use viscosity::{CarreauYasuda, HerschelBulkley, Newtonian, Sutherland, ViscosityLaw};
 }

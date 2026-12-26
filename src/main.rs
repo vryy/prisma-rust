@@ -104,6 +104,8 @@ fn check_writable(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+const PLASTIC_STRAIN: &str = "equivalent_plastic_strain";
+
 /// Where element residuals and stiffness matrices are computed.
 #[allow(clippy::large_enum_variant)] // there is only one
 enum Assembler<'c> {
@@ -118,7 +120,20 @@ impl<'c> Assembler<'c> {
             Assembler::Cpu => None,
         }
     }
-    /// Stress and von Mises stress at the solution.
+    /// Accept the history of the last assembly as the start of the next increment.
+    fn commit(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<()> {
+        match self {
+            Assembler::Gpu(asm) => asm.run_stage(COMMIT_STATE),
+            Assembler::Cpu => {
+                let mut kernels = data.blocks.iter().flat_map(|b| &b.kernels);
+                if kernels.any(|k| plugins.kernel(k).is_ok_and(|k| k.stage() == COMMIT_STATE)) {
+                    cpu::run_stage(data, plugins, COMMIT_STATE)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Stress, von Mises stress and history at the solution.
     fn post_process(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<()> {
         match self {
             Assembler::Cpu => {
@@ -129,8 +144,16 @@ impl<'c> Assembler<'c> {
                 asm.upload_field(data, names::DISPLACEMENT)?;
                 asm.assemble();
                 asm.run_stage(Stage::PostProcess);
-                asm.download_field(data, "stress")?;
-                asm.download_field(data, "von_mises")
+                let written = |n: &str| {
+                    ["stress", "von_mises", PLASTIC_STRAIN, "temperature_rise"].contains(&n)
+                        || n.ends_with("_state")
+                        || n.ends_with("_state_old")
+                };
+                let names = data.fields.iter().map(|(_, f)| f.spec.name.clone());
+                for name in names.filter(|n| written(n)).collect::<Vec<_>>() {
+                    asm.download_field(data, &name)?;
+                }
+                Ok(())
             }
         }
     }
@@ -192,11 +215,13 @@ fn run(args: &Args) -> Result<()> {
         ..Default::default()
     };
     let load = data.field(names::EXTERNAL_FORCE)?.data.clone();
-    let increments = model.step.as_ref().map_or(1, |s| {
-        // 1 / 0.1 must not become 11 increments
-        (s.increments.period / s.increments.initial - 1e-9).ceil() as usize
-    });
+    let increments = (model.step.as_ref()).map_or(1, |s| s.increments.count());
     for i in 1..=increments {
+        // Accept the history of the last increment. Not right after it: the
+        // stress is evaluated again after the last one, from the same history.
+        if i > 1 {
+            asm.commit(&mut data, &plugins)?;
+        }
         let t = i as f64 / increments as f64;
         data.field_mut(names::EXTERNAL_FORCE)?.data = load.iter().map(|f| t * f).collect();
         let bc: Vec<_> = prescribed.iter().map(|&(d, v)| (d, t * v)).collect();
@@ -228,6 +253,10 @@ fn run(args: &Args) -> Result<()> {
         max_abs(&data.field(names::DISPLACEMENT)?.data),
         max_abs(&data.field("von_mises")?.data)
     );
+    if let Ok(p) = data.field(PLASTIC_STRAIN) {
+        let max = max_abs(&p.data);
+        println!("result  : max equivalent plastic strain (element average) = {max:.4e}");
+    }
     io::write_vtk(&data, &args.output).map_err(cannot_write)?;
     println!("output  : {}", args.output.display());
     Ok(())

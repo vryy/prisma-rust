@@ -72,6 +72,9 @@ fn close(a: &[f64], b: &[f64], tol: f64) {
 fn solve(a: &mut Analysis, steps: usize) {
     let load = a.data.field(names::EXTERNAL_FORCE).unwrap().data.clone();
     for s in 1..=steps {
+        if s > 1 {
+            cpu::run_stage(&mut a.data, &a.plugins, COMMIT_STATE).unwrap();
+        }
         let t = s as f64 / steps as f64;
         a.data.field_mut(names::EXTERNAL_FORCE).unwrap().data =
             load.iter().map(|f| t * f).collect();
@@ -699,6 +702,89 @@ fn other_elements_match_calculix() {
             close(u, &expected[..shape.dim()], 2e-6);
         }
     }
+}
+
+/// The tapered beam of [`shape_deck`] beyond yield.
+fn plastic_deck(nlgeom: bool) -> String {
+    let plastic = "*ELASTIC\n1000., 0.3\n*PLASTIC\n8., 0.\n16., 0.02\n24., 0.1\n";
+    let deck = shape_deck("C3D20R", Shape::H20, nlgeom);
+    assert!(deck.contains("*ELASTIC\n1000., 0.3\n"));
+    deck.replace("*ELASTIC\n1000., 0.3\n", plastic)
+}
+
+/// CalculiX ran the decks with `*STATIC, DIRECT`, so with the same increments.
+/// In finite strain its elastic law and flow rule are not the same (neo-Hookean,
+/// no exponential map); the difference is of the order of the elastic strain.
+#[test]
+fn plastic_beam_matches_calculix() {
+    for (nlgeom, kernel, expected, tol) in [
+        (
+            false,
+            "h20r_mises",
+            [1.524673e-1, -4.099849, 1.325096e-3],
+            2e-6,
+        ),
+        (
+            true,
+            "h20r_ul_mises",
+            [-7.204577e-1, -3.726966, 1.700264e-3],
+            2e-3,
+        ),
+    ] {
+        let m = abaqus::parse(&plastic_deck(nlgeom)).unwrap();
+        let mut a = m.build().unwrap();
+        let commit = format!("{kernel}_commit");
+        assert_eq!(a.data.blocks[0].kernels, [kernel, &commit, "von_mises"]);
+        solve(&mut a, 10);
+        let tip = *m.node_sets["TIP"].last().unwrap() as usize;
+        let u = a.data.field(names::DISPLACEMENT).unwrap().entity(tip);
+        close(u, &expected, tol);
+        let p = &a.data.field("equivalent_plastic_strain").unwrap().data;
+        assert!(p.iter().any(|&p| p > 0.01));
+    }
+}
+
+/// Two hardening curves of different length and an elastic part in one model.
+#[test]
+fn plastic_materials_get_their_own_curve() {
+    let set = |i: usize| format!("*ELSET, ELSET=E{i}\n{}\n", label(i));
+    let section = |i: usize| format!("*SOLID SECTION, ELSET=E{i}, MATERIAL=M{i}\n");
+    let elastic = |i: usize| format!("*MATERIAL, NAME=M{i}\n*ELASTIC\n1000., 0.3\n");
+    let jc = "*PLASTIC, HARDENING=JOHNSON COOK\n3., 2., 0.5\n\
+              *RATE DEPENDENT, TYPE=JOHNSON COOK\n0.1, 0.01\n";
+    let deck = format!(
+        "{}{}{}{}*PLASTIC\n5., 0.\n{}*PLASTIC\n6., 0.\n7., 0.1\n9., 0.3\n{}{}{jc}{}*STEP\n*STATIC\n0.5, 2.\n*END STEP\n",
+        box_deck([4, 1, 1], [4., 1., 1.]),
+        (0..4).map(set).collect::<String>(),
+        "",
+        elastic(0),
+        elastic(1),
+        elastic(2),
+        elastic(3),
+        (0..4).map(section).collect::<String>(),
+    );
+    let d = build(&deck).data;
+    let kernels: Vec<&str> = d.blocks.iter().map(|b| b.kernels[0].as_str()).collect();
+    assert_eq!(
+        kernels,
+        [
+            "hex8_mises",
+            "hex8_mises",
+            "hex8_elastic",
+            "hex8_johnson_cook"
+        ]
+    );
+    let row = |f: &str, e: usize| d.field(f).unwrap().entity(e).to_vec();
+    assert_eq!(row("yield_stress", 0), [5., 5., 5.]);
+    assert_eq!(row("hardening_strain", 0), [0., 0., 0.]);
+    assert_eq!(row("yield_stress", 1), [6., 7., 9.]);
+    assert_eq!(row("hardening_strain", 1), [0., 0.1, 0.3]);
+    assert_eq!(row("johnson_cook", 3), [3., 2., 0.5, 0.1, 0.01, 1., 0., 0.]);
+    assert_eq!(row("time_increment", 0), [0.5]);
+    build_fails(
+        &tension(&format!("{RUBBER}*PLASTIC\n1.\n"), "*STEP, NLGEOM", 1.),
+        "plasticity needs linear elasticity",
+    );
 }
 
 /// As above, for elements that need another reference than the same deck.

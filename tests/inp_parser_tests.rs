@@ -444,7 +444,7 @@ fn material_elastic_density() {
         &mat("*DENSITY\n1.\n*DENSITY\n1."),
         &["already has a density"],
     );
-    fails(&mat("*PLASTIC\n1., 0."), &["*PLASTIC"]);
+    fails(&mat("*VISCOELASTIC\n1., 0."), &["*VISCOELASTIC"]);
     fails(&mat("*MATERIAL, NAME=m"), &["'M' is defined twice"]);
     fails("*ELASTIC\n1., 0.\n", &["must follow a *MATERIAL"]);
     // another option ends the material
@@ -452,6 +452,72 @@ fn material_elastic_density() {
         &mat("*NODE\n*ELASTIC\n1., 0."),
         &["must follow a *MATERIAL"],
     );
+}
+
+#[test]
+fn plasticity() {
+    use prisma::materials::JohnsonCookParameters;
+    use prisma::model::Plasticity;
+    let mat = |s: &str| format!("*MATERIAL, NAME=M\n*ELASTIC\n1., 0.3\n{s}\n");
+    let read = |s: &str| parse(&mat(s)).unwrap().materials["M"].plasticity.clone();
+    let curve = Some(Plasticity::Mises(vec![(250., 0.), (300., 0.1)]));
+    assert_eq!(read("*PLASTIC\n250.\n300., 0.1"), curve);
+    assert_eq!(
+        read("*Plastic, hardening=isotropic\n250., 0.\n300., 0.1"),
+        curve
+    );
+    let jc = "*PLASTIC, HARDENING=JOHNSON COOK\n792., 510., 0.26, 1.03, 1793., 293.\n";
+    let mut p = JohnsonCookParameters {
+        a: 792.,
+        b: 510.,
+        n: 0.26,
+        m: 1.03,
+        reference_temperature: 293.,
+        melting_temperature: 1793.,
+        ..Default::default()
+    };
+    assert_eq!(read(jc), Some(Plasticity::JohnsonCook(p)));
+    assert!(parse(&mat(jc)).unwrap().warnings[0].contains("temperature is zero"));
+    (p.c, p.rate0) = (0.014, 2.);
+    let rate = format!("{jc}*RATE DEPENDENT, TYPE=JOHNSON COOK\n0.014, 2.");
+    assert_eq!(read(&rate), Some(Plasticity::JohnsonCook(p)));
+    let m = parse(&mat("*PLASTIC, HARDENING=JOHNSON COOK\n792., 510., 0.26")).unwrap();
+    assert!(m.warnings.is_empty());
+
+    fails(&mat("*PLASTIC"), &["*PLASTIC", "data line is missing"]);
+    fails(&mat("*PLASTIC\n250., 0.1"), &["<input>:5:", "must be zero"]);
+    fails(
+        &mat("*PLASTIC\n250.\n300., 0."),
+        &["<input>:6:", "must increase"],
+    );
+    fails(&mat("*PLASTIC\n0."), &["yield stress must be positive"]);
+    fails(&mat("*PLASTIC\n250., 0., 20."), &["at most 2"]); // temperature
+    fails(&mat("*PLASTIC, RATE=1.\n250."), &["RATE"]);
+    fails(&mat("*PLASTIC, HARDENING=KINEMATIC\n250."), &["KINEMATIC"]);
+    fails(
+        &mat("*PLASTIC\n1.\n*PLASTIC\n1."),
+        &["already has a plastic"],
+    );
+    let jc = |v: &str| mat(&format!("*PLASTIC, HARDENING=JOHNSON COOK\n{v}"));
+    fails(&jc("0., 1., 1."), &["A must be positive"]);
+    fails(&jc("1., 1., 0."), &["n must be positive"]);
+    fails(&jc("1., 1., 1., 1., 20., 30."), &["melting temperature"]);
+    fails(&jc("1., 1., 1., 0., 30., 20."), &["m must be positive"]);
+    let rate = "*RATE DEPENDENT, TYPE=JOHNSON COOK\n0.1, 1.";
+    fails(&mat(rate), &["must follow *PLASTIC"]);
+    fails(
+        &mat(&format!("*PLASTIC\n1.\n{rate}")),
+        &["must follow *PLASTIC"],
+    );
+    fails(
+        &jc("1.\n*RATE DEPENDENT\n40., 5."),
+        &["only TYPE=JOHNSON COOK"],
+    );
+    fails(
+        &jc("1.\n*RATE DEPENDENT, TYPE=JOHNSON COOK\n0.1"),
+        &["reference strain rate"],
+    );
+    fails("*PLASTIC\n1.\n", &["must follow a *MATERIAL"]);
 }
 
 #[test]

@@ -7,11 +7,14 @@
 //! the numbers used in the input file are kept as labels.
 
 use crate::data::{GlobalData, names};
-use crate::elements::{Hex8, Hex8Plugin, Integration, Shape, Solid, SolidPlugin, StressState};
+use crate::elements::{Integration, Shape, Solid, SolidPlugin, StressState};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
-use crate::materials::{LinearElastic, NeoHookean, StVenantKirchhoff};
+use crate::materials::{
+    FlowStress, IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic,
+    MetalPlasticity, NeoHookean, StVenantKirchhoff,
+};
 use crate::plugin::{Plugin, PluginManager};
 use crate::plugins::VonMisesPlugin;
 use std::collections::BTreeMap;
@@ -19,9 +22,9 @@ use std::collections::BTreeMap;
 /// Element formulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementType {
-    /// [`Hex8`], 2x2x2 Gauss points.
+    /// [`Hex8`](crate::elements::Hex8), 2x2x2 Gauss points.
     Hex8,
-    /// [`Hex8::reduced`], one point and hourglass control.
+    /// [`Hex8::reduced`](crate::elements::Hex8::reduced), one point and hourglass control.
     Hex8Reduced,
     /// [`Solid`]. Not every shape allows every integration, and 3-D shapes only
     /// the default stress state.
@@ -41,14 +44,14 @@ impl ElementType {
             state: StressState::PlaneStrain,
         }
     }
-    /// The same with another integration; [`Hex8`] is left as it is.
+    /// The same with another integration; [`Hex8`](Self::Hex8) is left as it is.
     pub fn with_integration(mut self, new: Integration) -> Self {
         if let Self::Solid { integration, .. } = &mut self {
             *integration = new;
         }
         self
     }
-    /// The same in another stress state; [`Hex8`] is left as it is.
+    /// The same in another stress state; [`Hex8`](Self::Hex8) is left as it is.
     pub fn with_stress_state(mut self, new: StressState) -> Self {
         if let Self::Solid { state, .. } = &mut self {
             *state = new;
@@ -63,6 +66,12 @@ impl ElementType {
                 ..
             }
         )
+    }
+    pub fn shape(self) -> Shape {
+        match self {
+            Self::Hex8 | Self::Hex8Reduced => Shape::H8,
+            Self::Solid { shape, .. } => shape,
+        }
     }
     /// Spatial dimension, 2 or 3.
     pub fn dim(self) -> usize {
@@ -95,9 +104,19 @@ pub enum Law {
     NeoHooke { young: f64, poisson: f64 },
 }
 
+/// Von Mises plasticity ([`MetalPlasticity`]) on top of [`Law::Elastic`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Plasticity {
+    /// `(yield stress, plastic strain)`, as for
+    /// [`IsotropicHardening::set_curve`]; constant beyond the last point.
+    Mises(Vec<(f64, f64)>),
+    JohnsonCook(JohnsonCookParameters),
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Material {
     pub law: Option<Law>,
+    pub plasticity: Option<Plasticity>,
     pub density: Option<f64>,
 }
 
@@ -117,6 +136,14 @@ pub struct Increments {
     pub period: f64,
     pub min: f64,
     pub max: f64,
+}
+
+impl Increments {
+    /// Number of equal increments of (about) the `initial` size.
+    pub fn count(&self) -> usize {
+        // 1 / 0.1 must not become 11 increments
+        (self.period / self.initial - 1e-9).ceil() as usize
+    }
 }
 
 /// Uniform acceleration acting on some elements.
@@ -144,7 +171,7 @@ pub struct Model {
     pub title: String,
     pub coords: Vec<[f64; 3]>,
     pub node_labels: Vec<u32>,
-    /// Connectivity (node indices), in the node order of [`Hex8`] or [`Shape`].
+    /// Connectivity (node indices), in the node order of [`Shape`].
     /// All elements must have the same dimension; in 2-D, z must be zero.
     /// Axisymmetric elements revolve about y and cannot be mixed with others.
     pub elements: Vec<Vec<u32>>,
@@ -184,51 +211,60 @@ fn err<T>(m: String) -> Result<T> {
     Err(Error::Mesh(m))
 }
 
-/// Add the element for a material and formulation, unless it is there already,
-/// and return its kernel name. Neo-Hooke is always finite strain.
+/// The element for a material and formulation. Neo-Hooke is always finite
+/// strain. `points` is the length of the hardening curves.
+fn solid(
+    shape: Shape,
+    law: Law,
+    plasticity: Option<&Plasticity>,
+    nlgeom: bool,
+    points: usize,
+) -> Result<Solid> {
+    fn plastic(shape: Shape, flow: impl FlowStress + 'static, nlgeom: bool) -> Result<Solid> {
+        match nlgeom {
+            false => Ok(Solid::new(shape, MetalPlasticity::small_strain(flow))),
+            true => {
+                let law = MetalPlasticity::finite_strain(flow);
+                Solid::with_kinematics(shape, UpdatedLagrangian, law)
+            }
+        }
+    }
+    match (law, plasticity, nlgeom) {
+        (_, Some(Plasticity::Mises(_)), _) => {
+            plastic(shape, IsotropicHardening::table(points), nlgeom)
+        }
+        (_, Some(Plasticity::JohnsonCook(_)), _) => plastic(shape, JohnsonCook, nlgeom),
+        (Law::Elastic { .. }, None, false) => Ok(Solid::new(shape, LinearElastic)),
+        (Law::Elastic { .. }, None, true) => {
+            Solid::with_kinematics(shape, UpdatedLagrangian, StVenantKirchhoff::Spatial)
+        }
+        (Law::NeoHooke { .. }, None, _) => {
+            Solid::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)
+        }
+    }
+}
+
+/// Add an element, unless it is there already, and return the kernels it needs.
 fn add_element(
     plugins: &mut PluginManager,
-    law: Law,
-    nlgeom: bool,
+    element: Solid,
     ty: ElementType,
-) -> Result<String> {
-    fn add(plugins: &mut PluginManager, plugin: impl Plugin + 'static) -> Result<String> {
-        let kernel = plugin.name().to_string();
-        if plugins.kernel(&kernel).is_err() {
-            plugins.add(plugin)?;
-        }
-        Ok(kernel)
-    }
-    if let ElementType::Solid {
-        shape: s,
-        integration,
-        state,
-    } = ty
-    {
-        let e = match (law, nlgeom) {
-            (Law::Elastic { .. }, false) => Solid::new(s, LinearElastic),
-            (Law::Elastic { .. }, true) => {
-                Solid::with_kinematics(s, UpdatedLagrangian, StVenantKirchhoff::Spatial)?
-            }
-            (Law::NeoHooke { .. }, _) => {
-                Solid::with_kinematics(s, UpdatedLagrangian, NeoHookean::Spatial)?
-            }
-        };
-        let e = e.with_integration(integration)?.with_stress_state(state)?;
-        return add(plugins, SolidPlugin::from(e));
-    }
-    let e = match (law, nlgeom) {
-        (Law::Elastic { .. }, false) => Hex8::new(LinearElastic),
-        (Law::Elastic { .. }, true) => {
-            Hex8::with_kinematics(UpdatedLagrangian, StVenantKirchhoff::Spatial)?
-        }
-        (Law::NeoHooke { .. }, _) => Hex8::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?,
+) -> Result<Vec<String>> {
+    let element = match ty {
+        ElementType::Hex8 => element,
+        ElementType::Hex8Reduced => element.reduced()?,
+        ElementType::Solid {
+            integration, state, ..
+        } => (element.with_integration(integration)?).with_stress_state(state)?,
     };
-    let e = match ty {
-        ElementType::Hex8Reduced => e.reduced(),
-        _ => e,
-    };
-    add(plugins, Hex8Plugin::from(e))
+    let plugin = SolidPlugin::from(element);
+    let name = plugin.name().to_string();
+    if plugins.kernel(&name).is_err() {
+        plugins.add(plugin)?;
+    }
+    let mut kernels = plugins.kernel(&name)?.required_kernels();
+    kernels.insert(0, name);
+    Ok(kernels)
 }
 
 impl Model {
@@ -241,7 +277,10 @@ impl Model {
     /// * Kernels are `hex8_elastic` in small strain, `hex8_ul_svk` or
     ///   `hex8_ul_neo_hooke` with `nlgeom`, and `hex8r_...` for reduced
     ///   integration; `h20_...`, `h20r_...`, `q4i_ps_...` etc. for the other
-    ///   elements, see [`solid`](crate::elements::solid). `stress` is the Cauchy stress in all of them, and
+    ///   elements, see [`solid`](crate::elements::solid). With plasticity they end
+    ///   in `_mises` or `_johnson_cook` and come with their `_commit` kernel; the
+    ///   caller must run [`COMMIT_STATE`](crate::COMMIT_STATE) between increments.
+    ///   `time_increment` is that of [`Increments::count`] increments. `stress` is the Cauchy stress in all of them, and
     ///   `von_mises` runs in the post-processing stage.
     /// * Gravity becomes consistent nodal forces in `external_force`. It is a
     ///   dead load on the reference mass, so this is exact for finite strain.
@@ -317,6 +356,15 @@ impl Model {
         plugins.add(VonMisesPlugin)?;
         let mut elem_map = vec![u32::MAX; self.elements.len()];
         let mut props = Vec::with_capacity(self.elements.len()); // E, nu, density, thickness
+        let mut plastic = Vec::new(); // elements and their plasticity
+        let points = (self.sections.iter())
+            .filter_map(|s| match &self.materials.get(&s.material)?.plasticity {
+                Some(Plasticity::Mises(curve)) => Some(curve.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1)
+            .max(1);
         for s in &self.sections {
             let name = &s.material;
             let Some(mat) = self.materials.get(name) else {
@@ -329,6 +377,12 @@ impl Model {
             if matches!(law, Law::NeoHooke { .. }) && !nlgeom {
                 return err(format!(
                     "material '{name}': the neo-Hookean material needs finite strain (NLGEOM)"
+                ));
+            }
+            let plasticity = mat.plasticity.as_ref();
+            if plasticity.is_some() && !matches!(law, Law::Elastic { .. }) {
+                return err(format!(
+                    "material '{name}': plasticity needs linear elasticity"
                 ));
             }
             let Some(set) = self.elem_sets.get(&s.elem_set) else {
@@ -360,9 +414,12 @@ impl Model {
                     let nodes = self.elements[e].iter();
                     conn.extend(nodes.map(|&n| node_map[n as usize].expect("node is used")));
                 }
-                let kernel = add_element(&mut plugins, law, nlgeom, ty)?;
-                let kernels = [&kernel, "von_mises"];
-                data.add_block(&s.elem_set, ty.num_nodes(), &conn, &kernels)?;
+                let element = solid(ty.shape(), law, plasticity, nlgeom, points)?;
+                let kernels = add_element(&mut plugins, element, ty)?;
+                let mut kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
+                kernels.push("von_mises");
+                let elems = data.add_block(&s.elem_set, ty.num_nodes(), &conn, &kernels)?;
+                plastic.extend(plasticity.map(|p| (elems, p)));
             }
         }
         if let Some(e) = elem_map.iter().position(|&e| e == u32::MAX) {
@@ -378,6 +435,21 @@ impl Model {
         if dim == 2 && !axisymmetric {
             data.register_field(FieldSpec::element("thickness", 1))?;
             data.field_mut("thickness")?.data = props.iter().map(|p| p.3).collect();
+        }
+
+        for (elems, plasticity) in plastic {
+            match plasticity {
+                Plasticity::Mises(curve) => {
+                    IsotropicHardening::table(points).set_curve(&mut data, elems, curve)?
+                }
+                Plasticity::JohnsonCook(p) => {
+                    p.apply(&mut data, elems)?;
+                    if let Some(s) = &self.step {
+                        let dt = s.increments.period / s.increments.count() as f64;
+                        data.field_mut("time_increment")?.fill(dt);
+                    }
+                }
+            }
         }
 
         // loads

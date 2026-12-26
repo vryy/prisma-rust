@@ -77,6 +77,11 @@ pub trait ConstitutiveLaw: Send + Sync {
     fn num_state(&self) -> usize {
         0
     }
+    /// History variables worth looking at, `(field, index)`. Elements write their
+    /// volume average to the element field of that name, with one component.
+    fn averages(&self) -> Vec<(&str, usize)> {
+        Vec::new()
+    }
     /// WGSL source defining `fn constitutive_law(mp: ptr<function, MaterialPoint>)`.
     fn wgsl(&self) -> String;
     /// Optional host implementation, used for verification and CPU fallback.
