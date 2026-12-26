@@ -28,10 +28,9 @@ src/
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
                   schwarz       (plan of the multigrid method of GpuGmres)
-  elements/       hex8          (Hex8, a short form of solid with the 8-node hexahedron)
-                  shape, solid  (Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H8, H20, H27,
-                                 also with reduced integration or incompatible modes; any kinematics and
-                                 constitutive law)
+  elements/       shape, solid  (Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H20, H27
+                                 and H8, for which Hex8 is a short form; also with reduced integration or
+                                 incompatible modes; any kinematics and constitutive law)
                   cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)

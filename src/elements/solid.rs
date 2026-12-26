@@ -23,8 +23,10 @@
 //! Writes: `R += f_int`, `K += k_e`, `stress` (elem, Voigt xx yy zz xy yz xz,
 //!         volume average; the measure the law returns), `h20_foo_state`
 //!
-//! History works as described in [`hex8`](super::hex8): if there is any, the block also
-//! needs the kernel `h20_foo_commit`.
+//! The two state fields (elem, integration point major, the kinematics' history
+//! before the law's) exist only if either has history. The block then also
+//! needs the kernel `h20_foo_commit`, which copies `state` to `state_old` in
+//! the [`COMMIT_STATE`](crate::COMMIT_STATE) stage.
 //!
 //! # Two dimensions
 //!
@@ -88,8 +90,20 @@
 //! Q8, Q9, H20 and H27 it also vanishes for quadratic displacements, so the
 //! coefficient `c` matters little.
 //!
-//! **H8 is different:** its one point sees the gradients averaged over the
-//! element, and it has its own hourglass control; see [`hex8`](super::hex8).
+//! **H8 is different:** it becomes the uniform strain element of Flanagan and
+//! Belytschko (IJNME 17, 1981). Its one point sees the volume average `G_a` of
+//! the gradients. It is cheap and does not lock. The 12 modes without strain are
+//! held by
+//!
+//! ```text
+//! K_ab = c mu V (sum_c G_c . G_c) (gamma_a . gamma_b) I
+//! gamma_a = h_a - sum_c h_c (x_c . G_a),   h_a = (s2 s3, s3 s1, s1 s2, s1 s2 s3)
+//! ```
+//!
+//! with the corner signs `s` of node `a` and the volume `V`. `gamma` is
+//! orthogonal to every linear displacement field, so this term too vanishes for
+//! homogeneous deformation and is invariant under rigid rotation. Use at least
+//! four elements through a thickness that bends.
 //!
 //! **T10 is different:** with one point, everything beyond constant strain is
 //! carried by this term, so its bending stiffness is set by `c`. It converges,
@@ -111,6 +125,7 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
 use crate::kinematics::{Kinematics, SmallStrain};
+use crate::materials::LinearElastic;
 use crate::plugin::Plugin;
 use std::f64::consts::TAU;
 use std::sync::Arc;
@@ -1255,5 +1270,87 @@ impl Plugin for SolidPlugin {
             k.push(Arc::new(c));
         }
         k
+    }
+}
+
+/// Short form of [`Solid`] with [`Shape::H8`], the 8-node hexahedron.
+pub struct Hex8(Solid);
+
+impl Hex8 {
+    /// Small-strain element `hex8_<law>`; see [`Solid::new`].
+    pub fn new(law: impl ConstitutiveLaw + 'static) -> Self {
+        Self(Solid::new(Shape::H8, law))
+    }
+    /// Element `hex8_<kinematics>_<law>`; see [`Solid::with_kinematics`].
+    pub fn with_kinematics(
+        kin: impl Kinematics + 'static,
+        law: impl ConstitutiveLaw + 'static,
+    ) -> Result<Self> {
+        Ok(Self(Solid::with_kinematics(Shape::H8, kin, law)?))
+    }
+    /// The same element with reduced integration and the default hourglass
+    /// coefficient; `hex8r_...` instead of `hex8_...`. See the
+    /// [module docs](self).
+    pub fn reduced(self) -> Self {
+        self.reduced_with(Shape::H8.hourglass())
+    }
+    /// [`Hex8::reduced`] with another hourglass coefficient. Zero turns the
+    /// control off, which usually makes `K` singular.
+    pub fn reduced_with(self, hourglass: f64) -> Self {
+        Self(self.0.reduced_with(hourglass).expect("H8 can be reduced"))
+    }
+    /// Name of the kernel.
+    pub fn name(&self) -> &str {
+        self.0.name()
+    }
+}
+
+/// [`SolidPlugin`] with [`Shape::H8`].
+pub struct Hex8Plugin(SolidPlugin);
+
+impl Hex8Plugin {
+    /// See [`Hex8::new`].
+    pub fn new(law: impl ConstitutiveLaw + 'static) -> Self {
+        Hex8::new(law).into()
+    }
+    /// See [`Hex8::with_kinematics`].
+    pub fn with_kinematics(
+        kin: impl Kinematics + 'static,
+        law: impl ConstitutiveLaw + 'static,
+    ) -> Result<Self> {
+        Ok(Hex8::with_kinematics(kin, law)?.into())
+    }
+}
+
+impl From<Hex8> for Solid {
+    fn from(e: Hex8) -> Self {
+        e.0
+    }
+}
+
+impl From<Hex8> for Hex8Plugin {
+    fn from(e: Hex8) -> Self {
+        Self(e.0.into())
+    }
+}
+
+impl Plugin for Hex8Plugin {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn kernels(&self) -> Vec<Arc<dyn ElementKernel>> {
+        self.0.kernels()
+    }
+}
+
+/// Plugin providing `hex8_elastic`.
+pub struct ElasticityPlugin;
+
+impl Plugin for ElasticityPlugin {
+    fn name(&self) -> &str {
+        "linear-elasticity"
+    }
+    fn kernels(&self) -> Vec<Arc<dyn ElementKernel>> {
+        vec![Arc::new(Solid::new(Shape::H8, LinearElastic))]
     }
 }

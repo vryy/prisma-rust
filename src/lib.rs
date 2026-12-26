@@ -76,14 +76,14 @@ pub mod elements {
     pub mod cahn_hilliard;
     mod common;
     pub mod flow;
-    pub mod hex8;
     pub mod shape;
     pub mod solid;
     pub use cahn_hilliard::{CahnHilliard, CahnHilliardPlugin};
     pub use flow::{Flow, FlowPlugin};
-    pub use hex8::{ElasticityPlugin, Hex8, Hex8Plugin};
     pub use shape::Shape;
-    pub use solid::{Integration, Solid, SolidPlugin, StressState};
+    pub use solid::{
+        ElasticityPlugin, Hex8, Hex8Plugin, Integration, Solid, SolidPlugin, StressState,
+    };
 }
 
 pub mod materials {
