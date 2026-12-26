@@ -178,7 +178,9 @@ fn tangent_is_the_derivative_of_the_residual() {
             let load = get("crack_max_opening") > get("crack_history");
             loading += usize::from(load);
             unloading += usize::from(!load && get("crack_opening") > 0.0);
-            closed += usize::from(get("crack_opening") < 0.0);
+            let slides = get("crack_max_opening") > 0.0;
+            closed += usize::from(get("crack_opening") == 0.0 && slides);
+            assert!(get("crack_opening") >= 0.0, "the crack overlaps");
         }
     }
     assert!(loading > 0 && unloading > 0 && closed > 0);

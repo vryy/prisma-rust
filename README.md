@@ -370,10 +370,19 @@ K = A h Bᵀ (D B − D G (Q + ∂t/∂w)⁻¹ Pᵀ D B),   Q = Pᵀ D G,   Pᵀ
 
 | h | dofs | largest force | force at u = 0.3 mm | work − elastic energy | cohesive law |
 |---|---|---|---|---|---|
-| 10 mm | 4,470 | 6.97 kN | 2.07 kN | 1615 N mm | 1603 N mm |
-| 5 mm | 17,950 | 6.89 kN | 2.04 kN | 1592 N mm | 1588 N mm |
+| 10 mm | 4,470 | 6.92 kN | 1.86 kN | 1546 N mm | 1533 N mm |
+| 5 mm | 17,950 | 6.85 kN | 1.87 kN | 1534 N mm | 1533 N mm |
 
-The path has one numerical parameter, the length of 30 mm over which the stress is averaged and the crack turns. It has little effect up to u = 0.3 mm. After that, a crack that turns faster can stick near the left edge, and the force is then too high.
+Height y of the crack in mm (the inner corner is at x = y = 250), compared with a separate phase-field calculation. That one is a cohesive model with the same material, needs no rule for the path, and is not part of this repository:
+
+| x | 225 | 200 | 175 | 150 | 125 | 100 | 50 | 25 |
+|---|---|---|---|---|---|---|---|---|
+| h = 10 mm | 258 | 262 | 263 | 262 | 261 | 262 | 263 | 263 |
+| h = 5 mm | 259 | 264 | 265 | 263 | 261 | 259 | 254 | 251 |
+| phase field, length 10 mm | 255 | 260 | 262 | 264 | 264 | 264 | 264 | 264 |
+| phase field, length 5 mm | 258 | 264 | 267 | 268 | 268 | 268 | 267 | 268 |
+
+Its largest force is 6.92 kN. The left third of the path is uncertain: the two principal stresses ahead of the tip are equal there, so nothing defines a direction, and the crack goes straight on. A comparison with the measured crack is still missing.
 
 ## Fluid dynamics
 

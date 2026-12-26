@@ -31,13 +31,12 @@
 //!   because the opening of a crack that cuts a right triangle at a bad angle need
 //!   not be unique.
 //! * **Crack path:** one continuous line, straight within an element. When it reaches
-//!   an element, it turns to where the hoop stress around the tip is largest (Erdogan
-//!   and Sih 1963), found from averages of the stress ahead of the tip. The direction
-//!   of the principal stress is useless there: the two stresses ahead of a crack are
-//!   almost equal. It turns gradually, over 30 mm. Turning at once in every element
-//!   follows the noise of the stress, the more so the finer the mesh, and near the
-//!   left edge the crack then runs upwards and sticks. The crack enters the element when the traction on its plane
-//!   reaches the strength, and keeps this direction.
+//!   an element, it turns towards the direction ahead with the largest hoop stress,
+//!   from averages over 20 mm, and it does so gradually, over the same length. Where
+//!   the two principal stresses are equal there is no such direction, and the crack
+//!   goes straight on. That is so in the left third of the panel. The crack enters
+//!   the element when the traction on its plane reaches the strength, and keeps this
+//!   direction.
 //! * **Solution:** the displacement `u` is prescribed in steps. In each, Newton's
 //!   method finds the equilibrium, then the crack may grow by an element, and so on
 //!   until it stops. Histories are committed after that. `K` is not symmetric, so
@@ -88,7 +87,11 @@ const POISSON: f64 = 0.18;
 const STRENGTH: f64 = 2.7;
 /// The stress ahead of the tip is averaged over a half disc of this radius, and
 /// the crack turns over this length.
-const RADIUS: f64 = 30.0;
+const RADIUS: f64 = 20.0;
+/// Width of the average over the angle around the tip.
+const SPREAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
+/// Largest angle at which the crack looks for a new direction, in degrees.
+const LIMIT: i32 = 45;
 
 /// Fields the element writes and the host needs.
 const OUTPUT: [&str; 4] = [
@@ -452,40 +455,60 @@ impl Path {
     fn direct(&self, data: &GlobalData, tip: P2) -> Result<P2> {
         let stress = data.field("stress")?;
         let ahead = self.direction;
-        // sums of the stress, and of its hoop and shear component around the tip
-        let (mut s, mut hoop, mut shear) = ([0.0; 3], 0.0, 0.0);
+        // elements ahead: angle from the direction, weight, stress
+        let mut near: Vec<(f64, f64, [f64; 3])> = Vec::new();
         for e in 0..data.num_elements() {
             let x = corners(data, e);
             let centre = [0, 1].map(|i| (x[0][i] + x[1][i] + x[2][i]) / 3.0);
             let d = sub(centre, tip);
-            let r = dot(d, d).sqrt();
-            if r < RADIUS && dot(d, ahead) > 0.0 {
-                let w = area(&x) * (-4.0 * (r / RADIUS).powi(2)).exp();
+            let r2 = dot(d, d) / (RADIUS * RADIUS);
+            if r2 < 1.0 && dot(d, ahead) > 0.0 {
+                let angle = (ahead[0] * d[1] - ahead[1] * d[0]).atan2(dot(d, ahead));
+                // The factor r2 is there because the crack would otherwise follow the
+                // centre of the element next to the tip.
+                let w = area(&x) * r2 * (-4.0 * r2).exp();
                 let v = stress.entity(e);
-                let v = [v[0], v[1], v[3]];
-                (0..3).for_each(|i| s[i] += w * v[i]);
-                let (c, n) = (d[0] / r, d[1] / r);
-                hoop += w * (n * n * v[0] + c * c * v[1] - 2.0 * n * c * v[2]);
-                shear += w * (n * c * (v[1] - v[0]) + (c * c - n * n) * v[2]);
+                near.push((angle, w, [v[0], v[1], v[3]]));
             }
         }
         if self.segments.is_empty() {
             // no crack yet: perpendicular to the largest principal stress
+            let s = [0, 1, 2].map(|i| near.iter().map(|n| n.1 * n.2[i]).sum::<f64>());
             let angle = 0.5 * (2.0 * s[2]).atan2(s[0] - s[1]);
             let d = [-angle.sin(), angle.cos()];
             let sign = dot(d, ahead).signum();
             return Ok([sign * d[0], sign * d[1]]);
         }
-        // Angle of the largest hoop stress for K_II / K_I = q. Zero for q = 0.
-        let q = shear / hoop.max(f64::MIN_POSITIVE);
+        let rotated = |angle: f64| {
+            let (sin, cos) = angle.sin_cos();
+            [
+                cos * ahead[0] - sin * ahead[1],
+                sin * ahead[0] + cos * ahead[1],
+            ]
+        };
+        // stress across the ray at this angle, from the elements around it
+        let hoop = |angle: f64| {
+            let n = normal(rotated(angle));
+            let (mut sum, mut weight) = (0.0, 0.0);
+            for (a, w, s) in &near {
+                let w = w * (-0.5 * ((a - angle) / SPREAD).powi(2)).exp();
+                sum += w * (n[0] * n[0] * s[0] + n[1] * n[1] * s[1] + 2.0 * n[0] * n[1] * s[2]);
+                weight += w;
+            }
+            sum / weight
+        };
+        let best = (-LIMIT..=LIMIT)
+            .map(|i| (i, hoop(f64::from(i).to_radians())))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(0, |b| b.0);
+        // At the end of the range there is no maximum ahead: nothing turns the crack.
+        // This happens where the two principal stresses are equal.
+        let full = match best.abs() {
+            LIMIT => 0.0,
+            _ => f64::from(best).to_radians(),
+        };
         // The crack turns there over the length RADIUS, whatever the element size.
-        let full = -2.0 * (2.0 * q / (1.0 + (1.0 + 8.0 * q * q).sqrt())).atan();
-        let turn = full * (1.0 - (-self.grown() / RADIUS).exp());
-        let (sin, cos) = turn.sin_cos();
-        Ok([
-            cos * ahead[0] - sin * ahead[1],
-            sin * ahead[0] + cos * ahead[1],
-        ])
+        Ok(rotated(full * (1.0 - (-self.grown() / RADIUS).exp())))
     }
 
     /// Let the crack enter the next element if the stress is high enough.

@@ -33,7 +33,7 @@
 //! ```
 //!
 //! rigid until `sqrt(<t_n>^2 + t_s^2 / b^2)` reaches the strength. It unloads to the
-//! origin. A stiff contact spring keeps a closed crack from overlapping.
+//! origin. A crack under compression is closed, `w_n = 0`, and can only slide.
 //!
 //! The element does not decide where a crack appears. A field tells it, and an
 //! element whose `crack_normal` is zero is linear elastic.
@@ -57,8 +57,6 @@ use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
 use crate::plugin::Plugin;
 use std::sync::Arc;
 
-/// Stiffness of closed cracks relative to that of the element.
-const CONTACT: f64 = 100.0;
 /// Halvings of the interval that contains `k`.
 const BISECTIONS: usize = 100;
 
@@ -79,9 +77,10 @@ fn crack_exp(x: real) -> real {
 }
 
 // Opening for the secant stiffness s of the crack.
-fn crack_open(q: mat2x2<real>, t: vec2<real>, s: real, b2: real, contact: real) -> vec2<real> {
-    let a = q[0][0] + select(s, contact, contact > 0.0);
+fn crack_open(q: mat2x2<real>, t: vec2<real>, s: real, b2: real, closed: bool) -> vec2<real> {
+    let a = q[0][0] + s;
     let d = q[1][1] + b2 * s;
+    if (closed) { return vec2<real>(real(0.0), t.y / d); }
     let det = a * d - q[1][0] * q[0][1];
     return vec2<real>(d * t.x - q[1][0] * t.y, a * t.y - q[0][1] * t.x) / det;
 }
@@ -90,22 +89,22 @@ fn crack_norm(w: vec2<real>, b2: real) -> real {
     return sqrt(n * n + b2 * w.y * w.y);
 }
 fn crack_solve(q: mat2x2<real>, t: vec2<real>, ft: real, gf: real, b2: real, old: real,
-               contact: real) -> Opening {
+               closed: bool) -> Opening {
     if (old > 0.0) {
         let s = ft * crack_exp(-ft * old / gf) / old;
-        let w = crack_open(q, t, s, b2, contact);
+        let w = crack_open(q, t, s, b2, closed);
         if (crack_norm(w, b2) <= old) { return Opening(w, old, s); }
     }
     var lo = old;
-    var hi = max(crack_norm(crack_open(q, t, real(0.0), b2, contact), b2), 2.0 * old);
+    var hi = max(crack_norm(crack_open(q, t, real(0.0), b2, closed), b2), 2.0 * old);
     for (var i = 0u; i < BISECTIONS; i++) {
         let k = 0.5 * (lo + hi);
         if (k <= lo || k >= hi) { break; }
-        let w = crack_open(q, t, ft * crack_exp(-ft * k / gf) / k, b2, contact);
+        let w = crack_open(q, t, ft * crack_exp(-ft * k / gf) / k, b2, closed);
         if (crack_norm(w, b2) > k) { lo = k; } else { hi = k; }
     }
     let s = ft * crack_exp(-ft * hi / gf) / hi;
-    return Opening(crack_open(q, t, s, b2, contact), hi, s);
+    return Opening(crack_open(q, t, s, b2, closed), hi, s);
 }
 
 fn element_kernel(e: u32) {
@@ -166,25 +165,24 @@ fn element_kernel(e: u32) {
         if (old > 0.0 || tn * tn + t.y * t.y / b2 > ft * ft) {
             let q = mat2x2<real>(vec2<real>(dot(pn, dg[0]), dot(ps, dg[0])),
                                  vec2<real>(dot(pn, dg[1]), dot(ps, dg[1])));
-            var contact = real(0.0);
-            var o = crack_solve(q, t, ft, gf, b2, old, contact);
-            if (o.w.x < 0.0) {
-                contact = CONTACT * young * length(phi);
-                o = crack_solve(q, t, ft, gf, b2, old, contact);
-            }
+            var o = crack_solve(q, t, ft, gf, b2, old, false);
+            let closed = o.w.x < 0.0;
+            if (closed) { o = crack_solve(q, t, ft, gf, b2, old, true); }
             w = o.w;
             k = o.k;
-            let sn = select(o.s, contact, contact > 0.0);
-            traction = vec2<real>(sn * w.x, b2 * o.s * w.y);
-            var h = mat2x2<real>(vec2<real>(sn, real(0.0)), vec2<real>(real(0.0), b2 * o.s));
+            traction = vec2<real>(select(o.s * w.x, t.x - q[1][0] * w.y, closed), b2 * o.s * w.y);
+            var h = mat2x2<real>(vec2<real>(o.s, real(0.0)), vec2<real>(real(0.0), b2 * o.s));
             if (k > old) {
-                let r = vec2<real>(select(w.x, real(0.0), contact > 0.0), b2 * w.y);
-                let slope = -o.s * (ft / gf + 1.0 / k) / k;
+                let r = vec2<real>(w.x, b2 * w.y) / k; // scaled, as 1 / k^3 overflows in f32
+                let slope = -o.s * (ft * k / gf + 1.0);
                 h += mat2x2<real>(slope * r.x * r, slope * r.y * r);
             }
             h += q;
             dw = mat2x2<real>(vec2<real>(h[1][1], -h[0][1]), vec2<real>(-h[1][0], h[0][0]))
                 * (1.0 / (h[0][0] * h[1][1] - h[1][0] * h[0][1]));
+            if (closed) {
+                dw = mat2x2<real>(vec2<real>(0.0), vec2<real>(real(0.0), 1.0 / h[1][1]));
+            }
             stress -= dg * w;
         }
     }
@@ -231,8 +229,8 @@ struct Crack {
     energy: f64,
     /// Square of `shear_ratio`.
     b2: f64,
-    /// Normal stiffness if the crack is closed.
-    contact: Option<f64>,
+    /// Under compression: no normal opening.
+    closed: bool,
 }
 
 impl Crack {
@@ -243,8 +241,11 @@ impl Crack {
     /// Opening for the secant stiffness `s`.
     fn open(&self, s: f64) -> V2 {
         let (q, t) = (&self.q, &self.t);
-        let a = q[0][0] + self.contact.unwrap_or(s);
+        let a = q[0][0] + s;
         let d = q[1][1] + self.b2 * s;
+        if self.closed {
+            return [0.0, t[1] / d];
+        }
         let det = a * d - q[0][1] * q[1][0];
         [
             (d * t[0] - q[0][1] * t[1]) / det,
@@ -314,9 +315,7 @@ impl ElementKernel for EmbeddedCrack {
         ]
     }
     fn wgsl(&self) -> String {
-        format!(
-            "const CONTACT: real = {CONTACT:?};\nconst BISECTIONS: u32 = {BISECTIONS}u;\n{WGSL}"
-        )
+        format!("const BISECTIONS: u32 = {BISECTIONS}u;\n{WGSL}")
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
         Some(self)
@@ -374,7 +373,7 @@ impl CpuElementKernel for EmbeddedCrack {
                 strength: value("tensile_strength"),
                 energy: value("fracture_energy"),
                 b2: value("shear_ratio").powi(2),
-                contact: None,
+                closed: false,
             };
             traction = crack.t;
             let [tn, ts] = crack.t;
@@ -382,29 +381,34 @@ impl CpuElementKernel for EmbeddedCrack {
             if old > 0.0 || load > crack.strength.powi(2) {
                 (w, k) = crack.solve(old);
                 if w[0] < 0.0 {
-                    crack.contact = Some(CONTACT * young * phi[0].hypot(phi[1]));
+                    crack.closed = true;
                     (w, k) = crack.solve(old);
                 }
                 let s = crack.secant(k);
-                let sn = crack.contact.unwrap_or(s);
-                traction = [sn * w[0], crack.b2 * s * w[1]];
+                let normal = match crack.closed {
+                    true => tn - crack.q[0][1] * w[1],
+                    false => s * w[0],
+                };
+                traction = [normal, crack.b2 * s * w[1]];
                 // Q + dt/dw
                 let mut h = crack.q;
-                h[0][0] += sn;
+                h[0][0] += s;
                 h[1][1] += crack.b2 * s;
                 if k > old {
-                    let open = if crack.contact.is_some() { 0.0 } else { w[0] };
-                    let r = [open, crack.b2 * w[1]];
-                    let slope = -s * (crack.strength / crack.energy + 1.0 / k) / k;
+                    let r = [w[0] / k, crack.b2 * w[1] / k];
+                    let slope = -s * (crack.strength * k / crack.energy + 1.0);
                     (0..4).for_each(|i| h[i / 2][i % 2] += slope * r[i / 2] * r[i % 2]);
                 }
                 let det = h[0][0] * h[1][1] - h[0][1] * h[1][0];
                 for ds in &mut ds {
                     let t = project(ds);
-                    let dw = [
-                        (h[1][1] * t[0] - h[0][1] * t[1]) / det,
-                        (h[0][0] * t[1] - h[1][0] * t[0]) / det,
-                    ];
+                    let dw = match crack.closed {
+                        true => [0.0, t[1] / h[1][1]],
+                        false => [
+                            (h[1][1] * t[0] - h[0][1] * t[1]) / det,
+                            (h[0][0] * t[1] - h[1][0] * t[0]) / det,
+                        ],
+                    };
                     (0..3).for_each(|i| ds[i] -= dg[0][i] * dw[0] + dg[1][i] * dw[1]);
                 }
                 (0..3).for_each(|i| stress[i] -= dg[0][i] * w[0] + dg[1][i] * w[1]);
