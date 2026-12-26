@@ -26,7 +26,7 @@
 //! The two state fields (elem, integration point major, the kinematics' history
 //! before the law's) exist only if either has history. The block then also
 //! needs the kernel `h20_foo_commit`, which copies `state` to `state_old` in
-//! the [`COMMIT_STATE`](crate::COMMIT_STATE) stage.
+//! the [`COMMIT_STATE`] stage.
 //!
 //! # Two dimensions
 //!
