@@ -72,7 +72,7 @@
 //! The rest are those of the viscosity law.
 
 use super::Shape;
-use super::common::dot;
+use super::common::{dot, mat_vec};
 use super::shape::gradients;
 use crate::data::{GlobalData, names};
 use crate::error::Result;
@@ -624,9 +624,6 @@ fn strain(dim: usize, grad: &[[f64; 3]; MAX]) -> [[f64; 3]; 3] {
 fn rate2(s: &[[f64; 3]; 3]) -> f64 {
     0.5 * s.iter().map(|r| dot(*r, *r)).sum::<f64>()
 }
-fn mul(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
-    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
-}
 
 fn positions(data: &GlobalData, e: usize) -> Vec<[f64; 3]> {
     (data.element_nodes(e).iter())
@@ -944,7 +941,7 @@ impl CpuElementKernel for Flow {
             let sd = strain(dim, grad);
             let mu = self.law.evaluate(data, e, rate2(&sd), s.t).mu;
             let heat = conduct(s.cp, mu).0;
-            let su = mul(&sd, s.u);
+            let su = mat_vec(&sd, s.u);
             for j in 0..dim {
                 for i in 0..dim {
                     fluxes[i * dim + j] += w * mu * sd[i][j];
@@ -1014,7 +1011,7 @@ impl CpuElementKernel for Flow {
             if fluid.gas > 0.0 {
                 beta2 = beta2.min(sound2);
             }
-            let advective = dot(f.u, mul(&metric, f.u)) + 4.0 * c0 * c0 + 1e-30;
+            let advective = dot(f.u, mat_vec(&metric, f.u)) + 4.0 * c0 * c0 + 1e-30;
             let acoustic = beta2 * trace / dim as f64;
             let tau = [
                 beta2 / (advective + acoustic).sqrt(),
@@ -1033,7 +1030,7 @@ impl CpuElementKernel for Flow {
                         _ => f.rho * wave,
                     };
                     zz += (zf[i] / scale).powi(2);
-                    dd += dot(duf[i], mul(&metric, duf[i])) / (scale * scale);
+                    dd += dot(duf[i], mat_vec(&metric, duf[i])) / (scale * scale);
                 }
                 let dp = gradf[0].map(|v| v / (f.rho * fluid.gas * f.t));
                 let jump = 4.0 * dot(dp, dp) / trace * dim as f64;
@@ -1060,7 +1057,7 @@ impl CpuElementKernel for Flow {
                     viscous_part[i] = (0..m).map(|j| test[i][j] * z_viscous[j]).sum();
                     test[i][i] += w * n[a];
                 }
-                let sg = mul(&sd, g[a]);
+                let sg = mat_vec(&sd, g[a]);
                 let (ut, gt) = (dot(s.u, sg), dot(g[a], grad[en]));
                 for i in 0..m {
                     let r = &mut out.re[a * m + i];
@@ -1083,7 +1080,7 @@ impl CpuElementKernel for Flow {
                             add(i, j, v + w * cap[i][j]);
                         }
                     }
-                    let sb = mul(&sd, g[b]).map(|v| 2.0 * law.d_rate2 * v);
+                    let sb = mat_vec(&sd, g[b]).map(|v| 2.0 * law.d_rate2 * v);
                     let dt = n[b] * law.d_temperature;
                     for k in 0..dim {
                         let mut power = 0.0;
