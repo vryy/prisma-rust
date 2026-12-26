@@ -67,6 +67,11 @@ pub struct AmgOptions {
     pub max_direct: usize,
     /// Lanczos steps for estimating λ_max(D⁻¹A).
     pub eig_steps: usize,
+    /// For a symmetric matrix with a few negative eigenvalues: solve the coarsest level
+    /// with `L |D| Lᵀ`, so that the preconditioner stays positive definite, as
+    /// [`minres_with`](crate::solver::minres_with) needs it. No effect on a positive
+    /// definite matrix.
+    pub indefinite: bool,
 }
 
 impl Default for AmgOptions {
@@ -82,6 +87,7 @@ impl Default for AmgOptions {
             smooth_prolongator: true,
             max_direct: 6000,
             eig_steps: 12,
+            indefinite: false,
         }
     }
 }
@@ -320,7 +326,11 @@ impl<'a> Amg<'a> {
         let av = cur.view();
         let nc = av.nrows;
         let coarse = if nc <= opts.max_direct {
-            Coarse::Direct(DenseLdl::new(av.to_dense(), nc))
+            let mut f = DenseLdl::new(av.to_dense(), nc);
+            if opts.indefinite {
+                f.make_definite();
+            }
+            Coarse::Direct(f)
         } else {
             let dg = av.diagonal();
             let dinv: Vec<f64> = dg

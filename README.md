@@ -20,9 +20,12 @@ src/
                   GpuPcg (gpu/solver.rs)             – PCG + AMG V-cycle on the device
                   GpuGmres (gpu/gmres.rs)            – GMRES + multigrid for unsymmetric systems, setup and solution on the device
   cpu.rs          host assembly: serial reference and CpuAssembler (multithreaded)
-  solver.rs       Dirichlet elimination, PCG and GMRES with pluggable preconditioner (f64)
+  solver.rs       Dirichlet elimination, PCG, MINRES and GMRES with pluggable preconditioner (f64)
+  ldl.rs          SparseLdl                          – direct solver for symmetric indefinite systems
   newton.rs       Newton-Raphson with line search
+  arc_length.rs   ArcLength                          – arc-length method
   statics.rs      Statics                            – equilibrium of a solid under one load increment
+                  LoadPath                           – equilibrium path beyond limit points
   cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
   flow.rs         NavierStokes                       – fluid dynamics: time steps, steady flow, boundary conditions, forces
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
@@ -367,7 +370,7 @@ The two are the same model and give the same `K` and `R`; pick by the stress you
 * **`stress` output** is the second Piola–Kirchhoff stress with `TotalLagrangian` and the Cauchy stress with `UpdatedLagrangian`. Use `UpdatedLagrangian` if you want a meaningful `von_mises`.
 * **Inverted elements** (`det F ≤ 0`) make `R` and `K` non-finite with `NeoHookean`. `statics` then shortens the step; check for it in a Newton loop of your own.
 * **Loads** in `external_force` are dead loads. Follower loads such as pressure need their own kernel.
-* **Buckling.** Past a limit or bifurcation point `K` is no longer positive definite and PCG stops with an error.
+* **Buckling.** Past a limit or bifurcation point `K` is no longer positive definite and PCG stops with an error. See [Snap-through and snap-back](#snap-through-and-snap-back).
 
 ### Nonlinear statics
 
@@ -385,6 +388,45 @@ let stats = Statics::new(&mut data, &plugins, &prescribed)
 * **What it brings.** `cantilever_finite_strain --one-step` applies the full load (PL²/EI = 10, bending by 0.82 L) in a single increment and converges in 17 iterations, to the same solution as the default run with about ten load steps. Without line search, full steps fail beyond an increment of roughly PL²/EI = 0.5 from the straight beam. With small increments it saves nothing.
 * **Limits.** `K` must stay positive definite: past a limit or bifurcation point the solution fails, and so can a large increment in strong compression. *Prescribed displacements* are applied in one full step, which the line search cannot shorten, and need small increments: a bar was stretched reliably in increments of 5 to 10 % of its length, but not of 20 %. After a failure `displacement` is restored, so the increment can be repeated with less load.
 * **History** is not committed; do that after `solve`, see [Writing a constitutive law](#writing-a-constitutive-law).
+
+### Snap-through and snap-back
+
+`statics::LoadPath` follows the equilibrium of a structure beyond its limit load with the arc-length method. The loads and prescribed displacements grow in proportion to a load factor, which is an unknown; the length of each step along the path is given instead.
+
+```rust
+// `external_force` and `prescribed` hold the values at the load factor 1
+let mut path = LoadPath::new(&mut data, &plugins, &prescribed)?.gpu(Some(&asm));   // .gpu is optional
+let opts = ArcLengthOptions { first_load: 0.05, max_step: 5.0, ..Default::default() };
+while path.load() < 1.0 {
+    let step = path.step(&opts)?;            // load, load_rate, limit, negative, ...
+    // path.data() has `displacement` and `external_force` at this point
+}
+```
+
+* **Method.** `|Δu| = Δs` (Crisfield's cylindrical form; `load_weight` adds the load). Each step starts along the tangent of the path in the direction of the last one. The step length adapts to the number of corrections, and a step that fails, or that turns by more than `max_turn`, is halved.
+* **Limit loads.** `step.limit` is the load factor at a limit point within the step, interpolated. For a finer path, reduce `max_step`, in units of the first step.
+* **Stability.** `step.negative` is the number of negative eigenvalues of `K`: 0 for a stable state. If it changes without a limit point, another path branches off there. `LoadPath` does not switch to it. For buckling, give the mesh or the load a small imperfection.
+* **Linear solver.** `K` is indefinite on unstable parts of the path, so conjugate gradients cannot be used. Two solvers for symmetric `K` are included, both on the CPU, and `linear_solver` takes any other:
+
+| | `statics::solve_direct` (default) | `statics::solve_amg_minres` |
+|---|---|---|
+| Method | sparse LDLᵀ, reverse Cuthill–McKee order | MINRES with SA-AMG |
+| Use for | slender and thin bodies, small models | compact 3-D bodies beyond about 10,000 dofs |
+| `step.negative` | yes | no |
+| Roof below, 2,601 dofs, whole path | 10 s | 74 s |
+| Cube of Hex8, 6,591 / 46,875 dofs, one matrix | 0.6 s / 140 s | 0.6 s / 4 s |
+
+* **History** is not committed; do that after every step, with `path.data_mut()`.
+* **f32.** Thin structures need `Precision::F64`. In f32, use `tol: 1e-4`; the limit loads of the arch in the tests are then off by 0.15 %.
+* **Limits.** Damage and other local softening may need a constraint on selected dofs, such as the crack opening; it is not included. The `prisma` program does not use the arc-length method, and `*STATIC, RIKS` is not read.
+
+Two classic benchmarks are included. Both write the path to `target/<example>/path.csv`:
+
+| Example | Limit loads | Reference |
+|---|---|---|
+| `snap_back`: Lee's frame, Q8 in plane stress | 1.865, −0.924 | 1.856, −0.941: geometrically exact beam, integrated independently. The difference is due to the thickness; with half of it, it is 0.2 % and 0.6 % |
+| `snap_through`: hinged cylindrical roof, H27, 12.7 mm | 2208 N, 524 N | with 16×16 instead of 8×8 elements 2200 N, 530 N |
+| `snap_through --thickness 6.35`, which also snaps back | 588 N, −384 N | with 16×16 elements 583 N, −383 N |
 
 ## Cahn–Hilliard phase field
 
@@ -550,6 +592,8 @@ cargo run --release --example cantilever -- --shape h20  # another element, see 
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
 cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --shape, --small-strain, --steps, --elongation, --no-line-search, --f32, --cpu)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--shape, --small-strain, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
+cargo run --release --example snap_through         # cylindrical roof, arc-length method (--thickness 6.35 also snaps back; elements per edge, --step, --cpu, --minres, --vtk)
+cargo run --release --example snap_back            # Lee's frame, arc-length method (elements per bar, --step, --cpu, --minres, --vtk)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock
@@ -823,6 +867,8 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Displacement patch test (arbitrary linear field, distorted hexes) | nodal error < 1e-4 · u_max, uniform stress, interior R ≈ 0 |
 | Large bending (`examples/cantilever_finite_strain.rs`, 80×4×4, PL²/EI = 10) | tip deflection 0.8221 L; beam theory with axial stretch and shear 0.8225 L, elastica 0.8106 L |
 | Nonlinear statics (`tests/statics_tests.rs`, `tests/inp_cli_tests.rs`) | bending by 0.8 L in one increment with line search equals 40 increments of full steps (1e-7), also from an input file; GPU matches CPU (1e-3 in f32, 1e-7 in f64); linear problems take the same steps as without; stretching by 10 % with prescribed displacements gives the same in 1 and 5 increments |
+| Arc-length method (`tests/arc_length_tests.rs`, `src/arc_length.rs`) | truss with a spring: closed form of the path and its limit loads, snap-through and snap-back; Lee's frame: limit loads within 1 % and 2.5 % of a geometrically exact beam, one negative eigenvalue exactly where the load falls; arch: every state equals the one `Statics` finds with the displacement prescribed (1e-6), and the reaction is the load; same limit loads for other step lengths, constraints and MINRES (0.2 %); GPU matches CPU (1.5e-3 in f32, 1e-12 in f64); a failed step restores the state |
+| Indefinite solvers (`src/ldl.rs`, `tests/arc_length_tests.rs`) | number of negative eigenvalues; MINRES equals LDLᵀ where PCG breaks down; bit-identical on 1 and 3 threads |
 | Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
 | Metal plasticity (`tests/plasticity_tests.rs`, `tests/inp_model_tests.rs`) | uniaxial tension, unloading and reversal along the hardening curve (1e-9), in finite strain up to twice the length; Johnson–Cook with rate, temperature and heating against the closed form; K matches finite differences of R for five kinds of elements, both laws, small and finite strain, from an existing history; finite strain is objective, keeps the plastic volume (1e-12) and reduces to small strain; GPU matches CPU including history (1e-12 in f64; in f32 1e-6, in plane stress 2e-4). `C3D20R` beam beyond yield: displacements within 2e-6 of CalculiX 2.21 in small strain, and within 2e-3 with `NLGEOM`, where its elastic law differs. Johnson–Cook has no counterpart in CalculiX 2.21; without rate and temperature it matches a `*PLASTIC` table there |
@@ -869,6 +915,7 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * Parallel means the threads of one GPU or one CPU. There is no domain decomposition across several GPUs or machines.
 * The PCG solve runs on the CPU or the GPU (`GpuPcg`), but the AMG setup and `apply_dirichlet` run on the host. `GpuPcg` therefore uploads K from the host instead of binding the assembler's device K. Applying Dirichlet conditions on the device would remove that round trip for Newton loops.
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
+* The solvers for the arc-length method run on the CPU. MINRES needs the same operations as `GpuPcg`, so it could run on the GPU too.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
 * Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean and [metal plasticity](#metal-plasticity). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.

@@ -42,7 +42,7 @@ impl IluPattern {
 }
 
 /// Reverse Cuthill-McKee order: breadth first from a node at the end of the graph.
-fn reverse_cuthill_mckee(n: usize, neighbours: &dyn Fn(usize) -> Vec<u32>) -> Vec<u32> {
+pub(crate) fn reverse_cuthill_mckee(n: usize, neighbours: &dyn Fn(usize) -> Vec<u32>) -> Vec<u32> {
     let degree: Vec<usize> = (0..n).map(|i| neighbours(i).len()).collect();
     let mut seen = vec![usize::MAX; n];
     // nodes in the order they are reached, and where the last level starts

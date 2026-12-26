@@ -1,0 +1,182 @@
+//! What the arc-length examples share: command line, assembly on the GPU or the CPU,
+//! and the output of a path.
+
+use prisma::arc_length::{ArcLengthOptions, PathStep};
+use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::statics::{self, LoadPath, PathSolver};
+use prisma::*;
+use std::io::Write;
+use std::path::PathBuf;
+
+/// `[--cpu] [--minres] [--vtk] [--name <value>]... [cells]`
+pub struct Args {
+    pub cells: usize,
+    /// Assemble on the CPU even if there is a GPU.
+    cpu: bool,
+    /// Solve with MINRES and SA-AMG instead of the direct solver.
+    minres: bool,
+    /// Write a VTK file for every step.
+    vtk: bool,
+}
+
+impl Args {
+    /// `extra` takes the value of an argument that is not one of the common ones, and
+    /// returns false if it does not know it. Ends the program for wrong arguments.
+    pub fn parse(cells: usize, mut extra: impl FnMut(&str, f64) -> bool) -> Self {
+        let mut s = Self {
+            cells,
+            cpu: false,
+            minres: false,
+            vtk: false,
+        };
+        let mut args = std::env::args().skip(1);
+        while let Some(a) = args.next() {
+            let ok = match a.as_str() {
+                "--cpu" => {
+                    s.cpu = true;
+                    true
+                }
+                "--minres" => {
+                    s.minres = true;
+                    true
+                }
+                "--vtk" => {
+                    s.vtk = true;
+                    true
+                }
+                _ if a.starts_with("--") => {
+                    let value = args.next().and_then(|v| v.parse().ok());
+                    value.is_some_and(|v: f64| v > 0.0 && v.is_finite() && extra(&a, v))
+                }
+                _ => {
+                    s.cells = a.parse().unwrap_or(0);
+                    s.cells > 0
+                }
+            };
+            if !ok {
+                eprintln!("error: wrong argument or value: {a}");
+                std::process::exit(2);
+            }
+        }
+        s
+    }
+}
+
+/// One point of the path: load, and the displacements that `follow` was asked for.
+pub struct Point {
+    pub load: f64,
+    pub u: Vec<f64>,
+}
+
+/// Follow the path until the load factor is 1. The load is `λ unit`. Displacements in
+/// the output are those of `dofs`, with a name and a sign. Prints a table and the limit
+/// points, and writes `target/<name>/path.csv`, `path.vtk` for the last point, and with
+/// `--vtk` a file for every point.
+#[allow(clippy::too_many_arguments)] // only the two examples call it
+pub fn follow(
+    name: &str,
+    args: &Args,
+    data: &mut GlobalData,
+    plugins: &PluginManager,
+    fixed: &[(usize, f64)],
+    unit: f64,
+    dofs: &[(&str, usize, f64)],
+    opts: &ArcLengthOptions,
+) -> Result<Vec<Point>> {
+    let io_error = |e: std::io::Error| Error::Input(format!("cannot write the result: {e}"));
+    let folder = PathBuf::from("target").join(name);
+    std::fs::create_dir_all(&folder).map_err(io_error)?;
+    let mut csv = std::fs::File::create(folder.join("path.csv")).map_err(io_error)?;
+    let header: Vec<&str> = dofs.iter().map(|d| d.0).collect();
+    writeln!(csv, "load,{},negative_eigenvalues", header.join(",")).map_err(io_error)?;
+
+    // f32 is too inaccurate for thin structures
+    let ctx = match args.cpu {
+        true => None,
+        false => GpuContext::new().ok().filter(|c| c.supports_f64()),
+    };
+    let device = (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe());
+    let asm = match &ctx {
+        Some(ctx) => Some(GpuAssembler::with_precision(
+            ctx,
+            data,
+            plugins,
+            Precision::F64,
+        )?),
+        None => None,
+    };
+    println!(
+        "model     : {} elements, {} dofs",
+        data.num_elements(),
+        data.num_dofs()
+    );
+    println!("assembly  : {device}");
+    println!(
+        "solver    : {}",
+        match args.minres {
+            true => "MINRES with SA-AMG on the CPU",
+            false => "direct (LDL) on the CPU",
+        }
+    );
+    print!("\nstep        load");
+    header.iter().for_each(|h| print!("  {h:>10}"));
+    println!("  negative  corrections  cuts");
+
+    let timer = std::time::Instant::now();
+    let mut points = vec![Point {
+        load: 0.0,
+        u: vec![0.0; dofs.len()],
+    }];
+    let mut steps: Vec<PathStep> = Vec::new();
+    let mut solver: Box<PathSolver> = match args.minres {
+        true => Box::new(statics::solve_amg_minres),
+        false => Box::new(statics::solve_direct),
+    };
+    let mut path = LoadPath::new(data, plugins, fixed)?
+        .gpu(asm.as_ref())
+        .linear_solver(&mut *solver);
+    while path.load() < 1.0 {
+        let s = path.step(opts)?;
+        let u = &path.data().field(names::DISPLACEMENT)?.data;
+        let point = Point {
+            load: s.load * unit,
+            u: dofs.iter().map(|&(_, d, sign)| sign * u[d]).collect(),
+        };
+        let negative = s.negative.map_or("-".to_string(), |n| n.to_string());
+        let values: Vec<String> = point.u.iter().map(|u| format!("{u:10.4}")).collect();
+        println!(
+            "{:4}  {:10.4}  {}  {negative:>8}  {:11}  {:4}",
+            steps.len() + 1,
+            point.load,
+            values.join("  "),
+            s.iterations,
+            s.cuts
+        );
+        let values: Vec<String> = point.u.iter().map(|u| u.to_string()).collect();
+        writeln!(csv, "{},{},{negative}", point.load, values.join(",")).map_err(io_error)?;
+        steps.push(s);
+        points.push(point);
+        if args.vtk {
+            let file = folder.join(format!("step_{:04}.vtk", steps.len()));
+            io::write_vtk(path.data(), file).map_err(io_error)?;
+        }
+    }
+    io::write_vtk(path.data(), folder.join("path.vtk")).map_err(io_error)?;
+
+    let sum = |f: fn(&PathStep) -> usize| steps.iter().map(f).sum::<usize>();
+    println!(
+        "\nsolve     : {} steps, {} matrices{}, {:.1} s",
+        steps.len(),
+        sum(|s| s.solves),
+        match sum(|s| s.linear_iterations) {
+            0 => String::new(),
+            n => format!(", {n} MINRES iterations"),
+        },
+        timer.elapsed().as_secs_f64()
+    );
+    for load in steps.iter().filter_map(|s| s.limit) {
+        println!("limit load: {:.4}", load * unit);
+    }
+    println!("output    : {}", folder.display());
+    Ok(points)
+}

@@ -168,6 +168,26 @@ impl CsrMatrix {
         }
     }
 
+    /// Replace the matrix by its symmetric part. Returns the largest change relative to
+    /// the largest entry: round-off if the matrix was meant to be symmetric.
+    pub fn symmetrize(&mut self) -> f64 {
+        let p = &self.pattern;
+        let old = &self.values;
+        let values: Vec<f64> = (0..p.nrows)
+            .into_par_iter()
+            .flat_map_iter(|i| {
+                (p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize).map(move |s| {
+                    let j = p.col_idx[s] as usize;
+                    0.5 * (old[s] + p.find(j, i).map_or(0.0, |t| old[t]))
+                })
+            })
+            .collect();
+        let largest = old.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+        let change = (old.iter().zip(&values)).fold(0.0, |m: f64, (a, b)| m.max((a - b).abs()));
+        self.values = values;
+        change / largest.max(f64::MIN_POSITIVE)
+    }
+
     /// Host bytes held by this matrix (pattern + values).
     pub fn memory_bytes(&self) -> usize {
         vec_bytes(&self.pattern.row_ptr)
