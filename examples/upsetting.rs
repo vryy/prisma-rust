@@ -16,19 +16,33 @@
 //! The simulation is quasi-static. The speed enters through the yield stress
 //! only, there is no inertia. The heat stays where it is produced (adiabatic).
 //!
-//! Run: `cargo run --release --example upsetting [cells] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--f32] [--cpu]`
+//! Run: `cargo run --release --example upsetting [cells] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu]`
 //!
 //! `--rate` is the nominal strain rate, plate speed over height; default 1000.
 //! `--reduction` is that of the height, default 0.2, in `--steps` (40) increments.
 //! `--isothermal` turns the heating off. `--mises` uses classical von Mises
 //! plasticity instead, with a table of the Johnson-Cook curve at the reference
-//! rate and temperature. Writes `upsetting.vtk`.
+//! rate and temperature.
+//!
+//! Increments are solved with Newton's method with line search (turned off by
+//! `--no-line-search`) and SA-AMG-preconditioned CG, assembled and solved on the GPU,
+//! or with `--cpu` on the CPU. Prints the residual, the step length and the CG
+//! iterations of every Newton iteration, and at the end the results, a summary of the
+//! solvers and the memory footprint. Writes `upsetting.vtk`.
 
+#[path = "common/amg_pcg.rs"]
+mod amg_pcg;
+#[path = "common/newton_log.rs"]
+mod newton_log;
+
+use amg_pcg::Solver;
+use newton_log::NewtonLog;
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters, MetalPlasticity};
-use prisma::statics::{Statics, StaticsOptions};
+use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
+use std::time::Instant;
 
 /// Radius and half the height, mm.
 const RADIUS: f64 = 5.0;
@@ -143,12 +157,17 @@ fn main() -> Result<()> {
         data.num_elements(),
         data.num_dofs()
     );
+    let line_search = match flag("--no-line-search") {
+        true => LineSearch::Never,
+        false => LineSearch::Always,
+    };
     let options = StaticsOptions {
         tol: if precision == Precision::F64 {
             1e-8
         } else {
             1e-4
         },
+        line_search,
         ..Default::default()
     };
 
@@ -161,7 +180,25 @@ fn main() -> Result<()> {
     };
     let (axis, middle, plate) = (on(0, 0.0), on(1, 0.0), on(1, HEIGHT));
 
-    println!("reduction  force kN   uniform   max p   max dT  Newton");
+    println!(
+        "solver  : Newton, line search {}, SA-AMG-PCG on the {}",
+        if line_search == LineSearch::Never {
+            "off"
+        } else {
+            "on"
+        },
+        if ctx.is_some() {
+            "GPU (AMG setup on the CPU)"
+        } else {
+            "CPU"
+        }
+    );
+    let sides = if slide { 0 } else { plate.len() - 1 };
+    let num_bc = axis.len() + middle.len() + plate.len() + sides;
+    let mut solver = Solver::new(ctx.as_ref().map(|c| (c, precision)), num_bc);
+    let mut newton = NewtonLog::default();
+    let mut table = Vec::new(); // printed at the end
+    let time = Instant::now();
     let (mut p, mut rise) = (0.0, 0.0); // of the uniform solution
     for step in 1..=steps {
         let height = 1.0 - reduction * step as f64 / steps as f64;
@@ -173,9 +210,17 @@ fn main() -> Result<()> {
             let sticking = plate.iter().filter(|i| !axis.contains(i));
             bc.extend(sticking.map(|&i| (2 * i, 0.0)));
         }
+        newton.start(&format!("reduction {:.1} %", 100.0 * (1.0 - height)));
+        let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
+            newton.solve(rhs, || solver.solve(k, d, rhs, du))
+        };
         let stats = Statics::new(&mut data, &plugins, &bc)
             .gpu(asm.as_ref())
-            .solve(&options)?;
+            .linear_solver(&mut linear)
+            .solve(&options)
+            .inspect_err(|e| newton.failed(e, true))?
+            .newton;
+        newton.converged(&stats);
 
         // force on the plate, before the history moves on
         let r = match &asm {
@@ -210,18 +255,24 @@ fn main() -> Result<()> {
         }
         let uniform = sigma * std::f64::consts::PI * RADIUS * RADIUS / height;
         if step % steps.div_ceil(10) == 0 || step == steps {
-            println!(
+            table.push(format!(
                 "{:8.1} %  {:8.2}  {:8.2}  {:6.3}  {:6.1}  {:6}",
                 100.0 * (1.0 - height),
                 force / 1000.0,
                 uniform / 1000.0,
                 max(&data, "equivalent_plastic_strain"),
                 max(&data, "temperature_rise"),
-                stats.newton.iterations
-            );
+                stats.iterations
+            ));
         }
     }
+    println!("\nreduction  force kN   uniform   max p   max dT  Newton");
+    table.iter().for_each(|row| println!("{row}"));
+    println!("\nsolve   : {:.1} s", time.elapsed().as_secs_f64());
+    newton.print_summary();
+    solver.print_summary();
     io::write_vtk(&data, "upsetting.vtk").map_err(|e| Error::Input(e.to_string()))?;
     println!("output  : upsetting.vtk");
+    solver.print_memory(&data, asm.as_ref());
     Ok(())
 }

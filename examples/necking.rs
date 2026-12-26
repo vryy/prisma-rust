@@ -18,7 +18,7 @@
 //!
 //! The line search shortens steps in the increments where the bar starts to yield
 //! and where the neck forms, because most of the bar then changes from yielding to
-//! unloading and a full step overshoots. These increments are listed. With the
+//! unloading and a full step overshoots. With the
 //! default increments full steps converge as well (`--no-line-search`).
 //!
 //! Two references are printed:
@@ -43,17 +43,21 @@
 //! Run: `cargo run --release --example necking [cells] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
 //!
 //! `cells` along the radius, default 5; four times as many along half the length.
-//! At the end it prints a summary of the solvers and the memory footprint. Writes
+//! Prints the residual, the step length and the CG iterations of every Newton
+//! iteration, and at the end the results, a summary of the solvers and the memory
+//! footprint. Writes
 //! `necking.csv`, the force and the neck in every increment, and `necking.vtk`.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/newton_log.rs"]
+mod newton_log;
 
 use amg_pcg::Solver;
+use newton_log::NewtonLog;
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{IsotropicHardening, MetalPlasticity};
-use prisma::newton::NewtonStats;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::f64::consts::PI;
@@ -145,50 +149,6 @@ fn mesh(n: usize) -> (Vec<f64>, Vec<u32>) {
 fn max_plastic_strain(data: &GlobalData) -> Result<f64> {
     let p = &data.field("equivalent_plastic_strain")?.data;
     Ok(p.iter().copied().fold(0.0, f64::max))
-}
-
-/// Newton's method over all increments.
-#[derive(Default)]
-struct NewtonTotals {
-    increments: usize,
-    failed: usize,
-    iterations: usize,
-    most: usize,
-    /// Iterations whose step the line search shortened, how often, and the
-    /// shortest step.
-    shortened: usize,
-    backtracks: usize,
-    shortest: Option<f64>,
-}
-
-impl NewtonTotals {
-    fn add(&mut self, s: &NewtonStats) {
-        self.increments += 1;
-        self.iterations += s.iterations;
-        self.most = self.most.max(s.iterations);
-        self.backtracks += s.backtracks;
-        for &step in s.steps.iter().filter(|&&s| s < 1.0) {
-            self.shortened += 1;
-            self.shortest = Some(self.shortest.map_or(step, |s| s.min(step)));
-        }
-    }
-    fn print(&self) {
-        println!(
-            "Newton  : {} increments, {} failed and halved",
-            self.increments, self.failed
-        );
-        println!(
-            "          {} iterations ({:.1} per increment, at most {})",
-            self.iterations,
-            self.iterations as f64 / self.increments as f64,
-            self.most
-        );
-        print!("          line search shortened {} steps", self.shortened);
-        match self.shortest {
-            Some(s) => println!(", {} times in total, shortest step {s:.3}", self.backtracks),
-            None => println!(),
-        }
-    }
 }
 
 fn main() -> Result<()> {
@@ -287,12 +247,11 @@ fn main() -> Result<()> {
     );
     let num_bc = axis.len() + middle.len() + end.len();
     let mut solver = Solver::new(ctx.as_ref().map(|c| (c, precision)), num_bc);
-    let mut newton = NewtonTotals::default();
+    let mut newton = NewtonLog::default();
 
     let compare = n == DEFAULT_CELLS && steps == DEFAULT_STEPS && elongation == DEFAULT_ELONGATION;
-    println!("\n                                              shortest    CalculiX");
-    println!("elongation  force kN  neck r/R   max p  Newton    step    force kN  neck r/R");
     let mut csv = String::from("elongation_mm,force_kN,neck_radius_ratio,max_plastic_strain\n");
+    let mut table = Vec::new(); // printed at the end
     let mut largest = (0.0, 0.0);
     let time = Instant::now();
     let mut u = 0.0; // elongation reached
@@ -320,8 +279,9 @@ fn main() -> Result<()> {
                 let x = &mut data.field_mut(names::DISPLACEMENT)?.data;
                 (x.iter_mut().zip(&last)).for_each(|(x, d)| *x += ratio * d);
             }
+            newton.start(&format!("elongation {next:.2} mm"));
             let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
-                solver.solve(k, d, rhs, du)
+                newton.solve(rhs, || solver.solve(k, d, rhs, du))
             };
             let result = Statics::new(&mut data, &plugins, &bc)
                 .gpu(asm.as_ref())
@@ -330,9 +290,9 @@ fn main() -> Result<()> {
             let stats = match result {
                 Ok(stats) => stats.newton,
                 Err(e) => {
-                    println!("{next:7.2} mm  {e}: retry with half the increment");
+                    newton.failed(&e, last_du == 0.0);
+                    println!("{:>20}  retry with half the increment", "");
                     data.field_mut(names::DISPLACEMENT)?.data = now;
-                    newton.failed += 1;
                     du *= 0.5;
                     if du < 1e-3 * elongation / steps as f64 {
                         return Err(Error::Solver("the increment became too small".into()));
@@ -342,14 +302,7 @@ fn main() -> Result<()> {
             };
             iterations += stats.iterations;
             shortest = stats.steps.iter().copied().fold(shortest, f64::min);
-            newton.add(&stats);
-            if stats.backtracks > 0 {
-                let shortest = stats.steps.iter().copied().fold(1.0, f64::min);
-                println!(
-                    "{next:7.2} mm  line search: {} iterations, shortest step {shortest:.3}",
-                    stats.iterations
-                );
-            }
+            newton.converged(&stats);
             let x = &data.field(names::DISPLACEMENT)?.data;
             last = x.iter().zip(&now).map(|(x, now)| x - now).collect();
             last_du = next - u;
@@ -377,19 +330,22 @@ fn main() -> Result<()> {
             }
             writeln!(csv, "{u},{force},{neck},{p}").expect("writing to a string");
             if u == target && (step % steps.div_ceil(10) == 0 || step == steps) {
-                print!(
+                let mut row = format!(
                     "{u:7.2} mm  {force:8.3}  {neck:8.4}  {p:6.3}  {iterations:6}  {shortest:6.3}"
                 );
-                match CALCULIX.iter().find(|c| compare && (c[0] - u).abs() < 1e-9) {
-                    Some(c) => println!("    {:8.3}  {:8.4}", c[1], c[2]),
-                    None => println!(),
+                if let Some(c) = CALCULIX.iter().find(|c| compare && (c[0] - u).abs() < 1e-9) {
+                    write!(row, "    {:8.3}  {:8.4}", c[1], c[2]).expect("writing to a string");
                 }
+                table.push(row);
             }
         }
     }
     let time = time.elapsed().as_secs_f64();
     cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
 
+    println!("\n                                              shortest    CalculiX");
+    println!("elongation  force kN  neck r/R   max p  Newton    step    force kN  neck r/R");
+    table.iter().for_each(|row| println!("{row}"));
     let (p, sigma) = considere();
     let area = PI * (NECK * RADIUS).powi(2);
     println!(
@@ -401,7 +357,7 @@ fn main() -> Result<()> {
         sigma * area * (-p).exp() / 1000.0
     );
     println!("\nsolve   : {time:.1} s");
-    newton.print();
+    newton.print_summary();
     solver.print_summary();
     let write = |e: std::io::Error| Error::Input(e.to_string());
     std::fs::write("necking.csv", csv).map_err(write)?;

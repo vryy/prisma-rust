@@ -281,7 +281,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 
 `examples/upsetting.rs` squeezes a steel cylinder between two plates, with Johnson–Cook and adiabatic heating. With `--slide` there is no friction and the force follows the closed form to within 0.2 %.
 
-`examples/necking.rs` is the benchmark of Simo and co-workers for plasticity at finite strain: a round bar in tension that forms a neck. It uses Newton's method with line search and SA-AMG-PCG on the GPU, or with `--cpu` on the CPU, and ends with a summary of both solvers and the memory footprint. Compared with the same mesh (100 axisymmetric Q8 with reduced integration) and the same 100 increments in CalculiX 2.21, `CAX8R`:
+`examples/necking.rs` is the benchmark of Simo and co-workers for plasticity at finite strain: a round bar in tension that forms a neck. It uses Newton's method with line search and SA-AMG-PCG on the GPU, or with `--cpu` on the CPU, and prints the residual, step length and CG iterations of every Newton iteration, then a summary of both solvers and the memory footprint; `upsetting` does the same. Compared with the same mesh (100 axisymmetric Q8 with reduced integration) and the same 100 increments in CalculiX 2.21, `CAX8R`:
 
 | elongation | force | CalculiX | neck radius / initial radius | CalculiX |
 |---|---|---|---|---|
@@ -547,7 +547,7 @@ cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
 cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --steps, --elongation, --no-line-search, --f32, --cpu)
-cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--rate, --reduction, --slide, --isothermal, --mises, --f32, --cpu)
+cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock
