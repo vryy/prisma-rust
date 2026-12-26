@@ -435,16 +435,20 @@ fn stress_matches_closed_form() {
         let id = |i, k| if i == k { 1.0 } else { 0.0 };
         let cauchy = PAIRS.map(|(i, k)| (MU * (b[i][k] - id(i, k)) + p * id(i, k)) / j);
         let pk2 = PAIRS.map(|(i, k)| MU * (id(i, k) - ci[i][k]) + p * ci[i][k]);
-        for (plugin, exact) in [(tl_plugin(), pk2), (ul_plugin(), cauchy)] {
+        for (plugin, exact, j2) in [
+            (tl_plugin(), pk2, j * j),
+            (ul_plugin(), cauchy, 1.0 / (j * j)),
+        ] {
             let (mut data, plugins) = builtin(2, 0.04, plugin);
             deform(&mut data, &f, 0.0, 0);
             cpu::assemble(&mut data, &plugins).unwrap();
             let s = data.field("stress").unwrap().entity(3);
             assert!(rel_err(s, &exact) < 1e-12, "{s:?} vs {exact:?}");
             let Some(ctx) = &ctx else { continue };
-            // The kernels use 1 + d with d = J^2 - 1, which loses digits for
-            // small J: one f32 rounding of d is an error of eps / (2 J^2).
-            let tol32 = (f32::EPSILON as f64 / (j * j)).max(1e-5);
+            // The kernels use 1 + d = j2, which is J^2 in the total and 1 / J^2
+            // in the updated Lagrangian form. It loses digits where j2 is small:
+            // one f32 rounding of d is an error of eps / (2 j2). Allow four.
+            let tol32 = (2.0 * f32::EPSILON as f64 / j2).max(1e-5);
             for (prec, tol) in [(Precision::F32, tol32), (Precision::F64, 1e-12)] {
                 if prec == Precision::F64 && !ctx.supports_f64() {
                     continue;
