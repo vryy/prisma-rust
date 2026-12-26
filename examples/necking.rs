@@ -5,9 +5,20 @@
 //! Dimensions and material are those of Simo and co-workers: length 53.334 mm,
 //! radius 6.413 mm, reduced by 1.8 % in the middle and linearly in between, so
 //! that the neck forms there; von Mises plasticity with the hardening
-//! `sigma_y = s0 + h p + (s1 - s0) (1 - exp(-d p))`. A quarter of the section is
-//! meshed with axisymmetric Q8 elements with reduced integration, finer towards
-//! the neck. The ends move apart and are free to contract.
+//! `sigma_y = s0 + h p + (s1 - s0) (1 - exp(-d p))`. The mesh is finer
+//! towards the neck. The ends move apart and are free to contract.
+//!
+//! `--shape` is `q8r` (default), `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
+//! or in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`,
+//! `h27r`, `t4`, `t10`, `t10r`. `r` is reduced integration and `i` incompatible modes.
+//! Fully integrated linear elements (`q4`, `hex8`, `t4`) and `t10r` are too stiff in
+//! plastic flow. `q4i` and `h8i` fail when the neck has formed (not in small strain),
+//! also with small increments: they solve for their modes from zero every time, which
+//! no longer converges where the strain concentrates.
+//!
+//! `--small-strain` uses small strain. The equilibrium then ignores that the bar
+//! becomes thinner, so there is no largest force and no neck, and the force goes on
+//! rising with the hardening. The result is compared with a 1-D bar.
 //!
 //! Increments are solved with Newton's method with line search and
 //! SA-AMG-preconditioned CG, assembled and solved on the GPU, or with `--cpu` on
@@ -18,15 +29,14 @@
 //!
 //! The line search shortens steps in the increments where the bar starts to yield
 //! and where the neck forms, because most of the bar then changes from yielding to
-//! unloading and a full step overshoots. With the
-//! default increments full steps converge as well (`--no-line-search`).
+//! unloading and a full step overshoots. With the default mesh and increments full
+//! steps converge as well (`--no-line-search`).
 //!
-//! Two references are printed:
+//! Two references are printed in finite strain:
 //!
-//! * `CalculiX`: the same mesh, material and increments in CalculiX 2.21, with
-//!   `CAX8R` and `NLGEOM`. For the default mesh and increments only. Its yield
-//!   stress is the Cauchy stress and not the Kirchhoff stress, which makes the
-//!   force about 0.15 % larger.
+//! * `CalculiX`: the mesh of the default, 100 `q8r`, and 100 increments in CalculiX
+//!   2.21, with `CAX8R` and `NLGEOM`. Its yield stress is the Cauchy stress and not
+//!   the Kirchhoff stress, which makes the force about 0.15 % larger.
 //! * Considère's criterion for the largest force, where the hardening no longer
 //!   makes up for the loss of area, `d sigma_y / d p = sigma_y`. It is exact for
 //!   a uniform rigid-plastic bar.
@@ -40,24 +50,28 @@
 //! D. M. Norris et al., J. Mech. Phys. Solids 26, 1-19 (1978); A. Considère,
 //! Annales des Ponts et Chaussées 9, 574-775 (1885).
 //!
-//! Run: `cargo run --release --example necking [cells] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
+//! Run: `cargo run --release --example necking [cells] [--shape <name>] [--small-strain] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
 //!
-//! `cells` along the radius, default 5; four times as many along half the length.
+//! `cells` along the radius, four times as many along half the length. The default is 5,
+//! in 3-D 3, and twice that for linear elements.
 //! Prints the residual, the step length and the CG iterations of every Newton
 //! iteration, and at the end the results, a summary of the solvers and the memory
-//! footprint. Writes
-//! `necking.csv`, the force and the neck in every increment, and `necking.vtk`.
+//! footprint. Writes `necking.csv`, the force and the neck in every increment, and
+//! `necking.vtk`.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/cylinder.rs"]
+mod cylinder;
 #[path = "common/newton_log.rs"]
 mod newton_log;
 
 use amg_pcg::Solver;
+use cylinder::Element;
 use newton_log::NewtonLog;
-use prisma::elements::{Shape, Solid, SolidPlugin};
+use prisma::elements::SolidPlugin;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::{IsotropicHardening, MetalPlasticity};
+use prisma::materials::IsotropicHardening;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::f64::consts::PI;
@@ -79,10 +93,9 @@ const D: f64 = 16.93;
 const POINTS: usize = 60;
 const SATURATED: f64 = 1.0;
 
-const DEFAULT_CELLS: usize = 5;
 const DEFAULT_ELONGATION: f64 = 14.0;
 const DEFAULT_STEPS: usize = 100;
-/// Elongation (mm), force (kN) and radius of the neck over `RADIUS`.
+/// CalculiX: elongation (mm), force (kN) and radius of the neck over `RADIUS`.
 const CALCULIX: [[f64; 3]; 10] = [
     [1.4, 66.760, 0.9684],
     [2.8, 72.906, 0.9550],
@@ -128,22 +141,41 @@ fn option(name: &str, default: f64) -> Result<f64> {
         .ok_or_else(|| Error::Input(format!("{name} needs a positive number")))
 }
 
-/// A quarter of the section, `n` by `4 n` elements. The neck is at y = 0.
-fn mesh(n: usize) -> (Vec<f64>, Vec<u32>) {
-    let rows = 4 * n;
-    let (mut coords, conn) = mesh_gen::box_mesh(Shape::Q8, [n, rows, 1], [1.0, rows as f64, 1.0]);
-    // the last row is about seven times as high as the first
-    let height = |row: f64| {
-        let t = row / rows as f64;
-        HALF_LENGTH * t * (0.25 + 0.75 * t)
+/// Radius of the undeformed bar at the distance `z` from the middle.
+fn initial_radius(z: f64) -> f64 {
+    RADIUS * (NECK + (1.0 - NECK) * z / HALF_LENGTH)
+}
+
+/// Force (kN) for an elongation of the bar in small strain, if every cross-section
+/// is under uniform tension: the elongation for a given force follows from the
+/// stress `F / A` along the bar, and the force by bisection.
+fn small_strain_force(elongation: f64) -> f64 {
+    let bisect = |mut lo: f64, mut hi: f64, below: &dyn Fn(f64) -> bool| {
+        for _ in 0..60 {
+            let x = 0.5 * (lo + hi);
+            if below(x) {
+                lo = x;
+            } else {
+                hi = x;
+            }
+        }
+        lo
     };
-    for x in coords.chunks_mut(2) {
-        // midside nodes stay in the middle
-        let y = 0.5 * (height(x[1].floor()) + height(x[1].ceil()));
-        x[0] *= RADIUS * (NECK + (1.0 - NECK) * y / HALF_LENGTH);
-        x[1] = y;
-    }
-    (coords, conn)
+    let strain = |sigma: f64| {
+        let plastic = match sigma > S0 {
+            true => bisect(0.0, 10.0, &|p| yield_stress(p) < sigma),
+            false => 0.0,
+        };
+        sigma / YOUNG + plastic
+    };
+    let elongation_at = |force: f64| {
+        let n = 100;
+        let z = (0..n).map(|i| HALF_LENGTH * (i as f64 + 0.5) / n as f64);
+        let stress = z.map(|z| force / (PI * initial_radius(z).powi(2)));
+        2.0 * HALF_LENGTH / n as f64 * stress.map(strain).sum::<f64>()
+    };
+    let largest = 2.0 * S1 * PI * RADIUS * RADIUS;
+    bisect(0.0, largest, &|force| elongation_at(force) < elongation) / 1000.0
 }
 
 fn max_plastic_strain(data: &GlobalData) -> Result<f64> {
@@ -152,9 +184,10 @@ fn max_plastic_strain(data: &GlobalData) -> Result<f64> {
 }
 
 fn main() -> Result<()> {
+    let shape = Element::from_args()?;
     let n: usize = (std::env::args().nth(1))
         .and_then(|a| a.parse().ok())
-        .unwrap_or(DEFAULT_CELLS);
+        .unwrap_or(shape.default_cells());
     let elongation = option("--elongation", DEFAULT_ELONGATION)?;
     let steps = option("--steps", DEFAULT_STEPS as f64)? as usize;
     if n == 0 || steps == 0 {
@@ -163,14 +196,23 @@ fn main() -> Result<()> {
 
     // element, mesh and material
     let table = IsotropicHardening::table(POINTS);
-    let law = MetalPlasticity::finite_strain(table);
-    let element = Solid::with_kinematics(Shape::Q8, UpdatedLagrangian, law)?;
-    let element = element.reduced()?.axisymmetric()?;
+    let element = shape.build(table)?;
     let kernel = ElementKernel::name(&element).to_string();
     let commit = format!("{kernel}_commit"); // accepts the plastic strain after each step
-    let (coords, conn) = mesh(n);
-    let mut data = GlobalData::new(2, 2, coords)?;
-    let elems = data.add_block("bar", 8, &conn, &[&kernel, &commit, "von_mises"])?;
+    let (rows, dim) = (4 * n, shape.dim());
+    // the last row is about seven times as high as the first
+    let height = |row: f64| {
+        let t = row / rows as f64;
+        HALF_LENGTH * t * (0.25 + 0.75 * t)
+    };
+    let (coords, conn) = shape.mesh(n, rows, height, initial_radius);
+    let mut data = GlobalData::new(dim, dim, coords)?;
+    let elems = data.add_block(
+        "bar",
+        shape.num_nodes(),
+        &conn,
+        &[&kernel, &commit, "von_mises"],
+    )?;
     let mut plugins = PluginManager::new();
     plugins
         .add(SolidPlugin::from(element))?
@@ -203,6 +245,9 @@ fn main() -> Result<()> {
     println!("device    : {device} [{precision:?}]");
     let (elements, dofs) = (data.num_elements(), data.num_dofs());
     println!("mesh      : {elements} {kernel} elements, {dofs} dofs");
+    if let Some(note) = shape.note() {
+        println!("note      : {note}");
+    }
     let line_search = match flag("--no-line-search") {
         true => LineSearch::Never,
         false => LineSearch::Always,
@@ -217,14 +262,16 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
-    // axis, middle and end of the bar, and the surface of the neck
+    // middle and end of the bar, and the surface of the neck
     let on = |c: usize, x: f64| -> Vec<usize> {
         let coords = data.coords();
         (0..data.num_nodes())
             .filter(|&i| (coords.get(i, c) - x).abs() < 1e-9)
             .collect()
     };
-    let (axis, middle, end) = (on(0, 0.0), on(1, 0.0), on(1, HALF_LENGTH));
+    let up = dim - 1; // direction of the bar
+    let symmetry = shape.symmetry(&data);
+    let (middle, end) = (on(up, 0.0), on(up, HALF_LENGTH));
     let radius = |data: &GlobalData, i: usize| -> f64 {
         data.coords().get(i, 0) + data.field(names::DISPLACEMENT).unwrap().get(i, 0)
     };
@@ -245,11 +292,10 @@ fn main() -> Result<()> {
             "CPU"
         }
     );
-    let num_bc = axis.len() + middle.len() + end.len();
+    let num_bc = symmetry.len() + middle.len() + end.len();
     let mut solver = Solver::new(ctx.as_ref().map(|c| (c, precision)), num_bc);
     let mut newton = NewtonLog::default();
 
-    let compare = n == DEFAULT_CELLS && steps == DEFAULT_STEPS && elongation == DEFAULT_ELONGATION;
     let mut csv = String::from("elongation_mm,force_kN,neck_radius_ratio,max_plastic_strain\n");
     let mut table = Vec::new(); // printed at the end
     let mut largest = (0.0, 0.0);
@@ -268,9 +314,9 @@ fn main() -> Result<()> {
             } else {
                 u + du
             };
-            let bc: Vec<(usize, f64)> = (axis.iter().map(|&i| (2 * i, 0.0)))
-                .chain(middle.iter().map(|&i| (2 * i + 1, 0.0)))
-                .chain(end.iter().map(|&i| (2 * i + 1, 0.5 * next)))
+            let bc: Vec<(usize, f64)> = (symmetry.iter().map(|&d| (d, 0.0)))
+                .chain(middle.iter().map(|&i| (dim * i + up, 0.0)))
+                .chain(end.iter().map(|&i| (dim * i + up, 0.5 * next)))
                 .collect();
             // start from the motion of the last increment
             let now = data.field(names::DISPLACEMENT)?.data.clone();
@@ -323,7 +369,8 @@ fn main() -> Result<()> {
                 Some(asm) => asm.run_stage(COMMIT_STATE),
                 None => cpu::run_stage(&mut data, &plugins, COMMIT_STATE).map(|_| ())?,
             }
-            let force = end.iter().map(|&i| r[2 * i + 1]).sum::<f64>() / 1000.0;
+            let force =
+                shape.sectors() * end.iter().map(|&i| r[dim * i + up]).sum::<f64>() / 1000.0;
             let (neck, p) = (radius(&data, surface) / RADIUS, max_plastic_strain(&data)?);
             if force > largest.0 {
                 largest = (force, u);
@@ -333,7 +380,9 @@ fn main() -> Result<()> {
                 let mut row = format!(
                     "{u:7.2} mm  {force:8.3}  {neck:8.4}  {p:6.3}  {iterations:6}  {shortest:6.3}"
                 );
-                if let Some(c) = CALCULIX.iter().find(|c| compare && (c[0] - u).abs() < 1e-9) {
+                if shape.small_strain {
+                    write!(row, "    {:8.3}", small_strain_force(u)).expect("writing to a string");
+                } else if let Some(c) = CALCULIX.iter().find(|c| (c[0] - u).abs() < 1e-9) {
                     write!(row, "    {:8.3}  {:8.4}", c[1], c[2]).expect("writing to a string");
                 }
                 table.push(row);
@@ -343,19 +392,25 @@ fn main() -> Result<()> {
     let time = time.elapsed().as_secs_f64();
     cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
 
-    println!("\n                                              shortest    CalculiX");
-    println!("elongation  force kN  neck r/R   max p  Newton    step    force kN  neck r/R");
+    let [title, columns] = match shape.small_strain {
+        true => ["1-D bar", "force kN"],
+        false => ["CalculiX, CAX8R", "force kN  neck r/R"],
+    };
+    println!("\n                                              shortest    {title}");
+    println!("elongation  force kN  neck r/R   max p  Newton    step    {columns}");
     table.iter().for_each(|row| println!("{row}"));
-    let (p, sigma) = considere();
-    let area = PI * (NECK * RADIUS).powi(2);
     println!(
         "\nlargest force       : {:.2} kN at {:.2} mm",
         largest.0, largest.1
     );
-    println!(
-        "Considère, thinnest : {:.2} kN at a strain of {p:.3}",
-        sigma * area * (-p).exp() / 1000.0
-    );
+    if !shape.small_strain {
+        let (p, sigma) = considere();
+        let area = PI * (NECK * RADIUS).powi(2);
+        println!(
+            "Considère, thinnest : {:.2} kN at a strain of {p:.3}",
+            sigma * area * (-p).exp() / 1000.0
+        );
+    }
     println!("\nsolve   : {time:.1} s");
     newton.print_summary();
     solver.print_summary();

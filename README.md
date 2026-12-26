@@ -271,7 +271,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 
 * **Commit** after every converged increment, otherwise the next one starts without the plastic strain. Read stresses before that: with a rate-dependent material an assembly after the commit is already the start of the next increment.
 * **Finite strain** is multiplicative plasticity, `F = F_e F_p`, with logarithmic elastic strain, for `UpdatedLagrangian`. Any rotation and plastic strain are allowed, and the hardening curve is that of true stress (Kirchhoff, equal to Cauchy up to the elastic volume change) over logarithmic plastic strain. `TotalLagrangian` is not supported.
-* **Locking.** Plastic flow keeps the volume, so `Hex8`, `Q4` and `T4` with full integration are much too stiff. Use `Hex8::reduced`, reduced Q8 or H20, or incompatible modes. The last need small increments: with strain increments of a few percent their local iteration can fail, and the increment with it.
+* **Locking.** Plastic flow keeps the volume, so `Hex8`, `Q4` and `T4` with full integration are much too stiff. Use `Hex8::reduced`, reduced Q8 or H20, or incompatible modes. The last can fail where the strain concentrates, as in a neck, also with small increments: they solve for their modes from zero every time, which then no longer converges.
 * **Rate** (`C`) needs the time increment in the global field `time_increment`. At zero, the default, or below the reference rate, the rate has no effect.
 * **Temperature** is the element field `temperature` plus the rise by plastic work, `ρ c dT = β σ dp`, with the element fields `density`, `specific_heat` and `inelastic_heat_fraction` (β, default 0: no heating). There is no heat conduction. The rise acts from the next increment on.
 * **Softening** by heat, or a falling hardening curve, can make `K` indefinite; PCG then stops with an error. The same happens at a plastic limit load in small strain without hardening. Prescribe displacements instead of forces there.
@@ -290,6 +290,8 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 | 11.2 mm | 49.89 kN | 50.14 kN | 0.6076 | 0.6084 |
 | 14.0 mm | 22.50 kN | 22.80 kN | 0.3490 | 0.3508 |
 
+* **Shapes:** `--shape` takes `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `q4`, `hex8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
+* **Small strain:** `--small-strain`, also in `upsetting`. The bar then does not neck, because the equilibrium ignores that it becomes thinner. The force agrees with a 1-D bar to 0.03 %.
 * **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
 * **Increments and mesh:** with 1600 increments the force at 14 mm is 0.7 to 0.8 kN larger in both codes (23.3 and 23.5 kN); with four times as many elements Prisma gets 21.3 kN instead of 22.5 kN. Up to the largest force neither matters.
 * **Extrapolate the last increment** as the start of the next one, as the example does. Once the neck forms, only part of the bar goes on yielding. Without that information `K` is not positive definite, and PCG stops.
@@ -546,8 +548,8 @@ cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
-cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --steps, --elongation, --no-line-search, --f32, --cpu)
-cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --shape, --small-strain, --steps, --elongation, --no-line-search, --f32, --cpu)
+cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--shape, --small-strain, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock

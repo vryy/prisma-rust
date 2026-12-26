@@ -52,7 +52,8 @@
 //!
 //! Plastic flow keeps the volume, so fully integrated linear elements lock as they
 //! do near incompressibility. Prefer reduced integration (`Hex8::reduced`,
-//! `Solid::reduced` for Q8 and H20) or incompatible modes.
+//! `Solid::reduced` for Q8 and H20). Incompatible modes do not lock either, but their
+//! local iteration can fail where the strain concentrates.
 
 use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
 use crate::data::GlobalData;

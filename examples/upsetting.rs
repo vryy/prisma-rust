@@ -2,11 +2,21 @@
 //! with the Johnson-Cook model, its dependence on speed, and the heat of the
 //! plastic work.
 //!
-//! A quarter of the section is meshed with axisymmetric Q8 elements with reduced
-//! integration, in finite strain. The plates stick to the cylinder, so that it
+//! The plates stick to the cylinder, so that it
 //! bulges, or slide without friction (`--slide`), so that it stays a cylinder.
 //! The latter has the closed form printed as `uniform`, the force
 //! `sigma_y(p) A h0 / h` at the strain `p = ln(h0 / h)`.
+//!
+//! `--shape` is `q8r` (default), `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
+//! or in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`,
+//! `h27r`, `t4`, `t10`, `t10r`. `r` is reduced integration and `i` incompatible modes.
+//! Fully integrated linear elements (`q4`, `hex8`, `t4`) and `t10r` are too stiff in
+//! plastic flow. `q4i` and `h8i` fail at the rim of a sticking plate,
+//! also with small increments: they solve for their modes from zero every time, which
+//! no longer converges where the strain concentrates.
+//!
+//! `--small-strain` uses small strain: the strain is `1 - h / h0` and the growing area
+//! does not count, so `uniform` is `sigma_y(1 - h / h0) A`.
 //!
 //! There is no contact: in reality the bulging side rolls onto the plate and makes
 //! the face larger. Here it does not, which is noticeable from a reduction of about
@@ -16,8 +26,9 @@
 //! The simulation is quasi-static. The speed enters through the yield stress
 //! only, there is no inertia. The heat stays where it is produced (adiabatic).
 //!
-//! Run: `cargo run --release --example upsetting [cells] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu]`
+//! Run: `cargo run --release --example upsetting [cells] [--shape <name>] [--small-strain] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu]`
 //!
+//! `cells` along the radius, default 8, in 3-D 3, and twice that for linear elements.
 //! `--rate` is the nominal strain rate, plate speed over height; default 1000.
 //! `--reduction` is that of the height, default 0.2, in `--steps` (40) increments.
 //! `--isothermal` turns the heating off. `--mises` uses classical von Mises
@@ -32,14 +43,17 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/cylinder.rs"]
+mod cylinder;
 #[path = "common/newton_log.rs"]
 mod newton_log;
 
 use amg_pcg::Solver;
+use cylinder::Element;
 use newton_log::NewtonLog;
-use prisma::elements::{Shape, Solid, SolidPlugin};
+use prisma::elements::SolidPlugin;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters, MetalPlasticity};
+use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters};
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::time::Instant;
@@ -81,9 +95,14 @@ fn max(data: &GlobalData, field: &str) -> f64 {
 }
 
 fn main() -> Result<()> {
+    let shape = Element::from_args()?;
     let n: usize = (std::env::args().nth(1))
         .and_then(|a| a.parse().ok())
-        .unwrap_or(8);
+        .unwrap_or(match (shape.dim(), shape.default_cells()) {
+            (2, 5) => 8,
+            (2, _) => 16,
+            (_, n) => n,
+        });
     let rate = option("--rate", 1000.0)?;
     let reduction = option("--reduction", 0.2)?;
     let steps = option("--steps", 40.0)? as usize;
@@ -95,21 +114,23 @@ fn main() -> Result<()> {
     // material and element
     const POINTS: usize = 40;
     let table = IsotropicHardening::table(POINTS);
-    let element = if mises {
-        let law = MetalPlasticity::finite_strain(table);
-        Solid::with_kinematics(Shape::Q8, UpdatedLagrangian, law)?
-    } else {
-        let law = MetalPlasticity::finite_strain(JohnsonCook);
-        Solid::with_kinematics(Shape::Q8, UpdatedLagrangian, law)?
+    let element = match mises {
+        true => shape.build(table)?,
+        false => shape.build(JohnsonCook)?,
     };
-    let element = element.reduced()?.axisymmetric()?;
     let kernel = ElementKernel::name(&element).to_string();
 
-    let cells = [n, (n as f64 * HEIGHT / RADIUS).round() as usize, 1];
-    let (coords, conn) = mesh_gen::box_mesh(Shape::Q8, cells, [RADIUS, HEIGHT, 1.0]);
-    let mut data = GlobalData::new(2, 2, coords)?;
+    let (rows, dim) = ((n as f64 * HEIGHT / RADIUS).round() as usize, shape.dim());
+    let height = |row: f64| HEIGHT * row / rows as f64;
+    let (coords, conn) = shape.mesh(n, rows, height, |_| RADIUS);
+    let mut data = GlobalData::new(dim, dim, coords)?;
     let commit = format!("{kernel}_commit"); // accepts the plastic strain after each step
-    let elems = data.add_block("cylinder", 8, &conn, &[&kernel, &commit, "von_mises"])?;
+    let elems = data.add_block(
+        "cylinder",
+        shape.num_nodes(),
+        &conn,
+        &[&kernel, &commit, "von_mises"],
+    )?;
     let mut plugins = PluginManager::new();
     plugins
         .add(SolidPlugin::from(element))?
@@ -157,6 +178,9 @@ fn main() -> Result<()> {
         data.num_elements(),
         data.num_dofs()
     );
+    if let Some(note) = shape.note() {
+        println!("note    : {note}");
+    }
     let line_search = match flag("--no-line-search") {
         true => LineSearch::Never,
         false => LineSearch::Always,
@@ -171,14 +195,23 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
-    // axis and symmetry plane, plate
+    // symmetry plane and plate
     let on = |c: usize, x: f64| {
         let coords = data.coords();
         (0..data.num_nodes())
             .filter(|&i| (coords.get(i, c) - x).abs() < 1e-9)
             .collect::<Vec<_>>()
     };
-    let (axis, middle, plate) = (on(0, 0.0), on(1, 0.0), on(1, HEIGHT));
+    let up = dim - 1; // direction of the axis
+    let (middle, plate) = (on(up, 0.0), on(up, HEIGHT));
+    // dofs that stay zero
+    let mut fixed = shape.symmetry(&data);
+    fixed.extend(middle.iter().map(|&i| dim * i + up));
+    if !slide {
+        fixed.extend((plate.iter()).flat_map(|&i| (0..up).map(move |c| dim * i + c)));
+        fixed.sort_unstable();
+        fixed.dedup();
+    }
 
     println!(
         "solver  : Newton, line search {}, SA-AMG-PCG on the {}",
@@ -193,8 +226,7 @@ fn main() -> Result<()> {
             "CPU"
         }
     );
-    let sides = if slide { 0 } else { plate.len() - 1 };
-    let num_bc = axis.len() + middle.len() + plate.len() + sides;
+    let num_bc = fixed.len() + plate.len();
     let mut solver = Solver::new(ctx.as_ref().map(|c| (c, precision)), num_bc);
     let mut newton = NewtonLog::default();
     let mut table = Vec::new(); // printed at the end
@@ -202,14 +234,9 @@ fn main() -> Result<()> {
     let (mut p, mut rise) = (0.0, 0.0); // of the uniform solution
     for step in 1..=steps {
         let height = 1.0 - reduction * step as f64 / steps as f64;
-        let mut bc: Vec<(usize, f64)> = (axis.iter().map(|&i| (2 * i, 0.0)))
-            .chain(middle.iter().map(|&i| (2 * i + 1, 0.0)))
-            .chain((plate.iter()).map(|&i| (2 * i + 1, (height - 1.0) * HEIGHT)))
+        let bc: Vec<(usize, f64)> = (fixed.iter().map(|&d| (d, 0.0)))
+            .chain((plate.iter()).map(|&i| (dim * i + up, (height - 1.0) * HEIGHT)))
             .collect();
-        if !slide {
-            let sticking = plate.iter().filter(|i| !axis.contains(i));
-            bc.extend(sticking.map(|&i| (2 * i, 0.0)));
-        }
         newton.start(&format!("reduction {:.1} %", 100.0 * (1.0 - height)));
         let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
             newton.solve(rhs, || solver.solve(k, d, rhs, du))
@@ -230,7 +257,8 @@ fn main() -> Result<()> {
             }
             None => cpu::assemble(&mut data, &plugins)?.1,
         };
-        let force: f64 = plate.iter().map(|&i| -r[2 * i + 1]).sum();
+        let reaction: f64 = plate.iter().map(|&i| r[dim * i + up]).sum();
+        let force = -shape.sectors() * reaction;
         for field in ["equivalent_plastic_strain", "temperature_rise", "stress"] {
             if let Some(asm) = asm.as_ref().filter(|_| data.fields.contains(field)) {
                 asm.download_field(&mut data, field)?;
@@ -243,7 +271,11 @@ fn main() -> Result<()> {
         }
 
         // the same integration in time for a cylinder that stays one
-        let dp = -height.ln() - p;
+        let (strain, area) = match shape.small_strain {
+            true => (1.0 - height, 1.0),
+            false => (-height.ln(), 1.0 / height),
+        };
+        let dp = strain - p;
         p += dp;
         let mut sigma = STEEL.a + STEEL.b * p.powf(STEEL.n);
         if !mises {
@@ -253,7 +285,7 @@ fn main() -> Result<()> {
             let beta = data.field("inelastic_heat_fraction")?.get(0, 0);
             rise += beta * sigma * dp / (DENSITY * SPECIFIC_HEAT);
         }
-        let uniform = sigma * std::f64::consts::PI * RADIUS * RADIUS / height;
+        let uniform = sigma * std::f64::consts::PI * RADIUS * RADIUS * area;
         if step % steps.div_ceil(10) == 0 || step == steps {
             table.push(format!(
                 "{:8.1} %  {:8.2}  {:8.2}  {:6.3}  {:6.1}  {:6}",
