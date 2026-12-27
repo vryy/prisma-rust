@@ -454,7 +454,7 @@ let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?
 * **Dual shape functions** let the multipliers be eliminated node by node. The system stays as large as without contact, symmetric and positive definite, so SA-AMG-PCG works on the CPU and the GPU. It needs about as many iterations as without contact on the same mesh.
 * **Active set:** nodes come into contact when their gap is negative and leave it when their pressure is. This runs in one Newton loop with the material.
 * **Line search:** `ContactOptions::line_search` takes the same `LineSearch` as `Statics`. By default full steps are tried first, and if they do not converge the increment starts again with line search. It is for materials that are not linear: with a punch on a block that yields, full steps fail in increments where the line search needs 6 to 12 iterations. With linear materials all steps are full.
-* **Log:** `contact.log()` has every Newton iteration of the last solve, also of a failed one: step length, residual, overlap of the bodies, nodes in contact. Both examples print it.
+* **Log:** `contact.log()` has every Newton iteration of the last solve, also of a failed one: step length, residual, overlap of the bodies, nodes in contact. The examples print it.
 * **History** is not committed; run `COMMIT_STATE` after `solve`, as with `Statics`.
 * **Friction** follows Coulomb's law. Nodes that stick are eliminated completely; at those that slip the friction is a load with the bound `μp` of the last iteration. This keeps the matrix symmetric, so PCG still works, but the convergence is linear and not guaranteed for large `μ`. Slip counts from the start of each increment, so the result depends on the load path.
 * **Free bodies:** a body may be held by the contact alone if it touches the other one at the start, and sideways by friction. If it lifts off or slides away, `solve` returns an error.
@@ -487,6 +487,17 @@ The theory is for undeformed bodies, so a small difference remains on fine meshe
 | | 1.5 | 176,475 | 0.958–1.136 | 0.941 | 4.4 % | 12 |
 
 The stick radius lies between the two nodes given. The force `Q` was applied in 4, 4, 2, 2 and 1 steps. The theory is for a flat contact between undeformed bodies; that this one is slightly curved leaves about 2 % on fine meshes. For the sphere the theory itself is approximate, as it neglects friction across the direction of `Q`. In a cycle, the area of the loop of force over displacement and the work of the friction in the contact differ by 2.0 %, 0.3 % and 0.1 % with 4, 8 and 16 steps from 0 to `Q`, because the area is computed with straight lines between the steps.
+
+`examples/sliding_cylinder.rs` slides over many elements in 3-D: a steel cylinder of finite length lies on a softer block of polyurethane, is pressed into it (`--press <mm>`) and moved over it (`--slide <mm>`, `--steps <pressing> <sliding>`). There is no friction unless `--friction <mu>` turns it on. Default mesh, 31,152 dofs, pressed by 0.5 mm and moved by 20 mm in 10 steps of 1.6 elements each:
+
+| while sliding | without friction | `--friction 0.3` |
+|---|---|---|
+| Force `P` | 1145–1150 N | 1143–1152 N |
+| `Q / P` | 0.0000 | 0.2987–0.2988 |
+| Largest pressure in the middle / Hertz | 1.02 | 1.02 |
+| Linear systems per step, PCG iterations per system | 9.6, 43 | 17, 43 |
+
+Hertz is taken for the force per length in the middle of the cylinder; at its sharp ends the pressure has a peak that depends on the mesh. The work of `Q` and the heat from friction differ by 0.5 %, which halves with twice the steps. The softer body is the slave surface; with the cylinder as the slave (`--swap`) PCG needs three to five times as many iterations. The example always computes in f64, on the CPU if the GPU has none: with a body this stiff, f32 leaves more than 10 % of the forces out of balance.
 
 ## Cahn–Hilliard phase field
 
@@ -736,6 +747,7 @@ cargo run --release --example navier_stokes -- --case channel --fluid bingham   
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
+cargo run --release --example sliding_cylinder     # 3-D, a cylinder slides far over a softer block, without friction (--friction 0.3 turns it on, --press, --slide, --steps 2 10, --shape, --swap, --cpu)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
