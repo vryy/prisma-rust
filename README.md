@@ -460,7 +460,7 @@ let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?
 * **On the CPU** in any case: the mortar integrals, computed once, the elimination, and the setup of the AMG.
 * **Not included:** sliding that is not small compared to the elements (the surfaces are integrated in the undeformed state), quadratic and axisymmetric elements, self-contact, several pairs of surfaces.
 
-`examples/hertz_contact.rs` presses a steel cylinder, or with `--dim 3` a sphere, onto an aluminium block and compares it with the solution of Hertz. It writes VTK files and the pressure distribution, and prints a summary of the solver and the memory. The load is given as a force (`--load`) or as the distance in mm by which the top is moved down (`--press`). At the end of the load, largest pressure and rms error of the pressure relative to Hertz:
+`examples/hertz_contact.rs` presses a steel cylinder, or with `--dim 3` a sphere, onto an aluminium block and compares it with the solution of Hertz. It writes VTK files and the pressure distribution, and prints a summary of the solver and the memory. The load is given by the contact radius in mm that it has according to Hertz (`--radius`), or as the distance in mm by which the top is moved down (`--press`). At the end of the load, largest pressure and rms error of the pressure relative to Hertz:
 
 | | refinement | dofs | largest pressure | rms error | PCG iterations per system |
 |---|---|---|---|---|---|
@@ -731,7 +731,7 @@ cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylin
 cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
-cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --load or --press, --shape, --swap, --f32, --cpu)
+cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --cycle for fretting, --friction, --dim 3, ...)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)

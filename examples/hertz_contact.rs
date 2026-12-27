@@ -15,11 +15,11 @@
 //! ```
 //!
 //! Run: `cargo run --release --example hertz_contact [refinement] [--dim 3]
-//! [--shape q4|h8|t4] [--load <a> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
+//! [--shape q4|h8|t4] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
 //!
 //! `refinement` (default 1) multiplies the number of elements in each direction. The
 //! load is given as the contact radius (half the width in 2-D) `a` that it has
-//! according to Hertz, in mm: `--load 1`, or 2 in 3-D. It is applied in `--steps 4` equal
+//! according to Hertz, in mm: `--radius 1`, or 2 in 3-D. It is applied in `--steps 4` equal
 //! parts. With `--press <mm>` the top of the round body is moved down by this distance
 //! instead, and stays level; the force is then a result. The block is the slave surface; `--swap` makes it the round body. Assembly
 //! and linear solver run on the GPU, in f64 if it can (`--f32` turns that off). Without a
@@ -66,7 +66,7 @@ const UPPER: [f64; 2] = [210_000.0, 0.3];
 struct Args {
     refinement: f64,
     shape: Shape,
-    load: Option<f64>,
+    radius: Option<f64>,
     press: Option<f64>,
     steps: usize,
     swap: bool,
@@ -80,7 +80,7 @@ fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         refinement: 1.0,
         shape: Shape::Q4,
-        load: None,
+        radius: None,
         press: None,
         steps: 4,
         swap: false,
@@ -111,7 +111,7 @@ fn parse_args() -> std::result::Result<Args, String> {
                     v => return Err(format!("--shape {v}: must be q4, h8 or t4")),
                 }
             }
-            "--load" => a.load = Some(number(value()?)?),
+            "--radius" => a.radius = Some(number(value()?)?),
             "--press" => a.press = Some(number(value()?)?),
             "--steps" => a.steps = number(value()?)?.ceil() as usize,
             "--swap" => a.swap = true,
@@ -122,11 +122,11 @@ fn parse_args() -> std::result::Result<Args, String> {
             _ => a.refinement = number(arg)?,
         }
     }
-    if a.load.is_some_and(|a| a > SIZE / 4.0) {
-        return Err(format!("--load: at most {} mm", SIZE / 4.0));
+    if a.radius.is_some_and(|a| a > SIZE / 4.0) {
+        return Err(format!("--radius: at most {} mm", SIZE / 4.0));
     }
-    if a.load.is_some() && a.press.is_some() {
-        return Err("--load and --press cannot be combined".into());
+    if a.radius.is_some() && a.press.is_some() {
+        return Err("--radius and --press cannot be combined".into());
     }
     if a.press.is_some_and(|p| p > MAX_PRESS) {
         return Err(format!("--press: at most {MAX_PRESS} mm"));
@@ -248,7 +248,7 @@ fn main() -> Result<()> {
         if args.swap { "block" } else { "round body" },
     );
     let unit = if d == 2 { "N/mm" } else { "N" };
-    let radius = args.load.unwrap_or(if d == 2 { 1.0 } else { 2.0 });
+    let radius = args.radius.unwrap_or(if d == 2 { 1.0 } else { 2.0 });
     let target = hertz.force(radius);
     match args.press {
         Some(p) => println!("pressed   : by {p} mm at the top"),
