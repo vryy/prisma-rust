@@ -15,6 +15,7 @@
 use crate::amg::sparse::{axpy, dot};
 use crate::error::{Error, Result};
 use crate::ilu::reverse_cuthill_mckee;
+use crate::memory::vec_bytes;
 use crate::sparsity::CsrMatrix;
 use rayon::prelude::*;
 
@@ -176,6 +177,11 @@ impl SparseLdl {
     /// independent ways in which it can lose energy: 0 if it is stable.
     pub fn negative(&self) -> usize {
         self.d.iter().filter(|&&d| d < 0.0).count()
+    }
+    /// Host memory of the factors and the elimination order, in bytes.
+    pub fn memory_bytes(&self) -> usize {
+        let order = vec_bytes(&self.order) + vec_bytes(&self.first) + vec_bytes(&self.ptr);
+        vec_bytes(&self.l) + vec_bytes(&self.d) + order
     }
     /// Numbers stored in the factors.
     pub fn nnz(&self) -> usize {

@@ -3,6 +3,7 @@
 
 use prisma::arc_length::{ArcLengthOptions, PathStep};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::statics::{self, LoadPath, PathSolver};
 use prisma::*;
 use std::io::Write;
@@ -73,7 +74,7 @@ pub struct Point {
 /// the output are those of `dofs`, with a name and a sign. Prints a table and the limit
 /// points, and writes `target/<name>/path.csv`, `path.vtk` for the last point, and with
 /// `--vtk` a file for every point.
-#[allow(clippy::too_many_arguments)] // only the two examples call it
+#[allow(clippy::too_many_arguments)] // only the examples call it
 pub fn follow(
     name: &str,
     args: &Args,
@@ -89,7 +90,12 @@ pub fn follow(
     std::fs::create_dir_all(&folder).map_err(io_error)?;
     let mut csv = std::fs::File::create(folder.join("path.csv")).map_err(io_error)?;
     let header: Vec<&str> = dofs.iter().map(|d| d.0).collect();
-    writeln!(csv, "load,{},negative_eigenvalues", header.join(",")).map_err(io_error)?;
+    writeln!(
+        csv,
+        "load,{},negative_eigenvalues,minres_iterations",
+        header.join(",")
+    )
+    .map_err(io_error)?;
 
     // f32 is too inaccurate for thin structures
     let ctx = match args.cpu {
@@ -134,9 +140,17 @@ an equilibrium, so Newton's method corrects displacement and load together.
                0 if the first try succeeded",
         opts.tol, opts.target_iter, opts.max_step, opts.max_iter, opts.max_turn
     );
+    if args.minres {
+        println!(
+            "  minres       MINRES iterations in the step, all linear systems together: two for
+               each correction, one for the tangent at the new point, and those of
+               failed tries. In brackets the mean for one system"
+        );
+    }
     print!("\nstep        load");
     header.iter().for_each(|h| print!("  {h:>10}"));
-    println!("  negative  corrections  cuts");
+    let minres = if args.minres { "  minres" } else { "" };
+    println!("  negative  corrections  cuts{minres}");
 
     let timer = std::time::Instant::now();
     let mut points = vec![Point {
@@ -162,15 +176,25 @@ an equilibrium, so Newton's method corrects displacement and load together.
         let negative = s.negative.map_or("-".to_string(), |n| n.to_string());
         let values: Vec<String> = point.u.iter().map(|u| format!("{u:10.4}")).collect();
         println!(
-            "{:4}  {:10.4}  {}  {negative:>8}  {:11}  {:4}",
+            "{:4}  {:10.4}  {}  {negative:>8}  {:11}  {:4}{}",
             steps.len() + 1,
             point.load,
             values.join("  "),
             s.iterations,
-            s.cuts
+            s.cuts,
+            match args.minres {
+                true => format!(
+                    "  {:6} ({})",
+                    s.linear_iterations,
+                    s.linear_iterations / s.systems
+                ),
+                false => String::new(),
+            }
         );
         let values: Vec<String> = point.u.iter().map(|u| u.to_string()).collect();
-        writeln!(csv, "{},{},{negative}", point.load, values.join(",")).map_err(io_error)?;
+        let its = s.linear_iterations;
+        let values = values.join(",");
+        writeln!(csv, "{},{values},{negative},{its}", point.load).map_err(io_error)?;
         steps.push(s);
         points.push(point);
         if args.vtk {
@@ -201,5 +225,26 @@ an equilibrium, so Newton's method corrects displacement and load together.
         println!("limit load: {:.4}", load * unit);
     }
     println!("output    : {}", folder.display());
+
+    let memory = path.memory_report();
+    print!("\n{memory}");
+    let n = path.data().num_dofs();
+    let per_dof = |space| fmt_bytes(memory.total(space) / n);
+    print!("  per dof: host {}", per_dof(MemSpace::Host));
+    if asm.is_some() {
+        print!(", GPU {}", per_dof(MemSpace::Device));
+    }
+    println!();
+    if let Some((_, peak)) = process_rss() {
+        let driver = if ctx.is_some() {
+            " and the GPU driver"
+        } else {
+            ""
+        };
+        println!(
+            "  peak of the process: {}, with the program{driver}",
+            fmt_bytes(peak)
+        );
+    }
     Ok(points)
 }

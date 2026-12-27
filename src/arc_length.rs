@@ -27,6 +27,10 @@ pub struct Solved {
     pub iterations: usize,
     /// Number of negative eigenvalues of `K`, if the solver knows it.
     pub negative: Option<usize>,
+    /// Memory the solver held besides `K` and the vectors it was given, in bytes, on
+    /// the host and on the GPU. 0 if unknown.
+    pub host_bytes: usize,
+    pub device_bytes: usize,
 }
 
 /// A system of equations `R(x, λ) = 0`.
@@ -101,6 +105,9 @@ pub struct PathStep {
     pub iterations: usize,
     /// Matrices solved with, including steps that failed.
     pub solves: usize,
+    /// Linear systems, including steps that failed: two for each correction, and one
+    /// for the tangent at the new point.
+    pub systems: usize,
     /// Iterations of the linear solver, including steps that failed.
     pub linear_iterations: usize,
     /// Number of times the step was halved.
@@ -245,6 +252,7 @@ impl ArcLength {
             let s = problem.solve_linear(Some(&r), &mut t, &mut c)?;
             stats.iterations += 1;
             stats.solves += 1;
+            stats.systems += 2;
             stats.linear_iterations += s.iterations;
             // the new increment is dx + c + δ t, dl + δ
             let along = dot(&dx, &t) + weight * dl;
@@ -306,6 +314,7 @@ fn tangent(
     let mut t = vec![0.0; n];
     let s = problem.solve_linear(None, &mut t, &mut vec![0.0; n])?;
     stats.solves += 1;
+    stats.systems += 1;
     stats.linear_iterations += s.iterations;
     Ok((t, s.negative))
 }
@@ -373,6 +382,7 @@ mod tests {
             Ok(Solved {
                 iterations: 1,
                 negative: Some(usize::from(stiffness < 0.0)),
+                ..Default::default()
             })
         }
     }

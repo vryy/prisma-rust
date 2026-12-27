@@ -421,6 +421,7 @@ while path.load() < 1.0 {
 * **f32.** Thin structures need `Precision::F64`. In f32, use `tol: 1e-4`; the limit loads of the arch in the tests are then off by 0.15 %.
 * **Limits.** Damage and other local softening may need a constraint on selected dofs, such as the crack opening; it is not included. The `prisma` program does not use the arc-length method, and `*STATIC, RIKS` is not read.
 * **Corrections and cuts.** Each step starts along the tangent, which is not yet an equilibrium. `step.iterations` counts the Newton corrections of displacement and load that follow, each with a new `K`; 3 to 5 are normal. `step.cuts` counts how often the step was halved and tried again, because it did not converge in `max_iter` corrections or turned by more than `max_turn`; 0 is normal. Many cuts mean that `first_load` or `max_step` is too large. The examples explain these columns in their output.
+* **Cost.** `step.linear_iterations` counts the MINRES iterations in the step; the examples print them for each step with `--minres`. `path.memory_report()` lists the memory of the model, assembler, `K` and linear solver on the host and the GPU; the examples print it at the end.
 
 Three classic benchmarks are included. They write the path to `target/<example>/path.csv`:
 
@@ -989,6 +990,7 @@ Every major container reports its own allocation as a `MemoryReport`, which prin
 * `data.memory_report()`: connectivity and every field, including plugin fields (host, f64, allocated capacity).
 * `asm.memory_report()`: every GPU buffer, with one line per field in the field arena, the transient readback staging buffer and the assembler's host copy of the CSR pattern. `asm.device_bytes()` gives persistent device memory.
 * `k.memory_report("K")`: the downloaded CSR matrix.
+* `path.memory_report()`: everything a `LoadPath` holds, including its linear solver.
 * `memory::process_rss()`: current and peak resident memory of the process (Linux).
 
 Both cantilever examples print all of these at the end. For the 80×6×6 Hex8 mesh of `cantilever` (11,907 dofs):

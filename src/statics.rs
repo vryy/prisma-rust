@@ -20,6 +20,7 @@ use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::gpu::{GpuAssembler, GpuContext, GpuMinres, GpuPreconditioner, Precision};
 use crate::ldl::SparseLdl;
+use crate::memory::{MemSpace, MemoryReport};
 use crate::newton::{self, Criterion, NewtonOptions, NewtonStats, NonlinearProblem};
 use crate::plugin::PluginManager;
 use crate::solver;
@@ -289,6 +290,9 @@ pub fn solve_direct(
     Ok(Solved {
         iterations: 0,
         negative: Some(f.negative()),
+        // the factors, the symmetric K, and the vectors of the refinement
+        host_bytes: f.memory_bytes() + matrix_bytes(&k) + 3 * 8 * k.nrows(),
+        device_bytes: 0,
     })
 }
 
@@ -302,9 +306,14 @@ pub fn solve_amg_minres(
     x: &mut [Vec<f64>],
 ) -> Result<Solved> {
     let mut amg = Amg::for_model(k, data, &indefinite_options())?;
-    each(rhs, x, |b, x| {
+    let solved = each(rhs, x, |b, x| {
         let s = solver::minres_with(k, b, x, &mut amg, MINRES_RTOL, MINRES_ITERATIONS)?;
         Ok((s.iterations, s.rel_residual))
+    })?;
+    Ok(Solved {
+        // MINRES itself needs eight vectors
+        host_bytes: amg.memory_bytes() + 8 * 8 * k.nrows(),
+        ..solved
     })
 }
 
@@ -320,9 +329,15 @@ pub fn solve_amg_minres_gpu<'a>(
     move |k, data, rhs, x| {
         let amg = Amg::for_model(k, data, &indefinite_options())?;
         let minres = GpuMinres::new(ctx, k, GpuPreconditioner::Amg(&amg), precision)?;
-        each(rhs, x, |b, x| {
+        let solved = each(rhs, x, |b, x| {
             let s = minres.solve(k, b, x, MINRES_RTOL, MINRES_ITERATIONS)?;
             Ok((s.iterations, s.rel_residual))
+        })?;
+        Ok(Solved {
+            // two vectors for the refinement
+            host_bytes: amg.memory_bytes() + 2 * 8 * k.nrows(),
+            device_bytes: minres.device_bytes(),
+            ..solved
         })
     }
 }
@@ -357,8 +372,12 @@ fn each(
     }
     Ok(Solved {
         iterations,
-        negative: None,
+        ..Default::default()
     })
+}
+
+fn matrix_bytes(k: &CsrMatrix) -> usize {
+    k.memory_report("K").total(MemSpace::Host)
 }
 
 /// The equilibrium path of a solid under loads that grow in proportion to a load factor
@@ -394,6 +413,9 @@ struct PathEquilibrium<'a> {
     cpu: Option<cpu::CpuAssembler>,
     gpu: Option<&'a GpuAssembler<'a>>,
     linear_solver: Option<&'a mut PathSolver<'a>>,
+    /// Largest so far, in bytes: `K` for the linear solver, and the memory of the solver
+    /// on the host and on the GPU.
+    memory: [usize; 3],
 }
 
 impl<'a> LoadPath<'a> {
@@ -414,6 +436,7 @@ impl<'a> LoadPath<'a> {
                 cpu: None,
                 gpu: None,
                 linear_solver: None,
+                memory: [0; 3],
             },
             path: ArcLength::new(x, 0.0),
         })
@@ -448,6 +471,44 @@ impl<'a> LoadPath<'a> {
     /// Changing `displacement` or `external_force` has no effect on the path.
     pub fn data_mut(&mut self) -> &mut GlobalData {
         self.problem.data
+    }
+
+    /// Where the memory goes, on the host and on the GPU: the model, the assembler, and
+    /// the largest linear system and solver so far. Not included is what is needed only
+    /// for a moment inside the setup of a solver.
+    pub fn memory_report(&self) -> MemoryReport {
+        let p = &self.problem;
+        let mut m = MemoryReport::new("Memory");
+        let [matrix, solver_host, solver_device] = p.memory;
+        let n = self.path.x().len();
+        let data = p.data.memory_report().total(MemSpace::Host);
+        m.add("model", MemSpace::Host, data, "mesh and fields");
+        let assembler = match (p.gpu, &p.cpu) {
+            (Some(asm), _) => asm.memory_report(),
+            (None, Some(cpu)) => cpu.memory_report(),
+            _ => MemoryReport::default(),
+        };
+        let bytes = assembler.total(MemSpace::Host);
+        m.add("assembler", MemSpace::Host, bytes, "");
+        m.add("K", MemSpace::Host, matrix, "copy for the linear solver");
+        // the load, the displacement and the tangent at the start of the step, its
+        // change, the new displacement, R, two right-hand sides, two solutions and
+        // their copies
+        let note = format!("12 of the path, f64 x {n}");
+        m.add("vectors", MemSpace::Host, 12 * 8 * n, note);
+        let note = "factors, or preconditioner and work vectors";
+        m.add("linear solver", MemSpace::Host, solver_host, note);
+        if let Some(asm) = p.gpu {
+            let persistent = asm.device_bytes();
+            m.add("assembler", MemSpace::Device, persistent, "");
+            let staging = assembler.total(MemSpace::Device) - persistent;
+            m.add("staging", MemSpace::Device, staging, "while K is read back");
+        }
+        if solver_device > 0 {
+            let note = "K, preconditioner and work vectors";
+            m.add("linear solver", MemSpace::Device, solver_device, note);
+        }
+        m
     }
 
     /// Go to the next equilibrium. History is not committed; do that after every step.
@@ -532,6 +593,10 @@ impl PathProblem for PathEquilibrium<'_> {
             Some(solve) => solve(&k, self.data, &rhs, &mut x)?,
             None => solve_direct(&k, self.data, &rhs, &mut x)?,
         };
+        let used = [matrix_bytes(&k), solved.host_bytes, solved.device_bytes];
+        for (largest, used) in self.memory.iter_mut().zip(used) {
+            *largest = used.max(*largest);
+        }
         tangent.copy_from_slice(&x.pop().expect("one for the load"));
         if let Some(x) = x.pop() {
             correction.copy_from_slice(&x);
