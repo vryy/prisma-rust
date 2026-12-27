@@ -30,6 +30,9 @@
 //! Run: `cargo run --release --example snap_back [elements per bar, a multiple of 5]
 //! [--step <first load>] [--cpu] [--minres] [--vtk]`
 //!
+//! Prints down as y (factor: -1) displacement of the loading point, and right as x (factor: 1)
+//! displacement of the point at x = LEN + LOAD_AT and HEIGHT / 2.0
+//!
 //! Writes `target/snap_back/path.csv`, with the load and the displacement of its point,
 //! and `path.vtk`, or with `--vtk` a file for every step.
 

@@ -33,6 +33,8 @@
 //! Run: `cargo run --release --example snap_through [elements per bar] [--rise <in>]
 //! [--step <first load>] [--cpu] [--minres] [--vtk]`
 //!
+//! Prints sideways and down as x (factor: 1) and y (factor: -1) displacement of the loading point
+//!
 //! Writes `target/snap_through/path.csv`, with the load and the deflection of the crown,
 //! and `path.vtk`, or with `--vtk` a file for every step.
 
