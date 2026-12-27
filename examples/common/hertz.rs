@@ -98,12 +98,25 @@ pub fn distance(x: &[f64]) -> f64 {
     x[..x.len() - 1].iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
-/// Slave nodes on the axis x, from left to right: `x` and the index of the node.
+/// Position of a node in the deformed state.
+pub fn deformed(data: &GlobalData, node: u32) -> Vec<f64> {
+    let u = data.field(names::DISPLACEMENT).expect("always there");
+    let x = data.coords().entity(node as usize);
+    x.iter()
+        .zip(u.entity(node as usize))
+        .map(|(x, u)| x + u)
+        .collect()
+}
+
+/// Slave nodes on the axis x, from left to right: `x` in the deformed state and the index
+/// of the node.
 pub fn line(data: &GlobalData, contact: &Contact) -> Vec<(f64, usize)> {
     let mut line: Vec<(f64, usize)> = (contact.nodes().iter().enumerate())
-        .map(|(a, s)| (data.coords().entity(s.node as usize), a))
-        .filter(|(x, _)| x[1..x.len() - 1].iter().all(|y| y.abs() < 1e-9))
-        .map(|(x, a)| (x[0], a))
+        .filter(|(_, s)| {
+            let x = data.coords().entity(s.node as usize);
+            x[1..x.len() - 1].iter().all(|y| y.abs() < 1e-9)
+        })
+        .map(|(a, s)| (deformed(data, s.node)[0], a))
         .collect();
     line.sort_by(|a, b| a.0.total_cmp(&b.0));
     line

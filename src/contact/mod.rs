@@ -37,6 +37,18 @@
 //!
 //! The meshes may be arbitrarily different. A uniform pressure is transferred exactly.
 //!
+//! # Sliding
+//!
+//! `D`, `M`, the normals and the gaps are those of the deformed bodies. They are
+//! integrated again each time contact and friction have settled, until nothing changes, so
+//! both act where the bodies touch now. The derivatives of `D`, `M` and the normals are
+//! left out: the matrix stays symmetric and the solution is the same, but convergence is
+//! linear, as with friction. The pressure is a force per deformed area.
+//!
+//! [`Contact::small_sliding`] keeps the integrals of the undeformed bodies. This takes
+//! fewer iterations, and is consistent with the theory of small displacements, but only
+//! right as long as the bodies slide much less than the length of an element.
+//!
 //! # Line search
 //!
 //! For a material that is not linear a full Newton step can go too far. The line search
@@ -72,9 +84,8 @@
 //!
 //! # Limits
 //!
-//! * **Small displacements.** `D`, `M` and the normals are those of the undeformed
-//!   bodies, so sliding must be small compared to the elements. The gap itself
-//!   follows the displacement.
+//! * The bodies may slide any distance, but not turn over within one increment. Whether
+//!   their strain may be large depends on their elements.
 //! * One pair of surfaces.
 //! * Elements with straight edges: `Q4` (plane strain or plane stress), `H8`, `T4`.
 //!   With another `thickness` than 1 the pressure is multiplied by it. Axisymmetric
@@ -97,6 +108,7 @@ use crate::solver::{apply_dirichlet, pcg_with};
 use crate::sparsity::{CsrMatrix, CsrPattern};
 use crate::statics::LineSearch;
 use mortar::{V3, dot, position};
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 /// Nodal field with the pressure at slave nodes, zero elsewhere.
@@ -134,6 +146,9 @@ struct Slide {
     stiffness: f64,
 }
 
+/// Residual at which the surfaces are integrated again.
+const SETTLED: f64 = 1e-2;
+
 type M3 = [V3; 3];
 
 fn times(m: &M3, v: V3) -> V3 {
@@ -152,7 +167,8 @@ pub struct ContactOptions {
     /// Converged when the active set stays the same and the forces that are out of
     /// balance are at most this, relative to all forces, those of the supports and
     /// the contact included. Or, for bodies without forces, when the last correction
-    /// is at most this relative to the displacement. About 1e-4 for assembly in f32.
+    /// is at most this relative to the displacement. The gaps of nodes in contact have to
+    /// be closed to the same accuracy. About 1e-4 for assembly in f32.
     pub tol: f64,
     /// Linear solves without line search before giving up.
     pub max_iter: usize,
@@ -234,6 +250,12 @@ pub struct ContactStats {
 /// Contact between a slave and a master surface. It keeps the set of nodes in contact
 /// from one load increment to the next.
 pub struct Contact<'a> {
+    slave: Surface,
+    master: Surface,
+    reach: f64,
+    /// Integrate over the undeformed bodies only.
+    small_sliding: bool,
+    /// Of the bodies as they were last integrated.
     nodes: Vec<SlaveNode>,
     status: Vec<Status>,
     pressure: Vec<f64>,
@@ -241,8 +263,8 @@ pub struct Contact<'a> {
     mu: f64,
     /// Friction per area, of the slave on the master.
     friction: Vec<V3>,
-    /// Stiffness of each slave node per area, to compare slip with friction.
-    stiffness: Vec<f64>,
+    /// Stiffness of each slave node, to compare slip with friction.
+    stiffness: HashMap<u32, f64>,
     /// Gaps up to this count as closed at the start of an increment.
     touch: f64,
     gpu: Option<(&'a GpuContext, &'a GpuAssembler<'a>)>,
@@ -275,7 +297,7 @@ impl<'a> Contact<'a> {
         }
         let mut fixed = vec![false; data.num_dofs()];
         prescribed.iter().for_each(|&(d, _)| fixed[d] = true);
-        let nodes = mortar::interface(data, slave, master, &fixed, reach)?;
+        let nodes = mortar::interface(data.dim, &data.coords().data, slave, master, &fixed, reach)?;
         if nodes.is_empty() {
             return Err(Error::Mesh(format!(
                 "the contact surfaces do not face each other within {reach}"
@@ -291,7 +313,11 @@ impl<'a> Contact<'a> {
             pressure: vec![0.0; nodes.len()],
             mu: 0.0,
             friction: vec![[0.0; 3]; nodes.len()],
-            stiffness: Vec::new(),
+            stiffness: HashMap::new(),
+            slave: slave.clone(),
+            master: master.clone(),
+            reach,
+            small_sliding: false,
             nodes,
             touch: 1e-10 * size,
             gpu: None,
@@ -315,7 +341,15 @@ impl<'a> Contact<'a> {
         self
     }
 
-    /// Slave nodes that can come into contact.
+    /// Keep the contact integrals of the undeformed bodies, see the
+    /// [module docs](self#sliding).
+    pub fn small_sliding(mut self) -> Self {
+        self.small_sliding = true;
+        self
+    }
+
+    /// Slave nodes that face the master surface, after [`solve`](Self::solve) those of
+    /// the deformed bodies.
     pub fn nodes(&self) -> &[SlaveNode] {
         &self.nodes
     }
@@ -355,12 +389,38 @@ impl<'a> Contact<'a> {
         &self.memory
     }
 
+    /// Integrate over the surfaces of the bodies displaced by `u`. The state of the nodes
+    /// is kept. `false` if a node that was in contact does not face the master any more.
+    fn integrate(&mut self, data: &GlobalData, u: &[f64], held: &[bool]) -> Result<bool> {
+        let mut x = data.coords().data.clone();
+        axpy(1.0, u, &mut x);
+        let (slave, master) = (&self.slave, &self.master);
+        let nodes = mortar::interface(data.dim, &x, slave, master, held, self.reach)?;
+        let old: HashMap<u32, usize> = (self.nodes.iter().enumerate())
+            .map(|(a, s)| (s.node, a))
+            .collect();
+        let from: Vec<Option<usize>> = nodes.iter().map(|s| old.get(&s.node).copied()).collect();
+        let closed = |status: &[Status]| status.iter().filter(|s| s.closed()).count();
+        let before = closed(&self.status);
+        let status = |a: &Option<usize>| a.map_or(Status::Open, |a| self.status[a]);
+        self.status = from.iter().map(status).collect();
+        self.pressure = (from.iter())
+            .map(|a| a.map_or(0.0, |a| self.pressure[a]))
+            .collect();
+        self.friction = (from.iter())
+            .map(|a| a.map_or([0.0; 3], |a| self.friction[a]))
+            .collect();
+        self.nodes = nodes;
+        Ok(closed(&self.status) == before)
+    }
+
     /// Mean gap at each slave node.
     fn gaps(&self, data: &GlobalData, u: &[f64]) -> Vec<f64> {
         let dim = data.dim;
         // along `n`, relative to the slave node, so that no digits are lost
         let along = |s: &SlaveNode, node: u32| {
-            let (x, o) = (position(data, node), position(data, s.node));
+            let x = &data.coords().data;
+            let (x, o) = (position(dim, x, node), position(dim, x, s.node));
             let u = |n: u32, c: usize| u[n as usize * dim + c];
             (0..dim)
                 .map(|c| s.normal[c] * ((x[c] - o[c]) + (u(node, c) - u(s.node, c))))
@@ -421,13 +481,17 @@ impl<'a> Contact<'a> {
             }
         }
     }
-    /// Compare slip and friction with Coulomb's law at a node in contact.
-    fn coulomb(&self, a: usize, slip: V3, tolerance: f64) -> (Status, Slide) {
+    /// Compare slip and friction with Coulomb's law at a node in contact. `applied` is the
+    /// friction per area that it had as a slipping node in the last linear solve.
+    fn coulomb(&self, a: usize, slip: V3, applied: V3, tolerance: f64) -> (Status, Slide) {
         let bound = self.mu * self.pressure[a].max(0.0);
-        let c = self.stiffness[a];
+        let c = self.stiffness[&self.nodes[a].node] / self.nodes[a].area;
         let trial = [0, 1, 2].map(|i| self.friction[a][i] + c * slip[i]);
         let size = length(trial);
-        if self.mu > 0.0 && size <= bound + tolerance {
+        // A node that slips against its friction has to stick first. If it turned round at
+        // once, whole groups of nodes could go to and fro for ever.
+        let turns = self.status[a] == Status::Slip && dot(applied, slip) < 0.0;
+        if self.mu > 0.0 && (size <= bound + tolerance || turns) {
             return (Status::Stick, Slide::default());
         }
         if bound == 0.0 {
@@ -466,7 +530,8 @@ impl<'a> Contact<'a> {
         let dim = data.dim;
         let mut held = vec![false; data.num_dofs()];
         prescribed.iter().for_each(|&(d, _)| held[d] = true);
-        for s in &self.nodes {
+        // when the bodies are integrated again the normals follow `prescribed`
+        for s in self.nodes.iter().filter(|_| self.small_sliding) {
             if (0..dim).any(|c| held[data.dof(s.node as usize, c)] && s.normal[c] != 0.0) {
                 return Err(Error::Mesh(format!(
                     "contact: a dof of node {} is prescribed that was not in `Contact::new`",
@@ -481,6 +546,7 @@ impl<'a> Contact<'a> {
         }
         let start = data.field(names::DISPLACEMENT)?.data.clone();
         let before = (
+            self.nodes.clone(),
             self.status.clone(),
             self.pressure.clone(),
             self.friction.clone(),
@@ -503,7 +569,7 @@ impl<'a> Contact<'a> {
                 break;
             }
             (data.field_mut(names::DISPLACEMENT)?.data).copy_from_slice(&start);
-            (self.status, self.pressure, self.friction) = before.clone();
+            (self.nodes, self.status, self.pressure, self.friction) = before.clone();
         }
         result.map(|()| stats)
     }
@@ -523,12 +589,11 @@ impl<'a> Contact<'a> {
         };
         let mut u = data.field(names::DISPLACEMENT)?.data.clone();
         let dim = data.dim;
-        let tangents: Vec<M3> = (self.nodes.iter())
-            .map(|s| Self::tangent(s, dim, held))
-            .collect();
-        let origin = self.relative(dim, &tangents, &u);
-        let mut released = vec![false; self.nodes.len()];
+        let start = u.clone();
+        let mut released = HashSet::new();
+        let mut applied: HashMap<u32, V3> = HashMap::new();
         let mut small = false; // the last correction
+        let mut integrate = true;
         self.log.clear();
         let mut solved = (0, 0); // backtracks and linear iterations before the last step
         let not_finite = || Error::Solver("contact: R is not finite".into());
@@ -537,6 +602,17 @@ impl<'a> Contact<'a> {
             return Err(not_finite());
         }
         loop {
+            // a node in contact may have left the master surface
+            let mut complete = true;
+            let fresh = !self.small_sliding && integrate;
+            if fresh {
+                let clock = Instant::now();
+                complete = self.integrate(data, &u, held)?;
+                stats.setup_seconds += clock.elapsed().as_secs_f64();
+            }
+            let tangents: Vec<M3> = (self.nodes.iter())
+                .map(|s| Self::tangent(s, dim, held))
+                .collect();
             let gaps = self.gaps(data, &u);
             // `R = f_int - f_ext` of a slave node is the contact force on it
             for (a, s) in self.nodes.iter().enumerate() {
@@ -554,38 +630,63 @@ impl<'a> Contact<'a> {
             }
             if self.stiffness.is_empty() {
                 let k = self.assembled_stiffness()?;
-                let mean = |s: &SlaveNode| {
-                    let dofs = (0..dim).map(|c| data.dof(s.node as usize, c));
+                let mean = |n: u32| {
+                    let dofs = (0..dim).map(|c| data.dof(n as usize, c));
                     dofs.map(|d| k.get(d, d)).sum::<f64>() / dim as f64
                 };
-                self.stiffness = self.nodes.iter().map(|s| mean(s) / s.area).collect();
+                self.stiffness = self.slave.facets.iter().map(|&n| (n, mean(n))).collect();
             }
-            let slip: Vec<V3> = (self.relative(dim, &tangents, &u).iter().zip(&origin))
-                .map(|(u, o)| [0, 1, 2].map(|i| u[i] - o[i]))
-                .collect();
+            let mut moved = u.clone();
+            axpy(-1.0, &start, &mut moved);
+            let slip = self.relative(dim, &tangents, &moved);
             let largest = self.pressure.iter().fold(0.0f64, |m, p| m.max(*p));
             let limit = match stats.iterations {
                 0 => self.touch,
                 _ => -self.touch,
             };
+            // A node at the edge that opened before changes again only if gap or pressure are
+            // wrong by more than the present error. Its own changes would keep up this
+            // error otherwise. The tolerance vanishes as the forces come into balance.
+            let error = 0.1 * stats.residual;
+            let widest = u.iter().fold(0.0f64, |m, u| m.max(u.abs()));
+            let tolerance = |a: usize| match released.contains(&self.nodes[a].node) {
+                true => error,
+                false => 0.0,
+            };
             let next: Vec<(Status, Slide)> = (0..gaps.len())
                 .map(|a| match self.status[a] {
-                    Status::Open if gaps[a] > limit => Default::default(),
+                    Status::Open if gaps[a] > limit - tolerance(a) * widest => Default::default(),
                     // The friction is not known yet. To stick is the better guess, and
                     // can hold a free body, but a node that this pulls off again would
                     // open and close for ever.
-                    Status::Open if self.mu > 0.0 && !released[a] => {
+                    Status::Open if self.mu > 0.0 && !released.contains(&self.nodes[a].node) => {
                         (Status::Stick, Slide::default())
                     }
                     Status::Open => (Status::Slip, Slide::default()),
-                    _ if self.pressure[a] < -opts.tol * largest => Default::default(),
-                    _ => self.coulomb(a, slip[a], opts.tol * self.mu * largest),
+                    _ if self.pressure[a] < -opts.tol.max(tolerance(a)) * largest => {
+                        Default::default()
+                    }
+                    _ => {
+                        let old = applied
+                            .get(&self.nodes[a].node)
+                            .copied()
+                            .unwrap_or_default();
+                        self.coulomb(a, slip[a], old, opts.tol * self.mu * largest)
+                    }
                 })
                 .collect();
             for (a, n) in next.iter().enumerate() {
-                released[a] |= self.status[a].closed() && !n.0.closed();
+                if self.status[a].closed() && !n.0.closed() {
+                    released.insert(self.nodes[a].node);
+                }
             }
-            let same = next.iter().zip(&self.status).all(|(n, s)| n.0 == *s);
+            // whether the constraints hold for the bodies where they are now
+            let far = opts.tol * widest;
+            let met = (0..next.len()).all(|a| {
+                let stuck = next[a].0 != Status::Stick || length(slip[a]) <= far.max(self.touch);
+                !next[a].0.closed() || (stuck && gaps[a].abs() <= far.max(self.touch))
+            });
+            let same = complete && met && next.iter().zip(&self.status).all(|(n, s)| n.0 == *s);
             self.status = next.iter().map(|n| n.0).collect();
             let slides: Vec<Slide> = next.iter().map(|n| n.1).collect();
             stats.active = self.status.iter().filter(|s| s.closed()).count();
@@ -607,6 +708,9 @@ impl<'a> Contact<'a> {
             transposed.view().spmv(&loaded, &mut free);
             (free.iter_mut().zip(held)).for_each(|(f, h)| *f *= f64::from(u8::from(!h)));
             stats.residual = norm(&free) / norm(&r).max(f64::MIN_POSITIVE);
+            // all forces are round-off, so there is nothing to compare the residual with
+            let stiffest = self.stiffness.values().fold(0.0f64, |m, k| m.max(*k));
+            let unloaded = norm(&r) <= 0.01 * opts.tol * stiffest * norm(&u);
             self.log.push(Iteration {
                 step: stats.steps.last().copied().unwrap_or(0.0),
                 backtracks: stats.backtracks - solved.0,
@@ -617,11 +721,27 @@ impl<'a> Contact<'a> {
                 active: stats.active,
                 stick: stats.stick,
             });
+            // Integrate again only when contact and friction have settled for the present
+            // integrals. The bodies can be badly distorted before that.
+            let settled = same && stats.steps.last().is_none_or(|s| *s == 1.0);
+            integrate = !fresh
+                && !self.small_sliding
+                && settled
+                && ((small && unloaded) || stats.residual <= opts.tol.max(SETTLED));
+            if integrate {
+                // the same iteration, seen with the new integrals
+                stats.history.pop();
+                self.log.pop();
+                continue;
+            }
             solved = (stats.backtracks, stats.linear_iterations);
+            applied = (self.nodes.iter().zip(&slides))
+                .map(|(s, slide)| (s.node, slide.along.map(|e| slide.bound * e)))
+                .collect();
             let there = prescribed.iter().all(|&(d, v)| u[d] == v);
             // after a shortened step the constraints are met only in part
             let full = stats.steps.last().is_none_or(|s| *s == 1.0);
-            if same && there && full && (small || stats.residual <= opts.tol) {
+            if same && there && full && ((small && unloaded) || stats.residual <= opts.tol) {
                 stats.dissipated = (self.nodes.iter().zip(&self.friction).zip(&slip))
                     .map(|((s, t), w)| s.area * dot(*t, *w))
                     .sum();
@@ -707,6 +827,9 @@ impl<'a> Contact<'a> {
             stats.steps.push(step);
         }
         let gaps = self.gaps(data, &u);
+        for name in [PRESSURE, GAP, FRICTION, STATUS] {
+            data.field_mut(name)?.fill(0.0); // nodes that do not face the master any more
+        }
         for (name, values) in [(PRESSURE, &self.pressure), (GAP, &gaps)] {
             let field = data.field_mut(name)?;
             (self.nodes.iter().zip(values)).for_each(|(s, v)| field.set(s.node as usize, 0, *v));

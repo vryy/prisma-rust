@@ -84,6 +84,11 @@ fn boxes(
 }
 
 impl Pair {
+    /// With the integrals of the undeformed bodies, as in the theory of small
+    /// displacements.
+    fn small_contact(&mut self) -> Contact<'static> {
+        self.contact().small_sliding()
+    }
     fn contact(&mut self) -> Contact<'static> {
         Contact::new(&mut self.data, &self.slave, &self.master, &self.fixed, 0.5).unwrap()
     }
@@ -158,7 +163,7 @@ fn patch_test() {
             };
             let young = [100.0, 260.0];
             let mut m = boxes(shape, [3, 4], [1.0; 2], young, 0.0, lower_is_slave, bend);
-            let mut c = m.contact();
+            let mut c = m.small_contact();
             let total = m.load(0.5);
             let bc = m.fixed.clone();
             let stats = m.solve(&mut c, &bc).unwrap();
@@ -204,7 +209,7 @@ fn patch_test() {
 fn gap_closes_and_opens() {
     let (gap, e) = (0.01, 100.0);
     let mut m = boxes(Shape::Q4, [4, 5], [1.0; 2], [e; 2], gap, true, |_| ());
-    let mut c = m.contact();
+    let mut c = m.small_contact();
     for (down, expected) in [
         (0.008, 0.0),
         (0.03, 0.02 / 2.0 * e / (1.0 - NU * NU)),
@@ -276,7 +281,7 @@ fn lifting_off_is_an_error() {
 #[test]
 fn wrong_input_is_an_error() {
     let mut m = boxes(Shape::Q4, [4, 5], [1.0; 2], [100.0; 2], 0.0, true, |_| ());
-    let mut c = m.contact();
+    let mut c = m.small_contact();
     let mut bc = m.fixed.clone();
     bc.push((c.nodes()[1].node as usize * 2 + 1, 0.0));
     assert!(m.solve(&mut c, &bc).is_err());
@@ -530,7 +535,7 @@ fn sliding_there_and_back() {
                 along.chain([-0.02]).collect()
             };
             m.fixed = grip(&m, &top(0.0));
-            let mut c = m.contact().friction(mu);
+            let mut c = m.small_contact().friction(mu);
             let sign = if lower_is_slave { -1.0 } else { 1.0 };
             for (slide, sticks, side) in [
                 (0.0, true, 0.0),
@@ -823,4 +828,145 @@ fn line_search_keeps_full_steps_of_linear_materials() {
         (stats.history, c.pressure().to_vec())
     };
     assert_eq!(run(LineSearch::Never), run(LineSearch::Always));
+}
+
+/// Block of the width 6 with a round body of the width 2 that starts at `x`.
+fn runner(shape: Shape, x: f64) -> Pair {
+    let d = shape.dim();
+    let n = if d == 2 { [30, 13] } else { [12, 5] };
+    let mut m = boxes(shape, n, [6.0, 2.0], [100.0, 300.0], 0.0, true, |_| ());
+    let upper = m.data.blocks[1].elems.clone();
+    let mut nodes: Vec<u32> = (upper.flat_map(|e| m.data.element_nodes(e).to_vec())).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    let coords = m.data.field_mut(names::COORDS).unwrap();
+    for n in nodes {
+        let p = coords.entity_mut(n as usize);
+        let up = 4.0 - (16.0 - (p[0] - 1.0) * (p[0] - 1.0)).sqrt();
+        p[d - 1] += up * (2.0 - p[d - 1]);
+        p[0] += x;
+    }
+    // held at the bottom and the top, and in 3-D by the symmetry plane y = 0
+    let planes = m.fixed.clone();
+    m.fixed = grip(&m, &vec![0.0; d]);
+    if d == 3 {
+        let more = planes
+            .iter()
+            .filter(|f| f.0 % 3 == 1 && !m.fixed.contains(f));
+        let more: Vec<_> = more.copied().collect();
+        m.fixed.extend(more);
+    }
+    m
+}
+
+/// Forces and their moment on one body are those on the other, where they are now.
+fn check_balance(m: &Pair, c: &Contact) {
+    let d = m.data.dim;
+    let x = |n: u32| {
+        let u = m
+            .data
+            .field(names::DISPLACEMENT)
+            .unwrap()
+            .entity(n as usize);
+        let x = m.data.coords().entity(n as usize);
+        [x[0] + u[0], x[d - 1] + u[d - 1]]
+    };
+    let (mut force, mut moment, mut size) = ([0.0; 2], 0.0, 0.0);
+    for (a, s) in c.nodes().iter().enumerate() {
+        let t = [0, d - 1].map(|i| c.pressure()[a] * s.normal[i] + c.traction()[a][i]);
+        let own = (s.node, -s.area);
+        for (n, w) in s.master.iter().copied().chain([own]) {
+            let x = x(n);
+            (0..2).for_each(|i| force[i] += w * t[i]);
+            moment += w * (x[0] * t[1] - x[1] * t[0]);
+        }
+        size += s.area * t[1].abs();
+    }
+    assert!(length(&force) < 1e-9 * size, "{force:?} {size}");
+    assert!(moment.abs() < 1e-3 * size, "moment {moment} {size}");
+}
+
+/// Without friction it does not matter how a body came to its place: slid there over many
+/// elements, or put there from the start. This fails if the forces do not follow.
+#[test]
+fn contact_follows_a_sliding_body() {
+    for shape in [Shape::Q4, Shape::H8] {
+        let d = shape.dim();
+        let (start, distance) = (0.6, 2.37);
+        let press = |m: &Pair, slide: f64| -> Vec<(usize, f64)> {
+            let mut top = vec![0.0; d];
+            (top[0], top[d - 1]) = (slide, -0.05);
+            let moved = grip(m, &top);
+            let rest = m.fixed.iter().filter(|f| !moved.iter().any(|g| g.0 == f.0));
+            moved.iter().chain(rest).copied().collect()
+        };
+        let mut there = runner(shape, start + distance);
+        let mut expected = there.contact();
+        let bc = press(&there, 0.0);
+        there.solve(&mut expected, &bc).unwrap();
+        check_balance(&there, &expected);
+
+        let run = |small: bool| {
+            let mut m = runner(shape, start);
+            let mut c = m.contact();
+            if small {
+                c = c.small_sliding();
+            }
+            for step in 0..=4 {
+                let bc = press(&m, distance * step as f64 / 4.0);
+                m.solve(&mut c, &bc).unwrap();
+            }
+            let field = m.data.field(PRESSURE).unwrap().data.clone();
+            let expected = &there.data.field(PRESSURE).unwrap().data;
+            let largest = expected.iter().fold(0.0f64, |m, p| m.max(*p));
+            let error = (field.iter().zip(expected)).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+            if !small {
+                check_balance(&m, &c);
+            }
+            error / largest
+        };
+        let error = run(false);
+        assert!(error < 1e-6, "{shape:?} {error}");
+        assert!(run(true) > 0.5);
+    }
+}
+
+/// The same with friction: once all nodes slip, the friction is `mu p` where the bodies
+/// touch now, also when the body is dragged back.
+#[test]
+fn friction_follows_a_sliding_body() {
+    let mu = 0.3;
+    for shape in [Shape::Q4, Shape::H8] {
+        let d = shape.dim();
+        let mut m = runner(shape, 0.6);
+        let mut c = m.contact().friction(mu);
+        let mut centres = Vec::new();
+        for slide in [0.0, 0.5, 1.0, 1.5, 2.0, 1.4] {
+            let mut top = vec![0.0; d];
+            (top[0], top[d - 1]) = (slide, -0.05);
+            let moved = grip(&m, &top);
+            let rest = m.fixed.iter().filter(|f| !moved.iter().any(|g| g.0 == f.0));
+            let bc: Vec<_> = moved.iter().chain(rest).copied().collect();
+            let stats = m.solve(&mut c, &bc).unwrap();
+            check_friction(&c, &m.data, mu, 1.0);
+            check_balance(&m, &c);
+            let sum = |f: &dyn Fn(usize) -> f64| (0..c.nodes().len()).map(f).sum::<f64>();
+            let area = |a: usize| c.nodes()[a].area * c.pressure()[a];
+            let x = |a: usize| m.data.coords().get(c.nodes()[a].node as usize, 0);
+            centres.push((slide, sum(&|a| area(a) * x(a)) / sum(&area)));
+            if slide > 0.0 {
+                assert_eq!(stats.stick, 0, "{shape:?} {slide}");
+                let drag = c.force()[0] / (mu * c.force()[d - 1]);
+                // the block holds the body back; the force is that on the body
+                let side = if slide == 1.4 { 1.0 } else { -1.0 };
+                assert!((drag * side - 1.0).abs() < 0.1, "{shape:?} {slide} {drag}");
+            }
+        }
+        for (slide, centre) in centres {
+            assert!(
+                (centre - 1.6 - slide).abs() < 0.15,
+                "{shape:?} {slide} {centre}"
+            );
+        }
+    }
 }

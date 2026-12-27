@@ -26,8 +26,7 @@
 //! * `--slide <mm>`: how far it is then moved sideways, in place of the force of
 //!   `--ratio`. `Q` is a result, and at most `mu P`: when that is reached the whole
 //!   contact slides. A part of the distance is the deformation of the bodies. The
-//!   contact surfaces are integrated in the undeformed state, so the program warns
-//!   when they slide further than the smallest element is wide.
+//!   contact moves along with the round body.
 //! * `--steps <pressing> <sliding>`: number of steps in which the body is pressed down, and
 //!   in which it is then moved sideways, up to the full force or distance.
 //! * `--cycle` goes back and forth once after that, as in fretting: to `-Q` and back to
@@ -62,7 +61,8 @@
 //!   of sliding, with all fields, among them `contact_pressure`,
 //!   `contact_friction`, `contact_status` (1 stick, 2 slip) and `von_mises`, a series
 //!   for ParaView;
-//! * `traction.csv`: pressure and friction along the axis x for every step of sliding, next to the
+//! * `traction.csv`: pressure and friction over the distance from the centre of the
+//!   contact along the axis x for every step of sliding, next to the
 //!   theory;
 //! * `loop.csv`: force over the displacement of the upper body. With `--cycle` this is a
 //!   closed loop. Its area is the work lost to friction, which is compared with the sum
@@ -82,8 +82,8 @@ use std::time::Instant;
 #[path = "common/hertz.rs"]
 mod hertz;
 use hertz::{
-    Hertz, MAX_PRESS, SIZE, Steps, body, distance, explain_newton, face, line, print_newton, reach,
-    warn_if_large,
+    Hertz, MAX_PRESS, SIZE, Steps, body, deformed, distance, explain_newton, face, line,
+    print_newton, reach, warn_if_large,
 };
 
 const STEEL: [f64; 2] = [210_000.0, 0.3];
@@ -213,14 +213,24 @@ impl Mindlin<'_> {
     }
 }
 
-/// Border of the stick zone on the side `x > 0` of the axis x: between the last node
-/// that sticks and the next one.
-fn border(data: &GlobalData, contact: &Contact) -> [f64; 2] {
+/// Centre of the pressure on the axis x. The contact moves with the round body.
+fn centre(data: &GlobalData, contact: &Contact) -> f64 {
+    let (mut sum, mut moment) = (0.0, 0.0);
+    for (s, p) in contact.nodes().iter().zip(contact.pressure()) {
+        sum += p * s.area;
+        moment += p * s.area * deformed(data, s.node)[0];
+    }
+    moment / sum
+}
+
+/// Border of the stick zone on the right of the centre of the contact: between the last
+/// node that sticks and the next one. Distances from the centre.
+fn border(data: &GlobalData, contact: &Contact, centre: f64) -> [f64; 2] {
     let line = line(data, contact);
     let sticks = |a: usize| contact.status()[a] == Status::Stick;
     let last = line.iter().rposition(|&(_, a)| sticks(a));
     last.map_or([0.0; 2], |i| {
-        [line[i].0, line[(i + 1).min(line.len() - 1)].0]
+        [i, (i + 1).min(line.len() - 1)].map(|i| line[i].0 - centre)
     })
 }
 
@@ -528,20 +538,32 @@ fn main() -> Result<()> {
         // P changes a little when the body is pushed
         let normal = contact.force()[d - 1].abs() / part;
         let force = -sign * contact.force()[0] / part;
-        actual = force / (args.friction * normal);
+        let middle = centre(&data, &contact);
+        // Along the surface, which is not quite level. In 3-D friction can also act across
+        // the direction of Q.
+        let drag = |a: usize| {
+            let t = contact.traction()[a];
+            let along = if d == 2 { t[0].hypot(t[1]) } else { t[0].abs() };
+            -sign * along.copysign(t[0])
+        };
+        let sums = (contact.nodes().iter().enumerate()).fold((0.0, 0.0), |(q, p), (a, s)| {
+            (q + s.area * drag(a), p + s.area * contact.pressure()[a])
+        });
+        actual = sums.0 / (args.friction * sums.1);
         offset += if leg == 1 { -stats.slip } else { stats.slip };
         furthest = furthest.max(offset.abs());
         let now = (force, motion(&data)?);
-        let drag = |a: usize| -sign * contact.traction()[a][0];
         let (mut error, mut scale) = (0.0, 0.0);
         for (a, s) in contact.nodes().iter().enumerate() {
-            let r = distance(data.coords().entity(s.node as usize));
+            let mut x = deformed(&data, s.node);
+            x[0] -= middle;
+            let r = distance(&x);
             error += s.area * (drag(a) - theory.at(normal, from, actual, r).1).powi(2);
             scale += s.area * (args.friction * hertz.pressure(normal, r)).powi(2);
         }
         let error = 100.0 * f64::sqrt(error / scale);
         errors.push(error);
-        let [low, high] = border(&data, &contact);
+        let [low, high] = border(&data, &contact, middle);
         table.push(format!(
             "{step:7}   {:8.5}   {actual:8.3}   {low:.3}-{high:.3}  {:.3}    {error:14.2} %   {:9}  {:4}  {:6}  {:4}",
             now.1,
@@ -552,7 +574,7 @@ fn main() -> Result<()> {
             stats.linear_iterations
         ));
         for (x, a) in line(&data, &contact) {
-            let (p, q) = (contact.pressure()[a], drag(a));
+            let (x, p, q) = (x - middle, contact.pressure()[a], drag(a));
             let (h, t) = (
                 hertz.pressure(normal, x.abs()),
                 theory.at(normal, from, actual, x.abs()).1,
@@ -588,19 +610,11 @@ fn main() -> Result<()> {
     );
     table.iter().for_each(|row| println!("{row}"));
     println!(
-        "   top: how far the upper body moved; stick radius: between the last node that sticks \
-         and the next one\n   friction: rms difference to the theory, relative to mu p; \
+        "   top: how far the upper body moved; Q / mu P: friction along the surface relative to its limit\n   \
+         stick radius: from the centre of the contact, between the last node that sticks and the \
+         next one\n   friction: rms difference to the theory, relative to mu p; \
          stick, slip: nodes; solves: linear systems"
     );
-
-    let nodes = line(&data, &contact);
-    let width = (nodes.windows(2)).fold(f64::MAX, |m, w| m.min(w[1].0 - w[0].0));
-    if furthest > width {
-        println!(
-            "warning   : the bodies slid by up to {furthest:.3} mm on each other, further than \
-             the smallest element is wide ({width:.3} mm); the contact surfaces do not follow"
-        );
-    }
 
     let total = contact.force();
     println!("\nAt the end");

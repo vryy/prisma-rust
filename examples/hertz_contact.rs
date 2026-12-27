@@ -62,8 +62,8 @@ use std::time::Instant;
 #[path = "common/hertz.rs"]
 mod hertz;
 use hertz::{
-    Hertz, MAX_PRESS, SIZE, Steps, body, distance, explain_newton, face, line, print_newton, reach,
-    warn_if_large,
+    Hertz, MAX_PRESS, SIZE, Steps, body, deformed, distance, explain_newton, face, line,
+    print_newton, reach, warn_if_large,
 };
 
 /// Young's modulus and Poisson's ratio of the block and of the round body.
@@ -352,7 +352,7 @@ fn main() -> Result<()> {
     let gap = data.field(contact::GAP)?;
     let mut rows: Vec<[f64; 4]> = (contact.nodes().iter().zip(contact.pressure()))
         .map(|(s, &p)| {
-            let r = distance(data.coords().entity(s.node as usize));
+            let r = distance(&deformed(&data, s.node));
             [r, p, hertz.pressure(full, r), gap.get(s.node as usize, 0)]
         })
         .collect();
@@ -364,7 +364,7 @@ fn main() -> Result<()> {
     }
     let (mut error, mut scale) = (0.0, 0.0);
     for (s, p) in contact.nodes().iter().zip(contact.pressure()) {
-        let r = distance(data.coords().entity(s.node as usize));
+        let r = distance(&deformed(&data, s.node));
         let h = hertz.pressure(full, r);
         error += s.area * (p - h).powi(2);
         scale += s.area * h * h;

@@ -32,9 +32,9 @@ fn unit(a: V3) -> V3 {
     let l = dot(a, a).sqrt();
     a.map(|v| v / l)
 }
-/// Position of a node, with `z = 0` in 2-D.
-pub(super) fn position(data: &GlobalData, node: u32) -> V3 {
-    let x = data.coords().entity(node as usize);
+/// Position of a node out of those of all nodes, with `z = 0` in 2-D.
+pub(super) fn position(dim: usize, x: &[f64], node: u32) -> V3 {
+    let x = &x[node as usize * dim..][..dim];
     [x[0], x[1], x.get(2).copied().unwrap_or(0.0)]
 }
 
@@ -119,7 +119,7 @@ impl Surface {
     pub fn nodal_areas(&self, data: &GlobalData) -> Vec<(u32, f64)> {
         let mut areas = BTreeMap::new();
         for f in self.facets.chunks(self.nodes_per_facet) {
-            let x = Facet::new(data, f).x;
+            let x = Facet::new(data.dim, &data.coords().data, f).x;
             let shares = match x.len() {
                 // the Jacobian determinant is bilinear, and `turn / 4` at the corners
                 4 => {
@@ -154,8 +154,8 @@ struct Facet {
 
 impl Facet {
     /// In its own plane, or the mean plane of a warped quadrilateral.
-    fn new(data: &GlobalData, nodes: &[u32]) -> Self {
-        let x: Vec<V3> = nodes.iter().map(|&n| position(data, n)).collect();
+    fn new(dim: usize, coords: &[f64], nodes: &[u32]) -> Self {
+        let x: Vec<V3> = nodes.iter().map(|&n| position(dim, coords, n)).collect();
         let normal = unit(area_vector(&x));
         let centre = mean(&x);
         let first = match x.len() {
@@ -324,12 +324,18 @@ pub struct SlaveNode {
     pub master: Vec<(u32, f64)>,
 }
 
-/// Slave nodes that have a part of the master surface within `reach` of their facets.
+/// Least part of its area with which a node takes part, about a strip of a fifth of a
+/// facet.
+const LEAST_COVER: f64 = 0.02;
+
+/// Slave nodes that have a part of the master surface within `reach` of their facets, for
+/// nodes at `coords`.
 ///
 /// The normal is the mean over the facets at the node, weighted with their area,
 /// without the components `fixed` holds. Nodes that cannot move along it are left out.
 pub(super) fn interface(
-    data: &GlobalData,
+    dim: usize,
+    coords: &[f64],
     slave: &Surface,
     master: &Surface,
     fixed: &[bool],
@@ -349,11 +355,20 @@ pub(super) fn interface(
     }
     let mut normals: HashMap<u32, V3> = HashMap::new();
     for f in slave.facets.chunks(slave.nodes_per_facet) {
-        let x: Vec<V3> = f.iter().map(|&n| position(data, n)).collect();
+        let x: Vec<V3> = f.iter().map(|&n| position(dim, coords, n)).collect();
         let a = area_vector(&x);
         for &n in f {
             let sum = normals.entry(n).or_insert([0.0; 3]);
             (0..3).for_each(|i| sum[i] += a[i]);
+        }
+    }
+
+    let mut whole: HashMap<u32, f64> = HashMap::new(); // area of each node if all is covered
+    for f in slave.facets.chunks(slave.nodes_per_facet) {
+        let facet = Facet::new(dim, coords, f);
+        for (p, w) in cells(&facet.x) {
+            let n = facet.shape(p);
+            (f.iter().zip(n)).for_each(|(&a, n)| *whole.entry(a).or_insert(0.0) += w * n);
         }
     }
 
@@ -374,7 +389,7 @@ pub(super) fn interface(
     };
     let targets: Vec<Target> = (master.facets.chunks(master.nodes_per_facet))
         .map(|nodes| {
-            let x: Vec<V3> = nodes.iter().map(|&n| position(data, n)).collect();
+            let x: Vec<V3> = nodes.iter().map(|&n| position(dim, coords, n)).collect();
             let (low, high) = bounds(&x);
             let normal = unit(area_vector(&x));
             Target {
@@ -389,9 +404,9 @@ pub(super) fn interface(
 
     type Rows = (Nodal, Vec<(u32, Nodal)>);
     let integrate = |nodes: &[u32]| -> Rows {
-        let facet = Facet::new(data, nodes);
+        let facet = Facet::new(dim, coords, nodes);
         let k = nodes.len();
-        let x: Vec<V3> = nodes.iter().map(|&n| position(data, n)).collect();
+        let x: Vec<V3> = nodes.iter().map(|&n| position(dim, coords, n)).collect();
         let (low, high) = bounds(&x);
         let near = |t: &&Target| {
             (0..3).all(|i| t.low[i] <= high[i] + reach && t.high[i] >= low[i] - reach)
@@ -460,9 +475,14 @@ pub(super) fn interface(
     }
     let mut out = Vec::with_capacity(rows.len());
     for (node, (area, master)) in rows {
+        // The condition of a node beyond the edge of the master extrapolates from the
+        // covered strip. For a narrow one that amplifies every error, so leave it out.
+        if area < LEAST_COVER * whole[&node] {
+            continue;
+        }
         let full = unit(normals[&node]);
         let mut normal = full;
-        for c in (0..data.dim).filter(|&c| fixed[data.dof(node as usize, c)]) {
+        for c in (0..dim).filter(|&c| fixed[node as usize * dim + c]) {
             normal[c] = 0.0;
         }
         if dot(normal, normal) > 0.25 {
@@ -576,19 +596,21 @@ mod tests {
                 let free = vec![false; data.num_dofs()];
                 let d = shape.dim();
                 for (slave, master) in [(&lower, &upper), (&upper, &lower)] {
-                    let rows = interface(&data, slave, master, &free, 0.1).unwrap();
+                    let rows = interface(data.dim, &data.coords().data, slave, master, &free, 0.1)
+                        .unwrap();
                     let area: f64 = rows.iter().map(|r| r.area).sum();
                     let exact = width.powi(d as i32 - 1);
+                    // nodes with a sliver of their area are left out
                     assert!(
-                        (area / exact - 1.0).abs() < 1e-12,
+                        (area / exact - 1.0).abs() < 0.01,
                         "{shape:?} {area} {exact}"
                     );
                     for r in &rows {
                         assert!(r.area > 0.0);
-                        let x = position(&data, r.node);
+                        let x = position(data.dim, &data.coords().data, r.node);
                         for f in [|_: V3| 1.0, |x: V3| x[0], |x: V3| x[1], |x: V3| x[2]] {
                             let m: f64 = (r.master.iter())
-                                .map(|&(n, m)| m * f(position(&data, n)))
+                                .map(|&(n, m)| m * f(position(data.dim, &data.coords().data, n)))
                                 .sum();
                             assert!((m / r.area - f(x)).abs() < 1e-9, "{shape:?} {r:?}");
                         }
@@ -616,7 +638,7 @@ mod tests {
             assert!((total - if d == 2 { 6.0 } else { 22.0 }).abs() < 1e-12);
             let middle = [0.5, 1.0, if d == 2 { 0.0 } else { 1.5 }];
             for f in s.facets.chunks(s.nodes_per_facet) {
-                let f = Facet::new(&data, f);
+                let f = Facet::new(data.dim, &data.coords().data, f);
                 assert!(dot(f.normal, sub(f.centre, middle)) > 0.0, "{shape:?}");
             }
         }
@@ -631,7 +653,7 @@ mod tests {
 
         let (data, lower, _) = boxes(Shape::Q4, [2, 2], 0.5);
         let free = vec![false; data.num_dofs()];
-        assert!(interface(&data, &lower, &lower, &free, 0.1).is_err());
+        assert!(interface(data.dim, &data.coords().data, &lower, &lower, &free, 0.1).is_err());
         assert!(Surface::boundary(&data, 0..4, |_| false).is_err());
     }
 }

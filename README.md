@@ -458,33 +458,34 @@ let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?
 * **Friction** follows Coulomb's law. Nodes that stick are eliminated completely; at those that slip the friction is a load with the bound `μp` of the last iteration. This keeps the matrix symmetric, so PCG still works, but the convergence is linear and not guaranteed for large `μ`. Slip counts from the start of each increment, so the result depends on the load path.
 * **Free bodies:** a body may be held by the contact alone if it touches the other one at the start, and sideways by friction. If it lifts off or slides away, `solve` returns an error.
 * **Results** are the nodal fields `contact_pressure`, `contact_gap`, `contact_friction` and `contact_status` (0 open, 1 stick, 2 slip), and `contact.force()`.
-* **On the CPU** in any case: the mortar integrals, computed once, the elimination, and the setup of the AMG.
-* **Not included:** sliding that is not small compared to the elements (the surfaces are integrated in the undeformed state), quadratic and axisymmetric elements, self-contact, several pairs of surfaces.
+* **On the CPU** in any case: the mortar integrals, the elimination, and the setup of the AMG.
+* **Sliding** may be large: the surfaces are integrated again in the deformed state, each time contact and friction have settled. This takes about two to three times as many linear systems as `contact.small_sliding()`, which keeps the integrals of the undeformed bodies and is right only as long as sliding is much smaller than an element.
+* **Not included:** quadratic and axisymmetric elements, self-contact, several pairs of surfaces.
 
 `examples/hertz_contact.rs` presses a steel cylinder, or with `--dim 3` a sphere, onto an aluminium block and compares it with the solution of Hertz. It writes VTK files and the pressure distribution, and prints a summary of the solver and the memory. The load is given by the contact radius in mm that it has according to Hertz (`--radius`), or as the distance in mm by which the top is moved down (`--press`). At the end of the load, largest pressure and rms error of the pressure relative to Hertz:
 
 | | refinement | dofs | largest pressure | rms error | PCG iterations per system |
 |---|---|---|---|---|---|
-| cylinder, Q4 | 1 | 8,074 | 1.004 | 1.2 % | 77 |
-| | 2 | 31,572 | 1.002 | 0.3 % | 105 |
-| | 4 | 124,852 | 1.001 | 0.1 % | 127 |
-| sphere, H8 | 1 | 27,891 | 1.010 | 3.0 % | 77 |
-| | 1.5 | 89,769 | 1.005 | 1.4 % | 88 |
-| sphere, T4 | 1 | 27,891 | 1.049 | 7.3 % | 71 |
+| cylinder, Q4 | 1 | 8,074 | 1.006 | 1.4 % | 78 |
+| | 2 | 31,572 | 1.004 | 0.4 % | 108 |
+| | 4 | 124,852 | 1.003 | 0.4 % | 132 |
+| sphere, H8 | 1 | 27,891 | 1.018 | 3.4 % | 78 |
+| | 1.5 | 89,769 | 1.013 | 1.9 % | 90 |
+| sphere, T4 | 1 | 27,891 | 1.049 | 7.9 % | 70 |
 
-The iterations grow because the elements far from the contact are stretched: the block alone, without contact, needs 70, 99 and 141 on the meshes of the first three rows.
+The theory is for undeformed bodies, so a small difference remains on fine meshes. The iterations grow because the elements far from the contact are stretched: the block alone, without contact, needs 70, 99 and 141 on the meshes of the first three rows.
 
-`examples/frictional_contact.rs` presses a steel cylinder or sphere onto a steel block and then pushes it sideways with a force `Q` below `μP`. The middle of the contact sticks and the edge slips, as in the theory of Cattaneo and Mindlin. With `--cycle` the force is reversed twice, as in fretting. `--press <mm>` sets how far the upper body is pressed down. `--slide <mm>` moves it sideways by a given distance instead of by a force, also so far that the whole contact slides; then `Q = μP`. `--steps <pressing> <sliding>` sets the number of steps of each part (default `2 4`). Every step prints its Newton iterations and which nodes stick and slip, and writes a VTK file. For μ = 0.3 and `Q = 0.8 μP`:
+`examples/frictional_contact.rs` presses a steel cylinder or sphere onto a steel block and then pushes it sideways with a force `Q` below `μP`. The middle of the contact sticks and the edge slips, as in the theory of Cattaneo and Mindlin. With `--cycle` the force is reversed twice, as in fretting. `--press <mm>` sets how far the upper body is pressed down. `--slide <mm>` moves it sideways by a given distance instead of by a force, also so far that the whole contact slides; then `Q = μP`, and the contact moves along with the body. `--steps <pressing> <sliding>` sets the number of steps of each part (default `2 4`). Every step prints its Newton iterations and which nodes stick and slip, and writes a VTK file. For μ = 0.3 and `Q = 0.8 μP`:
 
 | | refinement | dofs | stick radius [mm] | theory | friction, rms error relative to `μp` | linear systems in the last step |
 |---|---|---|---|---|---|---|
-| cylinder, Q4 | 1 | 16,002 | 0.375–0.441 | 0.391 | 3.5 % | 6 |
-| | 2 | 62,856 | 0.375–0.407 | 0.391 | 1.6 % | 8 |
-| | 4 | 249,132 | 0.375–0.391 | 0.391 | 0.3 % | 11 |
-| sphere, H8 | 1 | 54,369 | 0.801–1.052 | 0.944 | 5.8 % | 7 |
-| | 1.5 | 176,475 | 0.801–0.964 | 0.944 | 3.4 % | 8 |
+| cylinder, Q4 | 1 | 16,002 | 0.372–0.438 | 0.389 | 3.5 % | 9 |
+| | 2 | 62,856 | 0.372–0.405 | 0.389 | 2.3 % | 9 |
+| | 4 | 249,132 | 0.388–0.405 | 0.389 | 2.1 % | 12 |
+| sphere, H8 | 1 | 54,369 | 0.795–1.045 | 0.942 | 6.3 % | 10 |
+| | 1.5 | 176,475 | 0.958–1.136 | 0.941 | 4.4 % | 12 |
 
-The stick radius lies between the two nodes given. The force `Q` was applied in 4, 4, 2, 2 and 1 steps. For the sphere the theory itself is approximate, as it neglects friction across the direction of `Q`. In a cycle, the area of the loop of force over displacement and the work of the friction in the contact differ by 2.0 %, 0.3 % and 0.1 % with 4, 8 and 16 steps from 0 to `Q`, because the area is computed with straight lines between the steps.
+The stick radius lies between the two nodes given. The force `Q` was applied in 4, 4, 2, 2 and 1 steps. The theory is for a flat contact between undeformed bodies; that this one is slightly curved leaves about 2 % on fine meshes. For the sphere the theory itself is approximate, as it neglects friction across the direction of `Q`. In a cycle, the area of the loop of force over displacement and the work of the friction in the contact differ by 2.0 %, 0.3 % and 0.1 % with 4, 8 and 16 steps from 0 to `Q`, because the area is computed with straight lines between the steps.
 
 ## Cahn–Hilliard phase field
 
@@ -1017,7 +1018,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4, above 3 for Q8, Q9, T10 and H20; cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
-| Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching Q4, T4 (1e-9) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64) |
+| Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching Q4, T4 (1e-9) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64) |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
