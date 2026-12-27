@@ -23,11 +23,17 @@
 //! prescribed, not its load, because `K` is singular at failure. An increment that does
 //! not converge is halved.
 //!
+//! **Finite strain** (`--finite-strain`). The solutions above are for small strain: failure
+//! means that the pressure stays constant. With large deformation it does not, because
+//! the footing sinks into the soil and pushes up the ground beside it. Use a larger
+//! `--settlement` to see the difference. The pressure refers to the undeformed area.
+//!
 //! **Limits.** With much less dilation than friction the equilibrium is not unique, and
 //! Newton's method has trouble at failure, the more so the finer the mesh. With 20 degrees
 //! of friction and less than 10 of dilation, expect many halved increments and long runs,
-//! and with more friction also errors. This is a property of nonassociated plasticity without
-//! regularisation, not of the element. Associated flow has no such problem.
+//! and with more friction or almost no dilation also errors; other `--steps` can help.
+//! This is a property of nonassociated plasticity without regularisation, not of the
+//! element. Associated flow has no such problem.
 //!
 //! Run: `cargo run --release --example strip_footing [cells] [options]`, with `cells`
 //! below half the footing, default 6.
@@ -41,6 +47,7 @@
 //! | `--young <kPa>` | Young's modulus | 50000 |
 //! | `--shape <name>` | shape functions, see below | `q8r` |
 //! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60 |
+//! | `--finite-strain` | large deformation: updated Lagrangian, `NLGEOM` in Abaqus | small strain |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
 //! | `--inp <file>` | only write the model as an Abaqus input file | |
@@ -62,7 +69,7 @@ mod amg_pcg;
 use amg_pcg::Solver;
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::{MohrCoulomb, MohrCoulombParameters};
+use prisma::materials::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
 use prisma::newton::Criterion;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
@@ -86,7 +93,7 @@ const OPTIONS: [&str; 10] = [
     "--settlement",
     "--steps",
 ];
-const FLAGS: [&str; 4] = ["--rough", "--amg", "--f32", "--cpu"];
+const FLAGS: [&str; 5] = ["--finite-strain", "--rough", "--amg", "--f32", "--cpu"];
 /// Every cell is larger than its neighbour by this factor, away from the footing.
 const GROWTH: f64 = 1.12;
 /// An increment is halved at most this often.
@@ -136,7 +143,10 @@ fn element() -> Result<(Solid, Shape)> {
         "t10" => Shape::T10,
         _ => return Err(Error::Input(format!("--shape: unknown element '{name}'"))),
     };
-    let e = Solid::new(shape, MohrCoulomb);
+    let e = match flag("--finite-strain") {
+        false => Solid::new(shape, MohrCoulomb),
+        true => Solid::with_kinematics(shape, UpdatedLagrangian, FiniteMohrCoulomb)?,
+    };
     let e = match &name[base.len()..] {
         "" => e,
         "r" => e.reduced()?,
@@ -147,7 +157,8 @@ fn element() -> Result<(Solid, Shape)> {
 
 /// Abaqus' name of the element.
 fn abaqus_type(kernel: &str) -> Result<&'static str> {
-    Ok(match kernel.trim_end_matches("_mohr_coulomb") {
+    let name = kernel.trim_end_matches("_mohr_coulomb");
+    Ok(match name.trim_end_matches("_ul") {
         "q4" => "CPE4",
         "q8" => "CPE8",
         "q8r" => "CPE8R",
@@ -232,7 +243,8 @@ impl std::fmt::Display for Deck<'_> {
             writeln!(f, "FIX{c}, {c}, {c}")?;
         }
         // the stiffness is unsymmetric
-        writeln!(f, "*STEP, NLGEOM=NO, INC=10000, UNSYMM=YES")?;
+        let nlgeom = if flag("--finite-strain") { "YES" } else { "NO" };
+        writeln!(f, "*STEP, NLGEOM={nlgeom}, INC=10000, UNSYMM=YES")?;
         let size = 1.0 / self.steps;
         // CalculiX reads at most 20 characters
         writeln!(f, "*STATIC\n{size:.15}, 1., 1e-6, {size:.15}")?;
@@ -418,6 +430,14 @@ fn main() -> Result<()> {
         }
     );
     println!(
+        "strain    : {}",
+        if flag("--finite-strain") {
+            "finite (updated Lagrangian)"
+        } else {
+            "small"
+        }
+    );
+    println!(
         "footing   : {WIDTH} m wide, rigid, {}",
         if flag("--rough") { "rough" } else { "smooth" }
     );
@@ -433,7 +453,7 @@ fn main() -> Result<()> {
         "
   settlement  of the footing, prescribed
   pressure    mean pressure below the footing, from the reactions
-  q/Prandtl   the same relative to Prandtl's solution for associated flow, {exact:.2} kPa
+  q/Prandtl   the same relative to Prandtl's solution for associated flow and small strain, {exact:.2} kPa
   max p       largest equivalent plastic strain (element average)
   Newton      iterations of Newton's method in this increment
   short       those whose step the line search shortened; 0 if full steps converged

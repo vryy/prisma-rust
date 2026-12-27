@@ -61,7 +61,8 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::StrainMeasure;
 use crate::materials::LinearElastic;
-use crate::tensor::{EIGEN_WGSL, Mat3, cofactor, det, eigen_symmetric, mat3, mul, transpose};
+use crate::materials::log_strain::{LOG_STRAIN_WGSL, LogStrain, MATH_WGSL};
+use crate::tensor::{EIGEN_WGSL, mat3};
 use std::ops::Range;
 
 /// Yield stress as a function of the plastic strain, its rate and the
@@ -375,30 +376,6 @@ fn flow_stress(e: u32, p: real, dp: real, rise: real) -> vec2<real> {{
 // ----------------------------------------------------------- stress update ---
 
 const HELPERS_WGSL: &str = r#"
-// log, exp and pow for `real`; the built-in functions have no f64 version
-fn pl_exp(x: real) -> real {
-    if (REAL_EPSILON > 1e-10) { return real(exp(f32(x))); }
-    if (x < -700.0) { return real(0.0); }
-    let n = round(f32(x * 1.4426950408889634));
-    let r = x - real(n) * 0.6931471805599453;
-    var s = real(1.0);
-    for (var i = 14u; i > 0u; i--) { s = 1.0 + s * r / real(i); }
-    var scale = real(1.0);
-    let factor = select(real(0.5), real(2.0), n > 0.0);
-    for (var i = 0u; i < u32(abs(n)); i++) { scale *= factor; }
-    return s * scale;
-}
-fn pl_log(x: real) -> real {
-    let l = real(log(f32(x)));
-    if (REAL_EPSILON > 1e-10) { return l; }
-    let e = pl_exp(l);          // one Halley step makes the logarithm exact
-    return l + 2.0 * (x - e) / (x + e);
-}
-fn pl_pow(x: real, a: real) -> real {
-    if (REAL_EPSILON > 1e-10) { return real(pow(f32(x), f32(a))); }
-    return pl_exp(a * pl_log(x));
-}
-
 // Plastic increment for the trial stress q, and the slope of the flow stress
 // there; zero if the point does not yield.
 fn pl_return(e: u32, q: real, p: real, rise: real, g3: real) -> vec2<real> {
@@ -478,124 +455,36 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
 }
 "#;
 
-// Everything is computed from a = b_e - I instead of b_e, so that small strains
-// keep their accuracy in f32.
 const FINITE_WGSL: &str = r#"
-// ln(1 + d) / 2 = atanh(d / (2 + d))
-fn pl_half_log1p(d: real) -> real {
-    let y = d / (2.0 + d);
-    if (abs(y) > 0.2) { return 0.5 * pl_log(1.0 + d); }
-    return y * pl_atanh_ratio(y);
-}
-// atanh(y) / y for |y| <= 0.2
-fn pl_atanh_ratio(y: real) -> real {
-    var s = real(0.0);
-    for (var k = 12u; k > 0u; k--) { s = s * y * y + 1.0 / real(2u * k - 1u); }
-    return s;
-}
-fn pl_expm1(x: real) -> real {
-    if (abs(x) > 0.5) { return pl_exp(x) - 1.0; }
-    var s = real(1.0);
-    for (var i = 15u; i > 1u; i--) { s = 1.0 + s * x / real(i); }
-    return x * s;
-}
-fn pl_outer(v: vec3<real>, w: vec3<real>) -> mat3x3<real> {
-    return mat3x3<real>(v * w.x, v * w.y, v * w.z);
-}
-
 fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     let e = (*mp).elem;
     let E = youngs_modulus_get(e, 0u);
     let nu = poisson_ratio_get(e, 0u);
     let G = E / (2.0 * (1.0 + nu));
     let K = E / (3.0 * (1.0 - 2.0 * nu));
-    let f = (*mp).def_grad;
-    let j = dot(f[0], cross(f[1], f[2]));
-
-    // b - I = 2 (I - 2 e)^-1 e from the Almansi strain e
-    let w = (*mp).strain;
-    let e2 = mat3x3<real>(vec3<real>(2.0 * w[0], w[3], w[5]), vec3<real>(w[3], 2.0 * w[1], w[4]),
-                          vec3<real>(w[5], w[4], 2.0 * w[2]));
-    let I3 = mat3x3<real>(vec3<real>(1.0, 0.0, 0.0), vec3<real>(0.0, 1.0, 0.0), vec3<real>(0.0, 0.0, 1.0));
-    let m = I3 - e2;
-    let dm = dot(m[0], cross(m[1], m[2]));
-    let b = mat3x3<real>(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])) * (1.0 / dm);
-    // trial b_e - I = b - I + F (C_p^-1 - I) F^T
-    let z = (*mp).state;
-    let cp = mat3x3<real>(vec3<real>(z[0], z[3], z[5]), vec3<real>(z[3], z[1], z[4]), vec3<real>(z[5], z[4], z[2]));
-    var a = b * e2 + f * cp * transpose(f);
-    a = 0.5 * (a + transpose(a));
-    let n = eigen_symmetric(&a);
-    let be = vec3<real>(a[0][0], a[1][1], a[2][2]);
-    if (!(j > 0.0 && dm > 0.0 && min(be.x, min(be.y, be.z)) > -1.0)) {   // inverted: not finite
-        for (var i = 0u; i < 6u; i++) { (*mp).stress[i] = -1.0 / max(min(j, real(0.0)), real(0.0)); }
-        return;
-    }
+    let t = ls_trial(mp);
+    if (!t.valid) { return; }
 
     // principal trial stresses
-    var eps: vec3<real>;
-    for (var i = 0u; i < 3u; i++) { eps[i] = pl_half_log1p(be[i]); }
-    let tr = eps.x + eps.y + eps.z;
-    let s = 2.0 * G * (eps - vec3<real>(tr / 3.0));
+    let tr = t.eps.x + t.eps.y + t.eps.z;
+    let s = 2.0 * G * (t.eps - vec3<real>(tr / 3.0));
     let q = sqrt(1.5 * dot(s, s));
-    let d = pl_return(e, q, z[6], PL_RISE, 3.0 * G);
+    let d = pl_return(e, q, (*mp).state[6], PL_RISE, 3.0 * G);
     var theta = real(1.0);
     var c_n = real(0.0);
     if (d.x > 0.0) {
         theta = 1.0 - 3.0 * G * d.x / q;
         c_n = 3.0 * G * (3.0 * G / (3.0 * G + d.y) - (1.0 - theta)) / (q * q);
-        // C_p^-1 += F^-1 (b_e - trial b_e) F^-T
-        let fi = transpose(mat3x3<real>(cross(f[1], f[2]), cross(f[2], f[0]), cross(f[0], f[1])) * (1.0 / j));
-        var dcp = mat3x3<real>();
-        for (var i = 0u; i < 3u; i++) {
-            let v = fi * n[i];
-            dcp += pl_outer(v, v) * ((1.0 + be[i]) * pl_expm1(-3.0 * d.x * s[i] / q));
-        }
-        (*mp).state[0] += dcp[0][0];
-        (*mp).state[1] += dcp[1][1];
-        (*mp).state[2] += dcp[2][2];
-        (*mp).state[3] += dcp[1][0];
-        (*mp).state[4] += dcp[2][1];
-        (*mp).state[5] += dcp[2][0];
+        ls_flow(mp, t, s * (1.5 * d.x / q));
         (*mp).state[6] += d.x;
         PL_STORE_RISE
     }
-    let tau = theta * s + vec3<real>(K * tr);
-
-    // back to the axes of the model
-    var rows = array<u32, 6>(0u, 1u, 2u, 0u, 1u, 0u);
-    var cols = array<u32, 6>(0u, 1u, 2u, 1u, 2u, 2u);
-    let ji = 1.0 / j;
-    var md: array<array<real, 6>, 3>;   // n_i n_i
-    var mo: array<array<real, 6>, 3>;   // n_i n_k + n_k n_i, k = i + 1
-    for (var i = 0u; i < 3u; i++) {
-        let k = (i + 1u) % 3u;
-        for (var r = 0u; r < 6u; r++) {
-            md[i][r] = n[i][rows[r]] * n[i][cols[r]];
-            mo[i][r] = n[i][rows[r]] * n[k][cols[r]] + n[k][rows[r]] * n[i][cols[r]];
-            (*mp).stress[r] += ji * tau[i] * md[i][r];
-        }
+    var c: mat3x3<real>;
+    for (var l = 0u; l < 3u; l++) {
+        c[l] = vec3<real>(K - 2.0 * G * theta / 3.0) - s * (c_n * s[l]);
+        c[l][l] += 2.0 * G * theta;
     }
-    for (var i = 0u; i < 3u; i++) {
-        let k = (i + 1u) % 3u;
-        // (tau_i b_k - tau_k b_i) / (b_i - b_k), also for b_i = b_k
-        let sum = 2.0 + be[i] + be[k];
-        let y = (be[i] - be[k]) / sum;
-        var ratio: real;
-        if (abs(y) > 0.2) { ratio = (eps[i] - eps[k]) / y; } else { ratio = pl_atanh_ratio(y); }
-        let shear = 2.0 * G * theta * (1.0 + be[k]) * ratio / sum - tau[k];
-        var row: array<real, 6>;
-        for (var l = 0u; l < 3u; l++) {
-            var c = K - 2.0 * G * theta / 3.0 - c_n * s[i] * s[l];
-            if (l == i) { c += 2.0 * G * theta - 2.0 * tau[i]; }
-            for (var t = 0u; t < 6u; t++) { row[t] += c * md[l][t]; }
-        }
-        for (var r = 0u; r < 6u; r++) {
-            for (var t = 0u; t < 6u; t++) {
-                (*mp).tangent[6u * r + t] += ji * (md[i][r] * row[t] + shear * mo[i][r] * mo[i][t]);
-            }
-        }
-    }
+    ls_output(mp, t, theta * s + vec3<real>(K * tr), c, vec3<real>(G * theta));
 }
 "#;
 
@@ -730,91 +619,33 @@ impl<F: FlowStress> MetalPlasticity<F> {
     }
 
     fn finite(&self, data: &GlobalData, mp: &mut MaterialPoint, g: f64, k: f64) {
-        let f = mp.def_grad;
-        let j = det(&f);
-        // b - I = 2 (I - 2 e)^-1 e from the Almansi strain e
-        let w = mp.strain;
-        let e2 = [
-            [2.0 * w[0], w[3], w[5]],
-            [w[3], 2.0 * w[1], w[4]],
-            [w[5], w[4], 2.0 * w[2]],
-        ];
-        let m = mat3(|i, k| f64::from(i == k) - e2[i][k]);
-        let dm = det(&m);
-        let b = cofactor(&m).map(|r| r.map(|v| v / dm));
-        // trial b_e - I = b - I + F (C_p^-1 - I) F^T
-        let z = &mp.state;
-        let cp = [[z[0], z[3], z[5]], [z[3], z[1], z[4]], [z[5], z[4], z[2]]];
-        let (be2, fcf) = (mul(&b, &e2), mul(&mul(&f, &cp), &transpose(&f)));
-        let sum = mat3(|i, k| be2[i][k] + fcf[i][k]);
-        let a = mat3(|i, k| 0.5 * (sum[i][k] + sum[k][i]));
-        let valid = j > 0.0 && dm > 0.0 && a.as_flattened().iter().all(|a| a.is_finite());
-        let (be, n) = match valid {
-            true => eigen_symmetric(&a),
-            false => ([-1.0; 3], a),
-        };
-        if be.iter().any(|&b| b <= -1.0) {
-            mp.stress = [f64::NEG_INFINITY; 6]; // inverted
+        let Some(trial) = LogStrain::trial(mp) else {
             return;
-        }
-
+        };
         // principal trial stresses
-        let eps = be.map(|b| 0.5 * b.ln_1p());
+        let eps = trial.strain;
         let tr: f64 = eps.iter().sum();
         let s = eps.map(|e| 2.0 * g * (e - tr / 3.0));
         let q = (1.5 * s.iter().map(|s| s * s).sum::<f64>()).sqrt();
         let [dp, h] = self.return_map(data, mp.elem, q, &mp.state, 3.0 * g);
         let (theta, c_n) = scaling(q, dp, h, 3.0 * g);
         if dp > 0.0 {
-            // C_p^-1 += F^-1 (b_e - trial b_e) F^-T
-            let fi = transpose(&cofactor(&f)).map(|r| r.map(|v| v / j));
-            let v: Mat3 = n.map(|n| [0, 1, 2].map(|i| (0..3).map(|k| fi[i][k] * n[k]).sum()));
-            let c: [f64; 3] =
-                std::array::from_fn(|i| (1.0 + be[i]) * (-3.0 * dp * s[i] / q).exp_m1());
-            for (z, (r, t)) in mp.state.iter_mut().zip(PAIRS) {
-                *z += (0..3).map(|i| c[i] * v[i][r] * v[i][t]).sum::<f64>();
-            }
+            trial.flow(&mut mp.state, s.map(|s| 1.5 * dp * s / q));
             self.store(data, mp.elem, &mut mp.state, dp, theta * q);
         }
         let tau = s.map(|s| theta * s + k * tr);
 
-        // back to the axes of the model: n_i n_i, and n_i n_l + n_l n_i for l = i + 1
-        let next = |i: usize| (i + 1) % 3;
-        let md: [[f64; 6]; 3] = n.map(|n| PAIRS.map(|(r, t)| n[r] * n[t]));
-        let mo: [[f64; 6]; 3] = std::array::from_fn(|i| {
-            PAIRS.map(|(r, t)| n[i][r] * n[next(i)][t] + n[next(i)][r] * n[i][t])
+        let c = mat3(|i, l| {
+            let c = k - 2.0 * g * theta / 3.0 - c_n * s[i] * s[l];
+            c + if i == l { 2.0 * g * theta } else { 0.0 }
         });
-        for i in 0..3 {
-            let l = next(i);
-            // (tau_i b_l - tau_l b_i) / (b_i - b_l), also for b_i = b_l
-            let sum = 2.0 + be[i] + be[l];
-            let y = (be[i] - be[l]) / sum;
-            let ratio = if y == 0.0 { 1.0 } else { y.atanh() / y };
-            let shear = 2.0 * g * theta * (1.0 + be[l]) * ratio / sum - tau[l];
-            let mut row = [0.0; 6];
-            for l in 0..3 {
-                let mut c = k - 2.0 * g * theta / 3.0 - c_n * s[i] * s[l];
-                if l == i {
-                    c += 2.0 * g * theta - 2.0 * tau[i];
-                }
-                (row.iter_mut().zip(&md[l])).for_each(|(r, m)| *r += c * m);
-            }
-            for r in 0..6 {
-                mp.stress[r] += tau[i] * md[i][r] / j;
-                for t in 0..6 {
-                    mp.tangent[r][t] += (md[i][r] * row[t] + shear * mo[i][r] * mo[i][t]) / j;
-                }
-            }
-        }
+        trial.output(mp, tau, &c, [g * theta; 3]);
     }
 }
 
 /// History variables of all flow stresses, and the one of those that heat.
 const P: usize = 6;
 const RISE: usize = 7;
-
-/// Matrix indices of the Voigt components.
-const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (0, 2)];
 
 /// Factor of the trial deviator `s` in the stress, and of `s s^T` in the tangent.
 fn scaling(q: f64, dp: f64, h: f64, g3: f64) -> (f64, f64) {
@@ -869,10 +700,14 @@ impl<F: FlowStress> ConstitutiveLaw for MetalPlasticity<F> {
             false => ("real(0.0)", "", "    return 0.0;"),
         };
         format!(
-            "const MAX_RETURN_ITER: u32 = {MAX_RETURN_ITER}u;\n{}{}{}{}",
+            "const MAX_RETURN_ITER: u32 = {MAX_RETURN_ITER}u;\n{MATH_WGSL}{}{}{}{}",
             self.flow.wgsl(),
             HELPERS_WGSL.replace("PL_HEAT", heat),
-            if self.finite { EIGEN_WGSL } else { "" },
+            if self.finite {
+                format!("{EIGEN_WGSL}{LOG_STRAIN_WGSL}")
+            } else {
+                String::new()
+            },
             law.replace("PL_STORE_RISE", store).replace("PL_RISE", rise),
         )
     }

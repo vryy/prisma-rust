@@ -306,6 +306,14 @@ fn strip_footing() {
     let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();
     assert!(vtk.contains("reaction_force"));
 
+    // the example with --finite-strain
+    let finite = deck.replace("NLGEOM=NO", "NLGEOM=YES");
+    std::fs::write(dir.join("d.inp"), finite).unwrap();
+    for args in [&["-i", "d.inp", "--cpu"][..], &["-i", "d.inp"]] {
+        let out = succeeds(&dir, args);
+        assert!((force(&out) / -158.69 - 1.0).abs() < 1e-3, "{out}");
+    }
+
     let i = deck.find("*STATIC").unwrap();
     let j = i + deck[i..].find("*BOUNDARY").unwrap();
     let coarse = format!("{}*STATIC\n0.1, 1.\n{}", &deck[..i], &deck[j..]);
