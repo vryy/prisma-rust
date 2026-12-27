@@ -26,6 +26,7 @@ src/
   arc_length.rs   ArcLength                          – arc-length method
   statics.rs      Statics                            – equilibrium of a solid under one load increment
                   LoadPath                           – equilibrium path beyond limit points
+  contact/        Contact, Surface                   – frictionless contact of non-matching meshes, mortar method
   cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
   flow.rs         NavierStokes                       – fluid dynamics: time steps, steady flow, boundary conditions, forces
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
@@ -431,6 +432,44 @@ Three classic benchmarks are included. They write the path to `target/<example>/
 | `cylindrical_roof`: hinged roof in 3-D, H27, 12.7 mm | 2208 N, 524 N | with 16×16 instead of 8×8 elements 2200 N, 530 N |
 | `cylindrical_roof --thickness 6.35`, which also snaps back | 588 N, −384 N | with 16×16 elements 583 N, −383 N |
 
+## Contact
+
+`contact::Contact` solves the frictionless contact of two bodies whose meshes do not match, in 2-D and 3-D, with the mortar method:
+
+```rust
+use prisma::contact::{Contact, ContactOptions, Surface};
+let lower = data.add_block("lower", 4, &conn_lower, &["q4_elastic"])?;             // ranges of elements
+let upper = data.add_block("upper", 4, &conn_upper, &["q4_elastic"])?;
+// ... plugins, materials, `bc: Vec<(dof, value)>`
+let slave = Surface::boundary(&data, lower, |x| x[1] == 0.0)?;                     // the finer mesh or softer body
+let master = Surface::boundary(&data, upper, |x| x[1] < 0.5)?;
+let contact = Contact::new(&mut data, &slave, &master, &bc, 0.5)?;                 // 0.5: how far apart the surfaces may be
+let asm = gpu::GpuAssembler::new(&ctx, &data, &plugins)?;                          // after the contact, which adds fields
+let mut contact = contact.gpu(Some((&ctx, &asm)));                                 // without this: CPU
+let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?;  // one load increment
+```
+
+* **Mortar method:** the gap is zero or positive on average, weighted with the shape functions of a Lagrange multiplier, the pressure. The integrals run over the common parts of the facets, so a uniform pressure is transferred exactly for any two meshes.
+* **Dual shape functions** let the multipliers be eliminated node by node. The system stays as large as without contact, symmetric and positive definite, so SA-AMG-PCG works on the CPU and the GPU. It needs about as many iterations as without contact on the same mesh.
+* **Active set:** nodes come into contact when their gap is negative and leave it when their pressure is. This runs in one Newton loop with the material.
+* **Free bodies:** a body may be held by the contact alone if it touches the other one at the start. If it lifts off, `solve` returns an error.
+* **Results** are the nodal fields `contact_pressure` and `contact_gap`, and `contact.force()`.
+* **On the CPU** in any case: the mortar integrals, computed once, the elimination, and the setup of the AMG.
+* **Not included:** friction, sliding that is not small compared to the elements (the surfaces are integrated in the undeformed state), quadratic and axisymmetric elements, self-contact, several pairs of surfaces.
+
+`examples/hertz_contact.rs` presses a steel cylinder, or with `--dim 3` a sphere, onto an aluminium block and compares it with the solution of Hertz. It writes VTK files and the pressure distribution, and prints a summary of the solver and the memory. At the end of the load, largest pressure and rms error of the pressure relative to Hertz:
+
+| | refinement | dofs | largest pressure | rms error | PCG iterations per system |
+|---|---|---|---|---|---|
+| cylinder, Q4 | 1 | 8,074 | 1.004 | 1.2 % | 77 |
+| | 2 | 31,572 | 1.002 | 0.3 % | 105 |
+| | 4 | 124,852 | 1.001 | 0.1 % | 127 |
+| sphere, H8 | 1 | 27,891 | 1.010 | 3.0 % | 77 |
+| | 1.5 | 89,769 | 1.005 | 1.4 % | 88 |
+| sphere, T4 | 1 | 27,891 | 1.049 | 7.3 % | 71 |
+
+The iterations grow because the elements far from the contact are stretched: the block alone, without contact, needs 70, 99 and 141 on the meshes of the first three rows.
+
 ## Cahn–Hilliard phase field
 
 ```
@@ -677,6 +716,7 @@ cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylin
 cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
+cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --shape, --swap, --f32, --cpu)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
@@ -960,6 +1000,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4, above 3 for Q8, Q9, T10 and H20; cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
+| Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching Q4, T4 (1e-9) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; GPU matches CPU (2e-3 in f32, 1e-6 in f64) |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |

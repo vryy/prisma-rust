@@ -1,0 +1,441 @@
+//! Hertz contact with the mortar method: a cylinder (2-D) or a sphere (3-D) of steel is
+//! pressed onto a block of aluminium. The meshes do not match, and there is no friction.
+//!
+//! ```text
+//!          | | | | |  force P            only x >= 0 is modelled, and y >= 0 in 3-D:
+//!        +-----------+                   the other planes through the axis are
+//!        |   steel   |  E = 210 GPa      symmetry planes
+//!        |           |  nu = 0.3
+//!         \_       _/   radius 50 mm     The upper body is 20 mm high and wide (each
+//!     +-----`-----'-----+                side of the axis), as is the block.
+//!     |    aluminium    |  E = 70 GPa    Nothing but the contact holds it vertically.
+//!     |                 |  nu = 0.33
+//!     +-----------------+
+//!      /////////////////
+//! ```
+//!
+//! Run: `cargo run --release --example hertz_contact [refinement] [--dim 3]
+//! [--shape q4|h8|t4] [--load <a>] [--steps <n>] [--swap] [--out <folder>] [--f32] [--cpu]`
+//!
+//! `refinement` (default 1) multiplies the number of elements in each direction. The
+//! load is given as the contact radius (half the width in 2-D) `a` that it has
+//! according to Hertz, in mm: `--load 1`, or 2 in 3-D. It is applied in `--steps 4` equal
+//! parts. The block is the slave surface; `--swap` makes it the round body. Assembly
+//! and linear solver run on the GPU, in f64 if it can (`--f32` turns that off). Without a
+//! GPU, or with `--cpu`, the CPU does both.
+//!
+//! # Method
+//!
+//! [`prisma::contact`]: dual Lagrange multipliers, which are eliminated, and an active
+//! set. The linear systems stay symmetric positive definite and are solved with
+//! SA-AMG-PCG.
+//!
+//! # Output
+//!
+//! A table compares each load step with the solution of Hertz for two half-spaces. The
+//! bodies here are finite and the strain is not infinitely small, so a difference of
+//! about `(a / 20 mm)^2` remains on any mesh. In `target/hertz_contact`:
+//!
+//! * `contact_*.vtk`: both bodies with all fields, among them `contact_pressure`,
+//!   `contact_gap` and `von_mises`, a series for ParaView;
+//! * `pressure.csv`: pressure and gap over the distance from the axis at the end, next
+//!   to the pressure according to Hertz.
+
+use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
+use prisma::elements::{Shape, SolidPlugin};
+use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::materials::LinearElastic;
+use prisma::memory::{MemSpace, fmt_bytes, process_rss};
+use prisma::plugins::VonMisesPlugin;
+use prisma::*;
+use std::f64::consts::PI;
+use std::io::Write;
+use std::time::Instant;
+
+const RADIUS: f64 = 50.0;
+/// Height of each body, and its width on each side of the axis.
+const SIZE: f64 = 20.0;
+/// Young's modulus and Poisson's ratio of the block and of the round body.
+const LOWER: [f64; 2] = [70_000.0, 0.33];
+const UPPER: [f64; 2] = [210_000.0, 0.3];
+
+struct Args {
+    refinement: f64,
+    shape: Shape,
+    load: Option<f64>,
+    steps: usize,
+    swap: bool,
+    out: std::path::PathBuf,
+    cpu: bool,
+    f32: bool,
+}
+
+fn parse_args() -> std::result::Result<Args, String> {
+    let mut a = Args {
+        refinement: 1.0,
+        shape: Shape::Q4,
+        load: None,
+        steps: 4,
+        swap: false,
+        out: "target/hertz_contact".into(),
+        cpu: false,
+        f32: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+        let number = |v: String| match v.parse::<f64>() {
+            Ok(x) if x > 0.0 && x.is_finite() => Ok(x),
+            _ => Err(format!("{v}: not a positive number")),
+        };
+        match arg.as_str() {
+            "--dim" => match value()?.as_str() {
+                "2" => a.shape = Shape::Q4,
+                "3" if a.shape.dim() == 2 => a.shape = Shape::H8,
+                "3" => {}
+                v => return Err(format!("--dim {v}: must be 2 or 3")),
+            },
+            "--shape" => {
+                a.shape = match value()?.to_lowercase().as_str() {
+                    "q4" => Shape::Q4,
+                    "h8" => Shape::H8,
+                    "t4" => Shape::T4,
+                    v => return Err(format!("--shape {v}: must be q4, h8 or t4")),
+                }
+            }
+            "--load" => a.load = Some(number(value()?)?),
+            "--steps" => a.steps = number(value()?)?.ceil() as usize,
+            "--swap" => a.swap = true,
+            "--out" => a.out = value()?.into(),
+            "--cpu" => a.cpu = true,
+            "--f32" => a.f32 = true,
+            _ => a.refinement = number(arg)?,
+        }
+    }
+    if a.load.is_some_and(|a| a > SIZE / 4.0) {
+        return Err(format!("--load: at most {} mm", SIZE / 4.0));
+    }
+    Ok(a)
+}
+
+/// Contact of two half-spaces, one of them round, without friction (Hertz 1882).
+struct Hertz {
+    dim: usize,
+    /// `1 / E*`
+    compliance: f64,
+}
+
+impl Hertz {
+    /// Force for the contact radius `a`: on a sphere, or on 1 mm of a cylinder.
+    fn force(&self, a: f64) -> f64 {
+        match self.dim {
+            2 => PI * a * a / (4.0 * RADIUS * self.compliance),
+            _ => 4.0 * a.powi(3) / (3.0 * RADIUS * self.compliance),
+        }
+    }
+    fn radius(&self, force: f64) -> f64 {
+        match self.dim {
+            2 => (4.0 * force * RADIUS * self.compliance / PI).sqrt(),
+            _ => (0.75 * force * RADIUS * self.compliance).cbrt(),
+        }
+    }
+    /// Pressure at the distance `r` from the axis.
+    fn pressure(&self, force: f64, r: f64) -> f64 {
+        let a = self.radius(force);
+        let largest = match self.dim {
+            2 => 2.0 * force / (PI * a),
+            _ => 1.5 * force / (PI * a * a),
+        };
+        largest * (1.0 - (r / a).powi(2)).max(0.0).sqrt()
+    }
+}
+
+/// `n` cells across and `m` along the height, small near the contact. `up` is the height
+/// of the lower face of the round body at a distance from the axis; the block has none.
+fn body(shape: Shape, n: usize, m: usize, up: Option<fn(f64) -> f64>) -> (Vec<f64>, Vec<u32>) {
+    let d = shape.dim();
+    let cells = if d == 2 { [n, m, 0] } else { [n, n, m] };
+    let (mut coords, conn) = mesh_gen::box_mesh(shape, cells, [1.0; 3]);
+    // the outermost cells are about 20 times as large as those at the axis
+    let grade = |v: f64| SIZE * (3.7 * v).sinh() / 3.7f64.sinh();
+    for p in coords.chunks_mut(d) {
+        p[..d - 1].iter_mut().for_each(|x| *x = grade(*x));
+        let t = p[d - 1];
+        p[d - 1] = match up {
+            None => -grade(1.0 - t),
+            Some(up) => {
+                let face = up(distance(p));
+                face + (SIZE - face) * grade(t) / SIZE
+            }
+        };
+    }
+    (coords, conn)
+}
+
+/// Distance from the axis.
+fn distance(x: &[f64]) -> f64 {
+    x[..x.len() - 1].iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+/// Edge of the contact, between the outermost node with contact and the next one along
+/// the x axis.
+fn edge(data: &GlobalData, contact: &Contact) -> [f64; 2] {
+    let mut line: Vec<(f64, bool)> = (contact.nodes().iter().zip(contact.active()))
+        .map(|(s, on)| (data.coords().entity(s.node as usize), *on))
+        .filter(|(x, _)| x[1..x.len() - 1].iter().all(|y| y.abs() < 1e-9))
+        .map(|(x, on)| (x[0], on))
+        .collect();
+    line.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let last = line.iter().rposition(|l| l.1);
+    let next = last.map_or(0, |i| (i + 1).min(line.len() - 1));
+    [last.map_or(0.0, |i| line[i].0), line[next].0]
+}
+
+fn main() -> Result<()> {
+    let args = parse_args().unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    });
+    let io_error = |e: std::io::Error| Error::Input(e.to_string());
+    let timer = Instant::now();
+    let (shape, d) = (args.shape, args.shape.dim());
+
+    // Two meshes that do not match
+    let cells = |n: f64| (n * args.refinement).round().max(2.0) as usize;
+    let (n, m) = match d {
+        2 => ([cells(60.0), cells(47.0)], [cells(40.0), cells(31.0)]),
+        _ => ([cells(20.0), cells(17.0)], [cells(12.0), cells(10.0)]),
+    };
+    let (mut coords, lower) = body(shape, n[0], m[0], None);
+    let round = |r: f64| RADIUS - (RADIUS * RADIUS - r * r).sqrt();
+    let (above, upper) = body(shape, n[1], m[1], Some(round));
+    let first = (coords.len() / d) as u32;
+    coords.extend(above);
+    let upper: Vec<u32> = upper.iter().map(|n| n + first).collect();
+
+    let mut data = GlobalData::new(d, d, coords)?;
+    let solid = SolidPlugin::new(shape, LinearElastic);
+    let kernels = [solid.name().to_string(), "von_mises".to_string()];
+    let kernels = kernels.each_ref().map(String::as_str);
+    let block = data.add_block("block", shape.num_nodes(), &lower, &kernels)?;
+    let punch = data.add_block("round", shape.num_nodes(), &upper, &kernels)?;
+    let mut plugins = PluginManager::new();
+    plugins.add(solid)?.add(VonMisesPlugin)?;
+    plugins.setup(&mut data)?;
+    for (range, [young, poisson]) in [(&block, LOWER), (&punch, UPPER)] {
+        for (name, v) in [("youngs_modulus", young), ("poisson_ratio", poisson)] {
+            let field = data.field_mut(name)?;
+            range.clone().for_each(|e| field.set(e, 0, v));
+        }
+    }
+
+    // Supports: symmetry planes, and the lower face of the block
+    let mut fixed = Vec::new();
+    for node in 0..data.num_nodes() {
+        let x = data.coords().entity(node);
+        let bottom = x[d - 1] < -SIZE * (1.0 - 1e-9);
+        let on_plane = (0..d - 1).filter(|&c| x[c].abs() < 1e-9);
+        let supported = on_plane.chain(bottom.then_some(d - 1));
+        fixed.extend(supported.map(|c| (data.dof(node, c), 0.0)));
+    }
+
+    // Contact, before the assembler is created, because it adds fields
+    let flat = Surface::boundary(&data, block, |x| x[x.len() - 1].abs() < 1e-9)?;
+    let curved = Surface::boundary(&data, punch.clone(), |x| {
+        (x[x.len() - 1] - RADIUS + (RADIUS * RADIUS - distance(x).powi(2)).sqrt()).abs() < 1e-9
+    })?;
+    let top = Surface::boundary(&data, punch, |x| x[x.len() - 1] > SIZE * (1.0 - 1e-9))?;
+    let (slave, master) = match args.swap {
+        false => (&flat, &curved),
+        true => (&curved, &flat),
+    };
+    let contact = Contact::new(&mut data, slave, master, &fixed, 1.0)?;
+
+    let ctx = match args.cpu {
+        true => None,
+        false => GpuContext::new()
+            .inspect_err(|e| println!("warning   : {e}; using the CPU"))
+            .ok(),
+    };
+    let precision = match &ctx {
+        Some(ctx) if args.f32 || !ctx.supports_f64() => Precision::F32,
+        _ => Precision::F64,
+    };
+    let asm = match &ctx {
+        Some(ctx) => Some(GpuAssembler::with_precision(
+            ctx, &data, &plugins, precision,
+        )?),
+        None => None,
+    };
+    let mut contact = contact.gpu(ctx.as_ref().zip(asm.as_ref()));
+
+    // The model is one half of the cylinder or a quarter of the sphere.
+    let part = if d == 2 { 0.5 } else { 0.25 };
+    let compliance = |[young, poisson]: [f64; 2]| (1.0 - poisson * poisson) / young;
+    let hertz = Hertz {
+        dim: d,
+        compliance: compliance(LOWER) + compliance(UPPER),
+    };
+    let radius = args.load.unwrap_or(if d == 2 { 1.0 } else { 2.0 });
+    let full = hertz.force(radius);
+
+    match &ctx {
+        Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
+        None => println!(
+            "device    : CPU, {} threads",
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        ),
+    }
+    println!(
+        "mesh      : {}, {} elements, {} nodes, {} dofs",
+        shape.name(),
+        data.num_elements(),
+        data.num_nodes(),
+        data.num_dofs()
+    );
+    println!(
+        "contact   : {} facets of the {} on {} of the {}",
+        slave.num_facets(),
+        if args.swap { "round body" } else { "block" },
+        master.num_facets(),
+        if args.swap { "block" } else { "round body" },
+    );
+    let unit = if d == 2 { "N/mm" } else { "N" };
+    println!("load      : {full:.1} {unit}, for the contact radius {radius} mm of Hertz");
+
+    let dir = &args.out;
+    std::fs::create_dir_all(dir).map_err(io_error)?;
+    let opts = ContactOptions {
+        tol: match precision {
+            Precision::F64 => 1e-8,
+            Precision::F32 => 1e-4,
+        },
+        ..Default::default()
+    };
+    let areas = top.nodal_areas(&data);
+    let area: f64 = areas.iter().map(|a| a.1).sum();
+    let mut sum = ContactStats::default();
+    println!("\n              contact radius [mm]       largest pressure [MPa]");
+    println!(
+        "   step   force    mesh        Hertz     mesh    Hertz   ratio   nodes  solves   PCG"
+    );
+    for step in 1..=args.steps {
+        let force = full * step as f64 / args.steps as f64;
+        let load = data.field_mut(names::EXTERNAL_FORCE)?;
+        for &(node, a) in &areas {
+            load.set(node as usize, d - 1, -force * part * a / area);
+        }
+        let stats = contact.solve(&mut data, &plugins, &fixed, &opts)?;
+        match &asm {
+            Some(asm) => {
+                asm.run_stage(Stage::PostProcess);
+                asm.download_field(&mut data, "stress")?;
+                asm.download_field(&mut data, "von_mises")?;
+            }
+            None => {
+                cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
+            }
+        }
+        let [low, high] = edge(&data, &contact);
+        let largest = contact.pressure().iter().fold(0.0f64, |m, p| m.max(*p));
+        let exact = hertz.pressure(force, 0.0);
+        println!(
+            "{step:7} {force:7.1}  {low:.3}-{high:.3}  {:.3}  {largest:7.1}  {exact:7.1}   {:.3}  \
+             {:6}  {:6}  {:4}",
+            hertz.radius(force),
+            largest / exact,
+            stats.active,
+            stats.iterations,
+            stats.linear_iterations
+        );
+        io::write_vtk(&data, dir.join(format!("contact_{step:03}.vtk"))).map_err(io_error)?;
+        sum.iterations += stats.iterations;
+        sum.linear_iterations += stats.linear_iterations;
+        sum.assembly_seconds += stats.assembly_seconds;
+        sum.setup_seconds += stats.setup_seconds;
+        sum.solve_seconds += stats.solve_seconds;
+        sum.residual = stats.residual;
+    }
+
+    // Distribution of the pressure
+    let gap = data.field(contact::GAP)?;
+    let mut rows: Vec<[f64; 4]> = (contact.nodes().iter().zip(contact.pressure()))
+        .map(|(s, &p)| {
+            let r = distance(data.coords().entity(s.node as usize));
+            [r, p, hertz.pressure(full, r), gap.get(s.node as usize, 0)]
+        })
+        .collect();
+    rows.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut csv = std::fs::File::create(dir.join("pressure.csv")).map_err(io_error)?;
+    writeln!(csv, "r_mm,pressure_MPa,hertz_MPa,gap_mm").map_err(io_error)?;
+    for [r, p, h, g] in &rows {
+        writeln!(csv, "{r},{p},{h},{g}").map_err(io_error)?;
+    }
+    let (mut error, mut scale) = (0.0, 0.0);
+    for (s, p) in contact.nodes().iter().zip(contact.pressure()) {
+        let r = distance(data.coords().entity(s.node as usize));
+        let h = hertz.pressure(full, r);
+        error += s.area * (p - h).powi(2);
+        scale += s.area * h * h;
+    }
+    let force = contact.force()[d - 1].abs() / part;
+    let mises = (data.field("von_mises")?.data.iter()).fold(0.0f64, |m, v| m.max(*v));
+
+    println!("\nAt the end");
+    let line = |name: &str, value: String| println!("  {name:<30}{value}");
+    line("force through the contact", format!("{force:10.2} {unit}"));
+    line(
+        "  relative to the load",
+        format!("{:10.1e}", force / full - 1.0),
+    );
+    line(
+        "pressure, rms error to Hertz",
+        format!("{:10.2} %", 100.0 * f64::sqrt(error / scale)),
+    );
+    line("largest von Mises stress", format!("{mises:10.1} MPa"));
+    line("forces out of balance", format!("{:10.1e}", sum.residual));
+
+    let device = if asm.is_some() { "GPU" } else { "CPU" };
+    println!(
+        "\nsolve     : {device} PCG with SA-AMG, {} linear systems, {} iterations ({:.1} per system)",
+        sum.iterations,
+        sum.linear_iterations,
+        sum.linear_iterations as f64 / sum.iterations.max(1) as f64
+    );
+    println!(
+        "            {:.2} s in all: assembly {:.2} s, contact and solver setup {:.2} s, \
+         iterations {:.2} s",
+        timer.elapsed().as_secs_f64(),
+        sum.assembly_seconds,
+        sum.setup_seconds,
+        sum.solve_seconds
+    );
+    for l in contact.hierarchy().lines() {
+        println!("            {l}");
+    }
+
+    println!("\n================ memory footprint ================\n");
+    let mut reports = vec![data.memory_report()];
+    reports.extend(asm.as_ref().map(|a| a.memory_report()));
+    reports.extend(contact.memory_reports().iter().cloned());
+    for report in &reports {
+        println!("{report}");
+    }
+    for (space, name) in [(MemSpace::Host, "host"), (MemSpace::Device, "GPU ")] {
+        let total: usize = reports.iter().map(|r| r.total(space)).sum();
+        if total > 0 {
+            println!("  {name}      {}", fmt_bytes(total));
+        }
+    }
+    if let Some((rss, peak)) = process_rss() {
+        println!(
+            "  process   {} now, {} at most",
+            fmt_bytes(rss),
+            fmt_bytes(peak)
+        );
+    }
+    println!("\nResults in {}:", dir.display());
+    println!("  contact_*.vtk   both bodies, a series for ParaView");
+    println!("  pressure.csv    pressure and gap over the distance from the axis");
+    Ok(())
+}
