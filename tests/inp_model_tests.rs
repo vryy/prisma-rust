@@ -1130,9 +1130,12 @@ fn strip_footing_matches_calculix() {
 }
 
 #[test]
-fn mohr_coulomb_needs_small_strain_and_cohesion() {
+fn mohr_coulomb_kinematics_and_cohesion() {
     let deck = footing("5.0", "0.06");
-    build_fails(&deck.replace("NLGEOM=NO", "NLGEOM=YES"), "small strain");
+    for (nlgeom, kernel) in [("NO", "q8r_mohr_coulomb"), ("YES", "q8r_ul_mohr_coulomb")] {
+        let a = build(&deck.replace("NLGEOM=NO", &format!("NLGEOM={nlgeom}")));
+        assert!(a.plugins.kernel(kernel).is_ok(), "{nlgeom}");
+    }
     let c = "*MOHR COULOMB HARDENING\n10.0, 0.\n";
     assert!(deck.contains(c));
     build_fails(&deck.replace(c, ""), "cohesion is missing");

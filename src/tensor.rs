@@ -77,7 +77,16 @@ pub(crate) fn eigen_symmetric(m: &Mat3) -> ([f64; 3], Mat3) {
     ([a[0][0], a[1][1], a[2][2]], v)
 }
 
-/// WGSL version of [`eigen_symmetric`], in which matrices are `[column][row]`.
+/// [`eigen_symmetric`] with the largest eigenvalue first.
+pub(crate) fn eigen_descending(m: &Mat3) -> ([f64; 3], Mat3) {
+    let (e, v) = eigen_symmetric(m);
+    let mut order = [0, 1, 2];
+    order.sort_by(|&i, &j| e[j].total_cmp(&e[i]));
+    (order.map(|i| e[i]), order.map(|i| v[i]))
+}
+
+/// WGSL version of [`eigen_symmetric`] and [`eigen_descending`], in which matrices are
+/// `[column][row]`.
 pub(crate) const EIGEN_WGSL: &str = r#"
 // Eigenvalues of the symmetric matrix *a on its diagonal, eigenvectors in the
 // columns of the result: cyclic Jacobi method.
@@ -115,6 +124,18 @@ fn eigen_symmetric(a: ptr<function, mat3x3<real>>) -> mat3x3<real> {
             v[q] = s * vp + c * vq;
         }
         if (done) { break; }
+    }
+    return v;
+}
+// The same with the largest eigenvalue first
+fn eigen_descending(a: ptr<function, mat3x3<real>>) -> mat3x3<real> {
+    var v = eigen_symmetric(a);
+    for (var i = 0u; i < 3u; i++) {
+        let p = select(0u, 1u, i == 1u);
+        if ((*a)[p][p] < (*a)[p + 1u][p + 1u]) {
+            let x = (*a)[p][p]; (*a)[p][p] = (*a)[p + 1u][p + 1u]; (*a)[p + 1u][p + 1u] = x;
+            let w = v[p]; v[p] = v[p + 1u]; v[p + 1u] = w;
+        }
     }
     return v;
 }

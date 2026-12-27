@@ -12,8 +12,9 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
 use crate::materials::{
-    FlowStress, IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic,
-    MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean, StVenantKirchhoff,
+    FiniteMohrCoulomb, FlowStress, IsotropicHardening, JohnsonCook, JohnsonCookParameters,
+    LinearElastic, MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean,
+    StVenantKirchhoff,
 };
 use crate::plugin::{Plugin, PluginManager};
 use crate::plugins::VonMisesPlugin;
@@ -111,7 +112,7 @@ pub enum Plasticity {
     /// [`IsotropicHardening::set_curve`]; constant beyond the last point.
     Mises(Vec<(f64, f64)>),
     JohnsonCook(JohnsonCookParameters),
-    /// [`MohrCoulomb`], small strain only.
+    /// [`MohrCoulomb`], or [`FiniteMohrCoulomb`] in finite strain.
     MohrCoulomb(MohrCoulombParameters),
 }
 
@@ -238,7 +239,7 @@ fn solid(
         (_, Some(Plasticity::JohnsonCook(_)), _) => plastic(shape, JohnsonCook, nlgeom),
         (_, Some(Plasticity::MohrCoulomb(_)), false) => Ok(Solid::new(shape, MohrCoulomb)),
         (_, Some(Plasticity::MohrCoulomb(_)), true) => {
-            err("Mohr-Coulomb plasticity is for small strain only, use NLGEOM=NO".into())
+            Solid::with_kinematics(shape, UpdatedLagrangian, FiniteMohrCoulomb)
         }
         (Law::Elastic { .. }, None, false) => Ok(Solid::new(shape, LinearElastic)),
         (Law::Elastic { .. }, None, true) => {

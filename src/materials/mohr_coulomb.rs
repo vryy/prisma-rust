@@ -12,7 +12,8 @@
 //! Plastic flow follows `g`. With `psi = phi` it is associated, but then soil
 //! dilates far more than it does in tests; `psi < phi`, often zero, is the
 //! nonassociated law. `phi = psi = 0` is Tresca's law. Elasticity is linear and
-//! isotropic, strains are small, and there is no hardening.
+//! isotropic, and there is no hardening. [`MohrCoulomb`] is the law for small strain,
+//! [`FiniteMohrCoulomb`] the one for [finite strain](#finite-strain).
 //!
 //! # Stress update
 //!
@@ -34,6 +35,21 @@
 //! The apex is reached by any flow, also with `psi = 0`, for which `g` allows no change
 //! of volume: this limits the mean tension to `c cot(phi)`.
 //!
+//! # Finite strain
+//!
+//! [`FiniteMohrCoulomb`], for [`UpdatedLagrangian`](crate::UpdatedLagrangian), splits the
+//! deformation gradient, `F = F_e F_p`, as [metal
+//! plasticity](crate::materials::plasticity) does. The elastic law is linear between the
+//! Kirchhoff stress `tau = J sigma` and the logarithmic elastic strain, and in the
+//! principal axes of the trial state the update is the one above. Any rotation and any
+//! plastic strain are allowed; at small strain it is the small strain law.
+//!
+//! * **Yield is checked for the Cauchy stress**, unlike that of the metals: soil that dilates
+//!   changes its volume, and its strength refers to the true area.
+//! * **Flow:** `psi` relates the logarithmic plastic strains. Dilation never ends, as there is
+//!   no critical state, which becomes unrealistic at large strain unless `psi` is small.
+//! * **Tangent:** exact too. It is unsymmetric also for `psi = phi`.
+//!
 //! # Tangent
 //!
 //! The exact derivative of the update, so Newton's method converges quadratically.
@@ -53,7 +69,8 @@
 //!
 //! | | |
 //! |---|---|
-//! | 0-5 | plastic strain, Voigt, engineering shear |
+//! | 0-5 | small strain: plastic strain, Voigt, engineering shear |
+//! | | finite strain: `C_p^-1 - I` with `C_p = F_p^T F_p`, Voigt, tensor shear |
 //! | 6 | equivalent plastic strain `p`, element average in the field `equivalent_plastic_strain` |
 //!
 //! `p` sums up `sqrt(2/3 e:e)` of the deviator `e` of the plastic strain increments, as
@@ -79,11 +96,13 @@ use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
 use crate::data::GlobalData;
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
+use crate::kinematics::StrainMeasure;
 use crate::materials::LinearElastic;
-use crate::tensor::{EIGEN_WGSL, eigen_symmetric};
+use crate::materials::log_strain::{LOG_STRAIN_WGSL, LogStrain, MATH_WGSL, PAIRS};
+use crate::tensor::{EIGEN_WGSL, Mat3, eigen_descending, mat3};
 use std::ops::Range;
 
-/// The law; see the [module docs](self).
+/// The law for small strain; see the [module docs](self).
 ///
 /// Reads the element fields `youngs_modulus`, `poisson_ratio` and `mohr_coulomb`, set by
 /// [`MohrCoulombParameters::apply`]. Until that is done the stress is not finite. Writes
@@ -102,7 +121,21 @@ use std::ops::Range;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MohrCoulomb;
 
-/// Strength parameters of [`MohrCoulomb`].
+/// The law for finite strain, with the [`UpdatedLagrangian`](crate::UpdatedLagrangian)
+/// kinematics. The same parameters and fields as [`MohrCoulomb`]; `stress` is the Cauchy
+/// stress. See the [module docs](self#finite-strain).
+///
+/// ```no_run
+/// # use prisma::{*, elements::*, materials::*};
+/// # fn f(plugins: &mut PluginManager) -> Result<()> {
+/// let soil = Solid::with_kinematics(Shape::Q8, UpdatedLagrangian, FiniteMohrCoulomb)?;
+/// plugins.add(SolidPlugin::from(soil.reduced()?))?;          // "q8r_ul_mohr_coulomb"
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FiniteMohrCoulomb;
+
+/// Strength parameters of [`MohrCoulomb`] and [`FiniteMohrCoulomb`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MohrCoulombParameters {
     /// Shear strength without normal stress, in units of stress.
@@ -146,8 +179,18 @@ fn mc_normal(hi: u32, lo: u32, s: real) -> vec3<real> {
     return n;
 }
 
-fn constitutive_law(mp: ptr<function, MaterialPoint>) {
-    let e = (*mp).elem;
+struct McUpdate {
+    plastic: bool,
+    s: vec3<real>,          // principal stresses
+    t: mat3x3<real>,        // d s_i / d eps_j at [j][i]
+    shear: vec3<real>,      // (s_i - s_l) / (eps_i - eps_l) / 2 for l = i + 1, at most G
+    dp: vec3<real>,         // principal increments of the plastic strain
+    p: real,                // and of the equivalent plastic strain
+}
+
+// Update for the principal elastic trial strains, the largest first. The cohesion is
+// multiplied by `scale`.
+fn mc_update(e: u32, eps: vec3<real>, scale: real) -> McUpdate {
     let E = youngs_modulus_get(e, 0u);
     let nu = poisson_ratio_get(e, 0u);
     let G2 = E / (1.0 + nu);                    // 2 G
@@ -155,28 +198,8 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     let sf = mohr_coulomb_get(e, 1u);
     let cf = mohr_coulomb_get(e, 2u);
     let sg = mohr_coulomb_get(e, 3u);
-    let k = mohr_coulomb_get(e, 0u) * cf;       // c cos(phi)
-    if (!(cf > 0.0)) {                          // parameters not set: not finite
-        for (var i = 0u; i < 6u; i++) { (*mp).stress[i] = -1.0 / max(min(cf, real(0.0)), real(0.0)); }
-        return;
-    }
-
-    // principal values of the elastic trial strain, the largest first
-    var w: array<real, 6>;
-    for (var i = 0u; i < 6u; i++) { w[i] = (*mp).strain[i] - (*mp).state[i]; }
-    var a = mat3x3<real>(vec3<real>(w[0], 0.5 * w[3], 0.5 * w[5]), vec3<real>(0.5 * w[3], w[1], 0.5 * w[4]),
-                         vec3<real>(0.5 * w[5], 0.5 * w[4], w[2]));
-    var n = eigen_symmetric(&a);
-    var eps = vec3<real>(a[0][0], a[1][1], a[2][2]);
-    for (var i = 0u; i < 3u; i++) {
-        let p = select(0u, 1u, i == 1u);
-        if (eps[p] < eps[p + 1u]) {
-            let x = eps[p]; eps[p] = eps[p + 1u]; eps[p + 1u] = x;
-            let v = n[p]; n[p] = n[p + 1u]; n[p + 1u] = v;
-        }
-    }
-    let tr = w[0] + w[1] + w[2];
-    let trial = G2 * eps + vec3<real>(L * tr);
+    let k = mohr_coulomb_get(e, 0u) * cf * scale;       // c cos(phi)
+    let trial = G2 * eps + vec3<real>(L * (eps.x + eps.y + eps.z));
 
     var s = trial;
     var t: mat3x3<real>;        // d s_i / d eps_j at [j][i]
@@ -231,51 +254,100 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
         }
     }
 
-    // back to the axes of the model
-    var rows = array<u32, 6>(0u, 1u, 2u, 0u, 1u, 0u);
-    var cols = array<u32, 6>(0u, 1u, 2u, 1u, 2u, 2u);
-    var md: array<array<real, 6>, 3>;   // n_i n_i
-    var mo: array<array<real, 6>, 3>;   // n_i n_l + n_l n_i, l = i + 1
-    var shear: vec3<real>;
+    var u: McUpdate;
+    u.plastic = plastic;
+    u.s = s;
+    u.t = t;
     for (var i = 0u; i < 3u; i++) {
         let l = (i + 1u) % 3u;
-        for (var r = 0u; r < 6u; r++) {
-            md[i][r] = n[i][rows[r]] * n[i][cols[r]];
-            mo[i][r] = n[i][rows[r]] * n[l][cols[r]] + n[l][rows[r]] * n[i][cols[r]];
-            (*mp).stress[r] += s[i] * md[i][r];
-        }
-        // (s_i - s_l) / (eps_i - eps_l) / 2, at most G
-        shear[i] = 0.5 * G2;
+        u.shear[i] = 0.5 * G2;
         if (plastic) {
             let d = abs(trial[i] - trial[l]);
-            if (d > 0.0) { shear[i] *= min(abs(s[i] - s[l]) / d, real(1.0)); } else { shear[i] = 0.0; }
+            if (d > 0.0) { u.shear[i] *= min(abs(s[i] - s[l]) / d, real(1.0)); } else { u.shear[i] = 0.0; }
         }
     }
-    for (var i = 0u; i < 3u; i++) {
-        var row: array<real, 6>;
-        for (var j = 0u; j < 3u; j++) {
-            for (var c = 0u; c < 6u; c++) { row[c] += t[j][i] * md[j][c]; }
-        }
-        for (var r = 0u; r < 6u; r++) {
-            for (var c = 0u; c < 6u; c++) {
-                (*mp).tangent[6u * r + c] += md[i][r] * row[c] + shear[i] * mo[i][r] * mo[i][c];
-            }
-        }
-    }
-
     if (plastic) {
         // plastic strain from the stress that was given up
         let ds = trial - s;
         let mean = (ds.x + ds.y + ds.z) / 3.0;
         let dev = (ds - vec3<real>(mean)) / G2;
-        let dp = dev + vec3<real>(mean / (3.0 * L + G2));
-        for (var i = 0u; i < 3u; i++) {
-            for (var r = 0u; r < 6u; r++) {
-                (*mp).state[r] += select(real(2.0), real(1.0), r < 3u) * dp[i] * md[i][r];
+        u.dp = dev + vec3<real>(mean / (3.0 * L + G2));
+        u.p = sqrt(dot(dev, dev) * 2.0 / 3.0);
+    }
+    return u;
+}
+
+// Whether the parameters are set. If not, the stress is not finite.
+fn mc_ready(mp: ptr<function, MaterialPoint>) -> bool {
+    let cf = mohr_coulomb_get((*mp).elem, 2u);
+    if (cf > 0.0) { return true; }
+    for (var i = 0u; i < 6u; i++) { (*mp).stress[i] = -1.0 / max(min(cf, real(0.0)), real(0.0)); }
+    return false;
+}
+"#;
+
+const SMALL_WGSL: &str = r#"
+fn constitutive_law(mp: ptr<function, MaterialPoint>) {
+    if (!mc_ready(mp)) { return; }
+    // principal values of the elastic trial strain
+    var w: array<real, 6>;
+    for (var i = 0u; i < 6u; i++) { w[i] = (*mp).strain[i] - (*mp).state[i]; }
+    var a = mat3x3<real>(vec3<real>(w[0], 0.5 * w[3], 0.5 * w[5]), vec3<real>(0.5 * w[3], w[1], 0.5 * w[4]),
+                         vec3<real>(0.5 * w[5], 0.5 * w[4], w[2]));
+    var n = eigen_descending(&a);
+    var u = mc_update((*mp).elem, vec3<real>(a[0][0], a[1][1], a[2][2]), real(1.0));
+
+    // back to the axes of the model
+    var rows = array<u32, 6>(0u, 1u, 2u, 0u, 1u, 0u);
+    var cols = array<u32, 6>(0u, 1u, 2u, 1u, 2u, 2u);
+    var md: array<array<real, 6>, 3>;   // n_i n_i
+    var mo: array<array<real, 6>, 3>;   // n_i n_l + n_l n_i, l = i + 1
+    for (var i = 0u; i < 3u; i++) {
+        let l = (i + 1u) % 3u;
+        for (var r = 0u; r < 6u; r++) {
+            md[i][r] = n[i][rows[r]] * n[i][cols[r]];
+            mo[i][r] = n[i][rows[r]] * n[l][cols[r]] + n[l][rows[r]] * n[i][cols[r]];
+            (*mp).stress[r] += u.s[i] * md[i][r];
+        }
+    }
+    for (var i = 0u; i < 3u; i++) {
+        var row: array<real, 6>;
+        for (var j = 0u; j < 3u; j++) {
+            for (var c = 0u; c < 6u; c++) { row[c] += u.t[j][i] * md[j][c]; }
+        }
+        for (var r = 0u; r < 6u; r++) {
+            for (var c = 0u; c < 6u; c++) {
+                (*mp).tangent[6u * r + c] += md[i][r] * row[c] + u.shear[i] * mo[i][r] * mo[i][c];
             }
         }
-        (*mp).state[6] += sqrt(dot(dev, dev) * 2.0 / 3.0);
     }
+
+    if (u.plastic) {
+        for (var i = 0u; i < 3u; i++) {
+            for (var r = 0u; r < 6u; r++) {
+                (*mp).state[r] += select(real(2.0), real(1.0), r < 3u) * u.dp[i] * md[i][r];
+            }
+        }
+        (*mp).state[6] += u.p;
+    }
+}
+"#;
+
+const FINITE_WGSL: &str = r#"
+fn constitutive_law(mp: ptr<function, MaterialPoint>) {
+    if (!mc_ready(mp)) { return; }
+    let t = ls_trial(mp);
+    if (!t.valid) { return; }
+    // Kirchhoff stresses, so the cohesion takes the factor J
+    var u = mc_update((*mp).elem, t.eps, t.j);
+    if (u.plastic) {
+        // derivative by ln J through the cohesion
+        let dj = u.s - u.t * t.eps;
+        for (var j = 0u; j < 3u; j++) { u.t[j] += dj; }
+        ls_flow(mp, t, u.dp);
+        (*mp).state[6] += u.p;
+    }
+    ls_output(mp, t, u.s, u.t, u.shear);
 }
 "#;
 
@@ -365,21 +437,92 @@ impl Point {
     }
 }
 
-/// Matrix indices of the Voigt components.
-const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (0, 2)];
+/// Result for the principal elastic trial strains of a point.
+struct Update {
+    plastic: bool,
+    /// Principal stresses and their derivative `[i][j]` by the trial strains.
+    stress: Vec3,
+    tangent: Mat3,
+    /// `(s_i - s_l) / (eps_i - eps_l) / 2` for `l = i + 1`, at most G.
+    shear: Vec3,
+    /// Principal increments of the plastic strain, and of the equivalent one.
+    dp: Vec3,
+    p: f64,
+}
+
+impl Point {
+    /// Parameters of an element, with the cohesion multiplied by `scale`. `None` if they
+    /// are not set.
+    fn new(data: &GlobalData, e: usize, scale: f64) -> Option<Self> {
+        let field = |name| (data.field(name).expect("registered by the law")).entity(e);
+        let (young, nu) = (field("youngs_modulus")[0], field("poisson_ratio")[0]);
+        let &[c, sin_phi, cos_phi, sin_psi] = field("mohr_coulomb") else {
+            unreachable!("the field has 4 components")
+        };
+        let g2 = young / (1.0 + nu);
+        (cos_phi > 0.0).then_some(Self {
+            g2,
+            l: g2 * nu / (1.0 - 2.0 * nu),
+            sin_phi,
+            sin_psi,
+            k: c * cos_phi * scale,
+        })
+    }
+
+    /// For the principal elastic trial strains, the largest first.
+    fn update(&self, eps: Vec3) -> Update {
+        let g2 = self.g2;
+        let mean = self.l * eps.iter().sum::<f64>();
+        let trial = eps.map(|e| g2 * e + mean);
+        let Some((stress, tangent)) = self.return_map(trial) else {
+            return Update {
+                plastic: false,
+                stress: trial,
+                tangent: mat3(|i, j| self.l + if i == j { g2 } else { 0.0 }),
+                shear: [0.5 * g2; 3],
+                dp: [0.0; 3],
+                p: 0.0,
+            };
+        };
+        let shear = [0, 1, 2].map(|i| {
+            let l = (i + 1) % 3;
+            let d = (trial[i] - trial[l]).abs();
+            match d > 0.0 {
+                true => 0.5 * g2 * ((stress[i] - stress[l]).abs() / d).min(1.0),
+                false => 0.0, // equal trial stresses return to an edge
+            }
+        });
+        // plastic strain from the stress that was given up
+        let ds = [0, 1, 2].map(|i| trial[i] - stress[i]);
+        let mean = ds.iter().sum::<f64>() / 3.0;
+        let dev = ds.map(|d| (d - mean) / g2);
+        Update {
+            plastic: true,
+            stress,
+            tangent,
+            shear,
+            dp: dev.map(|d| d + mean / (3.0 * self.l + g2)),
+            p: (dev.iter().map(|d| d * d).sum::<f64>() * 2.0 / 3.0).sqrt(),
+        }
+    }
+}
 
 /// History variable of the equivalent plastic strain.
 const P: usize = 6;
+
+fn fields() -> Vec<FieldSpec> {
+    let mut f = LinearElastic.fields();
+    // cohesion, sin(phi), cos(phi), sin(psi)
+    f.push(FieldSpec::element("mohr_coulomb", 4));
+    f
+}
 
 impl ConstitutiveLaw for MohrCoulomb {
     fn name(&self) -> &str {
         "mohr_coulomb"
     }
     fn fields(&self) -> Vec<FieldSpec> {
-        let mut f = LinearElastic.fields();
-        // cohesion, sin(phi), cos(phi), sin(psi)
-        f.push(FieldSpec::element("mohr_coulomb", 4));
-        f
+        fields()
     }
     fn num_state(&self) -> usize {
         P + 1
@@ -388,7 +531,7 @@ impl ConstitutiveLaw for MohrCoulomb {
         vec![("equivalent_plastic_strain", P)]
     }
     fn wgsl(&self) -> String {
-        format!("{EIGEN_WGSL}{WGSL}")
+        format!("{EIGEN_WGSL}{WGSL}{SMALL_WGSL}")
     }
     fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
         Some(self)
@@ -397,80 +540,86 @@ impl ConstitutiveLaw for MohrCoulomb {
 
 impl CpuConstitutiveLaw for MohrCoulomb {
     fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint) {
-        let field = |name| (data.field(name).expect("registered by the law")).entity(mp.elem);
-        let (young, nu) = (field("youngs_modulus")[0], field("poisson_ratio")[0]);
-        let &[c, sin_phi, cos_phi, sin_psi] = field("mohr_coulomb") else {
-            unreachable!("the field has 4 components")
-        };
-        let g2 = young / (1.0 + nu);
-        let point = Point {
-            g2,
-            l: g2 * nu / (1.0 - 2.0 * nu),
-            sin_phi,
-            sin_psi,
-            k: c * cos_phi,
-        };
         let w: [f64; 6] = std::array::from_fn(|i| mp.strain[i] - mp.state[i]);
-        if cos_phi <= 0.0 || w.iter().any(|w| !w.is_finite()) {
-            mp.stress = [f64::NEG_INFINITY; 6]; // parameters not set
+        let point = Point::new(data, mp.elem, 1.0).filter(|_| w.iter().all(|w| w.is_finite()));
+        let Some(point) = point else {
+            mp.stress = [f64::NEG_INFINITY; 6];
             return;
-        }
-
-        // principal values of the elastic trial strain, the largest first
-        let (eps, axes) = eigen_symmetric(&[
+        };
+        let (eps, n) = eigen_descending(&[
             [w[0], 0.5 * w[3], 0.5 * w[5]],
             [0.5 * w[3], w[1], 0.5 * w[4]],
             [0.5 * w[5], 0.5 * w[4], w[2]],
         ]);
-        let mut order = [0, 1, 2];
-        order.sort_by(|&i, &j| eps[j].total_cmp(&eps[i]));
-        let n = order.map(|i| axes[i]);
-        let mean = point.l * (w[0] + w[1] + w[2]);
-        let trial = order.map(|i| g2 * eps[i] + mean);
-
-        let result = point.return_map(trial);
-        let plastic = result.is_some();
-        let (s, t) = result.unwrap_or_else(|| {
-            let t = |i, j| point.l + if i == j { g2 } else { 0.0 };
-            (trial, [0, 1, 2].map(|i| [0, 1, 2].map(|j| t(i, j))))
-        });
+        let u = point.update(eps);
 
         // back to the axes of the model: n_i n_i, and n_i n_l + n_l n_i for l = i + 1
-        let next = |i: usize| (i + 1) % 3;
         let md: [[f64; 6]; 3] = n.map(|n| PAIRS.map(|(r, c)| n[r] * n[c]));
         for i in 0..3 {
-            let l = next(i);
+            let l = (i + 1) % 3;
             let mo = PAIRS.map(|(r, c)| n[i][r] * n[l][c] + n[l][r] * n[i][c]);
-            // (s_i - s_l) / (eps_i - eps_l) / 2, at most G
-            let d = (trial[i] - trial[l]).abs();
-            let shear = 0.5
-                * g2
-                * match plastic {
-                    false => 1.0,
-                    true if d > 0.0 => ((s[i] - s[l]).abs() / d).min(1.0),
-                    true => 0.0, // equal trial stresses return to an edge
-                };
             for r in 0..6 {
-                mp.stress[r] += s[i] * md[i][r];
+                mp.stress[r] += u.stress[i] * md[i][r];
+                mp.state[r] += if r < 3 { 1.0 } else { 2.0 } * u.dp[i] * md[i][r];
                 for c in 0..6 {
-                    let normal: f64 = (0..3).map(|j| t[i][j] * md[j][c]).sum();
-                    mp.tangent[r][c] += md[i][r] * normal + shear * mo[r] * mo[c];
+                    let normal: f64 = (0..3).map(|j| u.tangent[i][j] * md[j][c]).sum();
+                    mp.tangent[r][c] += md[i][r] * normal + u.shear[i] * mo[r] * mo[c];
                 }
             }
         }
+        mp.state[P] += u.p;
+    }
+}
 
-        if plastic {
-            // plastic strain from the stress that was given up
-            let ds = [0, 1, 2].map(|i| trial[i] - s[i]);
-            let mean = ds.iter().sum::<f64>() / 3.0;
-            let dev = ds.map(|d| (d - mean) / g2);
-            for i in 0..3 {
-                let dp = dev[i] + mean / (3.0 * point.l + g2);
-                for r in 0..6 {
-                    mp.state[r] += if r < 3 { 1.0 } else { 2.0 } * dp * md[i][r];
-                }
+impl ConstitutiveLaw for FiniteMohrCoulomb {
+    fn name(&self) -> &str {
+        "mohr_coulomb"
+    }
+    fn accepts(&self, measure: StrainMeasure) -> bool {
+        measure == StrainMeasure::Almansi
+    }
+    fn fields(&self) -> Vec<FieldSpec> {
+        fields()
+    }
+    fn num_state(&self) -> usize {
+        P + 1
+    }
+    fn averages(&self) -> Vec<(&str, usize)> {
+        vec![("equivalent_plastic_strain", P)]
+    }
+    fn wgsl(&self) -> String {
+        format!("{EIGEN_WGSL}{MATH_WGSL}{LOG_STRAIN_WGSL}{WGSL}{FINITE_WGSL}")
+    }
+    fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
+        Some(self)
+    }
+}
+
+impl CpuConstitutiveLaw for FiniteMohrCoulomb {
+    fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint) {
+        let Some(trial) = LogStrain::trial(mp) else {
+            return;
+        };
+        // Kirchhoff stresses, so the cohesion takes the factor J
+        let Some(point) = Point::new(data, mp.elem, trial.j) else {
+            mp.stress = [f64::NEG_INFINITY; 6];
+            return;
+        };
+        let mut u = point.update(trial.strain);
+        if u.plastic {
+            // The return is homogeneous of degree one in the trial strains and the
+            // cohesion together, which gives the derivative by ln J through the cohesion.
+            for (row, s) in u.tangent.iter_mut().zip(u.stress) {
+                let dj = s - row
+                    .iter()
+                    .zip(trial.strain)
+                    .map(|(t, e)| t * e)
+                    .sum::<f64>();
+                row.iter_mut().for_each(|t| *t += dj);
             }
-            mp.state[P] += (dev.iter().map(|d| d * d).sum::<f64>() * 2.0 / 3.0).sqrt();
+            trial.flow(&mut mp.state, u.dp);
+            mp.state[P] += u.p;
         }
+        trial.output(mp, u.stress, &u.tangent, u.shear);
     }
 }

@@ -1,9 +1,9 @@
-//! Mohr-Coulomb plasticity with associated and nonassociated flow.
+//! Mohr-Coulomb plasticity with associated and nonassociated flow, in small and finite strain.
 #![allow(clippy::needless_range_loop)]
 
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::{MohrCoulomb, MohrCoulombParameters};
+use prisma::materials::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
 use prisma::newton::Criterion;
 use prisma::statics::{Statics, StaticsOptions, solve_amg_gmres, solve_ilu_gmres};
 use prisma::*;
@@ -59,6 +59,11 @@ fn close(a: f64, b: f64, tol: f64) {
 
 type Variant = fn(Solid) -> Solid;
 
+/// The element for finite strain, for a [`Variant`] to start from.
+fn finite(shape: Shape) -> Solid {
+    Solid::with_kinematics(shape, UpdatedLagrangian, FiniteMohrCoulomb).unwrap()
+}
+
 /// Box of the element that `variant` makes from the full one. Kernel name in the third
 /// place.
 fn model(
@@ -107,7 +112,12 @@ fn deform(data: &mut GlobalData, scale: f64, compression: f64, seed: usize) {
 /// displacement and the compression.
 fn strain_scale(name: &str) -> (f64, f64) {
     let iterates = name.starts_with("h8i") || name.contains("_ps_");
-    if iterates { (6e-4, 6e-4) } else { (1e-3, 0.0) }
+    match (name.contains("_ul_"), iterates) {
+        (false, false) => (1e-3, 0.0),
+        (false, true) => (6e-4, 6e-4),
+        (true, false) => (0.03, 0.0),
+        (true, true) => (0.01, 0.01),
+    }
 }
 
 /// Stress, tangent and history of one point. Voigt with engineering shear.
@@ -429,6 +439,201 @@ fn triaxial_strength_and_dilation() {
     }
 }
 
+// ------------------------------------------------------------ finite strain ---
+
+type Mat = [[f64; 3]; 3];
+fn mat(f: impl Fn(usize, usize) -> f64) -> Mat {
+    [0, 1, 2].map(|i| [0, 1, 2].map(|j| f(i, j)))
+}
+fn mul(a: &Mat, b: &Mat) -> Mat {
+    mat(|i, j| (0..3).map(|k| a[i][k] * b[k][j]).sum())
+}
+fn transpose(a: &Mat) -> Mat {
+    mat(|i, j| a[j][i])
+}
+fn cofactor(m: &Mat) -> Mat {
+    mat(|i, j| {
+        let (a, b, c, d) = ((i + 1) % 3, (i + 2) % 3, (j + 1) % 3, (j + 2) % 3);
+        m[a][c] * m[b][d] - m[a][d] * m[b][c]
+    })
+}
+fn det(m: &Mat) -> f64 {
+    let c = cofactor(m);
+    (0..3).map(|j| m[0][j] * c[0][j]).sum()
+}
+fn diagonal(d: [f64; 3]) -> Mat {
+    mat(|i, j| if i == j { d[i] } else { 0.0 })
+}
+/// Symmetric matrix of a stress in Voigt order.
+fn matrix(s: [f64; 6]) -> Mat {
+    [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]]
+}
+/// A rotation by large angles about two axes.
+fn rotation() -> Mat {
+    let ((s, c), (t, d)) = (1.1f64.sin_cos(), 2.3f64.sin_cos());
+    mul(
+        &[[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]],
+        &[[1.0, 0.0, 0.0], [0.0, d, -t], [0.0, t, d]],
+    )
+}
+
+/// The law for finite strain at the deformation gradient `f`.
+fn evaluate_finite(data: &GlobalData, f: Mat, state: &[f64]) -> MaterialPoint {
+    // Almansi strain (I - F^-T F^-1) / 2
+    let j = det(&f);
+    let fit = cofactor(&f).map(|r| r.map(|v| v / j));
+    let c = mul(&fit, &transpose(&fit));
+    let e = mat(|i, k| 0.5 * (if i == k { 1.0 } else { 0.0 } - c[i][k]));
+    let mut mp = MaterialPoint {
+        elem: 0,
+        qp: 0,
+        strain: [
+            e[0][0],
+            e[1][1],
+            e[2][2],
+            2.0 * e[0][1],
+            2.0 * e[1][2],
+            2.0 * e[0][2],
+        ],
+        def_grad: f,
+        stress: [0.0; 6],
+        tangent: [[0.0; 6]; 6],
+        state: state.to_vec(),
+    };
+    FiniteMohrCoulomb.cpu().unwrap().evaluate(data, &mut mp);
+    mp
+}
+
+/// At small strain it is the small strain law; the difference falls with the strain.
+#[test]
+fn finite_strain_law_has_the_small_strain_limit() {
+    // stiff soil with little cohesion, so that it yields at a strain of 1e-6 already
+    let soil = MohrCoulombParameters {
+        cohesion: 0.01,
+        ..SOIL
+    };
+    let (data, ..) = cube(soil);
+    for size in [1e-4, 1e-5, 1e-6] {
+        let mut yielding = 0;
+        for i in 0..500 {
+            let h = mat(|r, c| size * (rnd(9 * i + 3 * r + c) - if r == c { 0.3 } else { 0.0 }));
+            let strain = [
+                h[0][0],
+                h[1][1],
+                h[2][2],
+                h[0][1] + h[1][0],
+                h[1][2] + h[2][1],
+                h[0][2] + h[2][0],
+            ];
+            let small = evaluate(&data, strain, &[0.0; 7]);
+            let f = mat(|r, c| h[r][c] + if r == c { 1.0 } else { 0.0 });
+            let large = evaluate_finite(&data, f, &[0.0; 7]);
+            for k in 0..6 {
+                let d = (small.stress[k] - large.stress[k]).abs();
+                assert!(d < 20.0 * E * size * size, "{size:e} {i}: {d:e}");
+            }
+            assert!((small.state[6] - large.state[6]).abs() < 20.0 * size * size);
+            yielding += usize::from(large.state[6] > 0.0);
+        }
+        assert!(yielding > 200, "{yielding}");
+    }
+}
+
+/// Large deformation from a history: the Cauchy stress is on the yield surface, and a
+/// rotation of the deformed soil rotates the stress and changes nothing else.
+#[test]
+fn finite_strain_law_yields_and_rotates() {
+    let q = rotation();
+    for soil in [SOIL, ASSOCIATED, NO_DILATION, TRESCA] {
+        let (data, ..) = cube(soil);
+        let mut parts = std::collections::HashSet::new();
+        let mut yielding = 0;
+        for i in 0..1000 {
+            let random = |scale: f64, seed: usize| {
+                mat(|r, c| scale * rnd(18 * i + 3 * r + c + seed) + if r == c { 1.0 } else { 0.0 })
+            };
+            // a large deformation, then steps of all sizes
+            let first = random(0.4, 0);
+            let second = mul(&random(0.3 * 10f64.powi(-(i as i32 % 4)), 9), &first);
+            if det(&first) < 0.2 || det(&second) < 0.2 {
+                continue;
+            }
+            let state = evaluate_finite(&data, first, &[0.0; 7]).state;
+            let mp = evaluate_finite(&data, second, &state);
+            let size = max_abs(&mp.stress) + soil.cohesion;
+            let f = yield_function(mp.stress, soil);
+            assert!(f < 1e-7 * size, "{i}: {f:e}");
+            if mp.state[6] > state[6] {
+                assert!(f > -1e-7 * size, "{i}: {f:e}");
+                parts.insert(part(&mp));
+                yielding += 1;
+            }
+            let rotated = evaluate_finite(&data, mul(&q, &second), &state);
+            let expected = mul(&mul(&q, &matrix(mp.stress)), &transpose(&q));
+            let error = rel_err(
+                matrix(rotated.stress).as_flattened(),
+                expected.as_flattened(),
+            );
+            assert!(error < 1e-7, "{i}: {error:e}");
+            for (a, b) in rotated.state.iter().zip(&mp.state) {
+                assert!((a - b).abs() < 1e-7 * (1.0 + max_abs(&mp.state)), "{i}");
+            }
+        }
+        assert!(yielding > 500, "{yielding}");
+        assert!(parts.contains(&Part::Face), "{parts:?}");
+        assert_eq!(parts.contains(&Part::Apex), soil.friction_angle > 0.0);
+    }
+}
+
+/// Compress soil to 60 % of its height under a constant true pressure at the sides, while
+/// it is rotated. The strength is that of the closed form in terms of true stress, and the
+/// logarithmic plastic strains have the ratio given by the dilation angle.
+#[test]
+fn finite_triaxial_strength_and_dilation() {
+    let q = rotation();
+    for soil in [SOIL, ASSOCIATED, NO_DILATION] {
+        let (data, ..) = cube(soil);
+        let n = |angle: f64| (45.0 + 0.5 * angle).to_radians().tan().powi(2);
+        let (nf, ng) = (n(soil.friction_angle), n(soil.dilation_angle));
+        let p = 50.0;
+        let limit = nf * p + 2.0 * soil.cohesion * nf.sqrt();
+        let mut state = vec![0.0; 7];
+        let steps = 10;
+        for step in 1..=steps {
+            let height = 0.6f64.powf(step as f64 / steps as f64);
+            let mut width = 0.0;
+            let mut range = [0.8, 4.0];
+            for _ in 0..80 {
+                width = 0.5 * (range[0] + range[1]);
+                let mp = evaluate_finite(&data, diagonal([width, width, height]), &state);
+                range[usize::from(mp.stress[0] > -p)] = width;
+            }
+            let f = diagonal([width, width, height]);
+            let turned = if step % 2 == 0 { mul(&q, &f) } else { f };
+            let mp = evaluate_finite(&data, turned, &state);
+            let s = principal(mp.stress, 1.0);
+            close(-s[0], p, 1e-7);
+            close(-s[2], limit, 1e-7);
+            state = mp.state;
+            // plastic strains are what the elastic ones leave: tau = J sigma
+            let j = width * width * height;
+            let trace = -j * (2.0 * p + limit);
+            let elastic = |s: f64| ((1.0 + NU) * -j * s - NU * trace) / E;
+            let x = width.ln() - elastic(p);
+            let z = height.ln() - elastic(limit);
+            close(2.0 * x / z, -ng, 1e-6);
+        }
+    }
+}
+
+/// Every kinematics takes its own law only.
+#[test]
+fn laws_and_kinematics_must_match() {
+    assert!(Solid::with_kinematics(Shape::H8, UpdatedLagrangian, MohrCoulomb).is_err());
+    assert!(Solid::with_kinematics(Shape::H8, TotalLagrangian, FiniteMohrCoulomb).is_err());
+    assert!(Solid::with_kinematics(Shape::H8, SmallStrain, FiniteMohrCoulomb).is_err());
+}
+
 // -------------------------------------------------------------- in elements ---
 
 /// `K` against central differences of `R`; returns the relative error.
@@ -454,7 +659,7 @@ fn tangent_error(data: &GlobalData, plugins: &PluginManager, h: f64) -> f64 {
 /// From a history, for the kinds of elements that treat the tangent differently.
 #[test]
 fn stiffness_is_consistent() {
-    let variants: [(&str, Shape, Variant); 6] = [
+    let variants: [(&str, Shape, Variant); 12] = [
         ("hex8", Shape::H8, |e| e),
         ("hex8r", Shape::H8, |e| e.reduced().unwrap()),
         ("h8i", Shape::H8, |e| e.incompatible().unwrap()),
@@ -463,6 +668,24 @@ fn stiffness_is_consistent() {
         ("q8r_ax", Shape::Q8, |e| {
             e.reduced().unwrap().axisymmetric().unwrap()
         }),
+        ("hex8_ul", Shape::H8, |_| finite(Shape::H8)),
+        ("hex8r_ul", Shape::H8, |_| {
+            finite(Shape::H8).reduced().unwrap()
+        }),
+        ("h8i_ul", Shape::H8, |_| {
+            finite(Shape::H8).incompatible().unwrap()
+        }),
+        ("q4_ps_ul", Shape::Q4, |_| {
+            finite(Shape::Q4).plane_stress().unwrap()
+        }),
+        ("q8r_ul", Shape::Q8, |_| {
+            finite(Shape::Q8).reduced().unwrap()
+        }),
+        ("q8r_ax_ul", Shape::Q8, |_| {
+            (finite(Shape::Q8).reduced().unwrap())
+                .axisymmetric()
+                .unwrap()
+        }),
     ];
     for (prefix, shape, variant) in variants {
         let (mut data, plugins, name) = model(shape, variant, [2, 1, 1], 0.05, SOIL);
@@ -470,7 +693,8 @@ fn stiffness_is_consistent() {
         let (scale, compression) = strain_scale(&name);
         for (step, seed) in [(1, 1), (2, 500)] {
             deform(&mut data, scale, compression, seed);
-            let e = tangent_error(&data, &plugins, 1e-9);
+            let h = if name.contains("_ul_") { 1e-8 } else { 1e-9 };
+            let e = tangent_error(&data, &plugins, h);
             eprintln!("{name}, step {step}: {e:.1e}");
             assert!(e < 1e-5, "{name}, step {step}: {e:e}");
             cpu::assemble(&mut data, &plugins).unwrap();
@@ -568,10 +792,17 @@ fn gpu_matches_cpu() {
         Ok(c) => c,
         Err(e) => return eprintln!("skipping GPU test: {e}"),
     };
-    let variants: [(Shape, Variant); 3] = [
+    let variants: [(Shape, Variant); 6] = [
         (Shape::H8, |e| e),
         (Shape::Q8, |e| e.reduced().unwrap()),
         (Shape::Q8, |e| e.reduced().unwrap().axisymmetric().unwrap()),
+        (Shape::H8, |_| finite(Shape::H8)),
+        (Shape::Q8, |_| finite(Shape::Q8).reduced().unwrap()),
+        (Shape::Q8, |_| {
+            (finite(Shape::Q8).reduced().unwrap())
+                .axisymmetric()
+                .unwrap()
+        }),
     ];
     for (prec, tol) in [(Precision::F32, 1e-3), (Precision::F64, 1e-10)] {
         if prec == Precision::F64 && !ctx.supports_f64() {
