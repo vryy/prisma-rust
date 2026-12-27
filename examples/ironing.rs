@@ -1,26 +1,28 @@
-//! Ironing: a stiff cylindrical die is pressed deep into a soft elastic slab and then slides
+//! Ironing: a thin cylindrical die is pressed into a much softer elastic slab and then slides
 //! along it, both with large strain. Contact is solved with the mortar method, free of
 //! friction, or with Coulomb friction with `--friction <mu>`.
 //!
 //! ```text
-//!       z     pressed down by 1.4, then moved along x by 4
-//!       |
-//!     +-+-------+
-//!      \       /    die: radius 3, 5.2 long along y       E = 1000, nu = 0.3
-//!   +---`-._.-'---------+
-//!   |                   |  slab: 9 x 4 x 3 (x, y, z)     E = 1,    nu = 0.3
-//!   +-------------------+
-//!    ///////////////////
+//!     ||         ||  both edges pressed down by 1.4, then moved along x by 4
+//!     \\         //
+//!      \\_     _//   die: half of a tube, outer radius 3, wall 0.2,
+//!   +----`-...-'-----+     5.2 wide along y              E = 1000, nu = 0.3
+//!   |                |  slab: 9 x 4 x 3 (x, y, z)        E = 1,    nu = 0.3
+//!   +----------------+
+//!    ////////////////
 //! ```
 //!
-//! This is the ironing problem of Puso and Laursen (2004). **Its dimensions, materials and
-//! distances are written from memory and have not been compared with the paper**, nor
-//! whether the die is solid there, as it is here. They are the constants at the top of the
-//! code. There are no
-//! units; where the output says mm, it means the unit of length.
+//! This is the ironing problem of Puso and Laursen (2004). The materials, the distances and
+//! how the die is held **are written from memory and have not been compared with the paper**.
+//! They are constants at the top of the code. There are no units; where the output says mm,
+//! it means the unit of length.
+//!
+//! The die is centred on the width of the slab all the way, and its way is centred on the
+//! length. It is wider than the slab and thin enough to bend: its lowest line sinks less
+//! than its edges.
 //!
 //! Both bodies are neo-Hookean in the updated Lagrangian formulation. The bottom of the slab
-//! is clamped, and the flat top of the die moves as given. The plane `y = 0` is a symmetry
+//! is clamped, and the two upper edges of the die move as given. The plane `y = 0` is a symmetry
 //! plane, so one half of both bodies is meshed. The meshes do not match. Forces are those of
 //! the whole die.
 //!
@@ -32,9 +34,10 @@
 //! * `--friction <mu>` turns friction on. Without it, or with 0, there is none.
 //! * `--steps <pressing> <sliding>`: number of load steps of each part (default 7 20). A step
 //!   that does not converge is cut into halves.
-//! * `--shape`: hexahedra (default) or tetrahedra.
+//! * `--shape`: hexahedra (default) or tetrahedra for the slab. The die always has hexahedra
+//!   with incompatible modes, because others are much too stiff in bending when so thin.
 //!
-//! The slab is the slave surface, as the softer body with the finer mesh. Assembly and
+//! The slab is the slave surface, as the softer body. Assembly and
 //! linear solver run on the GPU in f64. Without a GPU that has f64, or with `--cpu`, the CPU
 //! does both.
 //!
@@ -56,14 +59,13 @@
 //! * `forces.csv`: the table at the end, with the forces over the way of the die.
 
 use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
-use prisma::elements::{Shape, SolidPlugin};
+use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::NeoHookean;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
 use prisma::*;
-use std::collections::HashMap;
 use std::io::Write;
 use std::time::Instant;
 
@@ -71,11 +73,13 @@ use std::time::Instant;
 mod hertz;
 use hertz::{explain_newton, print_newton};
 
-// The problem, from memory; see above.
+// The problem. E, nu, PRESS and SLIDE are from memory; see above.
 /// `[E, nu]`
 const DIE: [f64; 2] = [1000.0, 0.3];
 const SLAB: [f64; 2] = [1.0, 0.3];
+/// Of the outer face, which touches the slab.
 const RADIUS: f64 = 3.0;
+const THICKNESS: f64 = 0.2;
 /// Along y.
 const DIE_LENGTH: f64 = 5.2;
 /// Along x, y and z.
@@ -153,64 +157,19 @@ fn parse_args() -> std::result::Result<Args, String> {
     Ok(a)
 }
 
-/// From 0 to 1, with small steps at 0 if `strength` is large.
-fn grade(v: f64, strength: f64) -> f64 {
-    (strength * v).sinh() / strength.sinh()
-}
-
-/// The die, touching the plane `z = 0` at `x = 0`, for `y >= 0`. In the
-/// section there is a box around the axis, with blocks on the left, below and on the right
-/// up to the surface. `n` are the cells on each side of the axis along x, up the sides,
-/// along the radius and along the axis.
-fn die(shape: Shape, n: [usize; 4]) -> (Vec<f64>, Vec<u32>) {
-    let [half, side, radial, length] = n;
-    let corner = std::f64::consts::FRAC_PI_4;
-    // Outline of the lower half of the box, and the point of the surface that belongs to
-    // it: `i` counts from the top on the left to the top on the right.
-    let around = 2 * (half + side);
-    let outline = |i: usize| -> [[f64; 2]; 2] {
-        let (i, middle) = (i as f64, (half + side) as f64);
-        let s = i - middle; // from the lowest point
-        let (along, up) = (s.abs().min(half as f64), (s.abs() - half as f64).max(0.0));
-        let (along, up) = (grade(along / half as f64, 0.5), up / side as f64);
-        let angle = corner * (along + up) - 2.0 * corner;
-        let on = [angle.cos().copysign(s), angle.sin()].map(|x| x * RADIUS);
-        let on = if s == 0.0 { [0.0, -RADIUS] } else { on };
-        let b = 0.45 * RADIUS;
-        [[(b * along).copysign(s), -b * (1.0 - up)], on]
-    };
-    let mut ids = HashMap::new();
-    let mut coords = Vec::new();
-    let mut node = |x: [f64; 2]| {
-        let key = x.map(|x| (x * 1e7).round() as i64);
-        *ids.entry(key).or_insert_with(|| {
-            coords.extend(x);
-            coords.len() as u32 / 2 - 1
-        })
-    };
-    let quad = [(0, 0), (1, 0), (1, 1), (0, 1)];
-    let mut conn: Vec<u32> = Vec::new();
-    // `j` counts from the surface to the box
-    let ring = |i: usize, j: usize| {
-        let ([a, b], w) = (outline(i), grade(j as f64 / radial as f64, 1.0));
-        [0, 1].map(|c| b[c] + w * (a[c] - b[c]))
-    };
-    for i in 0..around {
-        for j in 0..radial {
-            conn.extend(quad.map(|(a, b)| node(ring(i + a, j + b))));
-        }
-    }
-    let inside = |i: usize, j: usize| [outline(side + i)[0][0], outline(side - j)[0][1]];
-    for i in 0..2 * half {
-        for j in 0..side {
-            conn.extend(quad.map(|(a, b)| node(inside(i + a, j + b))));
-        }
-    }
-    let solid = mesh_gen::extrude_q4(&coords, &conn, length, 0.5 * DIE_LENGTH);
-    let (mut coords, conn) = mesh_gen::convert(shape, solid, mesh_gen::midpoint);
+/// The die, touching the plane `z = 0` at `x = 0`, for `y >= 0`. `n` are the cells along the
+/// arc, through the wall and along y.
+fn die(n: [usize; 3]) -> (Vec<f64>, Vec<u32>) {
+    let (mut coords, conn) = mesh_gen::box_mesh(Shape::H8, n, [1.0; 3]);
     for p in coords.chunks_mut(3) {
-        // turned, not mirrored, so that the elements keep their orientation
-        (p[0], p[1], p[2]) = (-p[0], p[2], p[1] + RADIUS);
+        // along the arc from -x to x, from the outer to the inner face, along y; turned so
+        // that the elements keep their orientation
+        let (angle, r) = (
+            std::f64::consts::PI * (p[0] - 0.5),
+            RADIUS - THICKNESS * p[1],
+        );
+        let y = 0.5 * DIE_LENGTH * p[2];
+        (p[0], p[1], p[2]) = (-r * angle.sin(), y, RADIUS - r * angle.cos());
     }
     (coords, conn)
 }
@@ -230,8 +189,10 @@ fn slab(shape: Shape, slide: f64, refinement: f64) -> (Vec<f64>, Vec<u32>) {
 
 /// State after a step. Forces are those of the whole die.
 struct Row {
-    /// How far the top moved down and along x.
+    /// How far the edges of the die moved down and along x.
     top: [f64; 2],
+    /// How far its lowest line sank, in the plane `y = 0`.
+    bottom: f64,
     normal: f64,
     /// Force along x that moves the die.
     drag: f64,
@@ -243,7 +204,7 @@ struct Row {
     stats: ContactStats,
 }
 
-fn evaluate(contact: &Contact, top: [f64; 2], mu: f64, stats: ContactStats) -> Row {
+fn evaluate(contact: &Contact, top: [f64; 2], bottom: f64, mu: f64, stats: ContactStats) -> Row {
     let [x, _, z] = contact.force().map(|f| 2.0 * f);
     let (mut friction, mut bound, mut area, mut peak) = (0.0, 0.0, 0.0, 0.0f64);
     for (a, s) in contact.nodes().iter().enumerate() {
@@ -257,6 +218,7 @@ fn evaluate(contact: &Contact, top: [f64; 2], mu: f64, stats: ContactStats) -> R
     }
     Row {
         top,
+        bottom,
         normal: z.abs(),
         drag: -x, // the slab is the slave, and holds the die back
         used: if bound > 0.0 { friction / bound } else { 0.0 },
@@ -300,19 +262,23 @@ fn main() -> Result<()> {
     // Two meshes that do not match
     let cells = |n: f64| (n * args.refinement).round().max(2.0) as usize;
     let (mut coords, lower) = slab(shape, args.slide, args.refinement);
-    let (above, upper) = die(shape, [cells(8.0), cells(4.0), cells(4.0), cells(5.0)]);
+    let (above, upper) = die([2 * cells(16.0), 2, cells(7.0)]);
     let first = (coords.len() / 3) as u32;
     coords.extend(above);
     let upper: Vec<u32> = upper.iter().map(|n| n + first).collect();
 
     let mut data = GlobalData::new(3, 3, coords)?;
-    let solid = SolidPlugin::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)?;
-    let kernels = [solid.name().to_string(), "von_mises".to_string()];
-    let kernels = kernels.each_ref().map(String::as_str);
-    let slab = data.add_block("slab", shape.num_nodes(), &lower, &kernels)?;
-    let die = data.add_block("die", shape.num_nodes(), &upper, &kernels)?;
+    let solid = Solid::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)?;
+    let shell = Solid::with_kinematics(Shape::H8, UpdatedLagrangian, NeoHookean::Spatial)?;
+    let (solid, shell) = (
+        SolidPlugin::from(solid),
+        SolidPlugin::from(shell.incompatible()?),
+    );
+    let names = [&solid, &shell].map(|p| p.name().to_string());
+    let slab = data.add_block("slab", shape.num_nodes(), &lower, &[&names[0], "von_mises"])?;
+    let die = data.add_block("die", 8, &upper, &[&names[1], "von_mises"])?;
     let mut plugins = PluginManager::new();
-    plugins.add(solid)?.add(VonMisesPlugin)?;
+    plugins.add(solid)?.add(shell)?.add(VonMisesPlugin)?;
     plugins.setup(&mut data)?;
     for (elements, material) in [(&slab, SLAB), (&die, DIE)] {
         for (name, value) in ["youngs_modulus", "poisson_ratio"]
@@ -337,7 +303,7 @@ fn main() -> Result<()> {
         let held = (0..3).filter(|&c| bottom || (c == 1 && x[1].abs() < 1e-9));
         fixed.extend(held.map(|c| (data.dof(node, c), 0.0)));
     }
-    // The flat top moves down and along x.
+    // The two upper edges move down and along x.
     let top: Vec<usize> = (top.nodal_areas(&data).iter())
         .map(|a| a.0 as usize)
         .collect();
@@ -345,6 +311,11 @@ fn main() -> Result<()> {
     fixed.extend(top.iter().map(|&n| (data.dof(n, 2), 0.0)));
     let sideways = fixed.len();
     fixed.extend(top.iter().map(|&n| (data.dof(n, 0), 0.0)));
+
+    let lowest = (0..data.num_nodes())
+        .skip(first as usize)
+        .find(|&n| data.coords().entity(n).iter().all(|x| x.abs() < 1e-9))
+        .expect("the arc has an even number of cells");
 
     // Contact, before the assembler is created, because it adds fields
     let reach = 1.0 + args.press;
@@ -459,7 +430,8 @@ fn main() -> Result<()> {
                 }
             }
         }
-        let row = evaluate(&contact, goal, mu, total);
+        let bottom = -data.field(names::DISPLACEMENT)?.get(lowest, 2);
+        let row = evaluate(&contact, goal, bottom, mu, total);
         println!(
             "   P = {:.4}, Q = {:.4}",
             row.normal,
@@ -470,21 +442,22 @@ fn main() -> Result<()> {
     }
 
     println!(
-        "\n   step    down   slide         P         Q    Q / P  slip limit    area  largest p   \
+        "\n   step    down  bottom   slide         P         Q    Q / P  slip limit    area  largest p   \
          stick  slip  solves   PCG"
     );
     let mut table = std::fs::File::create(dir.join("forces.csv")).map_err(io_error)?;
     writeln!(
         table,
-        "step,down,slide,P,Q,slip_limit,area,largest_pressure,stick,slip,dissipated"
+        "step,down,bottom,slide,P,Q,slip_limit,area,largest_pressure,stick,slip,dissipated"
     )
     .map_err(io_error)?;
     for (i, r) in rows.iter().enumerate() {
         let (step, slipping) = (i + 1, r.stats.active - r.stats.stick);
         println!(
-            "{step:7}  {:6.3}  {:6.3}  {:8.4}  {:8.4}  {:7.4}  {:10.3}  {:6.2}  {:9.4}   {:5}  \
+            "{step:7}  {:6.3}  {:6.3}  {:6.3}  {:8.4}  {:8.4}  {:7.4}  {:10.3}  {:6.2}  {:9.4}   {:5}  \
              {slipping:4}  {:6}  {:4}",
             r.top[0],
+            r.bottom,
             r.top[1],
             r.normal,
             clean(r.drag, r.normal),
@@ -498,8 +471,9 @@ fn main() -> Result<()> {
         );
         writeln!(
             table,
-            "{step},{},{},{},{},{},{},{},{},{slipping},{}",
+            "{step},{},{},{},{},{},{},{},{},{},{slipping},{}",
             r.top[0],
+            r.bottom,
             r.top[1],
             r.normal,
             r.drag,
@@ -512,7 +486,8 @@ fn main() -> Result<()> {
         .map_err(io_error)?;
     }
     println!(
-        "   down, slide: how far the top of the die moved; P, Q: force down and along x\n   \
+        "   down, slide: how far the edges of the die moved; bottom: how far its lowest line sank\n   \
+ P, Q: force down and along x\n   \
          slip limit: friction relative to mu p, 1 when all slips; area: of the contact\n   \
          stick, slip: nodes, without friction all slip; solves: linear systems; PCG: their \
          iterations"
