@@ -449,13 +449,10 @@ fn main() -> Result<()> {
             println!(
                 "            {solve_ms:.0} ms, of which {amg_ms:.0} ms for the setup of the preconditioner"
             );
-            let sizes: Vec<_> = m.levels().iter().map(|l| l.rows.to_string()).collect();
-            println!(
-                "            {} levels with {} dofs, operator complexity {:.2}\n",
-                m.num_levels(),
-                sizes.join(", "),
-                m.operator_complexity()
-            );
+            for line in m.report().lines() {
+                println!("            {line}");
+            }
+            println!();
         }
         None => println!("            {solve_ms:.0} ms\n"),
     }
