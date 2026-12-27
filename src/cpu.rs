@@ -10,6 +10,7 @@ use crate::coloring::ColorPlan;
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::kernel::{ElementOutput, Stage};
+use crate::memory::{MemSpace, MemoryReport, vec_bytes};
 use crate::plugin::PluginManager;
 use crate::sparsity::{CsrMatrix, CsrPattern};
 use rayon::prelude::*;
@@ -222,6 +223,35 @@ impl CpuAssembler {
             pattern: self.pattern.clone(),
             values: values(&self.k),
         }
+    }
+    /// Host memory of the assembler, without the copies it hands out.
+    pub fn memory_report(&self) -> MemoryReport {
+        let mut m = MemoryReport::new("CPU assembler (host, f64)");
+        let p = &self.pattern;
+        let mut add = |name: &str, bytes, note: String| m.add(name, MemSpace::Host, bytes, note);
+        add(
+            "CSR pattern",
+            vec_bytes(&p.row_ptr) + vec_bytes(&p.col_idx),
+            format!("u32: {} rows, nnz = {}", p.nrows, p.nnz()),
+        );
+        add(
+            "scatter map",
+            vec_bytes(&self.map_ptr) + vec_bytes(&self.scatter),
+            format!("u32: {} entries", self.scatter.len()),
+        );
+        let elems = &self.colors.elems;
+        add(
+            "color lists",
+            vec_bytes(elems),
+            format!("u32: {}", elems.len()),
+        );
+        add(
+            "K values",
+            vec_bytes(&self.k),
+            format!("f64: {}", self.k.len()),
+        );
+        add("R", vec_bytes(&self.r), format!("f64: {}", self.r.len()));
+        m
     }
     /// Copy of the global residual `R = f_int - f_ext`.
     pub fn residual(&self) -> Vec<f64> {

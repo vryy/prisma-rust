@@ -22,7 +22,7 @@
 //!   format-neutral [`Model`], which builds the global data and plugins.
 //! * **Linear solver** ([`solver`]): preconditioned CG on the host, with
 //!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]), and GMRES. Direct
-//!   for symmetric indefinite systems ([`ldl::SparseLdl`]).
+//!   for symmetric indefinite systems ([`ldl::SparseLdl`]), or MINRES with AMG.
 //! * **Nonlinear solver** ([`newton`]): Newton-Raphson with line search;
 //!   [`statics`] applies it to the equilibrium of solids. The arc-length method
 //!   ([`arc_length`]) follows the path beyond limit points, for snap-through and

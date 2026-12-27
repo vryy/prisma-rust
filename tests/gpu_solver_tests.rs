@@ -1,7 +1,7 @@
-//! GPU PCG (Jacobi and SA-AMG preconditioning) against the host solver.
+//! GPU PCG and MINRES (Jacobi and SA-AMG preconditioning) against the host solver.
 #![allow(clippy::needless_range_loop)]
 use prisma::amg::{Amg, AmgOptions, Smoother};
-use prisma::gpu::{GpuContext, GpuPcg, GpuPreconditioner, Precision};
+use prisma::gpu::{GpuContext, GpuMinres, GpuPcg, GpuPreconditioner, Precision};
 use prisma::*;
 
 fn gpu() -> Option<GpuContext> {
@@ -121,6 +121,68 @@ fn gpu_amg_pcg_matches_host() {
         assert!(st.rel_residual <= 1e-10);
         assert!(rel_diff(&u, &u_cpu) < 1e-8);
         assert!(st.iterations <= 3 * s_cpu.iterations);
+    }
+}
+
+/// `K` minus a multiple of the unit matrix, with negative eigenvalues. MINRES solves it
+/// like the host, and conjugate gradients break down.
+#[test]
+fn gpu_minres_matches_host() {
+    let Some(ctx) = gpu() else { return };
+    let (data, mut k, rhs) = system(24, 4, 4);
+    let opts = AmgOptions {
+        max_coarse: 100,
+        indefinite: true,
+        ..Default::default()
+    };
+    let diagonal = k.diagonal();
+    let largest = diagonal.iter().fold(0.0, |m: f64, d| m.max(*d));
+    for (shift, negative) in [(0.0, false), (2e-3, true)] {
+        for i in (0..k.nrows()).filter(|&i| diagonal[i] != 1.0) {
+            let s = k.pattern.find(i, i).unwrap();
+            k.values[s] = diagonal[i] - shift * largest;
+        }
+        let f = ldl::SparseLdl::new(&k, 3).unwrap();
+        assert_eq!(f.negative() > 0, negative);
+        let mut exact = vec![0.0; k.nrows()];
+        f.solve_refined(&k, &rhs, &mut exact).unwrap();
+        let mut amg = Amg::for_model(&k, &data, &opts).unwrap();
+        assert!(amg.num_levels() >= 3);
+        let mut u = vec![0.0; k.nrows()];
+        let host = solver::minres_with(&k, &rhs, &mut u, &mut amg, 1e-9, 1000).unwrap();
+        assert!(rel_diff(&u, &exact) < 1e-7);
+        for prec in precisions(&ctx) {
+            for (name, jacobi) in [("AMG", false), ("Jacobi", true)] {
+                let pre = match jacobi {
+                    true => GpuPreconditioner::Jacobi,
+                    false => GpuPreconditioner::Amg(&amg),
+                };
+                let g = GpuMinres::new(&ctx, &k, pre, prec).unwrap();
+                let run = || {
+                    let mut u = vec![0.0; k.nrows()];
+                    let st = g.solve(&k, &rhs, &mut u, 1e-9, 50_000).unwrap();
+                    (st, u)
+                };
+                let (st, u) = run();
+                eprintln!(
+                    "{} negative, {prec:?} {name}: {} its (host AMG {}), {} device solves, {:.1e}",
+                    f.negative(),
+                    st.iterations,
+                    host.iterations,
+                    st.refinements,
+                    rel_diff(&u, &exact)
+                );
+                assert!(st.converged && st.rel_residual <= 1e-9);
+                assert!(rel_diff(&u, &exact) < 1e-6);
+                if !jacobi && prec == Precision::F64 {
+                    assert!(st.iterations <= host.iterations * 3 / 2);
+                }
+                assert!(jacobi || run().1 == u, "not reproducible");
+            }
+            let cg = GpuPcg::new(&ctx, &k, GpuPreconditioner::Amg(&amg), prec).unwrap();
+            let result = cg.solve(&k, &rhs, &mut vec![0.0; k.nrows()], 1e-10, 1000);
+            assert_eq!(result.is_err(), negative);
+        }
     }
 }
 

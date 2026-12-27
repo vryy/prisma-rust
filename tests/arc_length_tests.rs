@@ -302,6 +302,15 @@ fn arch_on_the_gpu() {
         let e = difference(&limits(&path), &limits(&host));
         eprintln!("{precision:?}: {} steps, {e:.1e}", path.len());
         assert!(e < max_error, "{precision:?}: {e:e}");
+        if precision == Precision::F64 {
+            // the linear solver on the GPU too
+            let mut minres = statics::solve_amg_minres_gpu(&ctx, precision);
+            let path = arch().follow(1.0, &opts, Some(&asm), &mut minres);
+            assert!(path.iter().all(|p| p.0.linear_iterations > 0));
+            let e = difference(&limits(&path), &limits(&host));
+            eprintln!("MINRES on the GPU: {} steps, {e:.1e}", path.len());
+            assert!(e < 1e-5, "{e:e}");
+        }
     }
 }
 
@@ -328,6 +337,54 @@ fn continues_from_a_given_state() {
         limit = s.limit;
     }
     assert!((limit.unwrap() / limits(&whole)[0] - 1.0).abs() < 1e-3);
+}
+
+/// Every part of the memory is counted, for each solver and assembler.
+#[test]
+fn memory_report_has_all_parts() {
+    use prisma::memory::MemSpace;
+    let ctx = GpuContext::new().ok().filter(|c| c.supports_f64());
+    let run = |gpu: Option<&GpuAssembler>, solver: &mut PathSolver| {
+        let mut b = arch();
+        let mut path = LoadPath::new(&mut b.data, &b.plugins, &b.fixed)
+            .unwrap()
+            .gpu(gpu)
+            .linear_solver(solver);
+        let s = path.step(&steps(0.05, 1.0)).unwrap();
+        // the first step also needs the tangent at the start
+        assert_eq!(
+            (s.solves, s.systems),
+            (s.iterations + 2, 2 * s.iterations + 2)
+        );
+        // one for each matrix, if there is one
+        if let Some((count, seconds, report)) = path.preconditioner_report() {
+            assert!(count == s.solves && seconds > 0.0 && report.contains("SA-AMG"));
+        }
+        assert_eq!(
+            path.preconditioner_report().is_some(),
+            s.linear_iterations > 0
+        );
+        let m = path.memory_report();
+        assert!(m.items.iter().all(|i| i.bytes > 0), "{m}");
+        (
+            m.items.len(),
+            m.total(MemSpace::Host),
+            m.total(MemSpace::Device),
+        )
+    };
+    let (items, direct, device) = run(None, &mut statics::solve_direct);
+    assert_eq!((items, device), (5, 0));
+    let n = arch().data.num_dofs();
+    // K and its symmetric part alone
+    assert!(direct > 2 * 8 * n * 10);
+    assert_eq!(run(None, &mut statics::solve_amg_minres).0, 5);
+    if let Some(ctx) = &ctx {
+        let b = arch();
+        let asm = GpuAssembler::with_precision(ctx, &b.data, &b.plugins, Precision::F64).unwrap();
+        let mut minres = statics::solve_amg_minres_gpu(ctx, Precision::F64);
+        let (items, _, device) = run(Some(&asm), &mut minres);
+        assert!(items == 8 && device > asm.device_bytes());
+    }
 }
 
 /// After an error the model is at the last point.

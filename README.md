@@ -17,7 +17,7 @@ src/
   constitutive.rs ConstitutiveLaw, MaterialPoint     – material interface (WGSL + optional f64 host twin)
   plugin.rs       Plugin, PluginManager              – registers fields and kernels
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
-                  GpuPcg (gpu/solver.rs)             – PCG + AMG V-cycle on the device
+                  GpuPcg, GpuMinres (gpu/solver.rs)  – PCG and MINRES + AMG V-cycle on the device
                   GpuGmres (gpu/gmres.rs)            – GMRES + multigrid for unsymmetric systems, setup and solution on the device
   cpu.rs          host assembly: serial reference and CpuAssembler (multithreaded)
   solver.rs       Dirichlet elimination, PCG, MINRES and GMRES with pluggable preconditioner (f64)
@@ -407,7 +407,7 @@ while path.load() < 1.0 {
 * **Method.** `|Δu| = Δs` (Crisfield's cylindrical form; `load_weight` adds the load). Each step starts along the tangent of the path in the direction of the last one. The step length adapts to the number of corrections, and a step that fails, or that turns by more than `max_turn`, is halved.
 * **Limit loads.** `step.limit` is the load factor at a limit point within the step, interpolated. For a finer path, reduce `max_step`, in units of the first step.
 * **Stability.** `step.negative` is the number of negative eigenvalues of `K`: 0 for a stable state. If it changes without a limit point, another path branches off there. `LoadPath` does not switch to it. For buckling, give the mesh or the load a small imperfection.
-* **Linear solver.** `K` is indefinite on unstable parts of the path, so conjugate gradients cannot be used. Two solvers for symmetric `K` are included, both on the CPU, and `linear_solver` takes any other:
+* **Linear solver.** `K` is indefinite on unstable parts of the path, so conjugate gradients cannot be used. Two solvers for symmetric `K` are included, and `linear_solver` takes any other. The second one also runs on the GPU, with the AMG setup on the CPU: `statics::solve_amg_minres_gpu(&ctx, Precision::F64)`. The times are for 2 CPU threads:
 
 | | `statics::solve_direct` (default) | `statics::solve_amg_minres` |
 |---|---|---|
@@ -421,6 +421,7 @@ while path.load() < 1.0 {
 * **f32.** Thin structures need `Precision::F64`. In f32, use `tol: 1e-4`; the limit loads of the arch in the tests are then off by 0.15 %.
 * **Limits.** Damage and other local softening may need a constraint on selected dofs, such as the crack opening; it is not included. The `prisma` program does not use the arc-length method, and `*STATIC, RIKS` is not read.
 * **Corrections and cuts.** Each step starts along the tangent, which is not yet an equilibrium. `step.iterations` counts the Newton corrections of displacement and load that follow, each with a new `K`; 3 to 5 are normal. `step.cuts` counts how often the step was halved and tried again, because it did not converge in `max_iter` corrections or turned by more than `max_turn`; 0 is normal. Many cuts mean that `first_load` or `max_step` is too large. The examples explain these columns in their output.
+* **Cost.** `step.linear_iterations` counts the MINRES iterations in the step; the examples print them for each step with `--minres`, and at the end the AMG hierarchy, from `path.preconditioner_report()`. `path.memory_report()` lists the memory of the model, assembler, `K` and linear solver on the host and the GPU; the examples print it at the end.
 
 Three classic benchmarks are included. They write the path to `target/<example>/path.csv`:
 
@@ -767,6 +768,21 @@ AMG iterations stay nearly flat under refinement: 19, 21 and 23 on a beam refine
 
 `AmgOptions` defaults suit elasticity. Raise `strength_threshold` to 0.02–0.1 for strongly anisotropic or stretched meshes. `Smoother::Chebyshev { degree: 1, .. }` is about 20 % cheaper on easy problems but much weaker on hard ones.
 
+### MINRES
+
+For symmetric matrices with eigenvalues of both signs, such as `K` past a limit point, where PCG breaks down. The preconditioner must stay positive definite, so build the AMG with `indefinite: true`, which changes only its coarsest solve:
+
+```rust
+let opts = amg::AmgOptions { indefinite: true, ..Default::default() };
+let mut amg = amg::Amg::for_model(&k, &data, &opts)?;
+let stats = solver::minres_with(&k, &rhs, &mut du, &mut amg, 1e-9, 1000)?;      // on the CPU
+let g = gpu::GpuMinres::new(&ctx, &k, gpu::GpuPreconditioner::Amg(&amg), Precision::F64)?;
+let stats = g.solve(&k, &rhs, &mut du, 1e-9, 1000)?;                            // on the GPU
+```
+
+* **Check `rel_residual`.** Both stop when round-off does not let the residual fall any more, which can be above the tolerance if `K` is almost singular.
+* **GPU.** `GpuMinres` shares the setup, V-cycle, batches and f32 refinement with [`GpuPcg`](#pcg-on-the-gpu). In f64 it needs about as many iterations as on the CPU, in f32 3 to 5 times as many if `K` has negative eigenvalues. Close to a limit point, refinement in f32 can fail.
+
 ### PCG on the GPU
 
 `gpu::GpuPcg` runs the PCG iteration on the device, with either preconditioner:
@@ -964,6 +980,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
 | GPU PCG (`tests/gpu_solver_tests.rs`) | f64 device AMG-PCG matches the host iteration count (±1) and solution (1e-8); f32 + refinement and Jacobi reach 1e-10 true residual; Chebyshev-relaxed coarse level and Jacobi smoother; bit-identical repeat solves |
+| GPU MINRES (`tests/gpu_solver_tests.rs`, `tests/arc_length_tests.rs`) | system with 11 negative eigenvalues, on which PCG breaks down: AMG and Jacobi, f32 and f64, equal LDLᵀ (1e-6); iterations as on the host in f64; bit-identical repeat solves; whole path of the arch with the limit loads of the direct solver (1e-5) |
 | SA-AMG (`tests/amg_tests.rs`) | rigid-body modes in ker K; `P_tent B_c = B` with orthonormal columns; symmetric SPD V-cycle for all smoothers; same solution as Jacobi-PCG and as the eliminated system; bit-identical on 1 and 3 threads |
 
 ## Memory footprint
@@ -973,6 +990,7 @@ Every major container reports its own allocation as a `MemoryReport`, which prin
 * `data.memory_report()`: connectivity and every field, including plugin fields (host, f64, allocated capacity).
 * `asm.memory_report()`: every GPU buffer, with one line per field in the field arena, the transient readback staging buffer and the assembler's host copy of the CSR pattern. `asm.device_bytes()` gives persistent device memory.
 * `k.memory_report("K")`: the downloaded CSR matrix.
+* `path.memory_report()`: everything a `LoadPath` holds, including its linear solver.
 * `memory::process_rss()`: current and peak resident memory of the process (Linux).
 
 Both cantilever examples print all of these at the end. For the 80×6×6 Hex8 mesh of `cantilever` (11,907 dofs):
@@ -992,7 +1010,7 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * Parallel means the threads of one GPU or one CPU. There is no domain decomposition across several GPUs or machines.
 * The PCG solve runs on the CPU or the GPU (`GpuPcg`), but the AMG setup and `apply_dirichlet` run on the host. `GpuPcg` therefore uploads K from the host instead of binding the assembler's device K. Applying Dirichlet conditions on the device would remove that round trip for Newton loops.
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
-* The solvers for the arc-length method run on the CPU. MINRES needs the same operations as `GpuPcg`, so it could run on the GPU too.
+* For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
 * Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean and [metal plasticity](#metal-plasticity). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.

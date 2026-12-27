@@ -11,7 +11,7 @@ pub mod gmres;
 pub mod solver;
 
 pub use gmres::{GmresStats, GpuGmres};
-pub use solver::{GpuCgStats, GpuPcg, GpuPreconditioner, GpuSolveStats};
+pub use solver::{GpuCgStats, GpuMinres, GpuPcg, GpuPreconditioner, GpuSolveStats};
 
 use crate::coloring::ColorPlan;
 use crate::data::GlobalData;
