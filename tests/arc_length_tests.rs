@@ -92,6 +92,23 @@ fn frame(n: usize) -> Body {
     b
 }
 
+/// Williams' toggle, as in `examples/snap_through.rs`, with a unit load.
+fn toggle(n: usize, rise: f64) -> Body {
+    let (span, height) = (12.943, 0.243);
+    let slope = rise / span;
+    let data = strip(2 * n, [2.0 * span, height], |s, d| {
+        [s, rise - slope * (s - span).abs() + d * slope.hypot(1.0)]
+    });
+    let ends =
+        (0..data.num_nodes()).filter(|&n| (data.coords().get(n, 0) - span).abs() > span - 1e-9);
+    let fixed = ends.flat_map(|n| [2 * n, 2 * n + 1]).collect();
+    let load = 2 * find(&data, [span, rise]) + 1;
+    let mut b = body(data, fixed, load, -1.0);
+    b.data.field_mut("youngs_modulus").unwrap().fill(1.03e7);
+    b.data.field_mut("thickness").unwrap().fill(0.753);
+    b
+}
+
 type Path = Vec<(PathStep, Vec<f64>)>;
 
 impl Body {
@@ -169,6 +186,29 @@ fn frame_matches_beam_theory() {
         b.fixed.iter().for_each(|f| r[f.0] = 0.0);
         assert!(max_abs(&r) < 1e-7, "{:e} at {}", max_abs(&r), s.load);
     }
+}
+
+/// Snap-through of a slender frame. The limit loads of a geometrically exact beam, from
+/// an independent integration, are 54.33 and 30.69. With a rise of 0.6 the frame buckles
+/// sideways first, which shows in the eigenvalues before the load falls.
+#[test]
+fn toggle_matches_beam_theory() {
+    let follow = |rise, end| {
+        toggle(20, rise).follow(end, &steps(4.0, 4.0), None, &mut statics::solve_direct)
+    };
+    let path = follow(0.5, 100.0);
+    let l = limits(&path);
+    assert_eq!(l.len(), 2, "{l:?}");
+    assert!(
+        (l[0] / 54.33 - 1.0).abs() < 0.01 && (l[1] / 30.69 - 1.0).abs() < 0.01,
+        "{l:?}"
+    );
+    for (s, _) in &path {
+        assert_eq!(s.negative, Some(usize::from(s.load_rate < 0.0)), "{s:?}");
+    }
+    let path = follow(0.6, 80.0);
+    let last = &path.last().unwrap().0;
+    assert!(limits(&path).is_empty() && last.load_rate > 0.0 && last.negative == Some(1));
 }
 
 /// Snap-through. The displacement under the load only grows, so `Statics` finds the same

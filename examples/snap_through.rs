@@ -1,36 +1,39 @@
-//! Snap-through: a shallow cylindrical roof under a point load at its centre, followed
-//! with the arc-length method.
+//! Snap-through: Williams' toggle frame, followed with the arc-length method.
 //!
-//! The classic benchmark for shells, see [1] and [2]: the two straight edges are
-//! hinged, the curved ones are free.
+//! Two slender bars that meet at a shallow angle, clamped at both ends, under a vertical
+//! force at the crown. A common benchmark for path following, after [1].
 //!
 //! ```text
 //!                  | P
-//!              _.--v--._            radius 2540 mm     length 508 mm
-//!          .-'           '-.        half angle 0.1     E = 3102.75 MPa   nu = 0.3
-//!         o                 o       thickness 12.7 mm
-//!       hinge             hinge
+//!              _.--v--._                 rise 0.5 in (0.386 in [1])
+//!      ||__.--'         '--.__||         section: height 0.243 in, width 0.753 in
+//!      ||                     ||         E = 1.03e7 psi   nu = 0.3
+//!        12.943 in   12.943 in
 //! ```
 //!
-//! At the limit load the roof becomes unstable and snaps through until it hangs. Under
-//! a given load it would jump there. The arc-length method finds the unstable states in
-//! between, on which the load falls.
+//! The force reaches a maximum, where the frame becomes unstable. Under a given load it
+//! would jump from there to a state in which it hangs. The arc-length method finds the
+//! states in between, in which the force falls while the crown goes on moving down. In
+//! `snap_back` the displacement turns back as well.
 //!
-//! With half the thickness, `--thickness 6.35`, the same roof also snaps *back*: the
-//! centre moves up again while the load falls, even below zero.
+//! With the rise of the original, `--rise 0.386`, the force falls only by 8 %; the default
+//! makes the snap-through clearer. From a rise of about 0.55 the frame would buckle
+//! sideways before it snaps through. The number of negative eigenvalues shows that: it
+//! gets 1 while the load still rises. The path itself stays symmetric, as nothing pushes
+//! the frame sideways.
 //!
-//! A quarter of the roof is modelled with one layer of 27-node hexahedra, with finite
-//! rotation (total Lagrangian, St. Venant-Kirchhoff). The hinges are at mid-surface.
+//! The mesh has 8-node elements in plane stress, with finite rotation (total Lagrangian,
+//! St. Venant-Kirchhoff). For comparison the program prints the limit points of a
+//! geometrically exact beam. They come from integrating the beam's differential equations
+//! numerically, independent of this library.
 //!
-//! [1] Sabir and Lock, The application of finite elements to the large deflection
-//!     geometrically nonlinear behaviour of cylindrical shells, (1972)
-//! [2] Sze, Liu and Lo, Popular benchmark problems for geometric nonlinear analysis of
-//!     shells, (2004)
+//! [1] Williams, An approach to the non-linear behaviour of the members of a rigid
+//!     jointed plane framework with finite deflections, (1964)
 //!
-//! Run: `cargo run --release --example snap_through [elements per edge]
-//! [--thickness <mm>] [--step <first load>] [--cpu] [--minres] [--vtk]`
+//! Run: `cargo run --release --example snap_through [elements per bar] [--rise <in>]
+//! [--step <first load>] [--cpu] [--minres] [--vtk]`
 //!
-//! Writes `target/snap_through/path.csv`, with the load and the deflection of the centre,
+//! Writes `target/snap_through/path.csv`, with the load and the deflection of the crown,
 //! and `path.vtk`, or with `--vtk` a file for every step.
 
 #[path = "common/path.rs"]
@@ -38,83 +41,89 @@ mod path;
 
 use path::{Args, follow};
 use prisma::arc_length::ArcLengthOptions;
-use prisma::elements::{Shape, SolidPlugin};
+use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::materials::StVenantKirchhoff;
 use prisma::*;
 
-const RADIUS: f64 = 2540.0;
-const HALF_ANGLE: f64 = 0.1;
-const HALF_LENGTH: f64 = 254.0;
-/// The path ends at this load, in N on the whole roof.
-const LOAD: f64 = 3000.0;
+/// Horizontal length of one bar.
+const SPAN: f64 = 12.943;
+const HEIGHT: f64 = 0.243;
+const WIDTH: f64 = 0.753;
+/// Of the exact beam: rise, and load and deflection of the crown at the two limits.
+const BEAM: [(f64, [(f64, f64); 2]); 2] = [
+    (0.386, [(33.87, 0.232), (31.28, 0.392)]),
+    (0.5, [(54.33, 0.232), (30.69, 0.567)]),
+];
 
 fn main() -> Result<()> {
-    let (mut thickness, mut first) = (12.7, 100.0);
-    let args = Args::parse(8, |name, v| {
+    let (mut rise, mut first) = (0.5, None);
+    let args = Args::parse(40, |name, v| {
         match name {
-            "--thickness" => thickness = v,
-            "--step" => first = v,
+            "--rise" => rise = v,
+            "--step" => first = Some(v),
             _ => return false,
         }
         true
     });
+    // the path ends at about twice the first limit load
+    let end = 120.0 * (rise / 0.5f64).powi(2);
 
-    // angle from the crown, position along the axis, distance from the inner surface
+    // one row of elements along both bars, with vertical end sections
     let n = args.cells;
-    let size = [HALF_ANGLE, HALF_LENGTH, thickness];
-    let (mut coords, conn) = mesh_gen::box_mesh(Shape::H27, [n, n, 1], size);
+    let size = [2.0 * SPAN, HEIGHT, 0.0];
+    let (mut coords, conn) = mesh_gen::box_mesh(Shape::Q8, [2 * n, 1, 0], size);
+    let slope = rise / SPAN;
     let mut fixed = Vec::new();
-    let mut centre = None;
-    for (i, x) in coords.chunks_mut(3).enumerate() {
-        let (angle, y, r) = (x[0], x[1], x[2] - thickness / 2.0);
-        let middle = r.abs() < 1e-9 * thickness;
-        if angle < 1e-9 {
-            fixed.push((3 * i, 0.0)); // symmetry
+    let mut crown = None;
+    for (i, x) in coords.chunks_mut(2).enumerate() {
+        let from_crown = (x[0] - SPAN).abs();
+        let d = x[1] - HEIGHT / 2.0;
+        if from_crown > SPAN - 1e-9 {
+            fixed.extend([(2 * i, 0.0), (2 * i + 1, 0.0)]);
         }
-        if y < 1e-9 {
-            fixed.push((3 * i + 1, 0.0)); // symmetry
+        if from_crown + d.abs() < 1e-9 {
+            crown = Some(i);
         }
-        if angle < 1e-9 && y < 1e-9 && middle {
-            centre = Some(i);
-        }
-        if angle > HALF_ANGLE - 1e-9 && middle {
-            fixed.retain(|f| f.0 / 3 != i);
-            fixed.extend([0, 1, 2].map(|c| (3 * i + c, 0.0))); // hinge
-        }
-        x[0] = (RADIUS + r) * angle.sin();
-        x[2] = (RADIUS + r) * angle.cos() - RADIUS;
+        x[1] = rise - slope * from_crown + d * slope.hypot(1.0);
     }
-    let centre = centre.expect("node at the centre");
+    let crown = crown.expect("node at the crown");
 
-    let plugin =
-        SolidPlugin::with_kinematics(Shape::H27, TotalLagrangian, StVenantKirchhoff::Material)?;
+    let solid = Solid::with_kinematics(Shape::Q8, TotalLagrangian, StVenantKirchhoff::Material)?;
+    let plugin = SolidPlugin::from(solid.plane_stress()?);
     let kernel = plugin.name().to_string();
     let mut plugins = PluginManager::new();
     plugins.add(plugin)?;
-    let mut data = GlobalData::new(3, 3, coords)?;
-    data.add_block("roof", 27, &conn, &[&kernel])?;
+    let mut data = GlobalData::new(2, 2, coords)?;
+    data.add_block("frame", 8, &conn, &[&kernel])?;
     plugins.setup(&mut data)?;
-    data.field_mut("youngs_modulus")?.fill(3102.75);
+    data.field_mut("youngs_modulus")?.fill(1.03e7);
     data.field_mut("poisson_ratio")?.fill(0.3);
-    let load = data.dof(centre, 2);
-    data.field_mut(names::EXTERNAL_FORCE)?.data[load] = -LOAD / 4.0;
+    data.field_mut("thickness")?.fill(WIDTH);
+    let load = data.dof(crown, 1);
+    data.field_mut(names::EXTERNAL_FORCE)?.data[load] = -end;
 
     let opts = ArcLengthOptions {
-        first_load: first / LOAD,
-        max_step: 5.0,
+        first_load: first.map_or(0.03, |f| f / end),
+        max_step: 4.0,
         ..Default::default()
     };
-    println!("roof      : thickness {thickness} mm, quarter model, load on the whole roof in N");
-    let dofs = [("down", load, -1.0)];
+    println!("frame     : rise {rise} in, load in lb, deflection in in");
+    let dofs = [("down", load, -1.0), ("sideways", data.dof(crown, 0), 1.0)];
     follow(
         "snap_through",
         &args,
         &mut data,
         &plugins,
         &fixed,
-        LOAD,
+        end,
         &dofs,
         &opts,
     )?;
+    if let Some((_, [a, b])) = BEAM.iter().find(|b| (b.0 - rise).abs() < 1e-9) {
+        println!(
+            "\nbeam theory: limit loads {} and {}, at deflections of {} and {}",
+            a.0, b.0, a.1, b.1
+        );
+    }
     Ok(())
 }

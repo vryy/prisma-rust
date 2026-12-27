@@ -421,13 +421,14 @@ while path.load() < 1.0 {
 * **Limits.** Damage and other local softening may need a constraint on selected dofs, such as the crack opening; it is not included. The `prisma` program does not use the arc-length method, and `*STATIC, RIKS` is not read.
 * **Corrections and cuts.** Each step starts along the tangent, which is not yet an equilibrium. `step.iterations` counts the Newton corrections of displacement and load that follow, each with a new `K`; 3 to 5 are normal. `step.cuts` counts how often the step was halved and tried again, because it did not converge in `max_iter` corrections or turned by more than `max_turn`; 0 is normal. Many cuts mean that `first_load` or `max_step` is too large. The examples explain these columns in their output.
 
-Two classic benchmarks are included. Both write the path to `target/<example>/path.csv`:
+Three classic benchmarks are included. They write the path to `target/<example>/path.csv`:
 
 | Example | Limit loads | Reference |
 |---|---|---|
 | `snap_back`: Lee's frame, Q8 in plane stress | 1.865, −0.924 | 1.856, −0.941: geometrically exact beam, integrated independently. The difference is due to the thickness; with half of it, it is 0.2 % and 0.6 % |
-| `snap_through`: hinged cylindrical roof, H27, 12.7 mm | 2208 N, 524 N | with 16×16 instead of 8×8 elements 2200 N, 530 N |
-| `snap_through --thickness 6.35`, which also snaps back | 588 N, −384 N | with 16×16 elements 583 N, −383 N |
+| `snap_through`: Williams' toggle, two slender bars, Q8 in plane stress | 54.25 lb, 30.74 lb | 54.33 lb, 30.69 lb: the same beam theory |
+| `cylindrical_roof`: hinged roof in 3-D, H27, 12.7 mm | 2208 N, 524 N | with 16×16 instead of 8×8 elements 2200 N, 530 N |
+| `cylindrical_roof --thickness 6.35`, which also snaps back | 588 N, −384 N | with 16×16 elements 583 N, −383 N |
 
 ## Cahn–Hilliard phase field
 
@@ -593,7 +594,8 @@ cargo run --release --example cantilever -- --shape h20  # another element, see 
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
 cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --shape, --small-strain, --steps, --elongation, --no-line-search, --f32, --cpu)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--shape, --small-strain, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
-cargo run --release --example snap_through         # cylindrical roof, arc-length method (--thickness 6.35 also snaps back; elements per edge, --step, --cpu, --minres, --vtk)
+cargo run --release --example snap_through         # slender frame, arc-length method (elements per bar, --rise, --step, --cpu, --minres, --vtk)
+cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; elements per edge, --step, --cpu, --minres, --vtk)
 cargo run --release --example snap_back            # Lee's frame, arc-length method (elements per bar, --step, --cpu, --minres, --vtk)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
@@ -868,7 +870,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Displacement patch test (arbitrary linear field, distorted hexes) | nodal error < 1e-4 · u_max, uniform stress, interior R ≈ 0 |
 | Large bending (`examples/cantilever_finite_strain.rs`, 80×4×4, PL²/EI = 10) | tip deflection 0.8221 L; beam theory with axial stretch and shear 0.8225 L, elastica 0.8106 L |
 | Nonlinear statics (`tests/statics_tests.rs`, `tests/inp_cli_tests.rs`) | bending by 0.8 L in one increment with line search equals 40 increments of full steps (1e-7), also from an input file; GPU matches CPU (1e-3 in f32, 1e-7 in f64); linear problems take the same steps as without; stretching by 10 % with prescribed displacements gives the same in 1 and 5 increments |
-| Arc-length method (`tests/arc_length_tests.rs`, `src/arc_length.rs`) | truss with a spring: closed form of the path and its limit loads, snap-through and snap-back; Lee's frame: limit loads within 1 % and 2.5 % of a geometrically exact beam, one negative eigenvalue exactly where the load falls; arch: every state equals the one `Statics` finds with the displacement prescribed (1e-6), and the reaction is the load; same limit loads for other step lengths, constraints and MINRES (0.2 %); GPU matches CPU (1.5e-3 in f32, 1e-12 in f64); a failed step restores the state |
+| Arc-length method (`tests/arc_length_tests.rs`, `src/arc_length.rs`) | truss with a spring: closed form of the path and its limit loads, snap-through and snap-back; Williams' toggle: limit loads within 1 % of the beam; Lee's frame: limit loads within 1 % and 2.5 % of a geometrically exact beam, one negative eigenvalue exactly where the load falls; arch: every state equals the one `Statics` finds with the displacement prescribed (1e-6), and the reaction is the load; same limit loads for other step lengths, constraints and MINRES (0.2 %); GPU matches CPU (1.5e-3 in f32, 1e-12 in f64); a failed step restores the state |
 | Indefinite solvers (`src/ldl.rs`, `tests/arc_length_tests.rs`) | number of negative eigenvalues; MINRES equals LDLᵀ where PCG breaks down; bit-identical on 1 and 3 threads |
 | Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
