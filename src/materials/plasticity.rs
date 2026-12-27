@@ -61,7 +61,7 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::StrainMeasure;
 use crate::materials::LinearElastic;
-use crate::tensor::{Mat3, cofactor, det, eigen_symmetric, mat3, mul, transpose};
+use crate::tensor::{EIGEN_WGSL, Mat3, cofactor, det, eigen_symmetric, mat3, mul, transpose};
 use std::ops::Range;
 
 /// Yield stress as a function of the plastic strain, its rate and the
@@ -503,46 +503,6 @@ fn pl_outer(v: vec3<real>, w: vec3<real>) -> mat3x3<real> {
     return mat3x3<real>(v * w.x, v * w.y, v * w.z);
 }
 
-// Eigenvalues of the symmetric matrix *a on its diagonal, eigenvectors in the
-// columns of the result: cyclic Jacobi method.
-fn pl_eigen(a: ptr<function, mat3x3<real>>) -> mat3x3<real> {
-    var v = mat3x3<real>(vec3<real>(1.0, 0.0, 0.0), vec3<real>(0.0, 1.0, 0.0), vec3<real>(0.0, 0.0, 1.0));
-    var size = real(0.0);
-    for (var i = 0u; i < 3u; i++) { for (var j = 0u; j < 3u; j++) { size = max(size, abs((*a)[i][j])); } }
-    let small = 0.01 * REAL_EPSILON * size;
-    for (var sweep = 0u; sweep < 12u; sweep++) {
-        var done = true;
-        for (var k = 0u; k < 3u; k++) {
-            let p = select(0u, 1u, k == 2u);
-            let q = select(2u, 1u, k == 0u);
-            let g = (*a)[p][q];
-            if (!(abs(g) > small)) { continue; }
-            done = false;
-            let y = 0.5 * ((*a)[q][q] - (*a)[p][p]) / g;
-            let t = select(real(-1.0), real(1.0), y >= 0.0) / (abs(y) + sqrt(y * y + 1.0));
-            let c = 1.0 / sqrt(t * t + 1.0);
-            let s = t * c;
-            let r = 3u - p - q;
-            let arp = (*a)[r][p];
-            let arq = (*a)[r][q];
-            (*a)[p][p] -= t * g;
-            (*a)[q][q] += t * g;
-            (*a)[p][q] = 0.0;
-            (*a)[q][p] = 0.0;
-            (*a)[r][p] = c * arp - s * arq;
-            (*a)[p][r] = (*a)[r][p];
-            (*a)[r][q] = s * arp + c * arq;
-            (*a)[q][r] = (*a)[r][q];
-            let vp = v[p];
-            let vq = v[q];
-            v[p] = c * vp - s * vq;
-            v[q] = s * vp + c * vq;
-        }
-        if (done) { break; }
-    }
-    return v;
-}
-
 fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     let e = (*mp).elem;
     let E = youngs_modulus_get(e, 0u);
@@ -565,7 +525,7 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     let cp = mat3x3<real>(vec3<real>(z[0], z[3], z[5]), vec3<real>(z[3], z[1], z[4]), vec3<real>(z[5], z[4], z[2]));
     var a = b * e2 + f * cp * transpose(f);
     a = 0.5 * (a + transpose(a));
-    let n = pl_eigen(&a);
+    let n = eigen_symmetric(&a);
     let be = vec3<real>(a[0][0], a[1][1], a[2][2]);
     if (!(j > 0.0 && dm > 0.0 && min(be.x, min(be.y, be.z)) > -1.0)) {   // inverted: not finite
         for (var i = 0u; i < 6u; i++) { (*mp).stress[i] = -1.0 / max(min(j, real(0.0)), real(0.0)); }
@@ -909,9 +869,10 @@ impl<F: FlowStress> ConstitutiveLaw for MetalPlasticity<F> {
             false => ("real(0.0)", "", "    return 0.0;"),
         };
         format!(
-            "const MAX_RETURN_ITER: u32 = {MAX_RETURN_ITER}u;\n{}{}{}",
+            "const MAX_RETURN_ITER: u32 = {MAX_RETURN_ITER}u;\n{}{}{}{}",
             self.flow.wgsl(),
             HELPERS_WGSL.replace("PL_HEAT", heat),
+            if self.finite { EIGEN_WGSL } else { "" },
             law.replace("PL_STORE_RISE", store).replace("PL_RISE", rise),
         )
     }

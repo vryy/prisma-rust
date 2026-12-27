@@ -1,14 +1,20 @@
-//! SA-AMG-preconditioned CG for the nonlinear statics examples, with a summary of
-//! its work and of the memory of the whole simulation.
+//! SA-AMG-preconditioned CG or GMRES for the nonlinear statics examples, with a summary
+//! of its work and of the memory of the whole simulation.
 
 use prisma::amg::{Amg, AmgOptions};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
+use prisma::ilu::{BlockIlu, IluPattern};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::*;
 use std::time::Instant;
 
-/// SA-AMG-PCG on the GPU or the CPU, with what it did.
+/// SA-AMG-PCG on the GPU or the CPU, or GMRES on the CPU, with what it did.
 pub struct Solver<'a> {
+    /// GMRES instead of CG, for an unsymmetric `K`.
+    gmres: bool,
+    /// Precondition GMRES with this incomplete LU. AMG is then for systems on which that
+    /// fails.
+    ilu: Option<Ilu>,
     /// Device for the linear solves; `None` solves on the CPU.
     gpu: Option<(&'a GpuContext, Precision)>,
     num_bc: usize,
@@ -17,6 +23,26 @@ pub struct Solver<'a> {
     memory: MemoryReport,
     gpu_memory: Option<MemoryReport>,
     totals: Totals,
+}
+
+/// Level of fill of the incomplete LU.
+const FILL: usize = 2;
+
+#[derive(Default)]
+struct Ilu {
+    pattern: Option<IluPattern>,
+    solves: usize,
+    failed: usize,
+    iterations: usize,
+    seconds: f64,
+}
+
+impl Ilu {
+    fn add_memory(&self, report: &mut MemoryReport) {
+        let (pattern, values) = (self.pattern.as_ref()).map_or((0, 0), |p| p.memory_bytes());
+        report.add("ILU pattern", MemSpace::Host, pattern, "");
+        report.add("ILU factors", MemSpace::Host, values, "f64");
+    }
 }
 
 /// Sums over all linear solves, failed load steps included.
@@ -35,6 +61,8 @@ impl<'a> Solver<'a> {
     /// `num_bc` is the number of prescribed dofs, for the memory report.
     pub fn new(gpu: Option<(&'a GpuContext, Precision)>, num_bc: usize) -> Self {
         Self {
+            gmres: false,
+            ilu: None,
             gpu,
             num_bc,
             amg_report: String::new(),
@@ -43,8 +71,21 @@ impl<'a> Solver<'a> {
             totals: Totals::default(),
         }
     }
-    /// Solves `k du = rhs`; returns the CG iterations. Fails if `k` is not
-    /// positive definite.
+    /// GMRES on the CPU, for materials with an unsymmetric tangent, with an incomplete LU
+    /// or AMG.
+    #[allow(dead_code)] // not every example needs it
+    pub fn gmres(ilu: bool, num_bc: usize) -> Self {
+        Self {
+            gmres: true,
+            ilu: ilu.then(Ilu::default),
+            ..Self::new(None, num_bc)
+        }
+    }
+    fn method(&self) -> &'static str {
+        if self.gmres { "GMRES" } else { "CG" }
+    }
+    /// Solves `k du = rhs`; returns the iterations. CG fails if `k` is not positive
+    /// definite.
     pub fn solve(
         &mut self,
         k: &CsrMatrix,
@@ -53,12 +94,18 @@ impl<'a> Solver<'a> {
         du: &mut [f64],
     ) -> Result<usize> {
         let (rtol, max_iter) = (1e-8, 2000);
+        if let Some(its) = self.solve_ilu(k, data, rhs, du, rtol) {
+            return Ok(its);
+        }
         let t = Instant::now();
         let mut amg = Amg::for_model(k, data, &AmgOptions::default())?;
         self.totals.solves += 1;
         self.totals.amg_setup += t.elapsed().as_secs_f64();
         self.amg_report = amg.report().to_string();
-        self.memory = solver_memory(k, &amg, self.num_bc, self.gpu.is_some());
+        self.memory = solver_memory(k, &amg, self.num_bc, self.gpu.is_some(), self.gmres);
+        if let Some(ilu) = &self.ilu {
+            ilu.add_memory(&mut self.memory);
+        }
 
         let its = if let Some((ctx, precision)) = self.gpu {
             let t = Instant::now();
@@ -79,7 +126,12 @@ impl<'a> Solver<'a> {
             st.iterations
         } else {
             let t = Instant::now();
-            let st = solver::pcg_with(k, rhs, du, &mut amg, rtol, max_iter);
+            let solve = if self.gmres {
+                solver::gmres_with
+            } else {
+                solver::pcg_with
+            };
+            let st = solve(k, rhs, du, &mut amg, rtol, max_iter);
             self.totals.iteration += t.elapsed().as_secs_f64();
             st?.iterations
         };
@@ -87,13 +139,63 @@ impl<'a> Solver<'a> {
         Ok(its)
     }
 
+    /// `None` if there is no ILU, or if it fails; `du` is then zero.
+    fn solve_ilu(
+        &mut self,
+        k: &CsrMatrix,
+        data: &GlobalData,
+        rhs: &[f64],
+        du: &mut [f64],
+        rtol: f64,
+    ) -> Option<usize> {
+        let ilu = self.ilu.as_mut()?;
+        let t = Instant::now();
+        let block = data.ndof_per_node;
+        let pattern = (ilu.pattern).get_or_insert_with(|| IluPattern::new(&k.pattern, block, FILL));
+        let result = BlockIlu::new(pattern, k)
+            .and_then(|mut m| solver::gmres_with(k, rhs, du, &mut m, rtol, 500));
+        ilu.solves += 1;
+        ilu.seconds += t.elapsed().as_secs_f64();
+        let Ok(stats) = result else {
+            ilu.failed += 1;
+            du.fill(0.0);
+            return None;
+        };
+        ilu.iterations += stats.iterations;
+        if self.totals.solves == 0 {
+            // AMG, if it is ever used, replaces this
+            self.memory = MemoryReport::new("Global stiffness K + solver");
+            self.memory.extend(k.memory_report(""));
+            let bytes = (solver::GMRES_RESTART + 6) * k.nrows() * 8;
+            let name = "R, rhs, du, GMRES vectors";
+            self.memory.add(name, MemSpace::Host, bytes, "f64");
+            ilu.add_memory(&mut self.memory);
+        }
+        Some(stats.iterations)
+    }
+
     /// Prints iterations, times and the last AMG hierarchy.
     pub fn print_summary(&self) {
         let n = &self.totals;
+        if let Some(ilu) = &self.ilu {
+            let solved = ilu.solves - ilu.failed;
+            println!(
+                "ILU({FILL})  : {} linear solves, {} GMRES iterations ({:.0} per solve), {:.2} s; {} failed",
+                ilu.solves,
+                ilu.iterations,
+                ilu.iterations as f64 / solved.max(1) as f64,
+                ilu.seconds,
+                ilu.failed
+            );
+            if n.solves == 0 {
+                return;
+            }
+        }
         println!(
-            "AMG     : {} linear solves, {} CG iterations ({:.0} per solve)",
+            "AMG     : {} linear solves, {} {} iterations ({:.0} per solve)",
             n.solves,
             n.cg,
+            self.method(),
             n.cg as f64 / n.solves as f64
         );
         print!("          AMG setup {:.2} s, ", n.amg_setup);
@@ -169,13 +271,22 @@ impl<'a> Solver<'a> {
 }
 
 /// Host memory of one Newton iteration's linear system and its solver.
-fn solver_memory(k: &CsrMatrix, amg: &Amg, num_bc: usize, gpu_solve: bool) -> MemoryReport {
+fn solver_memory(
+    k: &CsrMatrix,
+    amg: &Amg,
+    num_bc: usize,
+    gpu_solve: bool,
+    gmres: bool,
+) -> MemoryReport {
     let n = k.nrows();
     let mut m = k.memory_report("Global stiffness K + solver");
     let vectors = [
         ("R, rhs, du", 3, "f64"),
         if gpu_solve {
             ("refinement vectors", 2, "f64: r, c")
+        } else if gmres {
+            let basis = solver::GMRES_RESTART + 1;
+            ("GMRES work vectors", basis + 2, "f64: basis, r, z; at most")
         } else {
             ("PCG work vectors", 4, "f64: r, z, p, Ap")
         },
