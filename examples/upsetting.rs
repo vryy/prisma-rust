@@ -1,0 +1,310 @@
+//! Upsetting of a steel cylinder between two rigid plates: large plastic strain
+//! with the Johnson-Cook model, its dependence on speed, and the heat of the
+//! plastic work.
+//!
+//! The plates stick to the cylinder, so that it
+//! bulges, or slide without friction (`--slide`), so that it stays a cylinder.
+//! The latter has the closed form printed as `uniform`, the force
+//! `sigma_y(p) A h0 / h` at the strain `p = ln(h0 / h)`.
+//!
+//! `--shape` is `q8r` (default), `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
+//! or in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`,
+//! `h27r`, `t4`, `t10`, `t10r`. `r` is reduced integration and `i` incompatible modes.
+//! Fully integrated linear elements (`q4`, `hex8`, `t4`) and `t10r` are too stiff in
+//! plastic flow. `q4i` and `h8i` fail at the rim of a sticking plate,
+//! also with small increments: they solve for their modes from zero every time, which
+//! no longer converges where the strain concentrates.
+//!
+//! `--small-strain` uses small strain: the strain is `1 - h / h0` and the growing area
+//! does not count, so `uniform` is `sigma_y(1 - h / h0) A`.
+//!
+//! There is no contact: in reality the bulging side rolls onto the plate and makes
+//! the face larger. Here it does not, which is noticeable from a reduction of about
+//! 20 % on (sticking then lowers the force instead of raising it), and beyond 30 %
+//! the side passes through the plate.
+//!
+//! The simulation is quasi-static. The speed enters through the yield stress
+//! only, there is no inertia. The heat stays where it is produced (adiabatic).
+//!
+//! Run: `cargo run --release --example upsetting [cells] [--shape <name>] [--small-strain] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu]`
+//!
+//! `cells` along the radius, default 8, in 3-D 3, and twice that for linear elements.
+//! `--rate` is the nominal strain rate, plate speed over height; default 1000.
+//! `--reduction` is that of the height, default 0.2, in `--steps` (40) increments.
+//! `--isothermal` turns the heating off. `--mises` uses classical von Mises
+//! plasticity instead, with a table of the Johnson-Cook curve at the reference
+//! rate and temperature.
+//!
+//! Increments are solved with Newton's method with line search (turned off by
+//! `--no-line-search`) and SA-AMG-preconditioned CG, assembled and solved on the GPU,
+//! or with `--cpu` on the CPU. Prints the residual, the step length and the CG
+//! iterations of every Newton iteration, and at the end the results, a summary of the
+//! solvers and the memory footprint. Writes `upsetting.vtk`.
+
+#[path = "common/amg_pcg.rs"]
+mod amg_pcg;
+#[path = "common/cylinder.rs"]
+mod cylinder;
+#[path = "common/newton_log.rs"]
+mod newton_log;
+
+use amg_pcg::Solver;
+use cylinder::Element;
+use newton_log::NewtonLog;
+use prisma::elements::SolidPlugin;
+use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters};
+use prisma::statics::{LineSearch, Statics, StaticsOptions};
+use prisma::*;
+use std::time::Instant;
+
+/// Radius and half the height, mm.
+const RADIUS: f64 = 5.0;
+const HEIGHT: f64 = 7.5;
+/// 4340 steel (Johnson and Cook, 1983) in mm, N, s, K, t; stresses in MPa.
+const STEEL: JohnsonCookParameters = JohnsonCookParameters {
+    a: 792.0,
+    b: 510.0,
+    n: 0.26,
+    c: 0.014,
+    rate0: 1.0,
+    m: 1.03,
+    reference_temperature: 293.0,
+    melting_temperature: 1793.0,
+};
+const YOUNG: f64 = 200e3;
+const POISSON: f64 = 0.29;
+const DENSITY: f64 = 7.83e-9;
+const SPECIFIC_HEAT: f64 = 477e6;
+
+fn flag(name: &str) -> bool {
+    std::env::args().any(|a| a == name)
+}
+fn option(name: &str, default: f64) -> Result<f64> {
+    let mut args = std::env::args().skip_while(|a| a != name);
+    if args.next().is_none() {
+        return Ok(default);
+    }
+    let value = args.next().and_then(|v| v.parse().ok());
+    (value.filter(|v| *v > 0.0))
+        .ok_or_else(|| Error::Input(format!("{name} needs a positive number")))
+}
+fn max(data: &GlobalData, field: &str) -> f64 {
+    data.field(field)
+        .map_or(0.0, |f| f.data.iter().copied().fold(0.0, f64::max))
+}
+
+fn main() -> Result<()> {
+    let shape = Element::from_args()?;
+    let n: usize = (std::env::args().nth(1))
+        .and_then(|a| a.parse().ok())
+        .unwrap_or(match (shape.dim(), shape.default_cells()) {
+            (2, 5) => 8,
+            (2, _) => 16,
+            (_, n) => n,
+        });
+    let rate = option("--rate", 1000.0)?;
+    let reduction = option("--reduction", 0.2)?;
+    let steps = option("--steps", 40.0)? as usize;
+    let (slide, mises) = (flag("--slide"), flag("--mises"));
+    if reduction >= 1.0 || n == 0 || steps == 0 {
+        return Err(Error::Input("no cells or steps, or nothing left".into()));
+    }
+
+    // material and element
+    const POINTS: usize = 40;
+    let table = IsotropicHardening::table(POINTS);
+    let element = match mises {
+        true => shape.build(table)?,
+        false => shape.build(JohnsonCook)?,
+    };
+    let kernel = ElementKernel::name(&element).to_string();
+
+    let (rows, dim) = ((n as f64 * HEIGHT / RADIUS).round() as usize, shape.dim());
+    let height = |row: f64| HEIGHT * row / rows as f64;
+    let (coords, conn) = shape.mesh(n, rows, height, |_| RADIUS);
+    let mut data = GlobalData::new(dim, dim, coords)?;
+    let commit = format!("{kernel}_commit"); // accepts the plastic strain after each step
+    let elems = data.add_block(
+        "cylinder",
+        shape.num_nodes(),
+        &conn,
+        &[&kernel, &commit, "von_mises"],
+    )?;
+    let mut plugins = PluginManager::new();
+    plugins
+        .add(SolidPlugin::from(element))?
+        .add(plugins::VonMisesPlugin)?;
+    plugins.setup(&mut data)?;
+    data.field_mut("youngs_modulus")?.fill(YOUNG);
+    data.field_mut("poisson_ratio")?.fill(POISSON);
+    let dt = reduction / steps as f64 / rate;
+    if mises {
+        // closely spaced at the start, where the curve is steep
+        let curve: Vec<(f64, f64)> = (0..POINTS)
+            .map(|i| 3.0 * (i as f64 / (POINTS - 1) as f64).powi(5))
+            .map(|p| (STEEL.a + STEEL.b * p.powf(STEEL.n), p))
+            .collect();
+        table.set_curve(&mut data, elems, &curve)?;
+    } else {
+        STEEL.apply(&mut data, elems)?;
+        data.field_mut("temperature")?
+            .fill(STEEL.reference_temperature);
+        data.field_mut("time_increment")?.fill(dt);
+        data.field_mut("density")?.fill(DENSITY);
+        data.field_mut("specific_heat")?.fill(SPECIFIC_HEAT);
+        let beta = if flag("--isothermal") { 0.0 } else { 0.9 };
+        data.field_mut("inelastic_heat_fraction")?.fill(beta);
+    }
+
+    // device
+    let ctx = match flag("--cpu") {
+        true => None,
+        false => GpuContext::new()
+            .inspect_err(|e| println!("{e}; using the CPU"))
+            .ok(),
+    };
+    let precision = match &ctx {
+        Some(c) if !c.supports_f64() || flag("--f32") => Precision::F32,
+        _ => Precision::F64,
+    };
+    let asm = (ctx.as_ref())
+        .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
+        .transpose()?;
+    let device = (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe());
+    println!("device  : {device} [{precision:?}]");
+    println!(
+        "mesh    : {} {kernel} elements, {} dofs",
+        data.num_elements(),
+        data.num_dofs()
+    );
+    if let Some(note) = shape.note() {
+        println!("note    : {note}");
+    }
+    let line_search = match flag("--no-line-search") {
+        true => LineSearch::Never,
+        false => LineSearch::Always,
+    };
+    let options = StaticsOptions {
+        tol: if precision == Precision::F64 {
+            1e-8
+        } else {
+            1e-4
+        },
+        line_search,
+        ..Default::default()
+    };
+
+    // symmetry plane and plate
+    let on = |c: usize, x: f64| {
+        let coords = data.coords();
+        (0..data.num_nodes())
+            .filter(|&i| (coords.get(i, c) - x).abs() < 1e-9)
+            .collect::<Vec<_>>()
+    };
+    let up = dim - 1; // direction of the axis
+    let (middle, plate) = (on(up, 0.0), on(up, HEIGHT));
+    // dofs that stay zero
+    let mut fixed = shape.symmetry(&data);
+    fixed.extend(middle.iter().map(|&i| dim * i + up));
+    if !slide {
+        fixed.extend((plate.iter()).flat_map(|&i| (0..up).map(move |c| dim * i + c)));
+        fixed.sort_unstable();
+        fixed.dedup();
+    }
+
+    println!(
+        "solver  : Newton, line search {}, SA-AMG-PCG on the {}",
+        if line_search == LineSearch::Never {
+            "off"
+        } else {
+            "on"
+        },
+        if ctx.is_some() {
+            "GPU (AMG setup on the CPU)"
+        } else {
+            "CPU"
+        }
+    );
+    let num_bc = fixed.len() + plate.len();
+    let mut solver = Solver::new(ctx.as_ref().map(|c| (c, precision)), num_bc);
+    let mut newton = NewtonLog::default();
+    let mut table = Vec::new(); // printed at the end
+    let time = Instant::now();
+    let (mut p, mut rise) = (0.0, 0.0); // of the uniform solution
+    for step in 1..=steps {
+        let height = 1.0 - reduction * step as f64 / steps as f64;
+        let bc: Vec<(usize, f64)> = (fixed.iter().map(|&d| (d, 0.0)))
+            .chain((plate.iter()).map(|&i| (dim * i + up, (height - 1.0) * HEIGHT)))
+            .collect();
+        newton.start(&format!("reduction {:.1} %", 100.0 * (1.0 - height)));
+        let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
+            newton.solve(rhs, || solver.solve(k, d, rhs, du))
+        };
+        let stats = Statics::new(&mut data, &plugins, &bc)
+            .gpu(asm.as_ref())
+            .linear_solver(&mut linear)
+            .solve(&options)
+            .inspect_err(|e| newton.failed(e, true))?
+            .newton;
+        newton.converged(&stats);
+
+        // force on the plate, before the history moves on
+        let r = match &asm {
+            Some(asm) => {
+                asm.assemble();
+                asm.download_residual()?
+            }
+            None => cpu::assemble(&mut data, &plugins)?.1,
+        };
+        let reaction: f64 = plate.iter().map(|&i| r[dim * i + up]).sum();
+        let force = -shape.sectors() * reaction;
+        for field in ["equivalent_plastic_strain", "temperature_rise", "stress"] {
+            if let Some(asm) = asm.as_ref().filter(|_| data.fields.contains(field)) {
+                asm.download_field(&mut data, field)?;
+            }
+        }
+        cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
+        match &asm {
+            Some(asm) => asm.run_stage(COMMIT_STATE),
+            None => cpu::run_stage(&mut data, &plugins, COMMIT_STATE).map(|_| ())?,
+        }
+
+        // the same integration in time for a cylinder that stays one
+        let (strain, area) = match shape.small_strain {
+            true => (1.0 - height, 1.0),
+            false => (-height.ln(), 1.0 / height),
+        };
+        let dp = strain - p;
+        p += dp;
+        let mut sigma = STEEL.a + STEEL.b * p.powf(STEEL.n);
+        if !mises {
+            sigma *= 1.0 + STEEL.c * (dp / dt / STEEL.rate0).max(1.0).ln();
+            let span = STEEL.melting_temperature - STEEL.reference_temperature;
+            sigma *= 1.0 - (rise / span).powf(STEEL.m);
+            let beta = data.field("inelastic_heat_fraction")?.get(0, 0);
+            rise += beta * sigma * dp / (DENSITY * SPECIFIC_HEAT);
+        }
+        let uniform = sigma * std::f64::consts::PI * RADIUS * RADIUS * area;
+        if step % steps.div_ceil(10) == 0 || step == steps {
+            table.push(format!(
+                "{:8.1} %  {:8.2}  {:8.2}  {:6.3}  {:6.1}  {:6}",
+                100.0 * (1.0 - height),
+                force / 1000.0,
+                uniform / 1000.0,
+                max(&data, "equivalent_plastic_strain"),
+                max(&data, "temperature_rise"),
+                stats.iterations
+            ));
+        }
+    }
+    println!("\nreduction  force kN   uniform   max p   max dT  Newton");
+    table.iter().for_each(|row| println!("{row}"));
+    println!("\nsolve   : {:.1} s", time.elapsed().as_secs_f64());
+    newton.print_summary();
+    solver.print_summary();
+    io::write_vtk(&data, "upsetting.vtk").map_err(|e| Error::Input(e.to_string()))?;
+    println!("output  : upsetting.vtk");
+    solver.print_memory(&data, asm.as_ref());
+    Ok(())
+}

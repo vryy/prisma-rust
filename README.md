@@ -35,6 +35,7 @@ src/
                   embedded_crack (3-node triangle, plane stress; cohesive crack inside the element, SKON)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
+                  plasticity    (von Mises with isotropic hardening, Johnson-Cook; small and finite strain)
                   viscosity     (Newtonian, Sutherland, Carreau-Yasuda, Herschel-Bulkley)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
@@ -228,7 +229,72 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 * **History.** With `num_state() > 0`, `(*mp).state` holds the last committed history on entry and the updated history on exit. Put both `hex8_mylaw` and `hex8_mylaw_commit` on the block (`setup` checks this). After Newton has converged, assemble at the solution and call `asm.run_stage(COMMIT_STATE)`. Newton iterates always restart from the committed state.
 * **Host version.** Implement `CpuConstitutiveLaw` and return it from `cpu()` to use the host assembler.
 
-`tests/constitutive_tests.rs` has two complete laws: general anisotropy, and J2 plasticity with a consistent tangent.
+* **Output of history.** `averages()` names history variables whose element average is written to an element field, such as `equivalent_plastic_strain`.
+
+`tests/constitutive_tests.rs` has two complete laws: general anisotropy, and J2 plasticity with a consistent tangent. For metals, use the built-in [plasticity](#metal-plasticity).
+
+## Metal plasticity
+
+`MetalPlasticity` is von Mises plasticity with associated flow and isotropic hardening. The yield stress comes from a `FlowStress`:
+
+| `FlowStress` | yield stress | kernels, small and finite strain |
+|---|---|---|
+| `IsotropicHardening` | classical von Mises: `yield_stress + hardening_modulus · p`, or a table | `hex8_mises`, `hex8_ul_mises` |
+| `JohnsonCook` | `(A + B pⁿ) (1 + C ln(ṗ/ṗ₀)) (1 − T*ᵐ)`, `T* = (T − T_ref)/(T_melt − T_ref)` | `hex8_johnson_cook`, `hex8_ul_johnson_cook` |
+
+```rust
+use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters, MetalPlasticity};
+
+// classical von Mises, small strain, linear hardening
+let law = MetalPlasticity::small_strain(IsotropicHardening::linear());
+plugins.add(Hex8Plugin::from(Hex8::new(law).reduced()))?;                       // "hex8r_mises"
+let elems = data.add_block("part", 8, &conn, &["hex8r_mises", "hex8r_mises_commit", "von_mises"])?;
+plugins.setup(&mut data)?;
+data.field_mut("yield_stress")?.fill(250.0);
+data.field_mut("hardening_modulus")?.fill(1000.0);
+// or a curve: IsotropicHardening::table(4), then
+// table.set_curve(&mut data, elems, &[(250.0, 0.0), (300.0, 0.01), (380.0, 0.1)])?;
+
+// Johnson-Cook, finite strain
+let law = MetalPlasticity::finite_strain(JohnsonCook);
+plugins.add(SolidPlugin::from(Solid::with_kinematics(Shape::H20, UpdatedLagrangian, law)?.reduced()?))?;  // "h20r_ul_johnson_cook"
+// after setup:
+JohnsonCookParameters { a: 792.0, b: 510.0, n: 0.26, c: 0.014, rate0: 1.0, m: 1.03,
+                        reference_temperature: 293.0, melting_temperature: 1793.0 }.apply(&mut data, elems)?;
+data.field_mut("time_increment")?.fill(dt);      // upload it again if it changes: asm.upload_field(...)
+data.field_mut("temperature")?.fill(293.0);
+
+// every increment
+Statics::new(&mut data, &plugins, &bc).gpu(Some(&asm)).solve(&StaticsOptions::default())?;
+asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data, &plugins, COMMIT_STATE)?
+```
+
+* **Commit** after every converged increment, otherwise the next one starts without the plastic strain. Read stresses before that: with a rate-dependent material an assembly after the commit is already the start of the next increment.
+* **Finite strain** is multiplicative plasticity, `F = F_e F_p`, with logarithmic elastic strain, for `UpdatedLagrangian`. Any rotation and plastic strain are allowed, and the hardening curve is that of true stress (Kirchhoff, equal to Cauchy up to the elastic volume change) over logarithmic plastic strain. `TotalLagrangian` is not supported.
+* **Locking.** Plastic flow keeps the volume, so `Hex8`, `Q4` and `T4` with full integration are much too stiff. Use `Hex8::reduced`, reduced Q8 or H20, or incompatible modes. The last can fail where the strain concentrates, as in a neck, also with small increments: they solve for their modes from zero every time, which then no longer converges.
+* **Rate** (`C`) needs the time increment in the global field `time_increment`. At zero, the default, or below the reference rate, the rate has no effect.
+* **Temperature** is the element field `temperature` plus the rise by plastic work, `ρ c dT = β σ dp`, with the element fields `density`, `specific_heat` and `inelastic_heat_fraction` (β, default 0: no heating). There is no heat conduction. The rise acts from the next increment on.
+* **Softening** by heat, or a falling hardening curve, can make `K` indefinite; PCG then stops with an error. The same happens at a plastic limit load in small strain without hardening. Prescribe displacements instead of forces there.
+* **Output:** `equivalent_plastic_strain` and, for Johnson–Cook, `temperature_rise`, both element averages. `<kernel>_state` has the history at every integration point.
+* **Other hardening laws** need only a `FlowStress`: the yield stress and its derivative, in WGSL and Rust.
+* **Not included:** kinematic hardening, anisotropic yield, damage (such as the Johnson–Cook failure model), and inertia: the time only enters the yield stress.
+
+`examples/upsetting.rs` squeezes a steel cylinder between two plates, with Johnson–Cook and adiabatic heating. With `--slide` there is no friction and the force follows the closed form to within 0.2 %.
+
+`examples/necking.rs` is the benchmark of Simo and co-workers for plasticity at finite strain: a round bar in tension that forms a neck. It uses Newton's method with line search and SA-AMG-PCG on the GPU, or with `--cpu` on the CPU, and prints the residual, step length and CG iterations of every Newton iteration, then a summary of both solvers and the memory footprint; `upsetting` does the same. Compared with the same mesh (100 axisymmetric Q8 with reduced integration) and the same 100 increments in CalculiX 2.21, `CAX8R`:
+
+| elongation | force | CalculiX | neck radius / initial radius | CalculiX |
+|---|---|---|---|---|
+| 5.6 mm (largest force) | 77.23 kN | 77.38 kN | 0.9191 | 0.9191 |
+| 8.4 mm | 69.00 kN | 69.18 kN | 0.7980 | 0.7983 |
+| 11.2 mm | 49.89 kN | 50.14 kN | 0.6076 | 0.6084 |
+| 14.0 mm | 22.50 kN | 22.80 kN | 0.3490 | 0.3508 |
+
+* **Shapes:** `--shape` takes `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `q4`, `hex8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
+* **Small strain:** `--small-strain`, also in `upsetting`. The bar then does not neck, because the equilibrium ignores that it becomes thinner. The force agrees with a 1-D bar to 0.03 %.
+* **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
+* **Increments and mesh:** with 1600 increments the force at 14 mm is 0.7 to 0.8 kN larger in both codes (23.3 and 23.5 kN); with four times as many elements Prisma gets 21.3 kN instead of 22.5 kN. Up to the largest force neither matters.
+* **Extrapolate the last increment** as the start of the next one, as the example does. Once the neck forms, only part of the bar goes on yielding. Without that information `K` is not positive definite, and PCG stops.
 
 ## Reduced integration
 
@@ -482,6 +548,8 @@ cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --shape, --small-strain, --steps, --elongation, --no-line-search, --f32, --cpu)
+cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--shape, --small-strain, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock
@@ -522,6 +590,8 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain and plane stress) | one element block per section and element type |
 | `*MATERIAL`, `*ELASTIC` | isotropic, no temperature dependence | `LinearElastic`, or `StVenantKirchhoff` with `NLGEOM` |
 | `*HYPERELASTIC, NEO HOOKE` | `D1 > 0` | `NeoHookean` with the same initial shear and bulk modulus |
+| `*PLASTIC` | `HARDENING=ISOTROPIC`: table of yield stress and plastic strain, constant beyond the last point; `HARDENING=JOHNSON COOK` | [`MetalPlasticity`](#metal-plasticity) on top of `*ELASTIC`, in finite strain with `NLGEOM` |
+| `*RATE DEPENDENT` | `TYPE=JOHNSON COOK` | `C` and the reference rate; the time is that of `*STATIC` |
 | `*DENSITY` | | field `density` |
 | `*BOUNDARY` | displacements, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
 | `*STEP`, `*STATIC` | one step | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
@@ -529,7 +599,8 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*HEADING`, `*INCLUDE` | | |
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
-* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does not; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); and the two neo-Hookean energies differ at large volume change.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does not; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; and the two neo-Hookean energies differ at large volume change.
+* **Temperature** is not read. It is zero everywhere and stays so, also with `HARDENING=JOHNSON COOK`.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **2-D decks** must lie in the plane z = 0 and cannot be mixed with 3-D elements.
 * **`CPE9`, `CPS9`, `CAX9`** and their `R` versions are an extension, as Abaqus has no 2-D solid elements with 9 nodes: the nodes of `CPE8`, then the centre. With `R` they have 2×2 points and [hourglass control](#quadratic-elements).
@@ -754,6 +825,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Nonlinear statics (`tests/statics_tests.rs`, `tests/inp_cli_tests.rs`) | bending by 0.8 L in one increment with line search equals 40 increments of full steps (1e-7), also from an input file; GPU matches CPU (1e-3 in f32, 1e-7 in f64); linear problems take the same steps as without; stretching by 10 % with prescribed displacements gives the same in 1 and 5 increments |
 | Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
+| Metal plasticity (`tests/plasticity_tests.rs`, `tests/inp_model_tests.rs`) | uniaxial tension, unloading and reversal along the hardening curve (1e-9), in finite strain up to twice the length; Johnson–Cook with rate, temperature and heating against the closed form; K matches finite differences of R for five kinds of elements, both laws, small and finite strain, from an existing history; finite strain is objective, keeps the plastic volume (1e-12) and reduces to small strain; GPU matches CPU including history (1e-12 in f64; in f32 1e-6, in plane stress 2e-4). `C3D20R` beam beyond yield: displacements within 2e-6 of CalculiX 2.21 in small strain, and within 2e-3 with `NLGEOM`, where its elastic law differs. Johnson–Cook has no counterpart in CalculiX 2.21; without rate and temperature it matches a `*PLASTIC` table there |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
 | Reduced integration, St. Venant-Kirchhoff (`tests/hex8r_tests.rs`) | exactly 6 zero-energy modes with hourglass control, 18 without; homogeneous deformation of a distorted mesh exact; invariant under rigid rotation; K matches finite differences of R; GPU matches CPU. Both elements within 2e-6 of CalculiX 2.21 for a cantilever that bends by up to 0.8 L (with CalculiX's hourglass coefficient) |
@@ -799,4 +871,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and three materials (isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean and [metal plasticity](#metal-plasticity). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.

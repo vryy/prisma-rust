@@ -22,6 +22,8 @@
 //! | `*MATERIAL` | `NAME` |
 //! | `*ELASTIC` | isotropic, one temperature |
 //! | `*HYPERELASTIC` | `NEO HOOKE`, one temperature, `D1 > 0` |
+//! | `*PLASTIC` | `HARDENING=ISOTROPIC` (default): yield stress and plastic strain, one temperature and rate; `HARDENING=JOHNSON COOK` |
+//! | `*RATE DEPENDENT` | `TYPE=JOHNSON COOK`, after such a `*PLASTIC` |
 //! | `*DENSITY` | one temperature |
 //! | `*BOUNDARY` | displacements and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
 //! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM[=YES\|NO]`, `INC` |
@@ -64,7 +66,10 @@ mod reader;
 
 use crate::elements::{Integration, Shape, StressState};
 use crate::error::Result;
-use crate::model::{ElementType, Gravity, Increments, Law, Material, Model, Section, Step};
+use crate::materials::JohnsonCookParameters;
+use crate::model::{
+    ElementType, Gravity, Increments, Law, Material, Model, Plasticity, Section, Step,
+};
 use reader::{Block, Line, Loc, Reader, name};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -102,7 +107,7 @@ const OUTPUT: &[&str] = &[
 fn element_type(ty: &str) -> Option<(ElementType, Option<&'static str>)> {
     const SELECTIVE: &str = "Abaqus integrates the volumetric strain at reduced order, Prisma uses \
          all points for everything. Expect a stiffer response near incompressibility (Poisson's \
-         ratio close to 0.5)";
+         ratio close to 0.5) and in plastic flow";
     const MODES: &str = "the internal degrees of freedom are not identical to Abaqus', which adds \
          modes for the volumetric strain. Results on coarse or distorted meshes will differ \
          slightly";
@@ -213,13 +218,16 @@ impl Parser {
         if OUTPUT.contains(&kw) {
             return Ok(());
         }
-        if !matches!(kw, "ELASTIC" | "HYPERELASTIC" | "DENSITY") {
+        if !matches!(
+            kw,
+            "ELASTIC" | "HYPERELASTIC" | "PLASTIC" | "RATE DEPENDENT" | "DENSITY"
+        ) {
             self.material = None;
         }
         // where the option may appear: Some(true) = inside a step only
         let step_option = match kw {
             "HEADING" | "NODE" | "ELEMENT" | "SOLID SECTION" | "MATERIAL" | "ELASTIC"
-            | "HYPERELASTIC" | "DENSITY" => Some(false),
+            | "HYPERELASTIC" | "PLASTIC" | "RATE DEPENDENT" | "DENSITY" => Some(false),
             "STATIC" | "CLOAD" | "DLOAD" | "END STEP" => Some(true),
             _ => None,
         };
@@ -249,6 +257,8 @@ impl Parser {
             "MATERIAL" => self.new_material(b),
             "ELASTIC" => self.elastic(b),
             "HYPERELASTIC" => self.hyperelastic(b),
+            "PLASTIC" => self.plastic(b),
+            "RATE DEPENDENT" => self.rate_dependent(b),
             "DENSITY" => self.density(b),
             "BOUNDARY" => self.boundary(b),
             "STEP" => self.step(b),
@@ -480,6 +490,100 @@ impl Parser {
         self.set_law(b, law)
     }
 
+    fn plastic(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["HARDENING"])?;
+        let plasticity = match b.get("HARDENING")?.as_deref() {
+            None | Some("ISOTROPIC") => {
+                let mut curve: Vec<(f64, f64)> = Vec::new();
+                for l in &b.data {
+                    let f = l.fields(2)?; // a third value would be a temperature
+                    let (stress, strain) = (l.real(&f, 0, 0.0)?, l.real(&f, 1, 0.0)?);
+                    if stress <= 0.0 {
+                        return l.loc.err("the yield stress must be positive");
+                    }
+                    match curve.last() {
+                        None if strain != 0.0 => {
+                            return l.loc.err("the first plastic strain must be zero");
+                        }
+                        Some(last) if strain <= last.1 => {
+                            return l.loc.err("the plastic strain must increase");
+                        }
+                        _ => curve.push((stress, strain)),
+                    }
+                }
+                if curve.is_empty() {
+                    return b.err("the data line is missing");
+                }
+                Plasticity::Mises(curve)
+            }
+            Some("JOHNSON COOK") => {
+                let l = b.one_line()?;
+                let f = l.fields(6)?;
+                let get = |i| l.real(&f, i, 0.0);
+                let (a, hardening, n) = (get(0)?, get(1)?, get(2)?);
+                let (m, melt, transition) = (get(3)?, get(4)?, get(5)?);
+                if a <= 0.0 || hardening < 0.0 {
+                    return l.loc.err("A must be positive and B not negative");
+                }
+                if n < 0.0 || (n == 0.0 && hardening > 0.0) {
+                    return l.loc.err("the exponent n must be positive");
+                }
+                let thermal = [m, melt, transition].iter().any(|&v| v != 0.0);
+                if thermal && !(m > 0.0 && melt > transition) {
+                    return l.loc.err(
+                        "m must be positive and the melting temperature above the transition \
+                         temperature",
+                    );
+                }
+                if thermal {
+                    self.warn(
+                        "*PLASTIC, HARDENING=JOHNSON COOK: temperatures are not read, so the \
+                         temperature is zero everywhere and plastic work does not change it",
+                    );
+                }
+                Plasticity::JohnsonCook(JohnsonCookParameters {
+                    a,
+                    b: hardening,
+                    n: if n > 0.0 { n } else { 1.0 },
+                    m: if thermal { m } else { 1.0 },
+                    reference_temperature: transition,
+                    melting_temperature: melt,
+                    ..Default::default()
+                })
+            }
+            Some(h) => {
+                return b.err(format!(
+                    "HARDENING={h} is not supported, only ISOTROPIC and JOHNSON COOK"
+                ));
+            }
+        };
+        let m = self.current_material(b)?;
+        if m.plasticity.replace(plasticity).is_some() {
+            return b.err("the material already has a plastic behaviour");
+        }
+        Ok(())
+    }
+
+    fn rate_dependent(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["TYPE"])?;
+        if b.get("TYPE")?.as_deref() != Some("JOHNSON COOK") {
+            return b.err("only TYPE=JOHNSON COOK is supported");
+        }
+        let l = b.one_line()?;
+        let f = l.fields(2)?;
+        let (c, rate0) = (l.real(&f, 0, 0.0)?, l.real(&f, 1, 0.0)?);
+        if c < 0.0 || rate0 <= 0.0 {
+            return l
+                .loc
+                .err("C must not be negative and the reference strain rate positive");
+        }
+        let Some(Plasticity::JohnsonCook(p)) = &mut self.current_material(b)?.plasticity else {
+            return b.err("must follow *PLASTIC, HARDENING=JOHNSON COOK");
+        };
+        (p.c, p.rate0) = (c, rate0);
+        Ok(())
+    }
+
     fn density(&mut self, b: &Block) -> Result<()> {
         b.allow(&[])?;
         let l = b.one_line()?;
@@ -695,7 +799,21 @@ impl Parser {
             self.model.elements.push(idx);
         }
         let nlgeom = self.model.step.as_ref().is_some_and(|s| s.nlgeom);
-        let elastic = |m: &Material| matches!(m.law, Some(Law::Elastic { .. }));
+        let elastic =
+            |m: &Material| matches!(m.law, Some(Law::Elastic { .. })) && m.plasticity.is_none();
+        if nlgeom
+            && self
+                .model
+                .materials
+                .values()
+                .any(|m| m.plasticity.is_some())
+        {
+            self.warn(
+                "*PLASTIC with NLGEOM: elastic law and yield stress refer to the Kirchhoff stress, \
+                 in Abaqus to the Cauchy stress. They differ by the elastic change of volume, for \
+                 metals usually less than 1 %",
+            );
+        }
         if nlgeom && self.model.materials.values().any(elastic) {
             self.warn(
                 "*ELASTIC with NLGEOM: Prisma relates the 2nd Piola-Kirchhoff stress to the \

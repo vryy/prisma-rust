@@ -38,3 +38,41 @@ pub(crate) fn voigt_strain(m: &Mat3) -> [f64; 6] {
         m[0][2] + m[2][0],
     ]
 }
+
+/// Eigenvalues of a symmetric matrix and the eigenvectors `v[i]`, by the cyclic
+/// Jacobi method.
+pub(crate) fn eigen_symmetric(m: &Mat3) -> ([f64; 3], Mat3) {
+    let mut a = *m;
+    let mut v = mat3(|i, j| f64::from(i == j));
+    let size = a.as_flattened().iter().fold(0.0f64, |s, x| s.max(x.abs()));
+    for _ in 0..12 {
+        let mut done = true;
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            let g = a[p][q];
+            if g.abs() <= 0.01 * f64::EPSILON * size {
+                continue;
+            }
+            done = false;
+            let y = 0.5 * (a[q][q] - a[p][p]) / g;
+            let t = y.signum() / (y.abs() + (y * y + 1.0).sqrt());
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let s = t * c;
+            let r = 3 - p - q;
+            let (arp, arq) = (a[r][p], a[r][q]);
+            a[p][p] -= t * g;
+            a[q][q] += t * g;
+            (a[p][q], a[q][p]) = (0.0, 0.0);
+            a[r][p] = c * arp - s * arq;
+            a[p][r] = a[r][p];
+            a[r][q] = s * arp + c * arq;
+            a[q][r] = a[r][q];
+            let (vp, vq) = (v[p], v[q]);
+            v[p] = [0, 1, 2].map(|i| c * vp[i] - s * vq[i]);
+            v[q] = [0, 1, 2].map(|i| s * vp[i] + c * vq[i]);
+        }
+        if done {
+            break;
+        }
+    }
+    ([a[0][0], a[1][1], a[2][2]], v)
+}

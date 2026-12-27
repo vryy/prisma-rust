@@ -21,7 +21,9 @@
 //!         `h20_foo_state_old`, `thickness` (elem, plane strain and plane
 //!         stress only, default 1)
 //! Writes: `R += f_int`, `K += k_e`, `stress` (elem, Voigt xx yy zz xy yz xz,
-//!         volume average; the measure the law returns), `h20_foo_state`
+//!         volume average; the measure the law returns), `h20_foo_state`, and the
+//!         averages of history variables that the law asks for
+//!         ([`ConstitutiveLaw::averages`])
 //!
 //! The two state fields (elem, integration point major, the kinematics' history
 //! before the law's) exist only if either has history. The block then also
@@ -197,6 +199,7 @@ fn element_kernel(e: u32) {
     var khg: array<real, NEN2_HG>;           // hourglass stiffness of node pairs
     var fint: array<vec3<real>, NT>;
     var sig: array<real, 6>;                 // integral of the stress
+    var avg: array<real, NAVG1>;             // integrals of history variables
     var volume = real(0.0);
     var rinv: array<real, NQP_AX>;           // 1 / radius
     var hoop: array<vec2<real>, NQP_AX>;     // d strain_zz / d h_zz, geometric stiffness
@@ -315,7 +318,7 @@ fn element_kernel(e: u32) {
                     if (INCOMPATIBLE) { fint[NT - 1u].x += gamp[q] * ap * ws[2][2]; }
                 }
                 for (var c = 0u; c < 6u; c++) { sig[c] += dvol * mp.stress[c]; }
-                for (var c = 0u; c < 36u; c++) { wc[q][c] = w * mp.tangent[c]; }
+SOLID_ADD_AVERAGES                for (var c = 0u; c < 36u; c++) { wc[q][c] = w * mp.tangent[c]; }
                 volume += dvol;
             }
 
@@ -429,6 +432,7 @@ fn element_kernel(e: u32) {
             last = step;
             for (var a = 0u; a < NT; a++) { fint[a] = vec3<real>(0.0); }
             sig = array<real, 6>();
+            avg = array<real, NAVG1>();
             volume = 0.0;
         }
     }
@@ -449,7 +453,7 @@ fn element_kernel(e: u32) {
         for (var i = 0u; i < DIM; i++) { add_r(e, DIM * a + i, fint[a][i]); }
     }
     for (var c = 0u; c < 6u; c++) { stress_set(e, c, sig[c] / volume); }
-}
+SOLID_STORE_AVERAGES}
 "#;
 
 // The part of grad N_a that interpolation from the reduced points misses, at the
@@ -671,6 +675,7 @@ impl Formulation {
     pub fn fields(&self) -> Vec<FieldSpec> {
         let mut f = self.law.fields();
         f.extend(self.kin.fields());
+        f.extend((self.law.averages().iter()).map(|(name, _)| FieldSpec::element(*name, 1)));
         f
     }
     /// History variables per integration point: kinematics, then law.
@@ -1362,13 +1367,20 @@ impl ElementKernel for Solid {
         let modes = nim > 0;
         // [K_aa | K_au | R_a]
         let naug = if modes { na + nd + 1 } else { 1 };
+        let averages = self.form.law.averages();
+        let (mut add_averages, mut store_averages) = (String::new(), String::new());
+        for (i, (name, var)) in averages.iter().enumerate() {
+            add_averages += &format!("                avg[{i}] += dvol * mp.state[{var}];\n");
+            store_averages += &format!("    {name}_set(e, 0u, avg[{i}] / volume);\n");
+        }
         let mut helpers = format!(
-            "const MEAN: bool = {mean};\nconst NEN_MEAN: u32 = {}u;\n\
+            "const NAVG1: u32 = {}u;\nconst MEAN: bool = {mean};\nconst NEN_MEAN: u32 = {}u;\n\
              const INCOMPATIBLE: bool = {modes};\nconst AXISYMMETRIC: bool = {axisymmetric};\n\
              const TAU: real = {TAU:?};\nconst MAX_MODE_ITER: u32 = {MAX_MODE_ITER}u;\n\
              const NIM: u32 = {nim}u;\nconst NIM1: u32 = {}u;\nconst NA: u32 = {na}u;\nconst NA1: u32 = {}u;\n\
              const NT: u32 = {}u;\nconst ND: u32 = {nd}u;\nconst ND_INC: u32 = {}u;\nconst NAUG: u32 = {naug}u;\n\
              const NQP_INC: u32 = {}u;\nconst NQP_AX: u32 = {}u;\n{XI_WGSL}",
+            averages.len().max(1),
             if mean { nen } else { 1 },
             nim.max(1),
             na.max(1),
@@ -1404,6 +1416,8 @@ impl ElementKernel for Solid {
             self.form.wgsl(&self.name, "solid"),
             WGSL.replace("SOLID_HOURGLASS", hourglass)
                 .replace("SOLID_MEAN", mean_wgsl)
+                .replace("SOLID_ADD_AVERAGES", &add_averages)
+                .replace("SOLID_STORE_AVERAGES", &store_averages)
                 .replace("SHAPE", &self.prefix(reduced))
                 .replace("FULL_", &format!("{}_", self.prefix(false)))
                 .replace("THICKNESS", thickness),
@@ -1446,13 +1460,16 @@ impl CpuElementKernel for Solid {
 
         let mean = self.mean.as_ref().map(|full| mean_gradients(&x, full));
 
+        let averages = self.form.law.averages();
+        let first = self.form.kin.num_state(); // the law's history follows
         let mut last = 0.0;
-        let (mut state, mut sig, mut volume);
+        let (mut state, mut sig, mut avg, mut volume);
         for iter in 0.. {
             out.ke = vec![0.0; (nt * dim) * (nt * dim)];
             out.re = vec![0.0; nt * dim];
             state = Vec::with_capacity(self.points.len() * ns);
             (sig, volume) = ([0.0; 6], 0.0);
+            avg = vec![0.0; averages.len()];
             let mut g = vec![[0.0; 3]; nt];
             let mut reduced = Vec::new(); // gradients at the reduced points
             for (q, point) in self.points.iter().enumerate() {
@@ -1493,6 +1510,9 @@ impl CpuElementKernel for Solid {
                 for c in 0..6 {
                     sig[c] += vol * stress[c];
                 }
+                for (a, (_, var)) in avg.iter_mut().zip(&averages) {
+                    *a += vol * state[q * ns + first + var];
+                }
                 volume += vol;
             }
             if let Some(h) = &self.hourglass {
@@ -1526,6 +1546,9 @@ impl CpuElementKernel for Solid {
             }
             let stress = sig.map(|s| s / volume).to_vec();
             out.field_writes.push(("stress".into(), stress));
+            for ((name, _), a) in averages.iter().zip(avg) {
+                out.field_writes.push((name.to_string(), vec![a / volume]));
+            }
             if ns > 0 {
                 out.field_writes
                     .push((format!("{}_state", self.name), state));

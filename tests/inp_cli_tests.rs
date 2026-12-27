@@ -228,3 +228,60 @@ fn large_bending_uses_the_line_search() {
         "{one}{many}"
     );
 }
+
+/// The program must carry the plastic strain from one increment to the next, on
+/// every device, and the result must be that of the last increment.
+#[test]
+fn plastic_deck_keeps_its_history() {
+    let dir = folder("plastic");
+    // one element pulled to 2 % strain, free sideways
+    let deck = |plastic: &str, time: &str| {
+        format!(
+            "*NODE\n1,0,0,0\n2,1,0,0\n3,1,1,0\n4,0,1,0\n5,0,0,1\n6,1,0,1\n7,1,1,1\n8,0,1,1\n\
+             *ELEMENT, TYPE=C3D8R, ELSET=ALL\n1, 1,2,3,4,5,6,7,8\n\
+             *MATERIAL, NAME=M\n*ELASTIC\n200000., 0.3\n{plastic}\
+             *SOLID SECTION, ELSET=ALL, MATERIAL=M\n\
+             *BOUNDARY\n1, 1, 3\n2, 2, 3\n3, 3\n4, 1\n4, 3\n5, 1, 2\n6, 2\n8, 1\n\
+             *STEP\n*STATIC\n{time}\n*BOUNDARY\n2, 1, 1, 0.02\n3, 1, 1, 0.02\n6, 1, 1, 0.02\n\
+             7, 1, 1, 0.02\n*END STEP\n"
+        )
+    };
+    let mises = |out: &str| -> f64 {
+        let s = out
+            .split("von Mises (element average) = ")
+            .nth(1)
+            .expect(out);
+        s.lines().next().unwrap().parse().unwrap()
+    };
+    let table = "*PLASTIC\n250., 0.\n350., 0.1\n";
+    // stress for the rate factor r: r (250 + 1000 p) = E (0.02 - p)
+    let sigma = |r: f64| {
+        let p = (200e3 * 0.02 - 250.0 * r) / (200e3 + 1000.0 * r);
+        r * (250.0 + 1000.0 * p)
+    };
+    let rate = "*PLASTIC, HARDENING=JOHNSON COOK\n250., 1000., 1.\n\
+                *RATE DEPENDENT, TYPE=JOHNSON COOK\n0.05, 1.\n";
+    for (name, deck, expected) in [
+        ("table", deck(table, "0.1, 1."), sigma(1.0)),
+        ("slow", deck(rate, "0.1, 1."), sigma(1.0)), // below the reference rate
+        (
+            "fast",
+            deck(rate, "1e-6, 1e-5"),
+            sigma(1.0 + 0.05 * 2000f64.ln()),
+        ),
+    ] {
+        std::fs::write(dir.join("a.inp"), deck).unwrap();
+        for args in [&["-i", "a.inp", "--cpu"][..], &["-i", "a.inp"]] {
+            let out = succeeds(&dir, args);
+            assert!((mises(&out) / expected - 1.0).abs() < 1e-3, "{name}: {out}");
+            assert!(out.contains("max equivalent plastic strain"), "{out}");
+            let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();
+            // the history in the file is that of the last increment too
+            let state = vtk.split("hex8r_").nth(2).unwrap().lines().nth(1).unwrap();
+            assert!(
+                state.split(' ').any(|v| v.parse::<f64>().unwrap() > 0.015),
+                "{state}"
+            );
+        }
+    }
+}
