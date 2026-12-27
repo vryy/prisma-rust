@@ -2,7 +2,7 @@
 
 #![allow(dead_code)] // each example uses a part
 
-use prisma::contact::{Contact, ContactStats};
+use prisma::contact::{Contact, ContactStats, Iteration};
 use prisma::elements::Shape;
 use prisma::*;
 use std::f64::consts::PI;
@@ -146,5 +146,38 @@ pub fn warn_if_large(radius: f64) {
             "warning   : the contact radius {radius:.1} mm is not small compared to the \
              bodies ({SIZE} mm); the theory does not apply"
         );
+    }
+}
+
+/// Print every iteration of Newton's method in an increment.
+pub fn print_newton(title: &str, log: &[Iteration], result: &Result<ContactStats>) {
+    println!("\n{title}");
+    println!(
+        "   iteration  step length    PCG       |R|   relative   overlap [mm]   contact  stick"
+    );
+    for (i, it) in log.iter().enumerate() {
+        let (name, step, pcg) = match i {
+            0 => ("start".into(), String::new(), String::new()),
+            _ => (
+                i.to_string(),
+                format!("{:.4}", it.step),
+                it.linear_iterations.to_string(),
+            ),
+        };
+        let search = match it.backtracks {
+            0 => String::new(),
+            n => format!("  line search: shortened {n}x"),
+        };
+        println!(
+            "{name:>12}  {step:>11}  {pcg:>5}  {:8.1e}   {:8.1e}   {:12.1e}  {:8}  {:5}{search}",
+            it.force, it.residual, it.penetration, it.active, it.stick
+        );
+    }
+    match result {
+        Ok(s) => match s.steps.iter().filter(|s| **s < 1.0).count() {
+            0 => println!("   converged with full steps"),
+            n => println!("   converged, {n} steps shortened by the line search"),
+        },
+        Err(e) => println!("   failed: {e}"),
     }
 }

@@ -49,6 +49,10 @@
 //!
 //! # Output
 //!
+//! Every step prints its Newton iterations: the length of the step, which the line search
+//! may shorten, the PCG iterations, the forces out of balance `|R|`, also relative to all
+//! forces, the overlap of the bodies, which has to vanish as well, and the nodes in contact and those that stick.
+//!
 //! A table compares the stick radius on the axis x with the theory. In
 //! `target/frictional_contact`:
 //!
@@ -74,7 +78,9 @@ use std::time::Instant;
 
 #[path = "common/hertz.rs"]
 mod hertz;
-use hertz::{Hertz, MAX_PRESS, SIZE, Steps, body, distance, face, line, reach, warn_if_large};
+use hertz::{
+    Hertz, MAX_PRESS, SIZE, Steps, body, distance, face, line, print_newton, reach, warn_if_large,
+};
 
 const STEEL: [f64; 2] = [210_000.0, 0.3];
 /// Increments in which the bodies are pressed together.
@@ -348,7 +354,10 @@ fn main() -> Result<()> {
         fixed[supports..sideways]
             .iter_mut()
             .for_each(|f| f.1 = down);
-        add(&contact.solve(&mut data, &plugins, &fixed, &opts)?);
+        let result = contact.solve(&mut data, &plugins, &fixed, &opts);
+        let title = format!("Press, step {step} of {PRESS_STEPS}");
+        print_newton(&title, contact.log(), &result);
+        add(&result?);
     }
     // The model is one half of the sphere.
     let part = if d == 2 { 1.0 } else { 0.5 };
@@ -361,7 +370,7 @@ fn main() -> Result<()> {
     let pressed = contact.force()[d - 1].abs() / part;
     let largest = contact.pressure().iter().fold(0.0f64, |m, p| m.max(*p));
     println!(
-        "pressed   : {depth} mm, P = {pressed:.1} {unit}, contact radius a = {:.3} mm, \
+        "\npressed   : {depth} mm, P = {pressed:.1} {unit}, contact radius a = {:.3} mm, \
          largest pressure {:.1} MPa, {:.3} of Hertz",
         hertz.radius(pressed),
         largest,
@@ -401,10 +410,7 @@ fn main() -> Result<()> {
     let (mut actual, mut from, mut way) = (0.0, 0.0, 0);
     // how far the bodies slid on each other at most
     let (mut offset, mut furthest) = (0.0f64, 0.0f64);
-    println!("\n                                stick radius [mm]");
-    println!(
-        "   step   top [mm]   Q / mu P   mesh         theory   friction, rms error   stick  slip  solves   PCG"
-    );
+    let mut table = Vec::new();
     for (i, &(share, leg)) in path.iter().enumerate() {
         let step = i + 1;
         if leg != way {
@@ -418,7 +424,10 @@ fn main() -> Result<()> {
                 load.set(node as usize, 0, share * full * part * a / area);
             }
         }
-        let stats = contact.solve(&mut data, &plugins, &fixed, &opts)?;
+        let result = contact.solve(&mut data, &plugins, &fixed, &opts);
+        let title = format!("Push sideways, step {step} of {}", path.len());
+        print_newton(&title, contact.log(), &result);
+        let stats = result?;
         add(&stats);
         match &asm {
             Some(asm) => {
@@ -447,7 +456,7 @@ fn main() -> Result<()> {
         let error = 100.0 * f64::sqrt(error / scale);
         errors.push(error);
         let [low, high] = border(&data, &contact);
-        println!(
+        table.push(format!(
             "{step:7}   {:8.5}   {actual:8.3}   {low:.3}-{high:.3}  {:.3}    {error:14.2} %   {:9}  {:4}  {:6}  {:4}",
             now.1,
             theory.at(normal, from, actual, 0.0).0,
@@ -455,7 +464,7 @@ fn main() -> Result<()> {
             stats.active - stats.stick,
             stats.iterations,
             stats.linear_iterations
-        );
+        ));
         for (x, a) in line(&data, &contact) {
             let (p, q) = (contact.pressure()[a], drag(a));
             let (h, t) = (
@@ -480,6 +489,12 @@ fn main() -> Result<()> {
         .map_err(io_error)?;
         io::write_vtk(&data, dir.join(format!("contact_{step:03}.vtk"))).map_err(io_error)?;
     }
+
+    println!("\n                                stick radius [mm]");
+    println!(
+        "   step   top [mm]   Q / mu P   mesh         theory   friction, rms error   stick  slip  solves   PCG"
+    );
+    table.iter().for_each(|row| println!("{row}"));
 
     let nodes = line(&data, &contact);
     let width = (nodes.windows(2)).fold(f64::MAX, |m, w| m.min(w[1].0 - w[0].0));

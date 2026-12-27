@@ -175,6 +175,27 @@ impl Default for ContactOptions {
     }
 }
 
+/// State after an iteration of Newton's method, see [`Contact::log`].
+#[derive(Clone, Copy, Debug)]
+pub struct Iteration {
+    /// Length of the step that led here, 1 for a full one. 0 at the start.
+    pub step: f64,
+    /// How often the line search shortened it.
+    pub backtracks: usize,
+    /// Iterations of the linear solver.
+    pub linear_iterations: usize,
+    /// Norm of the forces that are out of balance.
+    pub force: f64,
+    /// The same relative to all forces, as in [`ContactStats::residual`].
+    pub residual: f64,
+    /// Largest overlap of the bodies, a mean around a slave node. The forces do not show
+    /// it: they can be in balance while the bodies still overlap.
+    pub penetration: f64,
+    /// Nodes in contact, and those of them that stick.
+    pub active: usize,
+    pub stick: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ContactStats {
     /// Whether the attempt that converged used the line search. The other values are
@@ -226,6 +247,7 @@ pub struct Contact<'a> {
     touch: f64,
     gpu: Option<(&'a GpuContext, &'a GpuAssembler<'a>)>,
     cpu: Option<CpuAssembler>,
+    log: Vec<Iteration>,
     /// Of the last linear solve.
     hierarchy: String,
     memory: Vec<MemoryReport>,
@@ -274,6 +296,7 @@ impl<'a> Contact<'a> {
             touch: 1e-10 * size,
             gpu: None,
             cpu: None,
+            log: Vec::new(),
             hierarchy: String::new(),
             memory: Vec::new(),
         })
@@ -317,6 +340,11 @@ impl<'a> Contact<'a> {
                 .sum()
         };
         [part(0), part(1), part(2)]
+    }
+    /// Every iteration of the last attempt of [`solve`](Self::solve), the start first,
+    /// also if it failed.
+    pub fn log(&self) -> &[Iteration] {
+        &self.log
     }
     /// The AMG of the last linear solve.
     pub fn hierarchy(&self) -> &str {
@@ -501,6 +529,8 @@ impl<'a> Contact<'a> {
         let origin = self.relative(dim, &tangents, &u);
         let mut released = vec![false; self.nodes.len()];
         let mut small = false; // the last correction
+        self.log.clear();
+        let mut solved = (0, 0); // backtracks and linear iterations before the last step
         let not_finite = || Error::Solver("contact: R is not finite".into());
         let mut r = self.residual(data, plugins, &u, stats)?;
         if !norm(&r).is_finite() {
@@ -577,6 +607,17 @@ impl<'a> Contact<'a> {
             transposed.view().spmv(&loaded, &mut free);
             (free.iter_mut().zip(held)).for_each(|(f, h)| *f *= f64::from(u8::from(!h)));
             stats.residual = norm(&free) / norm(&r).max(f64::MIN_POSITIVE);
+            self.log.push(Iteration {
+                step: stats.steps.last().copied().unwrap_or(0.0),
+                backtracks: stats.backtracks - solved.0,
+                linear_iterations: stats.linear_iterations - solved.1,
+                force: norm(&free),
+                residual: stats.residual,
+                penetration: gaps.iter().fold(0.0, |m, g| m.max(-g)),
+                active: stats.active,
+                stick: stats.stick,
+            });
+            solved = (stats.backtracks, stats.linear_iterations);
             let there = prescribed.iter().all(|&(d, v)| u[d] == v);
             // after a shortened step the constraints are met only in part
             let full = stats.steps.last().is_none_or(|s| *s == 1.0);

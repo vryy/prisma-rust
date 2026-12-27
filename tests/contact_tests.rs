@@ -749,7 +749,18 @@ fn yielding(
         ..Default::default()
     };
     let bc = m.fixed.clone();
-    let stats = c.solve(&mut m.data, &m.plugins, &bc, &opts)?;
+    let result = c.solve(&mut m.data, &m.plugins, &bc, &opts);
+    // the log is there also after a failure
+    let limit = if search == LineSearch::Never { 40 } else { 80 };
+    assert!(c.log().len() > 1 && c.log().len() <= limit + 1);
+    let stats = result?;
+    let steps: Vec<f64> = c.log()[1..].iter().map(|i| i.step).collect();
+    assert_eq!(steps, stats.steps);
+    let total = |f: fn(&prisma::contact::Iteration) -> usize| c.log().iter().map(f).sum::<usize>();
+    assert_eq!(total(|i| i.backtracks), stats.backtracks);
+    assert_eq!(total(|i| i.linear_iterations), stats.linear_iterations);
+    assert_eq!(c.log().last().unwrap().residual, stats.residual);
+    assert!(c.log()[1].penetration > 1e-6 && c.log().last().unwrap().penetration < 1e-9);
     check_conditions(&c, &m.data, if f32 { 1e3 } else { 1.0 } * load);
     Ok((stats, c.pressure().to_vec(), c.force()[1].abs()))
 }

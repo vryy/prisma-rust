@@ -34,6 +34,10 @@
 //!
 //! # Output
 //!
+//! Every step prints its Newton iterations: the length of the step, which the line search
+//! may shorten, the PCG iterations, the forces out of balance `|R|`, also relative to all
+//! forces, the overlap of the bodies, which has to vanish as well, and the nodes in contact.
+//!
 //! A table compares each load step with the solution of Hertz for two half-spaces under
 //! the same force. The
 //! bodies here are finite and the strain is not infinitely small, so a difference of
@@ -57,7 +61,9 @@ use std::time::Instant;
 
 #[path = "common/hertz.rs"]
 mod hertz;
-use hertz::{Hertz, MAX_PRESS, SIZE, Steps, body, distance, face, line, reach, warn_if_large};
+use hertz::{
+    Hertz, MAX_PRESS, SIZE, Steps, body, distance, face, line, print_newton, reach, warn_if_large,
+};
 
 /// Young's modulus and Poisson's ratio of the block and of the round body.
 const LOWER: [f64; 2] = [70_000.0, 0.33];
@@ -275,10 +281,7 @@ fn main() -> Result<()> {
     let mut sum = ContactStats::default();
     let mut newton = Steps::default();
     let mut full = 0.0; // force at the end
-    println!("\n              contact radius [mm]       largest pressure [MPa]");
-    println!(
-        "   step   force    mesh        Hertz     mesh    Hertz   ratio   nodes  solves   PCG"
-    );
+    let mut table = Vec::new();
     for step in 1..=args.steps {
         let share = step as f64 / args.steps as f64;
         let mut bc = fixed.clone();
@@ -291,7 +294,10 @@ fn main() -> Result<()> {
                 load.set(node as usize, d - 1, -target * share * part * a / area);
             }
         }
-        let stats = contact.solve(&mut data, &plugins, &bc, &opts)?;
+        let result = contact.solve(&mut data, &plugins, &bc, &opts);
+        let title = format!("Step {step} of {}", args.steps);
+        print_newton(&title, contact.log(), &result);
+        let stats = result?;
         let force = match args.press {
             Some(_) => contact.force()[d - 1].abs() / part,
             None => target * share,
@@ -310,7 +316,7 @@ fn main() -> Result<()> {
         let [low, high] = edge(&data, &contact);
         let largest = contact.pressure().iter().fold(0.0f64, |m, p| m.max(*p));
         let exact = hertz.pressure(force, 0.0);
-        println!(
+        table.push(format!(
             "{step:7} {force:7.1}  {low:.3}-{high:.3}  {:.3}  {largest:7.1}  {exact:7.1}   {:.3}  \
              {:6}  {:6}  {:4}",
             hertz.radius(force),
@@ -318,7 +324,7 @@ fn main() -> Result<()> {
             stats.active,
             stats.iterations,
             stats.linear_iterations
-        );
+        ));
         io::write_vtk(&data, dir.join(format!("contact_{step:03}.vtk"))).map_err(io_error)?;
         newton.add(&stats);
         sum.iterations += stats.iterations;
@@ -329,6 +335,11 @@ fn main() -> Result<()> {
         sum.residual = stats.residual;
     }
 
+    println!("\n              contact radius [mm]       largest pressure [MPa]");
+    println!(
+        "   step   force    mesh        Hertz     mesh    Hertz   ratio   nodes  solves   PCG"
+    );
+    table.iter().for_each(|row| println!("{row}"));
     warn_if_large(hertz.radius(full));
 
     // Distribution of the pressure
