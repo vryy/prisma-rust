@@ -24,9 +24,11 @@
 //! | `*HYPERELASTIC` | `NEO HOOKE`, one temperature, `D1 > 0` |
 //! | `*PLASTIC` | `HARDENING=ISOTROPIC` (default): yield stress and plastic strain, one temperature and rate; `HARDENING=JOHNSON COOK` |
 //! | `*RATE DEPENDENT` | `TYPE=JOHNSON COOK`, after such a `*PLASTIC` |
+//! | `*MOHR COULOMB` | friction and dilation angle in degrees, one temperature |
+//! | `*MOHR COULOMB HARDENING` | one line, the cohesion: no hardening |
 //! | `*DENSITY` | one temperature |
 //! | `*BOUNDARY` | displacements and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
-//! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM[=YES\|NO]`, `INC` |
+//! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM` |
 //! | `*CLOAD` | forces, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
@@ -66,7 +68,7 @@ mod reader;
 
 use crate::elements::{Integration, Shape, StressState};
 use crate::error::Result;
-use crate::materials::JohnsonCookParameters;
+use crate::materials::{JohnsonCookParameters, MohrCoulombParameters};
 use crate::model::{
     ElementType, Gravity, Increments, Law, Material, Model, Plasticity, Section, Step,
 };
@@ -220,14 +222,30 @@ impl Parser {
         }
         if !matches!(
             kw,
-            "ELASTIC" | "HYPERELASTIC" | "PLASTIC" | "RATE DEPENDENT" | "DENSITY"
+            "ELASTIC"
+                | "HYPERELASTIC"
+                | "PLASTIC"
+                | "RATE DEPENDENT"
+                | "MOHR COULOMB"
+                | "MOHR COULOMB HARDENING"
+                | "DENSITY"
         ) {
             self.material = None;
         }
         // where the option may appear: Some(true) = inside a step only
         let step_option = match kw {
-            "HEADING" | "NODE" | "ELEMENT" | "SOLID SECTION" | "MATERIAL" | "ELASTIC"
-            | "HYPERELASTIC" | "PLASTIC" | "RATE DEPENDENT" | "DENSITY" => Some(false),
+            "HEADING"
+            | "NODE"
+            | "ELEMENT"
+            | "SOLID SECTION"
+            | "MATERIAL"
+            | "ELASTIC"
+            | "HYPERELASTIC"
+            | "PLASTIC"
+            | "RATE DEPENDENT"
+            | "MOHR COULOMB"
+            | "MOHR COULOMB HARDENING"
+            | "DENSITY" => Some(false),
             "STATIC" | "CLOAD" | "DLOAD" | "END STEP" => Some(true),
             _ => None,
         };
@@ -259,6 +277,8 @@ impl Parser {
             "HYPERELASTIC" => self.hyperelastic(b),
             "PLASTIC" => self.plastic(b),
             "RATE DEPENDENT" => self.rate_dependent(b),
+            "MOHR COULOMB" => self.mohr_coulomb(b),
+            "MOHR COULOMB HARDENING" => self.cohesion(b),
             "DENSITY" => self.density(b),
             "BOUNDARY" => self.boundary(b),
             "STEP" => self.step(b),
@@ -584,6 +604,65 @@ impl Parser {
         Ok(())
     }
 
+    fn mohr_coulomb(&mut self, b: &Block) -> Result<()> {
+        b.allow(&[])?;
+        let l = b.one_line()?;
+        let f = l.fields(2)?; // a third value would be a temperature
+        let (friction_angle, dilation_angle) = (l.real(&f, 0, 0.0)?, l.real(&f, 1, 0.0)?);
+        if !(0.0..90.0).contains(&friction_angle) {
+            return l
+                .loc
+                .err("the friction angle must be between 0 and 90 degrees");
+        }
+        if !(0.0..=friction_angle).contains(&dilation_angle) {
+            return l
+                .loc
+                .err("the dilation angle must be between 0 and the friction angle");
+        }
+        let soil = MohrCoulombParameters {
+            cohesion: f64::NAN, // until *MOHR COULOMB HARDENING
+            friction_angle,
+            dilation_angle,
+        };
+        let m = self.current_material(b)?;
+        if (m.plasticity.replace(Plasticity::MohrCoulomb(soil))).is_some() {
+            return b.err("the material already has a plastic behaviour");
+        }
+        self.warn(
+            "*MOHR COULOMB: the yield surface is that of Abaqus, but not the flow. Prisma's \
+             plastic potential has the edges and the apex of the yield surface, that of Abaqus \
+             is smooth. Expect small differences, also for equal friction and dilation angles",
+        );
+        Ok(())
+    }
+
+    fn cohesion(&mut self, b: &Block) -> Result<()> {
+        b.allow(&[])?;
+        if b.data.len() > 1 {
+            return b.err("hardening is not supported, give one line with the cohesion");
+        }
+        let l = b.one_line()?;
+        let f = l.fields(2)?;
+        let (c, strain) = (l.real(&f, 0, 0.0)?, l.real(&f, 1, 0.0)?);
+        if c < 0.0 {
+            return l.loc.err("the cohesion must not be negative");
+        }
+        if strain != 0.0 {
+            return l.loc.err("the first plastic strain must be zero");
+        }
+        let Some(Plasticity::MohrCoulomb(p)) = &mut self.current_material(b)?.plasticity else {
+            return b.err("must follow *MOHR COULOMB");
+        };
+        if !p.cohesion.is_nan() {
+            return b.err("the material already has a cohesion");
+        }
+        if c + p.friction_angle == 0.0 {
+            return l.loc.err("without friction the cohesion must be positive");
+        }
+        p.cohesion = c;
+        Ok(())
+    }
+
     fn density(&mut self, b: &Block) -> Result<()> {
         b.allow(&[])?;
         let l = b.one_line()?;
@@ -671,7 +750,13 @@ impl Parser {
     }
 
     fn step(&mut self, b: &Block) -> Result<()> {
-        b.allow(&["NAME", "NLGEOM", "INC"])?;
+        b.allow(&["NAME", "NLGEOM", "INC", "UNSYMM"])?;
+        // the materials decide which solver is used
+        if let Some(v) = b.get("UNSYMM")?
+            && !matches!(v.as_str(), "YES" | "NO")
+        {
+            return b.err(format!("UNSYMM={v} is not supported"));
+        }
         if self.open_step.is_some() {
             return b.err("the previous step has no *END STEP");
         }

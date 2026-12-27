@@ -43,6 +43,7 @@
 //! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60 |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
+//! | `--inp <file>` | only write the model as an Abaqus input file | |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
 //! `--shape` is `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
@@ -73,7 +74,8 @@ const WIDTH: f64 = 2.0;
 const SIDE: f64 = 6.0 * WIDTH;
 const DEPTH: f64 = 4.0 * WIDTH;
 /// Options with a value, and those without.
-const OPTIONS: [&str; 9] = [
+const OPTIONS: [&str; 10] = [
+    "--inp",
     "--friction",
     "--dilatancy",
     "--dilation",
@@ -141,6 +143,109 @@ fn element() -> Result<(Solid, Shape)> {
         _ => return Err(Error::Input(format!("--shape: unknown element '{name}'"))),
     };
     Ok((e, shape))
+}
+
+/// Abaqus' name of the element.
+fn abaqus_type(kernel: &str) -> Result<&'static str> {
+    Ok(match kernel.trim_end_matches("_mohr_coulomb") {
+        "q4" => "CPE4",
+        "q8" => "CPE8",
+        "q8r" => "CPE8R",
+        "t4" => "C3D4",
+        "t10" => "C3D10",
+        "h8" | "hex8" => "C3D8",
+        "h20" => "C3D20",
+        "h20r" => "C3D20R",
+        _ => return Err(Error::Input("--inp: Abaqus has no such element".into())),
+    })
+}
+
+/// The model as an input file for Abaqus, CalculiX or the program `prisma`.
+struct Deck<'a> {
+    data: &'a GlobalData,
+    element: &'a str,
+    soil: MohrCoulombParameters,
+    young: f64,
+    poisson: f64,
+    settlement: f64,
+    steps: f64,
+    fixed: &'a [(usize, f64)],
+    footing: &'a [usize],
+}
+
+impl std::fmt::Display for Deck<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (dim, soil) = (self.data.dim, self.soil);
+        // at most 16 labels per line; elements go on after a comma
+        let lines = |v: &[String], end: &str| {
+            let v: Vec<String> = v.chunks(12).map(|c| c.join(", ")).collect();
+            v.join(end)
+        };
+        let set = |dofs: Vec<usize>| {
+            let nodes: Vec<String> = dofs.iter().map(|d| (d / dim + 1).to_string()).collect();
+            lines(&nodes, "\n")
+        };
+        writeln!(
+            f,
+            "*HEADING\nRigid strip footing on Mohr-Coulomb soil (kN, m, kPa)"
+        )?;
+        writeln!(f, "** One half in plane strain, {WIDTH} m wide footing.")?;
+        writeln!(
+            f,
+            "** Written by the example strip_footing with --inp. Run with"
+        )?;
+        writeln!(f, "**   cargo run --release -- -i <this file>")?;
+        writeln!(
+            f,
+            "** Pressure below the footing: its vertical reaction force divided by"
+        )?;
+        writeln!(f, "** {} m2.", footing_area(dim, self.data))?;
+        writeln!(f, "*NODE")?;
+        for i in 0..self.data.num_nodes() {
+            let x = (0..dim).map(|c| format!("{:.9}", self.data.coords().get(i, c)));
+            writeln!(f, "{}, {}", i + 1, x.collect::<Vec<_>>().join(", "))?;
+        }
+        writeln!(f, "*ELEMENT, TYPE={}, ELSET=SOIL", self.element)?;
+        for e in 0..self.data.num_elements() {
+            let nodes = self.data.element_nodes(e).iter().map(|n| n + 1);
+            let v: Vec<String> = std::iter::once(e as u32 + 1)
+                .chain(nodes)
+                .map(|n| n.to_string())
+                .collect();
+            writeln!(f, "{}", lines(&v, ",\n"))?;
+        }
+        for c in 0..dim {
+            let dofs = self.fixed.iter().map(|b| b.0).filter(|d| d % dim == c);
+            writeln!(f, "*NSET, NSET=FIX{}\n{}", c + 1, set(dofs.collect()))?;
+        }
+        writeln!(f, "*NSET, NSET=FOOTING\n{}", set(self.footing.to_vec()))?;
+        writeln!(f, "*SOLID SECTION, ELSET=SOIL, MATERIAL=SOIL")?;
+        writeln!(f, "*MATERIAL, NAME=SOIL")?;
+        writeln!(f, "*ELASTIC\n{:?}, {:?}", self.young, self.poisson)?;
+        writeln!(f, "** friction angle, dilation angle")?;
+        let (phi, psi) = (soil.friction_angle, soil.dilation_angle);
+        writeln!(f, "*MOHR COULOMB\n{phi:?}, {psi:?}")?;
+        writeln!(f, "** cohesion, plastic strain")?;
+        writeln!(f, "*MOHR COULOMB HARDENING\n{:?}, 0.", soil.cohesion)?;
+        writeln!(f, "*BOUNDARY")?;
+        for c in 1..=dim {
+            writeln!(f, "FIX{c}, {c}, {c}")?;
+        }
+        // the stiffness is unsymmetric
+        writeln!(f, "*STEP, NLGEOM=NO, INC=10000, UNSYMM=YES")?;
+        let size = 1.0 / self.steps;
+        // CalculiX reads at most 20 characters
+        writeln!(f, "*STATIC\n{size:.15}, 1., 1e-6, {size:.15}")?;
+        writeln!(f, "*BOUNDARY\nFOOTING, 2, 2, {:?}", -self.settlement)?;
+        writeln!(f, "*NODE PRINT, NSET=FOOTING, TOTALS=YES\nRF")?;
+        writeln!(f, "*OUTPUT, FIELD, VARIABLE=PRESELECT\n*END STEP")
+    }
+}
+
+/// Area of half the footing: 1 m thick in 2-D, one cell in 3-D.
+fn footing_area(dim: usize, data: &GlobalData) -> f64 {
+    let z = (dim == 3).then(|| (0..data.num_nodes()).map(|i| data.coords().get(i, 2)));
+    0.5 * WIDTH * z.map_or(1.0, |z| z.fold(0.0, f64::max))
 }
 
 /// Edges of cells from `start` to `end`, the first one about `size` long.
@@ -237,7 +342,29 @@ fn main() -> Result<()> {
         }
     }
 
-    let area = 0.5 * WIDTH * if dim == 3 { size } else { 1.0 };
+    let area = footing_area(dim, &data);
+
+    let mut args = std::env::args().skip_while(|a| a != "--inp");
+    if args.next().is_some() {
+        let file = args
+            .next()
+            .ok_or_else(|| Error::Input("--inp needs a file name".into()))?;
+        let deck = Deck {
+            data: &data,
+            element: abaqus_type(&kernel)?,
+            soil,
+            young,
+            poisson,
+            settlement,
+            steps: steps.round(),
+            fixed: &fixed,
+            footing: &footing,
+        };
+        std::fs::write(&file, deck.to_string())
+            .map_err(|e| Error::Input(format!("cannot write {file}: {e}")))?;
+        println!("output  : {file}");
+        return Ok(());
+    }
 
     // device
     let ctx = match flag("--cpu") {
