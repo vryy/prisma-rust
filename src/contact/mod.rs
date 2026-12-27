@@ -37,6 +37,18 @@
 //!
 //! The meshes may be arbitrarily different. A uniform pressure is transferred exactly.
 //!
+//! # Line search
+//!
+//! For a material that is not linear a full Newton step can go too far. The line search
+//! compares the work of the internal forces along the step with the prediction `du . K du`
+//! of the tangent: with the new contact forces, `du . (R(u + s du) - R(u)) - du . K du`
+//! is zero at the best length `s`. The step is shortened while this is more than 0.8 of
+//! the prediction. With a linear material it is zero for `s = 1`, so all steps are full,
+//! whatever the contact does: the active set needs no shorter steps, and gets none.
+//!
+//! After a shortened step gaps are closed and displacements prescribed only in part.
+//! The solution therefore always ends with a full step.
+//!
 //! # Friction
 //!
 //! [`Contact::friction`] adds Coulomb's law for the traction `t` along the surface and the
@@ -83,6 +95,7 @@ use crate::memory::MemoryReport;
 use crate::plugin::PluginManager;
 use crate::solver::{apply_dirichlet, pcg_with};
 use crate::sparsity::{CsrMatrix, CsrPattern};
+use crate::statics::LineSearch;
 use mortar::{V3, dot, position};
 use std::time::Instant;
 
@@ -141,8 +154,11 @@ pub struct ContactOptions {
     /// the contact included. Or, for bodies without forces, when the last correction
     /// is at most this relative to the displacement. About 1e-4 for assembly in f32.
     pub tol: f64,
-    /// Linear solves before giving up.
+    /// Linear solves without line search before giving up.
     pub max_iter: usize,
+    /// The same with line search, which needs more in large increments.
+    pub max_iter_line_search: usize,
+    pub line_search: LineSearch,
     /// Tolerance of the linear solver.
     pub linear_tol: f64,
 }
@@ -152,6 +168,8 @@ impl Default for ContactOptions {
         Self {
             tol: 1e-8,
             max_iter: 40,
+            max_iter_line_search: 80,
+            line_search: LineSearch::WhenNeeded,
             linear_tol: 1e-10,
         }
     }
@@ -159,6 +177,15 @@ impl Default for ContactOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct ContactStats {
+    /// Whether the attempt that converged used the line search. The other values are
+    /// those of this attempt.
+    pub line_search: bool,
+    /// Linear solves of an attempt without line search that failed before.
+    pub discarded: usize,
+    /// Length of each step, 1 for a full one.
+    pub steps: Vec<f64>,
+    /// How often a step was shortened.
+    pub backtracks: usize,
     /// Linear solves.
     pub iterations: usize,
     /// Iterations of the linear solver, all solves together.
@@ -169,6 +196,8 @@ pub struct ContactStats {
     pub active: usize,
     /// Those of them that stick. Zero without friction.
     pub stick: usize,
+    /// Largest slip of a node in contact in this increment. Zero without friction.
+    pub slip: f64,
     /// Work of the friction in this increment, turned into heat.
     pub dissipated: f64,
     /// Forces out of balance at the end, relative to all forces. Without any force
@@ -428,12 +457,27 @@ impl<'a> Contact<'a> {
             self.pressure.clone(),
             self.friction.clone(),
         );
-        let result = self.iterate(data, plugins, prescribed, &held, opts);
-        if result.is_err() {
-            data.field_mut(names::DISPLACEMENT)?.data = start;
-            (self.status, self.pressure, self.friction) = before;
+        let attempts: &[bool] = match opts.line_search {
+            LineSearch::Never => &[false],
+            LineSearch::WhenNeeded => &[false, true],
+            LineSearch::Always => &[true],
+        };
+        let mut stats = ContactStats::default();
+        let mut result = Ok(());
+        for &line_search in attempts {
+            stats = ContactStats {
+                line_search,
+                discarded: stats.iterations,
+                ..Default::default()
+            };
+            result = self.iterate(data, plugins, prescribed, &held, opts, &mut stats);
+            if result.is_ok() {
+                break;
+            }
+            (data.field_mut(names::DISPLACEMENT)?.data).copy_from_slice(&start);
+            (self.status, self.pressure, self.friction) = before.clone();
         }
-        result
+        result.map(|()| stats)
     }
 
     fn iterate(
@@ -443,8 +487,12 @@ impl<'a> Contact<'a> {
         prescribed: &[(usize, f64)],
         held: &[bool],
         opts: &ContactOptions,
-    ) -> Result<ContactStats> {
-        let mut stats = ContactStats::default();
+        stats: &mut ContactStats,
+    ) -> Result<()> {
+        let max_iter = match stats.line_search {
+            true => opts.max_iter_line_search,
+            false => opts.max_iter,
+        };
         let mut u = data.field(names::DISPLACEMENT)?.data.clone();
         let dim = data.dim;
         let tangents: Vec<M3> = (self.nodes.iter())
@@ -453,14 +501,12 @@ impl<'a> Contact<'a> {
         let origin = self.relative(dim, &tangents, &u);
         let mut released = vec![false; self.nodes.len()];
         let mut small = false; // the last correction
+        let not_finite = || Error::Solver("contact: R is not finite".into());
+        let mut r = self.residual(data, plugins, &u, stats)?;
+        if !norm(&r).is_finite() {
+            return Err(not_finite());
+        }
         loop {
-            let clock = Instant::now();
-            let r = self.residual(data, plugins)?;
-            stats.assembly_seconds += clock.elapsed().as_secs_f64();
-            if r.iter().any(|r| !r.is_finite()) {
-                return Err(Error::Solver("contact: R is not finite".into()));
-            }
-
             let gaps = self.gaps(data, &u);
             // `R = f_int - f_ext` of a slave node is the contact force on it
             for (a, s) in self.nodes.iter().enumerate() {
@@ -532,17 +578,23 @@ impl<'a> Contact<'a> {
             (free.iter_mut().zip(held)).for_each(|(f, h)| *f *= f64::from(u8::from(!h)));
             stats.residual = norm(&free) / norm(&r).max(f64::MIN_POSITIVE);
             let there = prescribed.iter().all(|&(d, v)| u[d] == v);
-            if same && there && (small || stats.residual <= opts.tol) {
+            // after a shortened step the constraints are met only in part
+            let full = stats.steps.last().is_none_or(|s| *s == 1.0);
+            if same && there && full && (small || stats.residual <= opts.tol) {
                 stats.dissipated = (self.nodes.iter().zip(&self.friction).zip(&slip))
                     .map(|((s, t), w)| s.area * dot(*t, *w))
                     .sum();
+                if self.mu > 0.0 {
+                    let closed = slip.iter().zip(&self.status).filter(|(_, s)| s.closed());
+                    stats.slip = closed.fold(0.0, |m, (w, _)| length(*w).max(m));
+                }
                 break;
             }
-            if stats.iterations == opts.max_iter {
+            if stats.iterations == max_iter {
                 return Err(Error::Solver(format!(
                     "contact did not converge in {} iterations, relative residual {:.1e}, \
                      nodes in contact {:?}",
-                    opts.max_iter, stats.residual, stats.history
+                    max_iter, stats.residual, stats.history
                 )));
             }
 
@@ -560,21 +612,58 @@ impl<'a> Contact<'a> {
                 g.view().transpose().view().spmv_add(&w, &mut loaded);
             }
             let system = (&t, &transposed, across.as_ref());
-            let (mut k, mut rhs) = self.condense(data, &k, &loaded, system, &removed, &c);
+            let (mut condensed, mut rhs) = self.condense(data, &k, &loaded, system, &removed, &c);
             let jump: Vec<_> = prescribed.iter().map(|&(d, v)| (d, v - u[d])).collect();
-            apply_dirichlet(&mut k, &mut rhs, &jump);
+            apply_dirichlet(&mut condensed, &mut rhs, &jump);
             let mut v = vec![0.0; u.len()];
-            self.linear_solve(data, &k, &rhs, &mut v, &removed, opts, clock, &mut stats)?;
+            self.linear_solve(data, &condensed, &rhs, &mut v, &removed, opts, clock, stats)?;
             stats.iterations += 1;
             let mut du = c;
             t.view().spmv_add(&v, &mut du);
-            axpy(1.0, &du, &mut u);
-            small = norm(&du) <= opts.tol * norm(&u);
+
+            let mut end = u.clone();
+            axpy(1.0, &du, &mut end);
+            small = norm(&du) <= opts.tol * norm(&end);
             // exactly, not just to the tolerance of the linear solver
-            prescribed.iter().for_each(|&(d, v)| u[d] = v);
-            data.field_mut(names::DISPLACEMENT)?
-                .data
-                .copy_from_slice(&u);
+            prescribed.iter().for_each(|&(d, v)| end[d] = v);
+
+            // the change of a correction this small may be round-off
+            let search = stats.line_search && !small;
+            let mut predicted = vec![0.0; u.len()];
+            CsrRef::from(&k).spmv(&du, &mut predicted);
+            let work = dot_n(&du, &predicted);
+            let noise = opts.tol * norm(&du) * (norm(&predicted) + norm(&r));
+            let mut step = 1.0;
+            loop {
+                let mut trial = end.clone();
+                if step < 1.0 {
+                    trial.copy_from_slice(&u);
+                    axpy(step, &du, &mut trial);
+                }
+                let new = self.residual(data, plugins, &trial, stats)?;
+                let finite = norm(&new).is_finite();
+                if !finite && !search {
+                    return Err(not_finite());
+                }
+                let excess = dot_n(&du, &new) - dot_n(&du, &r) - work;
+                if !search || (finite && excess <= 0.8 * work + noise) {
+                    (u, r) = (trial, new);
+                    break;
+                }
+                step *= match finite {
+                    // zero of the line through `-work` at 0 and `excess` at `step`
+                    true => (work / (work + excess)).clamp(0.1, 0.9),
+                    false => 0.1,
+                };
+                stats.backtracks += 1;
+                if step < 1e-4 {
+                    return Err(Error::Solver(format!(
+                        "contact: the line search found no step length, relative residual {:.1e}",
+                        stats.residual
+                    )));
+                }
+            }
+            stats.steps.push(step);
         }
         let gaps = self.gaps(data, &u);
         for (name, values) in [(PRESSURE, &self.pressure), (GAP, &gaps)] {
@@ -589,22 +678,33 @@ impl<'a> Contact<'a> {
             let status = f64::from(self.status[a] as u8);
             data.field_mut(STATUS)?.set(s.node as usize, 0, status);
         }
-        Ok(stats)
+        Ok(())
     }
 
-    fn residual(&mut self, data: &mut GlobalData, plugins: &PluginManager) -> Result<Vec<f64>> {
-        match (self.gpu, &mut self.cpu) {
+    /// Assemble `R` and `K` at `u`, which becomes the `displacement`.
+    fn residual(
+        &mut self,
+        data: &mut GlobalData,
+        plugins: &PluginManager,
+        u: &[f64],
+        stats: &mut ContactStats,
+    ) -> Result<Vec<f64>> {
+        let clock = Instant::now();
+        (data.field_mut(names::DISPLACEMENT)?.data).copy_from_slice(u);
+        let r = match (self.gpu, &mut self.cpu) {
             (Some((_, asm)), _) => {
                 asm.upload_field(data, names::DISPLACEMENT)?;
                 asm.assemble();
-                asm.download_residual()
+                asm.download_residual()?
             }
             (_, Some(cpu)) => {
                 cpu.assemble(data, plugins)?;
-                Ok(cpu.residual())
+                cpu.residual()
             }
             _ => unreachable!("one of the assemblers exists"),
-        }
+        };
+        stats.assembly_seconds += clock.elapsed().as_secs_f64();
+        Ok(r)
     }
 
     /// `T` and `c` of `du = T v + c`, which closes the gaps of the nodes in contact and

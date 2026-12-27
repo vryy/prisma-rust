@@ -2,7 +2,7 @@
 
 #![allow(dead_code)] // each example uses a part
 
-use prisma::contact::Contact;
+use prisma::contact::{Contact, ContactStats};
 use prisma::elements::Shape;
 use prisma::*;
 use std::f64::consts::PI;
@@ -107,4 +107,44 @@ pub fn line(data: &GlobalData, contact: &Contact) -> Vec<(f64, usize)> {
         .collect();
     line.sort_by(|a, b| a.0.total_cmp(&b.0));
     line
+}
+
+/// What the line search did, over all increments.
+#[derive(Default)]
+pub struct Steps {
+    taken: usize,
+    shortened: usize,
+}
+
+impl Steps {
+    pub fn add(&mut self, stats: &ContactStats) {
+        self.taken += stats.steps.len();
+        self.shortened += stats.steps.iter().filter(|s| **s < 1.0).count();
+    }
+    pub fn print(&self, on: bool) {
+        println!(
+            "            line search {}: {} of {} Newton steps taken in full",
+            if on { "on" } else { "off" },
+            self.taken - self.shortened,
+            self.taken
+        );
+    }
+}
+
+/// Largest `--press` in mm. The strain is no longer small well before that.
+pub const MAX_PRESS: f64 = 2.0;
+
+/// Surfaces further apart than this, in mm, never touch when pressed by `press`.
+pub fn reach(press: Option<f64>) -> f64 {
+    1.0 + press.unwrap_or(0.0)
+}
+
+/// Hertz assumes a contact that is much smaller than the bodies.
+pub fn warn_if_large(radius: f64) {
+    if radius > 0.25 * SIZE {
+        println!(
+            "warning   : the contact radius {radius:.1} mm is not small compared to the \
+             bodies ({SIZE} mm); the theory does not apply"
+        );
+    }
 }

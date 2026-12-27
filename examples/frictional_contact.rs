@@ -1,6 +1,6 @@
 //! Contact with friction by the mortar method: a cylinder (2-D) or a sphere (3-D) is
-//! pressed onto a block of the same steel, and then pushed sideways with less force than
-//! it takes to slide. The meshes do not match.
+//! pressed onto a block of the same steel, and then pushed sideways, by default with less
+//! force than it takes to slide. The meshes do not match.
 //!
 //! ```text
 //!        | | | |  pressed down by a given displacement, then held at this height
@@ -15,12 +15,24 @@
 //! ```
 //!
 //! Run: `cargo run --release --example frictional_contact [refinement] [--dim 3]
-//! [--shape q4|h8|t4] [--friction <mu>] [--ratio <Q / mu P>] [--press <mm>] [--steps <n>]
-//! [--cycle] [--swap] [--out <folder>] [--f32] [--cpu]`
+//! [--shape q4|h8|t4] [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
+//! [--steps <n>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
 //!
 //! `refinement` (default 1) multiplies the number of elements in each direction. The
-//! defaults are `--friction 0.3 --ratio 0.8 --steps 4`. `--cycle` reverses the force
-//! twice after that, as in fretting: to `-Q` and back to `Q`. The block is the slave
+//! defaults are `--friction 0.3 --ratio 0.8 --steps 4`.
+//!
+//! * `--press <mm>`: how far the top of the upper body is moved down (default 0.03, or
+//!   0.05 in 3-D). The force `P` is a result.
+//! * `--slide <mm>`: how far it is then moved sideways, in place of the force of
+//!   `--ratio`. `Q` is a result, and at most `mu P`: when that is reached the whole
+//!   contact slides. A part of the distance is the deformation of the bodies. The
+//!   contact surfaces are integrated in the undeformed state, so the program warns
+//!   when they slide further than the smallest element is wide.
+//! * `--cycle` goes back and forth once after that, as in fretting: to `-Q` and back to
+//!   `Q`, or the same with the distance.
+//!
+//! Newton's method has a line search (`--no-line-search` turns it off). It shortens steps
+//! only where the material is not linear, so here all are full. The block is the slave
 //! surface; `--swap` makes it the round body. Assembly and linear solver run on the
 //! GPU, in f64 if it can (`--f32` turns that off). Without a GPU, or with `--cpu`, the
 //! CPU does both.
@@ -55,13 +67,14 @@ use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::LinearElastic;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
+use prisma::statics::LineSearch;
 use prisma::*;
 use std::io::Write;
 use std::time::Instant;
 
 #[path = "common/hertz.rs"]
 mod hertz;
-use hertz::{Hertz, SIZE, body, distance, face, line};
+use hertz::{Hertz, MAX_PRESS, SIZE, Steps, body, distance, face, line, reach, warn_if_large};
 
 const STEEL: [f64; 2] = [210_000.0, 0.3];
 /// Increments in which the bodies are pressed together.
@@ -71,11 +84,13 @@ struct Args {
     refinement: f64,
     shape: Shape,
     friction: f64,
-    ratio: f64,
+    ratio: Option<f64>,
     press: Option<f64>,
+    slide: Option<f64>,
     steps: usize,
     cycle: bool,
     swap: bool,
+    line_search: bool,
     out: std::path::PathBuf,
     cpu: bool,
     f32: bool,
@@ -86,11 +101,13 @@ fn parse_args() -> std::result::Result<Args, String> {
         refinement: 1.0,
         shape: Shape::Q4,
         friction: 0.3,
-        ratio: 0.8,
+        ratio: None,
         press: None,
+        slide: None,
         steps: 4,
         cycle: false,
         swap: false,
+        line_search: true,
         out: "target/frictional_contact".into(),
         cpu: false,
         f32: false,
@@ -118,19 +135,29 @@ fn parse_args() -> std::result::Result<Args, String> {
                 }
             }
             "--friction" => a.friction = number(value()?)?,
-            "--ratio" => a.ratio = number(value()?)?,
+            "--ratio" => a.ratio = Some(number(value()?)?),
             "--press" => a.press = Some(number(value()?)?),
+            "--slide" => a.slide = Some(number(value()?)?),
             "--steps" => a.steps = number(value()?)?.ceil() as usize,
             "--cycle" => a.cycle = true,
             "--swap" => a.swap = true,
+            "--no-line-search" => a.line_search = false,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
             "--f32" => a.f32 = true,
             _ => a.refinement = number(arg)?,
         }
     }
-    if a.ratio >= 1.0 {
-        return Err("--ratio must be below 1, or nothing holds the upper body".into());
+    if a.ratio.is_some_and(|r| r >= 1.0) {
+        return Err("--ratio must be below 1, or nothing holds the upper body; \
+                    --slide has no such limit"
+            .into());
+    }
+    if a.ratio.is_some() && a.slide.is_some() {
+        return Err("--ratio and --slide cannot be combined".into());
+    }
+    if a.press.is_some_and(|p| p > MAX_PRESS) {
+        return Err(format!("--press: at most {MAX_PRESS} mm"));
     }
     Ok(a)
 }
@@ -235,12 +262,18 @@ fn main() -> Result<()> {
             .map(|&(n, _)| (data.dof(n as usize, d - 1), 0.0)),
     );
 
+    let sideways = fixed.len();
+    if args.slide.is_some() {
+        fixed.extend(areas.iter().map(|&(n, _)| (data.dof(n as usize, 0), 0.0)));
+    }
+
     // Contact, before the assembler is created, because it adds fields
     let (slave, master) = match args.swap {
         false => (&flat, &curved),
         true => (&curved, &flat),
     };
-    let contact = Contact::new(&mut data, slave, master, &fixed, 1.0)?.friction(args.friction);
+    let contact =
+        Contact::new(&mut data, slave, master, &fixed, reach(args.press))?.friction(args.friction);
 
     let ctx = match args.cpu {
         true => None,
@@ -290,10 +323,16 @@ fn main() -> Result<()> {
             Precision::F64 => 1e-8,
             Precision::F32 => 1e-4,
         },
+        line_search: match args.line_search {
+            true => LineSearch::Always,
+            false => LineSearch::Never,
+        },
         ..Default::default()
     };
     let mut sum = ContactStats::default();
+    let mut newton = Steps::default();
     let mut add = |stats: &ContactStats| {
+        newton.add(stats);
         sum.iterations += stats.iterations;
         sum.linear_iterations += stats.linear_iterations;
         sum.assembly_seconds += stats.assembly_seconds;
@@ -306,7 +345,9 @@ fn main() -> Result<()> {
     let depth = args.press.unwrap_or(if d == 2 { 0.03 } else { 0.05 });
     for step in 1..=PRESS_STEPS {
         let down = -depth * step as f64 / PRESS_STEPS as f64;
-        fixed[supports..].iter_mut().for_each(|f| f.1 = down);
+        fixed[supports..sideways]
+            .iter_mut()
+            .for_each(|f| f.1 = down);
         add(&contact.solve(&mut data, &plugins, &fixed, &opts)?);
     }
     // The model is one half of the sphere.
@@ -327,14 +368,18 @@ fn main() -> Result<()> {
         largest / hertz.pressure(pressed, 0.0)
     );
 
-    // Push sideways: (ratio, where this part of the path came from)
+    warn_if_large(hertz.radius(pressed));
+
+    // Push sideways: parts of the full force or distance, and the way there: 0 for the
+    // first time, then 1 for back and 2 for forth again
     let steps = args.steps as i64;
-    let at = |i: i64| args.ratio * i as f64 / steps as f64;
-    let mut path: Vec<(f64, f64)> = (1..=steps).map(|i| (at(i), 0.0)).collect();
+    let at = |i: i64| i as f64 / steps as f64;
+    let mut path: Vec<(f64, usize)> = (1..=steps).map(|i| (at(i), 0)).collect();
     if args.cycle {
-        path.extend((-steps..steps).rev().map(|i| (at(i), args.ratio)));
-        path.extend((1 - steps..=steps).map(|i| (at(i), -args.ratio)));
+        path.extend((-steps..steps).rev().map(|i| (at(i), 1)));
+        path.extend((1 - steps..=steps).map(|i| (at(i), 2)));
     }
+    let full = args.ratio.unwrap_or(0.8) * args.friction * pressed;
     let mut csv = std::fs::File::create(dir.join("traction.csv")).map_err(io_error)?;
     writeln!(
         csv,
@@ -352,16 +397,26 @@ fn main() -> Result<()> {
     let mut last = (0.0, motion(&data)?);
     let (mut work, mut heat) = (0.0, 0.0);
     let mut errors = Vec::new();
-    println!("\n                     stick radius [mm]");
+    // Q / mu P now and where it last turned round
+    let (mut actual, mut from, mut way) = (0.0, 0.0, 0);
+    // how far the bodies slid on each other at most
+    let (mut offset, mut furthest) = (0.0f64, 0.0f64);
+    println!("\n                                stick radius [mm]");
     println!(
-        "   step   Q / mu P   mesh         theory   friction, rms error   stick  slip  solves   PCG"
+        "   step   top [mm]   Q / mu P   mesh         theory   friction, rms error   stick  slip  solves   PCG"
     );
-    for (i, &(ratio, from)) in path.iter().enumerate() {
+    for (i, &(share, leg)) in path.iter().enumerate() {
         let step = i + 1;
-        let force = ratio * args.friction * pressed;
-        let load = data.field_mut(names::EXTERNAL_FORCE)?;
-        for &(node, a) in &areas {
-            load.set(node as usize, 0, force * part * a / area);
+        if leg != way {
+            (from, way) = (actual, leg);
+        }
+        if let Some(slide) = args.slide {
+            (fixed[sideways..].iter_mut()).for_each(|f| f.1 = slide * share);
+        } else {
+            let load = data.field_mut(names::EXTERNAL_FORCE)?;
+            for &(node, a) in &areas {
+                load.set(node as usize, 0, share * full * part * a / area);
+            }
         }
         let stats = contact.solve(&mut data, &plugins, &fixed, &opts)?;
         add(&stats);
@@ -377,7 +432,11 @@ fn main() -> Result<()> {
         }
         // P changes a little when the body is pushed
         let normal = contact.force()[d - 1].abs() / part;
-        let actual = force / (args.friction * normal);
+        let force = -sign * contact.force()[0] / part;
+        actual = force / (args.friction * normal);
+        offset += if leg == 1 { -stats.slip } else { stats.slip };
+        furthest = furthest.max(offset.abs());
+        let now = (force, motion(&data)?);
         let drag = |a: usize| -sign * contact.traction()[a][0];
         let (mut error, mut scale) = (0.0, 0.0);
         for (a, s) in contact.nodes().iter().enumerate() {
@@ -389,7 +448,8 @@ fn main() -> Result<()> {
         errors.push(error);
         let [low, high] = border(&data, &contact);
         println!(
-            "{step:7}   {ratio:8.3}   {low:.3}-{high:.3}  {:.3}    {error:14.2} %   {:9}  {:4}  {:6}  {:4}",
+            "{step:7}   {:8.5}   {actual:8.3}   {low:.3}-{high:.3}  {:.3}    {error:14.2} %   {:9}  {:4}  {:6}  {:4}",
+            now.1,
             theory.at(normal, from, actual, 0.0).0,
             stats.stick,
             stats.active - stats.stick,
@@ -405,8 +465,7 @@ fn main() -> Result<()> {
             let status = contact.status()[a] as u8;
             writeln!(csv, "{step},{x},{p},{h},{q},{t},{status}").map_err(io_error)?;
         }
-        let now = (force, motion(&data)?);
-        if from != 0.0 {
+        if leg > 0 {
             work += 0.5 * (now.0 + last.0) * (now.1 - last.1);
             heat += stats.dissipated / part;
         }
@@ -420,6 +479,15 @@ fn main() -> Result<()> {
         )
         .map_err(io_error)?;
         io::write_vtk(&data, dir.join(format!("contact_{step:03}.vtk"))).map_err(io_error)?;
+    }
+
+    let nodes = line(&data, &contact);
+    let width = (nodes.windows(2)).fold(f64::MAX, |m, w| m.min(w[1].0 - w[0].0));
+    if furthest > width {
+        println!(
+            "warning   : the bodies slid by up to {furthest:.3} mm on each other, further than \
+             the smallest element is wide ({width:.3} mm); the contact surfaces do not follow"
+        );
     }
 
     let total = contact.force();
@@ -448,6 +516,7 @@ fn main() -> Result<()> {
             format!("{heat:10.4e} N mm ({:+.1} %)", 100.0 * (heat / work - 1.0)),
         );
     }
+    line("largest slip", format!("{furthest:10.2e} mm"));
     line("forces out of balance", format!("{:10.1e}", sum.residual));
 
     let device = if asm.is_some() { "GPU" } else { "CPU" };
@@ -465,6 +534,7 @@ fn main() -> Result<()> {
         sum.setup_seconds,
         sum.solve_seconds
     );
+    newton.print(args.line_search);
     for l in contact.hierarchy().lines() {
         println!("            {l}");
     }

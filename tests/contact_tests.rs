@@ -5,7 +5,8 @@ use prisma::contact::{
 };
 use prisma::elements::{Shape, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::LinearElastic;
+use prisma::materials::{IsotropicHardening, LinearElastic, MetalPlasticity};
+use prisma::statics::LineSearch;
 use prisma::*;
 
 const NU: f64 = 0.3;
@@ -695,4 +696,120 @@ fn friction_on_the_gpu_matches_the_cpu() {
             assert!(error < max_error);
         }
     }
+}
+
+/// Solver, pressure and force.
+type Outcome = Result<(ContactStats, Vec<f64>, f64)>;
+
+/// A punch on a block that yields, with the load in one increment.
+fn yielding(
+    gpu: Option<(&GpuContext, Precision)>,
+    search: LineSearch,
+    load: f64,
+    mu: f64,
+) -> Outcome {
+    let shape = Shape::Q4;
+    let mut m = hertz(shape, [16, 13], true);
+    // the lower body gets the other material
+    let law = MetalPlasticity::small_strain(IsotropicHardening::linear());
+    let plastic = SolidPlugin::new(shape, law);
+    let name = plastic.name().to_string();
+    let elastic = SolidPlugin::new(shape, LinearElastic);
+    let mut data = GlobalData::new(2, 2, m.data.coords().data.clone()).unwrap();
+    for (i, kernel) in [(0, name), (1, elastic.name().to_string())] {
+        let elems = m.data.blocks[i].elems.clone();
+        let conn: Vec<u32> = (elems.flat_map(|e| m.data.element_nodes(e).to_vec())).collect();
+        let commit = format!("{kernel}_commit");
+        let kernels = [kernel.as_str(), commit.as_str()];
+        (data.add_block(["lower", "upper"][i], 4, &conn, &kernels[..2 - i])).unwrap();
+    }
+    let mut plugins = PluginManager::new();
+    plugins.add(plastic).unwrap().add(elastic).unwrap();
+    plugins.setup(&mut data).unwrap();
+    for (name, v) in [
+        ("poisson_ratio", NU),
+        ("yield_stress", 0.5),
+        ("hardening_modulus", 1.0),
+    ] {
+        data.field_mut(name).unwrap().fill(v);
+    }
+    let young = m.data.field("youngs_modulus").unwrap().data.clone();
+    data.field_mut("youngs_modulus").unwrap().data = young;
+    (m.data, m.plugins) = (data, plugins);
+    m.load(load);
+    let c = m.contact();
+    let asm = gpu.map(|(ctx, precision)| {
+        GpuAssembler::with_precision(ctx, &m.data, &m.plugins, precision).unwrap()
+    });
+    let mut c = c.friction(mu).gpu(gpu.map(|g| g.0).zip(asm.as_ref()));
+    let f32 = matches!(gpu, Some((_, Precision::F32)));
+    let opts = ContactOptions {
+        line_search: search,
+        tol: if f32 { 1e-4 } else { 1e-8 },
+        ..Default::default()
+    };
+    let bc = m.fixed.clone();
+    let stats = c.solve(&mut m.data, &m.plugins, &bc, &opts)?;
+    check_conditions(&c, &m.data, if f32 { 1e3 } else { 1.0 } * load);
+    Ok((stats, c.pressure().to_vec(), c.force()[1].abs()))
+}
+
+/// Full steps go too far when the block yields. The line search finds the solution, also
+/// with friction, and full steps are tried first by default.
+#[test]
+fn line_search_with_a_yielding_block() {
+    for (load, mu) in [(0.05, 0.0), (0.2, 0.0), (0.6, 0.0), (0.2, 0.3)] {
+        assert!(yielding(None, LineSearch::Never, load, mu).is_err());
+        let (stats, pressure, force) = yielding(None, LineSearch::Always, load, mu).unwrap();
+        assert!(stats.line_search && stats.backtracks > 0 && stats.discarded == 0);
+        assert!(stats.steps.iter().any(|s| *s < 1.0) && stats.steps.last() == Some(&1.0));
+        assert!((force / load - 1.0).abs() < 1e-7, "{force} {load}");
+        let (again, same, _) = yielding(None, LineSearch::WhenNeeded, load, mu).unwrap();
+        assert!(again.line_search && again.discarded > 0);
+        assert_eq!(pressure, same);
+    }
+    // where full steps converge both find the same
+    let (full, a, _) = yielding(None, LineSearch::WhenNeeded, 0.02, 0.0).unwrap();
+    let (_, b, _) = yielding(None, LineSearch::Always, 0.02, 0.0).unwrap();
+    assert!(!full.line_search && full.discarded == 0);
+    assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() < 1e-7));
+}
+
+#[test]
+fn line_search_on_the_gpu_matches_the_cpu() {
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipping GPU test: {e}"),
+    };
+    let (_, reference, _) = yielding(None, LineSearch::Always, 0.2, 0.0).unwrap();
+    for (precision, max_error) in [(Precision::F32, 5e-3), (Precision::F64, 1e-6)] {
+        if precision == Precision::F64 && !ctx.supports_f64() {
+            continue;
+        }
+        let gpu = Some((&ctx, precision));
+        let (stats, p, _) = yielding(gpu, LineSearch::Always, 0.2, 0.0).unwrap();
+        assert!(stats.backtracks > 0);
+        let error = (p.iter().zip(&reference)).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+        eprintln!("{precision:?}: {error:.1e} {:?}", stats.steps);
+        assert!(error < max_error);
+    }
+}
+
+/// With a linear material the line search leaves every step alone.
+#[test]
+fn line_search_keeps_full_steps_of_linear_materials() {
+    let run = |line_search| {
+        let mut m = hertz(Shape::Q4, [20, 15], true);
+        m.load(0.02);
+        let bc = m.fixed.clone();
+        let mut c = m.contact().friction(0.3);
+        let opts = ContactOptions {
+            line_search,
+            ..Default::default()
+        };
+        let stats = c.solve(&mut m.data, &m.plugins, &bc, &opts).unwrap();
+        assert!(stats.steps.iter().all(|s| *s == 1.0));
+        (stats.history, c.pressure().to_vec())
+    };
+    assert_eq!(run(LineSearch::Never), run(LineSearch::Always));
 }

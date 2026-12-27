@@ -15,12 +15,13 @@
 //! ```
 //!
 //! Run: `cargo run --release --example hertz_contact [refinement] [--dim 3]
-//! [--shape q4|h8|t4] [--load <a>] [--steps <n>] [--swap] [--out <folder>] [--f32] [--cpu]`
+//! [--shape q4|h8|t4] [--load <a> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
 //!
 //! `refinement` (default 1) multiplies the number of elements in each direction. The
 //! load is given as the contact radius (half the width in 2-D) `a` that it has
 //! according to Hertz, in mm: `--load 1`, or 2 in 3-D. It is applied in `--steps 4` equal
-//! parts. The block is the slave surface; `--swap` makes it the round body. Assembly
+//! parts. With `--press <mm>` the top of the round body is moved down by this distance
+//! instead, and stays level; the force is then a result. The block is the slave surface; `--swap` makes it the round body. Assembly
 //! and linear solver run on the GPU, in f64 if it can (`--f32` turns that off). Without a
 //! GPU, or with `--cpu`, the CPU does both.
 //!
@@ -28,11 +29,13 @@
 //!
 //! [`prisma::contact`]: dual Lagrange multipliers, which are eliminated, and an active
 //! set. The linear systems stay symmetric positive definite and are solved with
-//! SA-AMG-PCG.
+//! SA-AMG-PCG. Newton's method has a line search (`--no-line-search` turns it off). It
+//! shortens steps only where the material is not linear, so here all are full.
 //!
 //! # Output
 //!
-//! A table compares each load step with the solution of Hertz for two half-spaces. The
+//! A table compares each load step with the solution of Hertz for two half-spaces under
+//! the same force. The
 //! bodies here are finite and the strain is not infinitely small, so a difference of
 //! about `(a / 20 mm)^2` remains on any mesh. In `target/hertz_contact`:
 //!
@@ -47,13 +50,14 @@ use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::LinearElastic;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
+use prisma::statics::LineSearch;
 use prisma::*;
 use std::io::Write;
 use std::time::Instant;
 
 #[path = "common/hertz.rs"]
 mod hertz;
-use hertz::{Hertz, SIZE, body, distance, face, line};
+use hertz::{Hertz, MAX_PRESS, SIZE, Steps, body, distance, face, line, reach, warn_if_large};
 
 /// Young's modulus and Poisson's ratio of the block and of the round body.
 const LOWER: [f64; 2] = [70_000.0, 0.33];
@@ -63,8 +67,10 @@ struct Args {
     refinement: f64,
     shape: Shape,
     load: Option<f64>,
+    press: Option<f64>,
     steps: usize,
     swap: bool,
+    line_search: bool,
     out: std::path::PathBuf,
     cpu: bool,
     f32: bool,
@@ -75,8 +81,10 @@ fn parse_args() -> std::result::Result<Args, String> {
         refinement: 1.0,
         shape: Shape::Q4,
         load: None,
+        press: None,
         steps: 4,
         swap: false,
+        line_search: true,
         out: "target/hertz_contact".into(),
         cpu: false,
         f32: false,
@@ -104,8 +112,10 @@ fn parse_args() -> std::result::Result<Args, String> {
                 }
             }
             "--load" => a.load = Some(number(value()?)?),
+            "--press" => a.press = Some(number(value()?)?),
             "--steps" => a.steps = number(value()?)?.ceil() as usize,
             "--swap" => a.swap = true,
+            "--no-line-search" => a.line_search = false,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
             "--f32" => a.f32 = true,
@@ -114,6 +124,12 @@ fn parse_args() -> std::result::Result<Args, String> {
     }
     if a.load.is_some_and(|a| a > SIZE / 4.0) {
         return Err(format!("--load: at most {} mm", SIZE / 4.0));
+    }
+    if a.load.is_some() && a.press.is_some() {
+        return Err("--load and --press cannot be combined".into());
+    }
+    if a.press.is_some_and(|p| p > MAX_PRESS) {
+        return Err(format!("--press: at most {MAX_PRESS} mm"));
     }
     Ok(a)
 }
@@ -186,7 +202,7 @@ fn main() -> Result<()> {
         false => (&flat, &curved),
         true => (&curved, &flat),
     };
-    let contact = Contact::new(&mut data, slave, master, &fixed, 1.0)?;
+    let contact = Contact::new(&mut data, slave, master, &fixed, reach(args.press))?;
 
     let ctx = match args.cpu {
         true => None,
@@ -209,8 +225,6 @@ fn main() -> Result<()> {
     // The model is one half of the cylinder or a quarter of the sphere.
     let part = if d == 2 { 0.5 } else { 0.25 };
     let hertz = Hertz::new(d, [LOWER, UPPER]);
-    let radius = args.load.unwrap_or(if d == 2 { 1.0 } else { 2.0 });
-    let full = hertz.force(radius);
 
     match &ctx {
         Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
@@ -234,7 +248,14 @@ fn main() -> Result<()> {
         if args.swap { "block" } else { "round body" },
     );
     let unit = if d == 2 { "N/mm" } else { "N" };
-    println!("load      : {full:.1} {unit}, for the contact radius {radius} mm of Hertz");
+    let radius = args.load.unwrap_or(if d == 2 { 1.0 } else { 2.0 });
+    let target = hertz.force(radius);
+    match args.press {
+        Some(p) => println!("pressed   : by {p} mm at the top"),
+        None => {
+            println!("load      : {target:.1} {unit}, for the contact radius {radius} mm of Hertz")
+        }
+    }
 
     let dir = &args.out;
     std::fs::create_dir_all(dir).map_err(io_error)?;
@@ -243,22 +264,39 @@ fn main() -> Result<()> {
             Precision::F64 => 1e-8,
             Precision::F32 => 1e-4,
         },
+        line_search: match args.line_search {
+            true => LineSearch::Always,
+            false => LineSearch::Never,
+        },
         ..Default::default()
     };
     let areas = top.nodal_areas(&data);
     let area: f64 = areas.iter().map(|a| a.1).sum();
     let mut sum = ContactStats::default();
+    let mut newton = Steps::default();
+    let mut full = 0.0; // force at the end
     println!("\n              contact radius [mm]       largest pressure [MPa]");
     println!(
         "   step   force    mesh        Hertz     mesh    Hertz   ratio   nodes  solves   PCG"
     );
     for step in 1..=args.steps {
-        let force = full * step as f64 / args.steps as f64;
-        let load = data.field_mut(names::EXTERNAL_FORCE)?;
-        for &(node, a) in &areas {
-            load.set(node as usize, d - 1, -force * part * a / area);
+        let share = step as f64 / args.steps as f64;
+        let mut bc = fixed.clone();
+        if let Some(press) = args.press {
+            let top = areas.iter().map(|&(n, _)| data.dof(n as usize, d - 1));
+            bc.extend(top.map(|dof| (dof, -press * share)));
+        } else {
+            let load = data.field_mut(names::EXTERNAL_FORCE)?;
+            for &(node, a) in &areas {
+                load.set(node as usize, d - 1, -target * share * part * a / area);
+            }
         }
-        let stats = contact.solve(&mut data, &plugins, &fixed, &opts)?;
+        let stats = contact.solve(&mut data, &plugins, &bc, &opts)?;
+        let force = match args.press {
+            Some(_) => contact.force()[d - 1].abs() / part,
+            None => target * share,
+        };
+        full = force;
         match &asm {
             Some(asm) => {
                 asm.run_stage(Stage::PostProcess);
@@ -282,6 +320,7 @@ fn main() -> Result<()> {
             stats.linear_iterations
         );
         io::write_vtk(&data, dir.join(format!("contact_{step:03}.vtk"))).map_err(io_error)?;
+        newton.add(&stats);
         sum.iterations += stats.iterations;
         sum.linear_iterations += stats.linear_iterations;
         sum.assembly_seconds += stats.assembly_seconds;
@@ -289,6 +328,8 @@ fn main() -> Result<()> {
         sum.solve_seconds += stats.solve_seconds;
         sum.residual = stats.residual;
     }
+
+    warn_if_large(hertz.radius(full));
 
     // Distribution of the pressure
     let gap = data.field(contact::GAP)?;
@@ -317,10 +358,12 @@ fn main() -> Result<()> {
     println!("\nAt the end");
     let line = |name: &str, value: String| println!("  {name:<30}{value}");
     line("force through the contact", format!("{force:10.2} {unit}"));
-    line(
-        "  relative to the load",
-        format!("{:10.1e}", force / full - 1.0),
-    );
+    if args.press.is_none() {
+        line(
+            "  relative to the load",
+            format!("{:10.1e}", force / full - 1.0),
+        );
+    }
     line(
         "pressure, rms error to Hertz",
         format!("{:10.2} %", 100.0 * f64::sqrt(error / scale)),
@@ -343,6 +386,7 @@ fn main() -> Result<()> {
         sum.setup_seconds,
         sum.solve_seconds
     );
+    newton.print(args.line_search);
     for l in contact.hierarchy().lines() {
         println!("            {l}");
     }
