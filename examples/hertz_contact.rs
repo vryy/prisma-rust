@@ -62,7 +62,8 @@ use std::time::Instant;
 #[path = "common/hertz.rs"]
 mod hertz;
 use hertz::{
-    Hertz, MAX_PRESS, SIZE, Steps, body, distance, face, line, print_newton, reach, warn_if_large,
+    Hertz, MAX_PRESS, SIZE, Steps, body, distance, explain_newton, face, line, print_newton, reach,
+    warn_if_large,
 };
 
 /// Young's modulus and Poisson's ratio of the block and of the round body.
@@ -282,6 +283,7 @@ fn main() -> Result<()> {
     let mut newton = Steps::default();
     let mut full = 0.0; // force at the end
     let mut table = Vec::new();
+    explain_newton();
     for step in 1..=args.steps {
         let share = step as f64 / args.steps as f64;
         let mut bc = fixed.clone();
@@ -340,6 +342,10 @@ fn main() -> Result<()> {
         "   step   force    mesh        Hertz     mesh    Hertz   ratio   nodes  solves   PCG"
     );
     table.iter().for_each(|row| println!("{row}"));
+    println!(
+        "   contact radius: between the last node in contact and the next one; Hertz: for the \
+         same force\n   nodes: in contact; solves: linear systems, with PCG iterations in all"
+    );
     warn_if_large(hertz.radius(full));
 
     // Distribution of the pressure

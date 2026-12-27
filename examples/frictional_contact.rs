@@ -16,10 +16,10 @@
 //!
 //! Run: `cargo run --release --example frictional_contact [refinement] [--dim 3]
 //! [--shape q4|h8|t4] [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
-//! [--steps <n>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
+//! [--steps <pressing> <sliding>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
 //!
 //! `refinement` (default 1) multiplies the number of elements in each direction. The
-//! defaults are `--friction 0.3 --ratio 0.8 --steps 4`.
+//! defaults are `--friction 0.3 --ratio 0.8 --steps 2 4`.
 //!
 //! * `--press <mm>`: how far the top of the upper body is moved down (default 0.03, or
 //!   0.05 in 3-D). The force `P` is a result.
@@ -28,6 +28,8 @@
 //!   contact slides. A part of the distance is the deformation of the bodies. The
 //!   contact surfaces are integrated in the undeformed state, so the program warns
 //!   when they slide further than the smallest element is wide.
+//! * `--steps <pressing> <sliding>`: number of steps in which the body is pressed down, and
+//!   in which it is then moved sideways, up to the full force or distance.
 //! * `--cycle` goes back and forth once after that, as in fretting: to `-Q` and back to
 //!   `Q`, or the same with the distance.
 //!
@@ -56,10 +58,11 @@
 //! A table compares the stick radius on the axis x with the theory. In
 //! `target/frictional_contact`:
 //!
-//! * `contact_*.vtk`: both bodies with all fields, among them `contact_pressure`,
+//! * `contact_*.vtk`: both bodies after every step, first those of pressing and then those
+//!   of sliding, with all fields, among them `contact_pressure`,
 //!   `contact_friction`, `contact_status` (1 stick, 2 slip) and `von_mises`, a series
 //!   for ParaView;
-//! * `traction.csv`: pressure and friction along the axis x for every step, next to the
+//! * `traction.csv`: pressure and friction along the axis x for every step of sliding, next to the
 //!   theory;
 //! * `loop.csv`: force over the displacement of the upper body. With `--cycle` this is a
 //!   closed loop. Its area is the work lost to friction, which is compared with the sum
@@ -79,12 +82,11 @@ use std::time::Instant;
 #[path = "common/hertz.rs"]
 mod hertz;
 use hertz::{
-    Hertz, MAX_PRESS, SIZE, Steps, body, distance, face, line, print_newton, reach, warn_if_large,
+    Hertz, MAX_PRESS, SIZE, Steps, body, distance, explain_newton, face, line, print_newton, reach,
+    warn_if_large,
 };
 
 const STEEL: [f64; 2] = [210_000.0, 0.3];
-/// Increments in which the bodies are pressed together.
-const PRESS_STEPS: usize = 2;
 
 struct Args {
     refinement: f64,
@@ -93,7 +95,8 @@ struct Args {
     ratio: Option<f64>,
     press: Option<f64>,
     slide: Option<f64>,
-    steps: usize,
+    /// For pressing and for sliding.
+    steps: [usize; 2],
     cycle: bool,
     swap: bool,
     line_search: bool,
@@ -110,7 +113,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         ratio: None,
         press: None,
         slide: None,
-        steps: 4,
+        steps: [2, 4],
         cycle: false,
         swap: false,
         line_search: true,
@@ -144,7 +147,15 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--ratio" => a.ratio = Some(number(value()?)?),
             "--press" => a.press = Some(number(value()?)?),
             "--slide" => a.slide = Some(number(value()?)?),
-            "--steps" => a.steps = number(value()?)?.ceil() as usize,
+            "--steps" => {
+                for n in &mut a.steps {
+                    let count = args.next().and_then(|v| v.parse().ok());
+                    *n = count.filter(|n| *n > 0).ok_or(
+                        "--steps needs two whole numbers above 0: steps for pressing and for \
+                         sliding, such as --steps 2 4",
+                    )?;
+                }
+            }
             "--cycle" => a.cycle = true,
             "--swap" => a.swap = true,
             "--no-line-search" => a.line_search = false,
@@ -211,6 +222,61 @@ fn border(data: &GlobalData, contact: &Contact) -> [f64; 2] {
     last.map_or([0.0; 2], |i| {
         [line[i].0, line[(i + 1).min(line.len() - 1)].0]
     })
+}
+
+/// Print the state of the contact: how many nodes stick and slip, and a map of those on
+/// the axis x from left to right.
+fn print_state(data: &GlobalData, contact: &Contact, slip: f64, sign: f64) {
+    let count = |s: Status| contact.status().iter().filter(|t| **t == s).count();
+    println!(
+        "   slip state: {} nodes stick, {} slip, {} open; largest slip in this step {slip:.1e} mm",
+        count(Status::Stick),
+        count(Status::Slip),
+        count(Status::Open)
+    );
+    let line = line(data, contact);
+    let closed = |&(_, a): &(f64, usize)| contact.status()[a].closed();
+    let (Some(first), Some(last)) = (line.iter().position(closed), line.iter().rposition(closed))
+    else {
+        return println!("   no contact on the axis x");
+    };
+    let map = line[first..=last].iter().map(|&(_, a)| {
+        // friction drags the block along with the round body
+        match (contact.status()[a], -sign * contact.traction()[a][0]) {
+            (Status::Open, _) => '.',
+            (Status::Stick, _) => '=',
+            (Status::Slip, drag) if drag < 0.0 => '<',
+            (Status::Slip, _) => '>',
+        }
+    });
+    println!(
+        "   from x = {:.3} to {:.3} mm: {}",
+        line[first].0,
+        line[last].0,
+        map.collect::<String>()
+    );
+}
+
+/// Compute the stress and write all fields.
+fn write_step(
+    data: &mut GlobalData,
+    plugins: &PluginManager,
+    asm: Option<&GpuAssembler>,
+    dir: &std::path::Path,
+    step: usize,
+) -> Result<()> {
+    match asm {
+        Some(asm) => {
+            asm.run_stage(Stage::PostProcess);
+            asm.download_field(data, "stress")?;
+            asm.download_field(data, "von_mises")?;
+        }
+        None => {
+            cpu::run_stage(data, plugins, Stage::PostProcess)?;
+        }
+    }
+    io::write_vtk(data, dir.join(format!("contact_{step:03}.vtk")))
+        .map_err(|e| Error::Input(e.to_string()))
 }
 
 fn main() -> Result<()> {
@@ -349,20 +415,44 @@ fn main() -> Result<()> {
 
     // Press the bodies together
     let depth = args.press.unwrap_or(if d == 2 { 0.03 } else { 0.05 });
-    for step in 1..=PRESS_STEPS {
-        let down = -depth * step as f64 / PRESS_STEPS as f64;
+    let [press_steps, slide_steps] = args.steps;
+    let all = press_steps + slide_steps * if args.cycle { 5 } else { 1 };
+    // The model is one half of the sphere.
+    let part = if d == 2 { 1.0 } else { 0.5 };
+    let unit = if d == 2 { "N/mm" } else { "N" };
+    let sign = if args.swap { -1.0 } else { 1.0 }; // the block drags the round body back
+    let hertz = Hertz::new(d, [STEEL; 2]);
+    let mut presses = Vec::new();
+    explain_newton();
+    println!(
+        "Then the slip state, with a map of the nodes along the axis x: = stick, > slip with \
+         the\nround body moving to the right, < to the left, . open"
+    );
+    for step in 1..=press_steps {
+        let down = -depth * step as f64 / press_steps as f64;
         fixed[supports..sideways]
             .iter_mut()
             .for_each(|f| f.1 = down);
         let result = contact.solve(&mut data, &plugins, &fixed, &opts);
-        let title = format!("Press, step {step} of {PRESS_STEPS}");
+        let title = format!("Step {step} of {all}: press down to {:.5} mm", -down);
         print_newton(&title, contact.log(), &result);
-        add(&result?);
+        let stats = result?;
+        add(&stats);
+        print_state(&data, &contact, stats.slip, sign);
+        write_step(&mut data, &plugins, asm.as_ref(), dir, step)?;
+        let force = contact.force()[d - 1].abs() / part;
+        let largest = contact.pressure().iter().fold(0.0f64, |m, p| m.max(*p));
+        presses.push(format!(
+            "{step:7}   {:8.5}   {force:9.1}   {:9.3}   {largest:10.1}   {:8.3}   {:5}  {:4}  {:6}  {:4}",
+            -down,
+            hertz.radius(force),
+            largest / hertz.pressure(force, 0.0),
+            stats.stick,
+            stats.active - stats.stick,
+            stats.iterations,
+            stats.linear_iterations
+        ));
     }
-    // The model is one half of the sphere.
-    let part = if d == 2 { 1.0 } else { 0.5 };
-    let unit = if d == 2 { "N/mm" } else { "N" };
-    let hertz = Hertz::new(d, [STEEL; 2]);
     let theory = Mindlin {
         hertz: &hertz,
         mu: args.friction,
@@ -381,7 +471,7 @@ fn main() -> Result<()> {
 
     // Push sideways: parts of the full force or distance, and the way there: 0 for the
     // first time, then 1 for back and 2 for forth again
-    let steps = args.steps as i64;
+    let steps = slide_steps as i64;
     let at = |i: i64| i as f64 / steps as f64;
     let mut path: Vec<(f64, usize)> = (1..=steps).map(|i| (at(i), 0)).collect();
     if args.cycle {
@@ -402,7 +492,6 @@ fn main() -> Result<()> {
         let mean = areas.iter().map(|&(n, a)| a * u.get(n as usize, 0));
         Ok(mean.sum::<f64>() / area)
     };
-    let sign = if args.swap { -1.0 } else { 1.0 }; // the block drags the round body back
     let mut last = (0.0, motion(&data)?);
     let (mut work, mut heat) = (0.0, 0.0);
     let mut errors = Vec::new();
@@ -412,7 +501,7 @@ fn main() -> Result<()> {
     let (mut offset, mut furthest) = (0.0f64, 0.0f64);
     let mut table = Vec::new();
     for (i, &(share, leg)) in path.iter().enumerate() {
-        let step = i + 1;
+        let step = press_steps + i + 1;
         if leg != way {
             (from, way) = (actual, leg);
         }
@@ -425,20 +514,17 @@ fn main() -> Result<()> {
             }
         }
         let result = contact.solve(&mut data, &plugins, &fixed, &opts);
-        let title = format!("Push sideways, step {step} of {}", path.len());
+        let title = match args.slide {
+            Some(slide) => format!("Step {step} of {all}: slide to {:.5} mm", slide * share),
+            None => format!(
+                "Step {step} of {all}: push sideways with {:.1} {unit}",
+                share * full
+            ),
+        };
         print_newton(&title, contact.log(), &result);
         let stats = result?;
         add(&stats);
-        match &asm {
-            Some(asm) => {
-                asm.run_stage(Stage::PostProcess);
-                asm.download_field(&mut data, "stress")?;
-                asm.download_field(&mut data, "von_mises")?;
-            }
-            None => {
-                cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
-            }
-        }
+        print_state(&data, &contact, stats.slip, sign);
         // P changes a little when the body is pushed
         let normal = contact.force()[d - 1].abs() / part;
         let force = -sign * contact.force()[0] / part;
@@ -487,14 +573,25 @@ fn main() -> Result<()> {
             stats.dissipated / part
         )
         .map_err(io_error)?;
-        io::write_vtk(&data, dir.join(format!("contact_{step:03}.vtk"))).map_err(io_error)?;
+        write_step(&mut data, &plugins, asm.as_ref(), dir, step)?;
     }
 
-    println!("\n                                stick radius [mm]");
+    println!("\nPressing");
+    println!(
+        "   step   top [mm]   P [{unit}]   Hertz a [mm]   p0 [MPa]   of Hertz   stick  slip  solves   PCG"
+    );
+    presses.iter().for_each(|row| println!("{row}"));
+    println!("   a: contact radius for the force P; p0: largest pressure, then relative to Hertz");
+    println!("\nSliding                         stick radius [mm]");
     println!(
         "   step   top [mm]   Q / mu P   mesh         theory   friction, rms error   stick  slip  solves   PCG"
     );
     table.iter().for_each(|row| println!("{row}"));
+    println!(
+        "   top: how far the upper body moved; stick radius: between the last node that sticks \
+         and the next one\n   friction: rms difference to the theory, relative to mu p; \
+         stick, slip: nodes; solves: linear systems"
+    );
 
     let nodes = line(&data, &contact);
     let width = (nodes.windows(2)).fold(f64::MAX, |m, w| m.min(w[1].0 - w[0].0));
@@ -576,7 +673,7 @@ fn main() -> Result<()> {
     }
     println!("\nResults in {}:", dir.display());
     println!("  contact_*.vtk   both bodies, a series for ParaView");
-    println!("  traction.csv    pressure and friction along the axis x for every step");
+    println!("  traction.csv    pressure and friction along the axis x for every step of sliding");
     println!("  loop.csv        force over displacement of the upper body");
     Ok(())
 }

@@ -149,11 +149,23 @@ pub fn warn_if_large(radius: f64) {
     }
 }
 
+/// Print what the columns of [`print_newton`] mean.
+pub fn explain_newton() {
+    println!(
+        "\nEach step lists its Newton iterations:\n  \
+         step length  1 for a full step, less if the line search shortened it\n  \
+         PCG          iterations of the linear solver\n  \
+         |R|          forces out of balance, then relative to all forces\n  \
+         overlap      how far the bodies still penetrate; has to vanish like |R|\n  \
+         stick, slip  nodes in contact without and with sliding; without friction all slip"
+    );
+}
+
 /// Print every iteration of Newton's method in an increment.
 pub fn print_newton(title: &str, log: &[Iteration], result: &Result<ContactStats>) {
     println!("\n{title}");
     println!(
-        "   iteration  step length    PCG       |R|   relative   overlap [mm]   contact  stick"
+        "   iteration  step length    PCG       |R|   relative   overlap [mm]   contact  stick   slip"
     );
     for (i, it) in log.iter().enumerate() {
         let (name, step, pcg) = match i {
@@ -169,8 +181,13 @@ pub fn print_newton(title: &str, log: &[Iteration], result: &Result<ContactStats
             n => format!("  line search: shortened {n}x"),
         };
         println!(
-            "{name:>12}  {step:>11}  {pcg:>5}  {:8.1e}   {:8.1e}   {:12.1e}  {:8}  {:5}{search}",
-            it.force, it.residual, it.penetration, it.active, it.stick
+            "{name:>12}  {step:>11}  {pcg:>5}  {:8.1e}   {:8.1e}   {:12.1e}  {:8}  {:5}  {:5}{search}",
+            it.force,
+            it.residual,
+            it.penetration,
+            it.active,
+            it.stick,
+            it.active - it.stick
         );
     }
     match result {

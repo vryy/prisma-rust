@@ -474,7 +474,7 @@ let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?
 
 The iterations grow because the elements far from the contact are stretched: the block alone, without contact, needs 70, 99 and 141 on the meshes of the first three rows.
 
-`examples/frictional_contact.rs` presses a steel cylinder or sphere onto a steel block and then pushes it sideways with a force `Q` below `μP`. The middle of the contact sticks and the edge slips, as in the theory of Cattaneo and Mindlin. With `--cycle` the force is reversed twice, as in fretting. `--press <mm>` sets how far the upper body is pressed down. `--slide <mm>` moves it sideways by a given distance instead of by a force, also so far that the whole contact slides; then `Q = μP`. For μ = 0.3 and `Q = 0.8 μP`:
+`examples/frictional_contact.rs` presses a steel cylinder or sphere onto a steel block and then pushes it sideways with a force `Q` below `μP`. The middle of the contact sticks and the edge slips, as in the theory of Cattaneo and Mindlin. With `--cycle` the force is reversed twice, as in fretting. `--press <mm>` sets how far the upper body is pressed down. `--slide <mm>` moves it sideways by a given distance instead of by a force, also so far that the whole contact slides; then `Q = μP`. `--steps <pressing> <sliding>` sets the number of steps of each part (default `2 4`). Every step prints its Newton iterations and which nodes stick and slip, and writes a VTK file. For μ = 0.3 and `Q = 0.8 μP`:
 
 | | refinement | dofs | stick radius [mm] | theory | friction, rms error relative to `μp` | linear systems in the last step |
 |---|---|---|---|---|---|---|
@@ -484,7 +484,7 @@ The iterations grow because the elements far from the contact are stretched: the
 | sphere, H8 | 1 | 54,369 | 0.801–1.052 | 0.944 | 5.8 % | 7 |
 | | 1.5 | 176,475 | 0.801–0.964 | 0.944 | 3.4 % | 8 |
 
-The stick radius lies between the two nodes given. The force was applied in 4, 4, 2, 2 and 1 steps. For the sphere the theory itself is approximate, as it neglects friction across the direction of `Q`. In a cycle, the area of the loop of force over displacement and the work of the friction in the contact differ by 2.0 %, 0.3 % and 0.1 % with 4, 8 and 16 steps from 0 to `Q`, because the area is computed with straight lines between the steps.
+The stick radius lies between the two nodes given. The force `Q` was applied in 4, 4, 2, 2 and 1 steps. For the sphere the theory itself is approximate, as it neglects friction across the direction of `Q`. In a cycle, the area of the loop of force over displacement and the work of the friction in the contact differ by 2.0 %, 0.3 % and 0.1 % with 4, 8 and 16 steps from 0 to `Q`, because the area is computed with straight lines between the steps.
 
 ## Cahn–Hilliard phase field
 
@@ -733,7 +733,7 @@ cargo run --release --example navier_stokes -- --dim 3 --re 100          # spher
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
-cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --cycle for fretting, --friction, --dim 3, ...)
+cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
