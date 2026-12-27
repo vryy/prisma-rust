@@ -36,6 +36,7 @@ src/
                                  incompatible modes; any kinematics and constitutive law)
                   cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
                   embedded_crack (3-node triangle, plane stress; cohesive crack inside the element, SKON)
+                  cracked_solid (the same for Q4 in plane stress, T4 and H8)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
                   plasticity    (von Mises with isotropic hardening, Johnson-Cook; small and finite strain)
@@ -476,23 +477,94 @@ K = A h Bᵀ (D B − D G (Q + ∂t/∂w)⁻¹ Pᵀ D B),   Q = Pᵀ D G,   Pᵀ
 * **`K` is not symmetric**: use `solver::gmres_with`, not conjugate gradients.
 * **Use nearly equilateral triangles.** If the normal and ∇φ are far from parallel, as in right triangles cut at a bad angle, the opening need not be unique.
 
-`examples/l_panel_crack.rs` simulates the L-shaped concrete panel of Winkler et al. (2001), with a crack path that follows the largest hoop stress. Assembly and linear solver (`GpuGmres`) run on the GPU, in f64 or f32, or both on the CPU with `--cpu`. It writes the panel and the crack line, with opening and traction, as two series of VTK files; in ParaView, *Warp By Vector* with `displacement` and a factor of about 50 deforms both. Results with the default material, up to u = 1 mm:
+### Q4, T4 and H8
 
-| h | dofs | largest force | force at u = 0.3 mm | work − elastic energy | cohesive law |
+`elements::CrackedSolid` is the same formulation for other shape functions, in 2-D (plane stress) and 3-D:
+
+```rust
+use prisma::elements::{CrackedSolidPlugin, Shape, cracked_solid, embedded_crack};
+plugins.add(CrackedSolidPlugin::new(Shape::H8)?)?;                        // "h8_embedded_crack"
+cracked_solid::insert(&mut data, Shape::H8, e, &point, &normal)?;         // a plane through element e
+embedded_crack::commit(&mut data)?;                                       // after each converged step
+```
+
+The parts of a Q4 or H8 can also rotate against each other. Without that they lock when a crack opens like a hinge. With `K_el` the elastic stiffness, `R α` the relative motion of the parts at the nodes, `H` = 1 on the positive side, `S d` the work of the stress on the crack, and `T` the stiffness of the cohesive law:
+
+```
+R = K_el (d − H R α)          K = K_el (I − H R (S H R + T)⁻¹ S)
+```
+
+* **The crack has to fit the element.** For a T4 the opening is unique only if cos²θ > ν, with θ between the crack normal and ∇φ. `cracked_solid::alignment` returns cos²θ. For ν = 0.18, 8 % of random cuts violate this in right-angled tetrahedra, as `mesh_gen::box_mesh` makes them, and 2 % in those of a body-centred cubic lattice.
+* **No crack tracking in 3-D.** Either give the crack surface, or let the elements [crack on their own](#cracks-without-tracking-in-3-d).
+* **One shape per model**, as the fields of the crack differ.
+
+### Crack tracking
+
+The elements only model a crack that they are given. Where it goes is decided by the caller. `examples/l_panel_crack.rs` has a local tracking algorithm for 2-D, which works for T3 and Q4. It is part of the example, not of the library.
+
+The crack is one continuous line with a straight segment in each element, and starts at a given place. After each equilibrium the crack may enter the next element, and the equilibrium is then computed again at the same load, until it stops:
+
+1. **Ready?** The crack in the last element must have opened.
+2. **Direction.** Turn to where the hoop stress around the tip is largest, within 45° to each side. It is averaged over the elements ahead that are closer than R = 20 mm. The crack makes the turn gradually, over the length R. If there is no maximum in this range, it goes straight on. The first segment is perpendicular to the largest principal stress.
+3. **Strength.** With the stress of the next element, the traction on the plane of the crack must exceed the strength: √(⟨tₙ⟩² + tₛ²/b²) > fₜ, with b the `shear_ratio`.
+4. **Insert.** The element gets the crack, from the tip to the edge through which it leaves. Its normal stays fixed. The element across that edge is the next one.
+
+Why not simply the principal stress? Ahead of a tip the two principal stresses are nearly equal, so their directions are mostly noise. The hoop stress still has a maximum as long as there is one direction that is better than others.
+
+* **Limits:** one crack, no branching, a given start, and no correction of earlier segments.
+* **Not for 3-D**, because plane segments of neighbouring elements do not fit together there. See [below](#cracks-without-tracking-in-3-d).
+
+The formulas are in the documentation at the top of the example.
+
+### Example
+
+`examples/l_panel_crack.rs` simulates the L-shaped concrete panel of Winkler et al. (2001), with the [crack tracking](#crack-tracking) above. Assembly and linear solver (`GpuGmres`) run on the GPU, in f64 or f32, or both on the CPU with `--cpu`. It writes the panel and the crack line, with opening and traction, as two series of VTK files; in ParaView, *Warp By Vector* with `displacement` and a factor of about 50 deforms both. `--shape q4` uses squares instead of triangles. Results with the default material, up to u = 1 mm:
+
+| | dofs | largest force | force at u = 0.3 mm | work − elastic energy | cohesive law |
 |---|---|---|---|---|---|
-| 10 mm | 4,470 | 6.92 kN | 1.86 kN | 1546 N mm | 1533 N mm |
-| 5 mm | 17,950 | 6.85 kN | 1.87 kN | 1534 N mm | 1533 N mm |
+| T3, 10 mm | 4,470 | 6.92 kN | 1.86 kN | 1546 N mm | 1533 N mm |
+| T3, 5 mm | 17,950 | 6.85 kN | 1.87 kN | 1534 N mm | 1533 N mm |
+| Q4, 10 mm | 3,952 | 6.92 kN | 1.85 kN | 1554 N mm | 1509 N mm |
+| Q4, 5 mm | 15,402 | 6.82 kN | 1.87 kN | 1546 N mm | 1532 N mm |
 
 Height y of the crack in mm (the inner corner is at x = y = 250), compared with a separate phase-field calculation. That one is a cohesive model with the same material, needs no rule for the path, and is not part of this repository:
 
 | x | 225 | 200 | 175 | 150 | 125 | 100 | 50 | 25 |
 |---|---|---|---|---|---|---|---|---|
-| h = 10 mm | 258 | 262 | 263 | 262 | 261 | 262 | 263 | 263 |
-| h = 5 mm | 259 | 264 | 265 | 263 | 261 | 259 | 254 | 251 |
+| T3, 10 mm | 258 | 262 | 263 | 262 | 261 | 262 | 263 | 263 |
+| T3, 5 mm | 259 | 264 | 265 | 263 | 261 | 259 | 254 | 251 |
+| Q4, 10 mm | 258 | 264 | 266 | 265 | 264 | 265 | 265 | 265 |
+| Q4, 5 mm | 259 | 264 | 266 | 264 | 262 | 259 | 254 | 251 |
 | phase field, length 10 mm | 255 | 260 | 262 | 264 | 264 | 264 | 264 | 264 |
 | phase field, length 5 mm | 258 | 264 | 267 | 268 | 268 | 268 | 267 | 268 |
 
-Its largest force is 6.92 kN. The left third of the path is uncertain: the two principal stresses ahead of the tip are equal there, so nothing defines a direction, and the crack goes straight on. A comparison with the measured crack is still missing.
+Its largest force is 6.92 kN. The path to the left of about x = 140 mm is uncertain: the two principal stresses ahead of the tip are nearly equal there, so nothing defines a direction, and the crack goes straight on. A comparison with the measured crack is still missing.
+
+### Cracks without tracking in 3-D
+
+`examples/beam_crack.rs` is a notched concrete beam in three-point bending, 2000 × 200 × 50 mm, with T4. No crack path is computed. Each element decides from the state around it whether it cracks, and turns its crack while the opening is small:
+
+1. **Crack** perpendicular to the largest principal stress, where the traction reaches the strength. The stress is an average over the neighbouring elements: that of a single T4 scatters too much.
+2. **Sides.** `cracked_solid::orient` gives a T4 a crack without a place in it. It divides the nodes so that ∇φ fits the normal best. The first cracked element at a node decides on which side the node is, and all others follow.
+3. **Rotate** the crack perpendicular to the largest principal strain after each step, as long as it has never opened more than 0.2 G_f / f_t (`--limit`).
+
+Rule 2 matters most. Without it, neighbours put more than half of their common nodes on different sides and lock, and rotating the cracks does not help. The rotation has to follow the strain, not the stress: the stress across a softening crack is soon no longer the largest.
+
+Force in N with 10 mm elements. With `--crack plane` the crack is given, on the vertical plane above the notch:
+
+| | largest | u = 0.4 mm | 0.5 | 0.6 | 0.7 | 0.8 |
+|---|---|---|---|---|---|---|
+| T4, rotating cracks | 823 | 814 | 766 | 658 | 556 | 512 |
+| T4, the same without rotation, `--crack fixed` | 839 | 828 | 775 | 703 | 656 | 597 |
+| T4, given plane | 780 | 777 | 699 | 563 | 445 | 340 |
+| H8, given plane | 762 | 759 | 683 | 550 | 415 | 322 |
+| Q4 in plane stress, given plane | 760 | 758 | 685 | 547 | 415 | 326 |
+
+* **The crack finds the plane** and stays one element wide over the lower half of the ligament, with normals along the beam.
+* **The force is too high**: the maximum by 6 % compared with the given plane, more and more as the beam softens, 25 % at 0.7 mm and 50 % at 0.8 mm. Use the result up to about 0.6 mm. Close to the load, tension turns into compression within a few elements, and the crack gets two elements wide.
+* **Smaller elements** help at first. With 5 mm, on a beam 10 mm wide, the difference is 1 % at 0.4 mm and 4 % at 0.5 mm, instead of 5 % and 7 % with 10 mm. That run stops at u = 0.64 mm, where the linear solver fails.
+* **Give the plane if you know it.** It is more accurate and several times faster.
+* **Newton's method** starts each step from the last two states, continued along a straight line. Before the first crack that is already the solution, so the table shows 0 iterations. The line search is on (`--no-line-search`). It is not needed up to about 0.86 mm, and after that it does not help either, because there the linear solver fails. `--verbose` prints every iteration, also in `l_panel_crack`.
 
 ## Fluid dynamics
 
@@ -605,7 +677,8 @@ cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylin
 cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
-cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --energy, --shear, --f32, --cpu)
+cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
+cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
@@ -883,6 +956,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
 | Embedded crack (`tests/embedded_crack_tests.rs`) | separation under uniform stress exact on a distorted mesh, mode I and mixed mode, loading and unloading (1e-9); traction balances the stress; K, unsymmetric, matches finite differences of R for opening, unloading and closed cracks; GPU matches CPU (2e-4 in f32, 1e-11 in f64) |
+| Embedded crack in Q4, T4, H8 (`tests/cracked_solid_tests.rs`) | without a crack equal to the elastic element; separation under uniform stress exact on distorted meshes; Q4 and H8 open like a hinge without stress; an H8 slab with ν = 0 equals Q4 in plane stress; K matches finite differences of R; GPU matches CPU (1e-3 in f32, 1e-9 in f64) |
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4, above 3 for Q8, Q9, T10 and H20; cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |

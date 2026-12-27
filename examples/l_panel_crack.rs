@@ -22,26 +22,25 @@
 //!     of a precast segmental tunnel lining, (2024)
 //!
 //! Run: `cargo run --release --example l_panel_crack [element size in mm]
-//! [--end <u>] [--step <du>] [--shear <b>] [--energy <G_f>] [--out <folder>] [--f32] [--cpu]`
+//! [--shape t3|q4] [--end <u>] [--step <du>] [--shear <b>] [--energy <G_f>]
+//! [--out <folder>] [--f32] [--cpu]
+//! [--no-line-search] [--verbose]`
 //!
-//! The defaults are 10 mm, `--end 1`, `--step 0.005` and `--shear 1`. The size has to
+//! The defaults are 10 mm, `--shape t3`, `--end 1`, `--step 0.005` and `--shear 1`. The size has to
 //! divide 10 mm, so that there is a node under the load. Assembly and
 //! linear solver run on the GPU, in f64 if it can (`--f32` turns that off). Without a
 //! GPU, or with `--cpu`, the CPU does both.
 //!
 //! # Method
 //!
-//! * **Element:** [`prisma::elements::embedded_crack`]. The mesh does not change when
-//!   the crack grows, and no dofs are added. Its triangles are nearly equilateral,
-//!   because the opening of a crack that cuts a right triangle at a bad angle need
-//!   not be unique.
-//! * **Crack path:** one continuous line, straight within an element. When it reaches
-//!   an element, it turns towards the direction ahead with the largest hoop stress,
-//!   from averages over 20 mm, and it does so gradually, over the same length. Where
-//!   the two principal stresses are equal there is no such direction, and the crack
-//!   goes straight on. That is so in the left third of the panel. The crack enters
-//!   the element when the traction on its plane reaches the strength, and keeps this
-//!   direction.
+//! * **Element:** triangles, [`prisma::elements::embedded_crack`], or with `--shape q4`
+//!   squares, [`prisma::elements::cracked_solid`]. The mesh does not change when the
+//!   crack grows, and no dofs are added. The opening is constant in a triangle, while in
+//!   a square the two parts can also turn against each other. The triangles are nearly
+//!   equilateral, because the opening of a crack that cuts a right triangle at a bad
+//!   angle need not be unique.
+//! * **Crack path:** one continuous line that grows element by element, see
+//!   [Crack tracking](#crack-tracking).
 //! * **Solution:** the displacement `u` is prescribed in steps. In each, Newton's
 //!   method finds the equilibrium, then the crack may grow by an element, and so on
 //!   until it stops. Histories are committed after that. `K` is not symmetric, so
@@ -50,9 +49,71 @@
 //!   the CPU it is AMG for a symmetric approximation, a panel with soft elements in
 //!   place of the crack.
 //!
+//! # Newton's method
+//!
+//! Each step starts from the last two states, continued along a straight line. As long as
+//! nothing cracks the body is linear elastic, so this is already the solution, and the
+//! table shows 0 Newton and 0 GMRES iterations.
+//!
+//! The line search is on. A full Newton step is tried first, and shortened only if it does
+//! not lower the residual; each shortening is a backtrack. `--no-line-search` turns it
+//! off, and `--verbose` prints every iteration.
+//!
+//! # Crack tracking
+//!
+//! The elements do not decide where a crack goes. `Path` does, on the host, for both
+//! shapes. It is a local tracking algorithm: it knows the tip, the direction of the last
+//! segment and the element that the crack enters next, and looks only at the stress
+//! near the tip.
+//!
+//! **Start.** The place is given, not found: the vertical boundary just below the inner
+//! corner (`Path::new`).
+//!
+//! **Growth** (`Path::grow`). It is tried after each equilibrium. If the crack enters an
+//! element, the equilibrium is computed again at the same `u`, and so on until it
+//! stops. One step can thus crack several elements, but always one at a time.
+//!
+//! 1. The crack in the last element must have opened. Otherwise it stops here.
+//! 2. Find the direction beyond the tip, as below. If it does not lead into the next
+//!    element, keep the old one.
+//! 3. With the stress of the next element, compute the traction on the plane with this
+//!    direction. Stop if `sqrt(<t_n>^2 + t_s^2 / b^2) <= f_t`, with `b` from `--shear`.
+//! 4. Put a straight crack into the element, from the tip to the edge through which it
+//!    leaves. Its normal never changes again.
+//! 5. The tip moves to that edge. The element on the other side is the next one. If
+//!    there is none, the crack has cut through the panel.
+//!
+//! **Direction** (`Path::direct`). The crack turns to where the stress across its path,
+//! the hoop stress around the tip, is largest (Erdogan and Sih 1963):
+//!
+//! ```text
+//! hoop(a) = sum_e w_e n(a) . sigma_e n(a) / sum_e w_e        a: angle from straight on
+//! w_e     = area_e (r/R)^2 exp(-4 (r/R)^2) exp(-(a_e - a)^2 / (2 S^2))
+//! turn    = a_max (1 - exp(-l / R))                          l: length of the last segment
+//! ```
+//!
+//! over the elements ahead of the tip whose centre, at the distance `r` and the angle
+//! `a_e`, is closer than `R` = 20 mm (`RADIUS`), with `S` = 25 degrees (`SPREAD`).
+//!
+//! * `a_max` is searched in steps of 1 degree up to 45 degrees (`LIMIT`) to each side.
+//!   A maximum at the end of this range is none, and the crack goes straight on. That
+//!   happens where the two principal stresses ahead of the tip are nearly equal, here
+//!   to the left of about x = 140 mm.
+//! * The factor `(r/R)^2` keeps the element next to the tip from drawing the crack to its
+//!   own centre.
+//! * The crack turns over the length `R`, not at once in each element. Otherwise a finer
+//!   mesh would follow the noise of the stress more closely.
+//! * The first element has no crack to turn from. There the crack is perpendicular to the
+//!   largest principal stress of the average ahead.
+//!
+//! **Limits.** One crack, which cannot branch, and a segment in the wrong direction is
+//! never corrected. Where the crack goes straight on, its path depends on the direction
+//! it had before, so that part differs between meshes. In 3-D the plane segments of
+//! neighbouring elements would not fit together, so this algorithm is for 2-D only.
+//!
 //! # Output
 //!
-//! In `target/l_panel_crack`:
+//! In `target/l_panel_crack`, or `target/l_panel_crack_q4`:
 //!
 //! * `load.csv`: the force over `u`;
 //! * `panel_*.vtk`: the panel with all fields, a series for ParaView;
@@ -70,14 +131,15 @@
 //! same from the cohesive law, `integral f(k) dk` over the crack surface. SKON has no
 //! potential, so they need not agree exactly.
 
-use prisma::amg::schwarz::SchwarzPlan;
-use prisma::amg::{Amg, AmgOptions};
-use prisma::elements::EmbeddedCrackPlugin;
+#[path = "common/crack.rs"]
+mod crack;
+
+use crack::{Problem, device, largest_opening, print_memory, print_search, print_solver};
+use prisma::elements::cracked_solid::{faces, insert};
 use prisma::elements::embedded_crack::commit;
-use prisma::gpu::{GpuAssembler, GpuContext, GpuGmres, Precision};
-use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
-use prisma::newton::{self, NewtonOptions, NewtonStats, NonlinearProblem};
-use prisma::solver::{apply_dirichlet, gmres_with};
+use prisma::elements::{CrackedSolidPlugin, EmbeddedCrackPlugin, Shape};
+use prisma::gpu::GpuContext;
+use prisma::newton::NewtonStats;
 use prisma::*;
 use std::collections::HashMap;
 use std::io::Write;
@@ -100,16 +162,9 @@ const SPREAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
 /// Largest angle at which the crack looks for a new direction, in degrees.
 const LIMIT: i32 = 45;
 
-/// Fields the element writes and the host needs.
-const OUTPUT: [&str; 4] = [
-    "stress",
-    "crack_opening",
-    "crack_traction",
-    "crack_max_opening",
-];
-
 struct Args {
     h: f64,
+    q4: bool,
     end: f64,
     step: f64,
     shear: f64,
@@ -117,18 +172,23 @@ struct Args {
     out: std::path::PathBuf,
     cpu: bool,
     f32: bool,
+    line_search: bool,
+    verbose: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         h: 10.0,
+        q4: false,
         end: 1.0,
         step: 0.005,
         shear: 1.0,
         energy: 0.065,
-        out: "target/l_panel_crack".into(),
+        out: std::path::PathBuf::new(),
         cpu: false,
         f32: false,
+        line_search: true,
+        verbose: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -138,6 +198,13 @@ fn parse_args() -> std::result::Result<Args, String> {
             _ => Err(format!("{v}: not a positive number")),
         };
         match arg.as_str() {
+            "--shape" => {
+                a.q4 = match value()?.to_lowercase().as_str() {
+                    "t3" => false,
+                    "q4" => true,
+                    other => return Err(format!("--shape needs t3 or q4, not {other}")),
+                }
+            }
             "--end" => a.end = number(value()?)?,
             "--step" => a.step = number(value()?)?,
             "--shear" => a.shear = number(value()?)?,
@@ -145,8 +212,16 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
             "--f32" => a.f32 = true,
+            "--no-line-search" => a.line_search = false,
+            "--verbose" => a.verbose = true,
             _ => a.h = number(arg)?,
         }
+    }
+    if a.out.as_os_str().is_empty() {
+        a.out = match a.q4 {
+            true => "target/l_panel_crack_q4".into(),
+            false => "target/l_panel_crack".into(),
+        };
     }
     let n = 10.0 / a.h;
     if n < 0.999 || (n - n.round()).abs() > 1e-9 {
@@ -155,9 +230,30 @@ fn parse_args() -> std::result::Result<Args, String> {
     Ok(a)
 }
 
-/// Rows of nodes a little less than `h` apart. Every other row is shifted by
+/// Squares.
+fn squares(h: f64) -> (Vec<f64>, Vec<u32>) {
+    let half = (CORNER / h).round() as usize;
+    let n = 2 * half;
+    let (mut coords, mut ids) = (Vec::new(), vec![u32::MAX; (n + 1) * (n + 1)]);
+    for j in 0..=n {
+        for i in (0..=n).filter(|&i| i <= half || j >= half) {
+            ids[j * (n + 1) + i] = (coords.len() / 2) as u32;
+            coords.extend([i as f64 * h, j as f64 * h]);
+        }
+    }
+    let mut conn = Vec::new();
+    for j in 0..n {
+        for i in (0..n).filter(|&i| i < half || j >= half) {
+            let a = j * (n + 1) + i;
+            conn.extend([a, a + 1, a + n + 2, a + n + 1].map(|a| ids[a]));
+        }
+    }
+    (coords, conn)
+}
+
+/// Triangles. Rows of nodes a little less than `h` apart. Every other row is shifted by
 /// `h / 2`, except for its ends.
-fn mesh(h: f64) -> (Vec<f64>, Vec<u32>) {
+fn triangles(h: f64) -> (Vec<f64>, Vec<u32>) {
     let half = 2 * (CORNER / (h * 3f64.sqrt())).round() as usize; // even: no shift at the corner
     let row = |j: usize, width: f64| -> Vec<f64> {
         let n = (width / h).round() as usize;
@@ -200,161 +296,6 @@ fn mesh(h: f64) -> (Vec<f64>, Vec<u32>) {
     (coords, conn)
 }
 
-/// Assembly and linear solver on the GPU. The matrix never leaves it.
-struct Device<'a> {
-    assembler: GpuAssembler<'a>,
-    solver: GpuGmres<'a>,
-    /// Iterations of the last solution.
-    last: usize,
-}
-
-/// What the linear solver did, and where the time went.
-#[derive(Default)]
-struct Linear {
-    assemblies: usize,
-    solves: usize,
-    iterations: usize,
-    assembly_seconds: f64,
-    setup_seconds: f64,
-    iteration_seconds: f64,
-    /// Levels of the preconditioner.
-    hierarchy: String,
-    /// Host memory of the preconditioner on the CPU.
-    memory: Option<MemoryReport>,
-}
-
-struct Panel<'a> {
-    data: GlobalData,
-    plugins: &'a PluginManager,
-    cpu: cpu::CpuAssembler,
-    gpu: Option<Device<'a>>,
-    /// Prescribed dofs, with a zero increment.
-    fixed: Vec<(usize, f64)>,
-    /// Dof of the load.
-    load: usize,
-    /// `K` of the last residual, and the force on the panel at `load`.
-    k: Option<CsrMatrix>,
-    force: f64,
-    /// Newton has converged when the residual, in N, is below this.
-    tol: f64,
-    /// Or when the last correction is below this part of the displacement.
-    dx_tol: f64,
-    linear: Linear,
-}
-
-impl NonlinearProblem for Panel<'_> {
-    fn residual(&mut self, x: &[f64], r: &mut [f64]) -> Result<()> {
-        let start = Instant::now();
-        self.data.field_mut("displacement")?.data.copy_from_slice(x);
-        let res = match &self.gpu {
-            Some(Device { assembler, .. }) => {
-                for name in [
-                    "displacement",
-                    "crack_normal",
-                    "crack_side",
-                    "crack_history",
-                ] {
-                    assembler.upload_field(&self.data, name)?;
-                }
-                assembler.assemble();
-                assembler.download_residual()?
-            }
-            None => {
-                self.cpu.assemble(&mut self.data, self.plugins)?;
-                self.k = Some(self.cpu.stiffness());
-                self.cpu.residual()
-            }
-        };
-        r.copy_from_slice(&res);
-        self.force = r[self.load];
-        self.fixed.iter().for_each(|&(d, _)| r[d] = 0.0);
-        self.linear.assemblies += 1;
-        self.linear.assembly_seconds += start.elapsed().as_secs_f64();
-        Ok(())
-    }
-    fn solve_linear(&mut self, rhs: &[f64], dx: &mut [f64]) -> Result<usize> {
-        let start = Instant::now();
-        self.linear.solves += 1;
-        if let Some(gpu) = &mut self.gpu {
-            let (one, fixed) = ([1.0; 2], self.fixed.iter().map(|f| f.0));
-            gpu.solver.load(&one, &one, fixed);
-            gpu.solver.factorise();
-            gpu.assembler.sync()?; // for the times
-            self.linear.setup_seconds += start.elapsed().as_secs_f64();
-            let start = Instant::now();
-            let rtol = match gpu.assembler.precision() {
-                Precision::F64 => 1e-8,
-                Precision::F32 => 1e-4,
-            };
-            let s = (gpu.solver).solve(&one, &one, rhs, dx, rtol, 1000, gpu.last * 3 / 4)?;
-            if !s.converged && s.rel_residual > 0.1 {
-                return Err(Error::Solver(format!(
-                    "GMRES on the GPU stopped at a residual of {:.1e}",
-                    s.rel_residual
-                )));
-            }
-            gpu.last = s.iterations;
-            self.linear.iterations += s.iterations;
-            self.linear.iteration_seconds += start.elapsed().as_secs_f64();
-            return Ok(s.iterations);
-        }
-        let mut k = (self.k.take()).ok_or(Error::Solver("no stiffness matrix".into()))?;
-        let mut rhs = rhs.to_vec();
-        apply_dirichlet(&mut k, &mut rhs, &self.fixed);
-        let soft = self.uncracked()?;
-        let mut amg = Amg::for_model(&soft, &self.data, &AmgOptions::default())?;
-        self.linear.setup_seconds += start.elapsed().as_secs_f64();
-        let start = Instant::now();
-        let iterations = gmres_with(&k, &rhs, dx, &mut amg, 1e-8, 2000)?.iterations;
-        self.linear.iterations += iterations;
-        self.linear.iteration_seconds += start.elapsed().as_secs_f64();
-        self.linear.hierarchy = amg.report();
-        self.linear.memory = Some(amg.memory_report());
-        Ok(iterations)
-    }
-}
-
-impl Panel<'_> {
-    /// Stiffness of the panel with soft elements in place of the cracks. It is
-    /// symmetric positive definite, as AMG needs it, and close to `K`.
-    fn uncracked(&mut self) -> Result<CsrMatrix> {
-        let mut soft = self.data.clone();
-        soft.field_mut("crack_normal")?.fill(0.0);
-        for e in 0..soft.num_elements() {
-            let k = soft.field("crack_max_opening")?.get(e, 0);
-            if k > 0.0 {
-                // springs in series: the element, and the crack with its secant stiffness
-                let energy = soft.field("fracture_energy")?.get(e, 0);
-                let secant = STRENGTH * (-STRENGTH * k / energy).exp() / k;
-                let size = area(&corners(&soft, e)).sqrt();
-                let softened = YOUNG / (1.0 + YOUNG / (secant * size)).min(1e6);
-                soft.field_mut("youngs_modulus")?.set(e, 0, softened);
-            }
-        }
-        self.cpu.assemble(&mut soft, self.plugins)?;
-        let mut k = self.cpu.stiffness();
-        apply_dirichlet(&mut k, &mut vec![0.0; soft.num_dofs()], &self.fixed);
-        Ok(k)
-    }
-
-    /// Equilibrium for the prescribed values in `x`.
-    fn equilibrium(&mut self, x: &mut [f64], stats: &mut NewtonStats) -> Result<()> {
-        let opts = NewtonOptions {
-            tol: self.tol,
-            dx_tol: self.dx_tol,
-            max_iter: 40,
-            ..Default::default()
-        };
-        newton::solve(self, x, &opts, stats)?;
-        if let Some(gpu) = &self.gpu {
-            for name in OUTPUT {
-                gpu.assembler.download_field(&mut self.data, name)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// One element of the crack, from where it enters to where it leaves.
 struct Segment {
     elem: usize,
@@ -390,13 +331,22 @@ fn node(data: &GlobalData, n: u32) -> P2 {
     let x = data.coords().entity(n as usize);
     [x[0], x[1]]
 }
-fn corners(data: &GlobalData, e: usize) -> [P2; 3] {
-    let n = data.element_nodes(e);
-    [node(data, n[0]), node(data, n[1]), node(data, n[2])]
+fn corners(data: &GlobalData, e: usize) -> Vec<P2> {
+    let nodes = data.element_nodes(e).iter();
+    nodes.map(|&n| node(data, n)).collect()
 }
-fn area(x: &[P2; 3]) -> f64 {
-    let (a, b) = (sub(x[1], x[0]), sub(x[2], x[0]));
-    0.5 * (a[0] * b[1] - a[1] * b[0])
+fn area(x: &[P2]) -> f64 {
+    let next = x.iter().cycle().skip(1);
+    0.5 * (x.iter().zip(next))
+        .map(|(a, b)| a[0] * b[1] - a[1] * b[0])
+        .sum::<f64>()
+}
+fn centre(x: &[P2]) -> P2 {
+    [0, 1].map(|i| x.iter().map(|x| x[i]).sum::<f64>() / x.len() as f64)
+}
+/// Pairs of neighbouring corners.
+fn sides(n: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..n).map(move |i| (i, (i + 1) % n))
 }
 fn edge(a: u32, b: u32) -> (u32, u32) {
     (a.min(b), a.max(b))
@@ -410,15 +360,18 @@ fn normal(direction: P2) -> P2 {
 /// How a crack from `from` on the boundary of element `e` cuts it: `crack_side` of
 /// the nodes, and where and through which edge it leaves. `None` if it does not
 /// lead into the element.
-fn cut(data: &GlobalData, e: usize, from: P2, direction: P2) -> Option<([f64; 3], P2, (u32, u32))> {
+fn cut(data: &GlobalData, e: usize, from: P2, direction: P2) -> Option<(Vec<f64>, P2, (u32, u32))> {
     let nodes = data.element_nodes(e);
     let x = corners(data, e);
-    let level = x.map(|x| dot(sub(x, from), normal(direction)));
-    let side = level.map(|l| f64::from(u8::from(l > 0.0)));
+    let level: Vec<f64> = (x.iter())
+        .map(|&x| dot(sub(x, from), normal(direction)))
+        .collect();
+    let side: Vec<f64> = (level.iter())
+        .map(|&l| f64::from(u8::from(l > 0.0)))
+        .collect();
     let size = area(&x).sqrt();
     // of the two edges on its line, the crack leaves through the one further on
-    [(0, 1), (1, 2), (2, 0)]
-        .into_iter()
+    let exit = sides(x.len())
         .filter(|&(a, b)| side[a] != side[b])
         .map(|(a, b)| {
             let s = level[a] / (level[a] - level[b]);
@@ -426,8 +379,8 @@ fn cut(data: &GlobalData, e: usize, from: P2, direction: P2) -> Option<([f64; 3]
             (dot(sub(p, from), direction), p, edge(nodes[a], nodes[b]))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
-        .filter(|c| c.0 > 1e-6 * size)
-        .map(|(_, p, through)| (side, p, through))
+        .filter(|c| c.0 > 1e-6 * size);
+    exit.map(|(_, p, through)| (side, p, through))
 }
 
 impl Path {
@@ -437,8 +390,8 @@ impl Path {
         let mut edges: HashMap<_, Vec<usize>> = HashMap::new();
         for e in 0..data.num_elements() {
             let n = data.element_nodes(e);
-            for i in 0..3 {
-                edges.entry(edge(n[i], n[(i + 1) % 3])).or_default().push(e);
+            for (a, b) in sides(n.len()) {
+                edges.entry(edge(n[a], n[b])).or_default().push(e);
             }
         }
         let start = [CORNER, CORNER - 0.02 * h];
@@ -466,8 +419,7 @@ impl Path {
         let mut near: Vec<(f64, f64, [f64; 3])> = Vec::new();
         for e in 0..data.num_elements() {
             let x = corners(data, e);
-            let centre = [0, 1].map(|i| (x[0][i] + x[1][i] + x[2][i]) / 3.0);
-            let d = sub(centre, tip);
+            let d = sub(centre(&x), tip);
             let r2 = dot(d, d) / (RADIUS * RADIUS);
             if r2 < 1.0 && dot(d, ahead) > 0.0 {
                 let angle = (ahead[0] * d[1] - ahead[1] * d[0]).atan2(dot(d, ahead));
@@ -523,8 +475,8 @@ impl Path {
         let Some((e, from)) = self.next else {
             return Ok(false);
         };
-        let last_is_closed = (self.segments.last())
-            .is_some_and(|s| data.field("crack_max_opening").unwrap().get(s.elem, 0) == 0.0);
+        let last_is_closed =
+            (self.segments.last()).is_some_and(|s| largest_opening(data, s.elem) == 0.0);
         if last_is_closed {
             return Ok(false);
         }
@@ -543,12 +495,16 @@ impl Path {
         if tn.max(0.0).hypot(ts / shear) <= STRENGTH {
             return Ok(false);
         }
-        data.field_mut("crack_normal")?
-            .entity_mut(e)
-            .copy_from_slice(&n);
-        data.field_mut("crack_side")?
-            .entity_mut(e)
-            .copy_from_slice(&side);
+        if side.len() == 4 {
+            insert(data, Shape::Q4, e, &from, &n)?;
+        } else {
+            let mut set = |name: &str, v: &[f64]| -> Result<()> {
+                data.field_mut(name)?.entity_mut(e).copy_from_slice(v);
+                Ok(())
+            };
+            set("crack_normal", &n)?;
+            set("crack_side", &side)?;
+        }
         self.segments.push(Segment { elem: e, from, to });
         self.direction = direction;
         self.next = (self.edges[&through].iter())
@@ -560,6 +516,10 @@ impl Path {
     /// Displacement of the crack at the point `p` of a segment: the mean of its two
     /// faces.
     fn displacement(data: &GlobalData, s: &Segment, p: P2) -> P2 {
+        if data.element_nodes(s.elem).len() == 4 {
+            let f = faces(data, Shape::Q4, s.elem, &p).expect("a cracked element");
+            return [0, 1].map(|i| 0.5 * (f[0][i] + f[1][i]));
+        }
         let value = |name: &str| data.field(name).expect("a field of the element");
         let (u, side) = (value("displacement"), value("crack_side").entity(s.elem));
         let n = value("crack_normal").entity(s.elem);
@@ -568,7 +528,7 @@ impl Path {
         let (nodes, x) = (data.element_nodes(s.elem), corners(data, s.elem));
         let mut mean = [0.5 * jump[0], 0.5 * jump[1]];
         for a in 0..3 {
-            let mut part = x;
+            let mut part = x.clone();
             part[a] = p;
             let shape = area(&part) / area(&x);
             let u = u.entity(nodes[a] as usize);
@@ -590,6 +550,11 @@ impl Path {
                 .flat_map(|s| field.entity(s.elem).to_vec())
                 .collect()
         };
+        let largest = self
+            .segments
+            .iter()
+            .map(|s| largest_opening(data, s.elem))
+            .collect();
         let normals = values("crack_normal");
         let normals = normals.chunks(2).flat_map(|n| [n[0], n[1], 0.0]).collect();
         // the mean of the two segments at a point
@@ -608,7 +573,7 @@ impl Path {
         let fields = [
             ("crack_opening", 2, values("crack_opening")),
             ("crack_traction", 2, values("crack_traction")),
-            ("crack_max_opening", 1, values("crack_max_opening")),
+            ("crack_max_opening", 1, largest),
             ("crack_normal", 3, normals),
         ];
         io::write_vtk_line(&points, &[("displacement", 3, displacement)], &fields, file)
@@ -634,79 +599,12 @@ fn energies(data: &GlobalData, path: &Path, energy: f64) -> Result<(f64, f64)> {
     }
     let mut crack = 0.0;
     for s in &path.segments {
-        let k = data.field("crack_max_opening")?.get(s.elem, 0);
-        let d = sub(s.to, s.from);
-        crack += energy * (1.0 - (-STRENGTH * k / energy).exp()) * dot(d, d).sqrt() * THICKNESS;
+        // mean over the points on the crack
+        let k = data.field("crack_max_opening")?.entity(s.elem);
+        let taken = |k: &f64| energy * (1.0 - (-STRENGTH * k / energy).exp());
+        crack += k.iter().map(taken).sum::<f64>() / k.len() as f64 * s.length() * THICKNESS;
     }
     Ok((elastic, crack))
-}
-
-fn print_solver(panel: &Panel, seconds: f64) {
-    let l = &panel.linear;
-    let (device, method) = match panel.gpu {
-        Some(_) => ("GPU", "multigrid"),
-        None => ("CPU", "SA-AMG"),
-    };
-    println!(
-        "\nsolve     : {device} GMRES with {method}, {} linear systems, {} iterations ({:.1} per system)",
-        l.solves,
-        l.iterations,
-        l.iterations as f64 / l.solves.max(1) as f64
-    );
-    let other = seconds - l.assembly_seconds - l.setup_seconds - l.iteration_seconds;
-    println!(
-        "            {seconds:.2} s: {} assemblies {:.2} s, solver setup {:.2} s, iterations \
-         {:.2} s, other {:.2} s",
-        l.assemblies, l.assembly_seconds, l.setup_seconds, l.iteration_seconds, other
-    );
-    for line in l.hierarchy.lines() {
-        println!("            {line}");
-    }
-}
-
-/// Where the host and device memory goes.
-fn print_memory(panel: &Panel) {
-    println!("\n================ memory footprint ================\n");
-    let mut reports = vec![("global data", panel.data.memory_report())];
-    let mut staging = 0;
-    match &panel.gpu {
-        Some(gpu) => {
-            let m = gpu.assembler.memory_report();
-            staging = m.total(MemSpace::Device) - gpu.assembler.device_bytes();
-            reports.push(("assembler", m));
-            reports.push(("linear solver", gpu.solver.memory_report().clone()));
-        }
-        None => {
-            reports.push((
-                "stiffness K",
-                panel.cpu.stiffness().memory_report("Stiffness K"),
-            ));
-            reports.extend(panel.linear.memory.clone().map(|m| ("linear solver", m)));
-        }
-    }
-    let mut all = MemoryReport::new("Summary");
-    for (name, report) in &reports {
-        println!("{report}");
-        for space in [MemSpace::Host, MemSpace::Device] {
-            if report.total(space) > 0 {
-                all.add(*name, space, report.total(space), "");
-            }
-        }
-    }
-    print!("{all}");
-    if staging > 0 {
-        println!(
-            "  {} on the GPU are staging buffers, not persistent",
-            fmt_bytes(staging)
-        );
-    }
-    if let Some((rss, peak)) = process_rss() {
-        println!(
-            "  process: {} now, {} at most",
-            fmt_bytes(rss),
-            fmt_bytes(peak)
-        );
-    }
 }
 
 fn main() -> Result<()> {
@@ -715,11 +613,21 @@ fn main() -> Result<()> {
         std::process::exit(2);
     });
     let timer = Instant::now();
-    let (coords, conn) = mesh(args.h);
+    let (name, elements, nodes) = match args.q4 {
+        true => ("q4_embedded_crack", "squares", 4),
+        false => ("t3_embedded_crack", "triangles", 3),
+    };
+    let (coords, conn) = match args.q4 {
+        true => squares(args.h),
+        false => triangles(args.h),
+    };
     let mut data = GlobalData::new(2, 2, coords)?;
-    data.add_block("panel", 3, &conn, &["t3_embedded_crack"])?;
+    data.add_block("panel", nodes, &conn, &[name])?;
     let mut plugins = PluginManager::new();
-    plugins.add(EmbeddedCrackPlugin)?;
+    match args.q4 {
+        true => plugins.add(CrackedSolidPlugin::new(Shape::Q4)?)?,
+        false => plugins.add(EmbeddedCrackPlugin)?,
+    };
     plugins.setup(&mut data)?;
     for (name, v) in [
         ("youngs_modulus", YOUNG),
@@ -747,41 +655,11 @@ fn main() -> Result<()> {
         .collect();
     fixed.push((load, 0.0));
 
-    let ctx = match args.cpu {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("warning   : {e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(ctx) if args.f32 || !ctx.supports_f64() => Precision::F32,
-        _ => Precision::F64,
-    };
-    let mut cpu = cpu::CpuAssembler::new(&data);
-    let mut hierarchy = String::new();
-    let gpu = match &ctx {
-        Some(ctx) => {
-            // the plan of the multigrid method, from the panel without a crack
-            cpu.assemble(&mut data, &plugins)?;
-            let mut k = cpu.stiffness();
-            apply_dirichlet(&mut k, &mut vec![0.0; data.num_dofs()], &fixed);
-            let plan = SchwarzPlan::new(&k, 2);
-            hierarchy = plan.report();
-            let assembler = GpuAssembler::with_precision(ctx, &data, &plugins, precision)?;
-            let matrix = Some(assembler.device_buffers().0);
-            let solver = GpuGmres::new(ctx, &k.pattern, &plan, matrix, precision)?;
-            Some(Device {
-                assembler,
-                solver,
-                last: 20,
-            })
-        }
-        None => None,
-    };
+    let (ctx, precision) = device(args.cpu, args.f32);
     let device = ctx.as_ref().map_or("CPU".into(), GpuContext::describe);
     println!("device    : {device}  [{precision:?}]");
     println!(
-        "model     : L-shaped panel, h = {} mm, {} triangles, {} dofs",
+        "model     : L-shaped panel, h = {} mm, {} {elements}, {} dofs",
         args.h,
         data.num_elements(),
         data.num_dofs()
@@ -804,38 +682,16 @@ fn main() -> Result<()> {
     writeln!(csv, "0,0,0,0,0").map_err(io_error)?;
 
     let mut path = Path::new(&data, args.h)?;
-    let mut panel = Panel {
-        data,
-        plugins: &plugins,
-        cpu,
-        gpu,
-        fixed,
-        load,
-        k: None,
-        force: 0.0,
-        // The load is some kN. The round-off of f32 can be 1 N, so the correction decides.
-        tol: if precision == Precision::F64 {
-            1e-5
-        } else {
-            0.1
-        },
-        dx_tol: if precision == Precision::F64 {
-            0.0
-        } else {
-            1e-5
-        },
-        linear: Linear {
-            hierarchy,
-            ..Default::default()
-        },
-    };
+    let mut panel = Problem::new(ctx.as_ref(), precision, data, &plugins, fixed, vec![load])?;
+    panel.line_search = args.line_search;
+    panel.verbose = args.verbose;
     let mut x = vec![0.0; panel.data.num_dofs()];
     let mut before = x.clone();
     let (mut work, mut last_force, mut peak) = (0.0, 0.0, (0.0, 0.0));
     let mut newton = 0;
     let steps = (args.end / args.step - 1e-9).ceil() as usize;
     let frames = steps.div_ceil(20);
-    println!("\n   step   u [mm]   force [N]  crack [mm]  elements  Newton  GMRES");
+    println!("\n   step   u [mm]   force [N]  crack [mm]  elements  Newton  GMRES  backtracks");
     for step in 1..=steps {
         let u = (step as f64 * args.step).min(args.end);
         let du = u - x[load];
@@ -848,6 +704,7 @@ fn main() -> Result<()> {
         before = start;
 
         let (mut its, mut lin) = (0, 0);
+        let searched = panel.search.backtracks;
         loop {
             let mut stats = NewtonStats::default();
             panel.equilibrium(&mut x, &mut stats)?;
@@ -869,8 +726,9 @@ fn main() -> Result<()> {
         writeln!(csv, "{u},{force},{length},{its},{lin}").map_err(io_error)?;
         if step % frames == 0 || step == steps {
             println!(
-                "{step:7}  {u:7.4}  {force:10.1}  {length:10.1}  {:8}  {its:6}  {lin:5}",
-                path.segments.len()
+                "{step:7}  {u:7.4}  {force:10.1}  {length:10.1}  {:8}  {its:6}  {lin:5}  {:10}",
+                path.segments.len(),
+                panel.search.backtracks - searched
             );
             let frame = step.div_ceil(frames);
             let file = |name: &str| dir.join(format!("{name}_{frame:03}.vtk"));
@@ -943,6 +801,7 @@ fn main() -> Result<()> {
             newton as f64 / steps as f64
         ),
     );
+    print_search(&panel);
     print_solver(&panel, seconds);
     println!("\nResults in {}:", dir.display());
     println!("  panel_*.vtk, crack_*.vtk  panel and crack line, two series for ParaView");

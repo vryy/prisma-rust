@@ -1,4 +1,7 @@
 //! Triangle with an embedded crack (SKON).
+//!
+//! The cracks here are given. The tracking that finds the path of a growing crack is part
+//! of `examples/l_panel_crack.rs` and described there.
 
 use prisma::elements::EmbeddedCrackPlugin;
 use prisma::elements::embedded_crack::commit;

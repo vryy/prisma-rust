@@ -60,9 +60,8 @@ use std::sync::Arc;
 /// Halvings of the interval that contains `k`.
 const BISECTIONS: usize = 100;
 
-const WGSL: &str = r#"
-struct Opening { w: vec2<real>, k: real, s: real };
-
+/// The exponential function of the cohesive laws.
+pub(super) const EXP_WGSL: &str = r#"
 // WGSL has no exp for f64
 fn crack_exp(x: real) -> real {
     if (x < -80.0) { return real(0.0); }
@@ -75,6 +74,10 @@ fn crack_exp(x: real) -> real {
     for (var i = 0u; i < u32(abs(n)); i++) { scale *= factor; }
     return s * scale;
 }
+"#;
+
+const WGSL: &str = r#"
+struct Opening { w: vec2<real>, k: real, s: real };
 
 // Opening for the secant stiffness s of the crack.
 fn crack_open(q: mat2x2<real>, t: vec2<real>, s: real, b2: real, closed: bool) -> vec2<real> {
@@ -315,7 +318,7 @@ impl ElementKernel for EmbeddedCrack {
         ]
     }
     fn wgsl(&self) -> String {
-        format!("const BISECTIONS: u32 = {BISECTIONS}u;\n{WGSL}")
+        format!("const BISECTIONS: u32 = {BISECTIONS}u;\n{EXP_WGSL}{WGSL}")
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
         Some(self)
