@@ -385,7 +385,7 @@ R = K_el (d − H R α)          K = K_el (I − H R (S H R + T)⁻¹ S)
 ```
 
 * **The crack has to fit the element.** For a T4 the opening is unique only if cos²θ > ν, with θ between the crack normal and ∇φ. `cracked_solid::alignment` returns cos²θ. For ν = 0.18, 8 % of random cuts violate this in right-angled tetrahedra, as `mesh_gen::box_mesh` makes them, and 2 % in those of a body-centred cubic lattice.
-* **No crack tracking in 3-D.** The elements are tested, but there is no 3-D fracture analysis yet.
+* **No crack tracking in 3-D.** Either give the crack surface, or let the elements [crack on their own](#cracks-without-tracking-in-3-d).
 * **One shape per model**, as the fields of the crack differ.
 
 ### Crack tracking
@@ -402,7 +402,7 @@ The crack is one continuous line with a straight segment in each element, and st
 Why not simply the principal stress? Ahead of a tip the two principal stresses are nearly equal, so their directions are mostly noise. The hoop stress still has a maximum as long as there is one direction that is better than others.
 
 * **Limits:** one crack, no branching, a given start, and no correction of earlier segments.
-* **3-D needs another algorithm**, because plane segments of neighbouring elements do not fit together there.
+* **Not for 3-D**, because plane segments of neighbouring elements do not fit together there. See [below](#cracks-without-tracking-in-3-d).
 
 The formulas are in the documentation at the top of the example.
 
@@ -429,6 +429,31 @@ Height y of the crack in mm (the inner corner is at x = y = 250), compared with 
 | phase field, length 5 mm | 258 | 264 | 267 | 268 | 268 | 268 | 267 | 268 |
 
 Its largest force is 6.92 kN. The path to the left of about x = 140 mm is uncertain: the two principal stresses ahead of the tip are nearly equal there, so nothing defines a direction, and the crack goes straight on. A comparison with the measured crack is still missing.
+
+### Cracks without tracking in 3-D
+
+`examples/beam_crack.rs` is a notched concrete beam in three-point bending, 2000 × 200 × 50 mm, with T4. No crack path is computed. Each element decides from the state around it whether it cracks, and turns its crack while the opening is small:
+
+1. **Crack** perpendicular to the largest principal stress, where the traction reaches the strength. The stress is an average over the neighbouring elements: that of a single T4 scatters too much.
+2. **Sides.** `cracked_solid::orient` gives a T4 a crack without a place in it. It divides the nodes so that ∇φ fits the normal best. The first cracked element at a node decides on which side the node is, and all others follow.
+3. **Rotate** the crack perpendicular to the largest principal strain after each step, as long as it has never opened more than 0.2 G_f / f_t (`--limit`).
+
+Rule 2 matters most. Without it, neighbours put more than half of their common nodes on different sides and lock, and rotating the cracks does not help. The rotation has to follow the strain, not the stress: the stress across a softening crack is soon no longer the largest.
+
+Force in N with 10 mm elements. With `--crack plane` the crack is given, on the vertical plane above the notch:
+
+| | largest | u = 0.4 mm | 0.5 | 0.6 | 0.7 | 0.8 |
+|---|---|---|---|---|---|---|
+| T4, rotating cracks | 823 | 814 | 766 | 658 | 556 | 512 |
+| T4, the same without rotation, `--crack fixed` | 839 | 828 | 775 | 703 | 656 | 597 |
+| T4, given plane | 780 | 777 | 699 | 563 | 445 | 340 |
+| H8, given plane | 762 | 759 | 683 | 550 | 415 | 322 |
+| Q4 in plane stress, given plane | 760 | 758 | 685 | 547 | 415 | 326 |
+
+* **The crack finds the plane** and stays one element wide over the lower half of the ligament, with normals along the beam.
+* **The force is too high**: the maximum by 6 % compared with the given plane, more and more as the beam softens, 25 % at 0.7 mm and 50 % at 0.8 mm. Use the result up to about 0.6 mm. Close to the load, tension turns into compression within a few elements, and the crack gets two elements wide.
+* **Smaller elements** help at first. With 5 mm, on a beam 10 mm wide, the difference is 1 % at 0.4 mm and 4 % at 0.5 mm, instead of 5 % and 7 % with 10 mm. That run stops at u = 0.64 mm, where the linear solver fails.
+* **Give the plane if you know it.** It is more accurate and several times faster.
 
 ## Fluid dynamics
 
@@ -536,6 +561,7 @@ cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylin
 cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
+cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG

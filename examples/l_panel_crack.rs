@@ -120,15 +120,15 @@
 //! same from the cohesive law, `integral f(k) dk` over the crack surface. SKON has no
 //! potential, so they need not agree exactly.
 
-use prisma::amg::schwarz::SchwarzPlan;
-use prisma::amg::{Amg, AmgOptions};
+#[path = "common/crack.rs"]
+mod crack;
+
+use crack::{Problem, device, largest_opening, print_memory, print_solver};
 use prisma::elements::cracked_solid::{faces, insert};
 use prisma::elements::embedded_crack::commit;
 use prisma::elements::{CrackedSolidPlugin, EmbeddedCrackPlugin, Shape};
-use prisma::gpu::{GpuAssembler, GpuContext, GpuGmres, Precision};
-use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
-use prisma::newton::{self, NewtonOptions, NewtonStats, NonlinearProblem};
-use prisma::solver::{apply_dirichlet, gmres_with};
+use prisma::gpu::GpuContext;
+use prisma::newton::NewtonStats;
 use prisma::*;
 use std::collections::HashMap;
 use std::io::Write;
@@ -150,23 +150,6 @@ const RADIUS: f64 = 20.0;
 const SPREAD: f64 = 25.0 * std::f64::consts::PI / 180.0;
 /// Largest angle at which the crack looks for a new direction, in degrees.
 const LIMIT: i32 = 45;
-
-/// Fields that change on the host, and the more that a Q4 has.
-const INPUT: [&str; 4] = [
-    "displacement",
-    "crack_normal",
-    "crack_side",
-    "crack_history",
-];
-const INPUT_Q4: [&str; 2] = ["crack_points", "crack_rotation"];
-/// Fields the element writes and the host needs, and the more that a Q4 has.
-const OUTPUT_Q4: [&str; 1] = ["crack_modes"];
-const OUTPUT: [&str; 4] = [
-    "stress",
-    "crack_opening",
-    "crack_traction",
-    "crack_max_opening",
-];
 
 struct Args {
     h: f64,
@@ -296,159 +279,6 @@ fn triangles(h: f64) -> (Vec<f64>, Vec<u32>) {
     (coords, conn)
 }
 
-/// Assembly and linear solver on the GPU. The matrix never leaves it.
-struct Device<'a> {
-    assembler: GpuAssembler<'a>,
-    solver: GpuGmres<'a>,
-    /// Iterations of the last solution.
-    last: usize,
-}
-
-/// What the linear solver did, and where the time went.
-#[derive(Default)]
-struct Linear {
-    assemblies: usize,
-    solves: usize,
-    iterations: usize,
-    assembly_seconds: f64,
-    setup_seconds: f64,
-    iteration_seconds: f64,
-    /// Levels of the preconditioner.
-    hierarchy: String,
-    /// Host memory of the preconditioner on the CPU.
-    memory: Option<MemoryReport>,
-}
-
-struct Panel<'a> {
-    q4: bool,
-    data: GlobalData,
-    plugins: &'a PluginManager,
-    cpu: cpu::CpuAssembler,
-    gpu: Option<Device<'a>>,
-    /// Prescribed dofs, with a zero increment.
-    fixed: Vec<(usize, f64)>,
-    /// Dof of the load.
-    load: usize,
-    /// `K` of the last residual, and the force on the panel at `load`.
-    k: Option<CsrMatrix>,
-    force: f64,
-    /// Newton has converged when the residual, in N, is below this.
-    tol: f64,
-    /// Or when the last correction is below this part of the displacement.
-    dx_tol: f64,
-    linear: Linear,
-}
-
-impl NonlinearProblem for Panel<'_> {
-    fn residual(&mut self, x: &[f64], r: &mut [f64]) -> Result<()> {
-        let start = Instant::now();
-        self.data.field_mut("displacement")?.data.copy_from_slice(x);
-        let res = match &self.gpu {
-            Some(Device { assembler, .. }) => {
-                let more = if self.q4 { &INPUT_Q4[..] } else { &[] };
-                for name in INPUT.iter().chain(more) {
-                    assembler.upload_field(&self.data, name)?;
-                }
-                assembler.assemble();
-                assembler.download_residual()?
-            }
-            None => {
-                self.cpu.assemble(&mut self.data, self.plugins)?;
-                self.k = Some(self.cpu.stiffness());
-                self.cpu.residual()
-            }
-        };
-        r.copy_from_slice(&res);
-        self.force = r[self.load];
-        self.fixed.iter().for_each(|&(d, _)| r[d] = 0.0);
-        self.linear.assemblies += 1;
-        self.linear.assembly_seconds += start.elapsed().as_secs_f64();
-        Ok(())
-    }
-    fn solve_linear(&mut self, rhs: &[f64], dx: &mut [f64]) -> Result<usize> {
-        let start = Instant::now();
-        self.linear.solves += 1;
-        if let Some(gpu) = &mut self.gpu {
-            let (one, fixed) = ([1.0; 2], self.fixed.iter().map(|f| f.0));
-            gpu.solver.load(&one, &one, fixed);
-            gpu.solver.factorise();
-            gpu.assembler.sync()?; // for the times
-            self.linear.setup_seconds += start.elapsed().as_secs_f64();
-            let start = Instant::now();
-            let rtol = match gpu.assembler.precision() {
-                Precision::F64 => 1e-8,
-                Precision::F32 => 1e-4,
-            };
-            let s = (gpu.solver).solve(&one, &one, rhs, dx, rtol, 1000, gpu.last * 3 / 4)?;
-            if !s.converged && s.rel_residual > 0.1 {
-                return Err(Error::Solver(format!(
-                    "GMRES on the GPU stopped at a residual of {:.1e}",
-                    s.rel_residual
-                )));
-            }
-            gpu.last = s.iterations;
-            self.linear.iterations += s.iterations;
-            self.linear.iteration_seconds += start.elapsed().as_secs_f64();
-            return Ok(s.iterations);
-        }
-        let mut k = (self.k.take()).ok_or(Error::Solver("no stiffness matrix".into()))?;
-        let mut rhs = rhs.to_vec();
-        apply_dirichlet(&mut k, &mut rhs, &self.fixed);
-        let soft = self.uncracked()?;
-        let mut amg = Amg::for_model(&soft, &self.data, &AmgOptions::default())?;
-        self.linear.setup_seconds += start.elapsed().as_secs_f64();
-        let start = Instant::now();
-        let iterations = gmres_with(&k, &rhs, dx, &mut amg, 1e-8, 2000)?.iterations;
-        self.linear.iterations += iterations;
-        self.linear.iteration_seconds += start.elapsed().as_secs_f64();
-        self.linear.hierarchy = amg.report();
-        self.linear.memory = Some(amg.memory_report());
-        Ok(iterations)
-    }
-}
-
-impl Panel<'_> {
-    /// Stiffness of the panel with soft elements in place of the cracks. It is
-    /// symmetric positive definite, as AMG needs it, and close to `K`.
-    fn uncracked(&mut self) -> Result<CsrMatrix> {
-        let mut soft = self.data.clone();
-        soft.field_mut("crack_normal")?.fill(0.0);
-        for e in 0..soft.num_elements() {
-            let k = largest(&soft, e);
-            if k > 0.0 {
-                // springs in series: the element, and the crack with its secant stiffness
-                let energy = soft.field("fracture_energy")?.get(e, 0);
-                let secant = STRENGTH * (-STRENGTH * k / energy).exp() / k;
-                let size = area(&corners(&soft, e)).sqrt();
-                let softened = YOUNG / (1.0 + YOUNG / (secant * size)).min(1e6);
-                soft.field_mut("youngs_modulus")?.set(e, 0, softened);
-            }
-        }
-        self.cpu.assemble(&mut soft, self.plugins)?;
-        let mut k = self.cpu.stiffness();
-        apply_dirichlet(&mut k, &mut vec![0.0; soft.num_dofs()], &self.fixed);
-        Ok(k)
-    }
-
-    /// Equilibrium for the prescribed values in `x`.
-    fn equilibrium(&mut self, x: &mut [f64], stats: &mut NewtonStats) -> Result<()> {
-        let opts = NewtonOptions {
-            tol: self.tol,
-            dx_tol: self.dx_tol,
-            max_iter: 40,
-            ..Default::default()
-        };
-        newton::solve(self, x, &opts, stats)?;
-        if let Some(gpu) = &self.gpu {
-            let more = if self.q4 { &OUTPUT_Q4[..] } else { &[] };
-            for name in OUTPUT.iter().chain(more) {
-                gpu.assembler.download_field(&mut self.data, name)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// One element of the crack, from where it enters to where it leaves.
 struct Segment {
     elem: usize,
@@ -500,11 +330,6 @@ fn centre(x: &[P2]) -> P2 {
 /// Pairs of neighbouring corners.
 fn sides(n: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..n).map(move |i| (i, (i + 1) % n))
-}
-/// Largest opening of the crack in an element so far, 0 if it has not opened.
-fn largest(data: &GlobalData, e: usize) -> f64 {
-    let k = data.field("crack_max_opening").expect("always there");
-    k.entity(e).iter().fold(0.0, |m, k| m.max(*k))
 }
 fn edge(a: u32, b: u32) -> (u32, u32) {
     (a.min(b), a.max(b))
@@ -633,7 +458,8 @@ impl Path {
         let Some((e, from)) = self.next else {
             return Ok(false);
         };
-        let last_is_closed = (self.segments.last()).is_some_and(|s| largest(data, s.elem) == 0.0);
+        let last_is_closed =
+            (self.segments.last()).is_some_and(|s| largest_opening(data, s.elem) == 0.0);
         if last_is_closed {
             return Ok(false);
         }
@@ -710,7 +536,7 @@ impl Path {
         let largest = self
             .segments
             .iter()
-            .map(|s| largest(data, s.elem))
+            .map(|s| largest_opening(data, s.elem))
             .collect();
         let normals = values("crack_normal");
         let normals = normals.chunks(2).flat_map(|n| [n[0], n[1], 0.0]).collect();
@@ -764,74 +590,6 @@ fn energies(data: &GlobalData, path: &Path, energy: f64) -> Result<(f64, f64)> {
     Ok((elastic, crack))
 }
 
-fn print_solver(panel: &Panel, seconds: f64) {
-    let l = &panel.linear;
-    let (device, method) = match panel.gpu {
-        Some(_) => ("GPU", "multigrid"),
-        None => ("CPU", "SA-AMG"),
-    };
-    println!(
-        "\nsolve     : {device} GMRES with {method}, {} linear systems, {} iterations ({:.1} per system)",
-        l.solves,
-        l.iterations,
-        l.iterations as f64 / l.solves.max(1) as f64
-    );
-    let other = seconds - l.assembly_seconds - l.setup_seconds - l.iteration_seconds;
-    println!(
-        "            {seconds:.2} s: {} assemblies {:.2} s, solver setup {:.2} s, iterations \
-         {:.2} s, other {:.2} s",
-        l.assemblies, l.assembly_seconds, l.setup_seconds, l.iteration_seconds, other
-    );
-    for line in l.hierarchy.lines() {
-        println!("            {line}");
-    }
-}
-
-/// Where the host and device memory goes.
-fn print_memory(panel: &Panel) {
-    println!("\n================ memory footprint ================\n");
-    let mut reports = vec![("global data", panel.data.memory_report())];
-    let mut staging = 0;
-    match &panel.gpu {
-        Some(gpu) => {
-            let m = gpu.assembler.memory_report();
-            staging = m.total(MemSpace::Device) - gpu.assembler.device_bytes();
-            reports.push(("assembler", m));
-            reports.push(("linear solver", gpu.solver.memory_report().clone()));
-        }
-        None => {
-            reports.push((
-                "stiffness K",
-                panel.cpu.stiffness().memory_report("Stiffness K"),
-            ));
-            reports.extend(panel.linear.memory.clone().map(|m| ("linear solver", m)));
-        }
-    }
-    let mut all = MemoryReport::new("Summary");
-    for (name, report) in &reports {
-        println!("{report}");
-        for space in [MemSpace::Host, MemSpace::Device] {
-            if report.total(space) > 0 {
-                all.add(*name, space, report.total(space), "");
-            }
-        }
-    }
-    print!("{all}");
-    if staging > 0 {
-        println!(
-            "  {} on the GPU are staging buffers, not persistent",
-            fmt_bytes(staging)
-        );
-    }
-    if let Some((rss, peak)) = process_rss() {
-        println!(
-            "  process: {} now, {} at most",
-            fmt_bytes(rss),
-            fmt_bytes(peak)
-        );
-    }
-}
-
 fn main() -> Result<()> {
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -880,37 +638,7 @@ fn main() -> Result<()> {
         .collect();
     fixed.push((load, 0.0));
 
-    let ctx = match args.cpu {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("warning   : {e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(ctx) if args.f32 || !ctx.supports_f64() => Precision::F32,
-        _ => Precision::F64,
-    };
-    let mut cpu = cpu::CpuAssembler::new(&data);
-    let mut hierarchy = String::new();
-    let gpu = match &ctx {
-        Some(ctx) => {
-            // the plan of the multigrid method, from the panel without a crack
-            cpu.assemble(&mut data, &plugins)?;
-            let mut k = cpu.stiffness();
-            apply_dirichlet(&mut k, &mut vec![0.0; data.num_dofs()], &fixed);
-            let plan = SchwarzPlan::new(&k, 2);
-            hierarchy = plan.report();
-            let assembler = GpuAssembler::with_precision(ctx, &data, &plugins, precision)?;
-            let matrix = Some(assembler.device_buffers().0);
-            let solver = GpuGmres::new(ctx, &k.pattern, &plan, matrix, precision)?;
-            Some(Device {
-                assembler,
-                solver,
-                last: 20,
-            })
-        }
-        None => None,
-    };
+    let (ctx, precision) = device(args.cpu, args.f32);
     let device = ctx.as_ref().map_or("CPU".into(), GpuContext::describe);
     println!("device    : {device}  [{precision:?}]");
     println!(
@@ -937,32 +665,7 @@ fn main() -> Result<()> {
     writeln!(csv, "0,0,0,0,0").map_err(io_error)?;
 
     let mut path = Path::new(&data, args.h)?;
-    let mut panel = Panel {
-        q4: args.q4,
-        data,
-        plugins: &plugins,
-        cpu,
-        gpu,
-        fixed,
-        load,
-        k: None,
-        force: 0.0,
-        // The load is some kN. The round-off of f32 can be 1 N, so the correction decides.
-        tol: if precision == Precision::F64 {
-            1e-5
-        } else {
-            0.1
-        },
-        dx_tol: if precision == Precision::F64 {
-            0.0
-        } else {
-            1e-5
-        },
-        linear: Linear {
-            hierarchy,
-            ..Default::default()
-        },
-    };
+    let mut panel = Problem::new(ctx.as_ref(), precision, data, &plugins, fixed, vec![load])?;
     let mut x = vec![0.0; panel.data.num_dofs()];
     let mut before = x.clone();
     let (mut work, mut last_force, mut peak) = (0.0, 0.0, (0.0, 0.0));

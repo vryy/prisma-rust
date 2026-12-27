@@ -3,7 +3,7 @@
 //! The cracks here are given. The tracking that finds the path of a growing crack is part
 //! of `examples/l_panel_crack.rs` and described there.
 
-use prisma::elements::cracked_solid::{ONSET, alignment, faces, insert};
+use prisma::elements::cracked_solid::{ONSET, alignment, faces, insert, orient, principal};
 use prisma::elements::embedded_crack::commit;
 use prisma::elements::{CrackedSolidPlugin, Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
@@ -514,4 +514,79 @@ fn alignment_is_the_angle_between_normal_and_gradient() {
             assert!(angle > 0.0);
         }
     }
+}
+
+#[test]
+fn principal_values_and_directions() {
+    for case in 0..20 {
+        let s: Vec<f64> = (0..6).map(|i| 5.0 * rnd(6 * case + i)).collect();
+        let a = [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]];
+        let p = principal(&s);
+        assert!(p[0].0 >= p[1].0 && p[1].0 >= p[2].0);
+        for (value, v) in p {
+            assert!((dot(v, v) - 1.0).abs() < 1e-12);
+            for (i, row) in a.iter().enumerate() {
+                assert!((dot(*row, v) - value * v[i]).abs() < 1e-12);
+            }
+        }
+        assert!(dot(p[0].1, p[1].1).abs() < 1e-12);
+    }
+    assert_eq!(
+        principal(&[1.0, 3.0, 2.0, 0.0, 0.0, 0.0])[0],
+        (3.0, [0.0, 1.0, 0.0])
+    );
+}
+
+/// `orient` takes the division of the nodes that fits best, and respects the sides that
+/// are already decided.
+#[test]
+fn orient_chooses_the_sides() {
+    let shape = Shape::T4;
+    let mut b = body(shape, 0.0, Body::oblique(shape));
+    let free = [None; 4];
+    for n in [
+        [0.48, 0.6, 0.64],
+        [0.1, 0.7, 0.5f64.sqrt()],
+        [0.6, -0.64, 0.48],
+    ] {
+        let best = orient(&mut b.data, 0, &n, free, 0.0).unwrap().unwrap();
+        assert!((alignment(&b.data, shape, 0).unwrap().unwrap() - best).abs() < 1e-12);
+        let side = b.get("crack_side", 0);
+        // no cut by a plane fits better
+        for i in 0..50 {
+            let x = b.data.element_nodes(0).to_vec();
+            let w = [0, 1, 2, 3].map(|a| rnd(4 * i + a).abs());
+            let sum: f64 = w.iter().sum();
+            let point: Vec<f64> = (0..3)
+                .map(|c| (0..4).map(|a| w[a] / sum * b.x(x[a] as usize)[c]).sum())
+                .collect();
+            if insert(&mut b.data, shape, 0, &point, &n).unwrap() {
+                assert!(alignment(&b.data, shape, 0).unwrap().unwrap() <= best + 1e-12);
+            }
+        }
+        // the same from the other side
+        let flipped = side.iter().map(|&s| 1.0 - s).collect::<Vec<_>>();
+        let same = orient(&mut b.data, 0, &n.map(|n| -n), free, 0.0).unwrap();
+        assert!((same.unwrap() - best).abs() < 1e-12);
+        assert_eq!(b.get("crack_side", 0), flipped);
+        // a node on the other side: a worse fit, or none
+        let other = [Some(side[0] < 0.5), None, None, None];
+        if let Some(fit) = orient(&mut b.data, 0, &n, other, 0.0).unwrap() {
+            assert!(fit <= best);
+            assert_ne!(b.get("crack_side", 0)[0], side[0]);
+        }
+    }
+    // all nodes on one side: the crack does not pass here, and nothing changes
+    let before = b.get("crack_normal", 0);
+    let all = [Some(true); 4];
+    assert_eq!(
+        orient(&mut b.data, 0, &[1.0, 0.0, 0.0], all, 0.0).unwrap(),
+        None
+    );
+    assert_eq!(b.get("crack_normal", 0), before);
+    assert_eq!(
+        orient(&mut b.data, 0, &[1.0, 0.0, 0.0], free, 1.1).unwrap(),
+        None
+    );
+    assert!(orient(&mut b.data, 0, &[0.0; 3], free, 0.0).is_err());
 }

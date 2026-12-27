@@ -51,8 +51,9 @@
 //!
 //! # Use
 //!
-//! An element is linear elastic until [`insert`] puts a crack into it. After each
-//! converged step call [`commit`](super::embedded_crack::commit).
+//! An element is linear elastic until [`insert`] puts a crack into it. A T4 can also get
+//! or turn a crack without a place, with [`orient`]. After each converged step call
+//! [`commit`](super::embedded_crack::commit).
 //!
 //! # Uniqueness
 //!
@@ -1174,6 +1175,86 @@ pub fn alignment(data: &GlobalData, shape: Shape, e: usize) -> Result<Option<f64
     let phi = [0, 1, 2].map(|i| side.iter().zip(&g).map(|(s, g)| s * g[i]).sum::<f64>());
     let cos = dot(&phi, &n) / size(&phi);
     Ok(Some(cos.max(0.0).powi(2)))
+}
+
+/// Principal values of a stress in Voigt order and their directions, the largest first.
+pub fn principal(stress: &[f64]) -> [(f64, V3); 3] {
+    let s = stress;
+    let mut a = [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]];
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    // Jacobi's method; the columns of v are the directions
+    for _ in 0..30 {
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            if a[p][q] == 0.0 {
+                continue;
+            }
+            let (sin, cos) = (0.5 * (2.0 * a[p][q]).atan2(a[p][p] - a[q][q])).sin_cos();
+            for r in &mut a {
+                (r[p], r[q]) = (cos * r[p] + sin * r[q], cos * r[q] - sin * r[p]);
+            }
+            let (ap, aq) = (a[p], a[q]);
+            a[p] = [0, 1, 2].map(|i| cos * ap[i] + sin * aq[i]);
+            a[q] = [0, 1, 2].map(|i| cos * aq[i] - sin * ap[i]);
+            (a[p][q], a[q][p]) = (0.0, 0.0);
+            for r in &mut v {
+                (r[p], r[q]) = (cos * r[p] + sin * r[q], cos * r[q] - sin * r[p]);
+            }
+        }
+    }
+    let mut values = [0, 1, 2].map(|i| (a[i][i], [v[0][i], v[1][i], v[2][i]]));
+    values.sort_by(|a, b| b.0.total_cmp(&a.0));
+    values
+}
+
+/// Give the T4 `e` a crack with this normal, or turn the one it has, without saying
+/// where in the element it is. A T4 does not need to know, as its stress is constant.
+/// Of the ways to divide the nodes into two parts, this takes the one that fits best,
+/// with the largest [`alignment`], and returns that. The history stays.
+///
+/// `sides` are the nodes whose side is already decided, `true` for the positive one.
+/// Neighbouring elements must agree on the sides of their common nodes: otherwise the
+/// crack cannot pass from one to the other, and they lock. `None` if no division agrees
+/// with `sides` and fits better than `least`; then nothing changes.
+pub fn orient(
+    data: &mut GlobalData,
+    e: usize,
+    normal: &[f64],
+    sides: [Option<bool>; 4],
+    least: f64,
+) -> Result<Option<f64>> {
+    let length = size(normal);
+    if data.element_nodes(e).len() != 4 || data.dim != 3 || normal.len() != 3 {
+        return Err(Error::Input(
+            "only a T4 can have a crack without a place".into(),
+        ));
+    }
+    if !(length > 0.0 && length.is_finite()) {
+        return Err(Error::Input("a crack needs a normal".into()));
+    }
+    let n = vector(normal).map(|v| v / length);
+    let x = node_positions(data, e);
+    let (_, g, _) = at(Shape::T4, &x, [0.25; 3]);
+    let best = (1..15)
+        .map(|part| [0, 1, 2, 3].map(|a| part >> a & 1 == 1))
+        .filter(|part| (part.iter().zip(sides)).all(|(p, s)| s.is_none_or(|s| s == *p)))
+        .map(|part| {
+            let phi = [0, 1, 2].map(|i| (0..4).filter(|&a| part[a]).map(|a| g[a][i]).sum::<f64>());
+            (dot(&phi, &n) / size(&phi), part)
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((cos, part)) = best.filter(|b| b.0 > 0.0 && b.0 * b.0 > least) else {
+        return Ok(None);
+    };
+    let side = part.map(|p| f64::from(u8::from(p)));
+    for (name, values) in [
+        ("crack_normal", &n[..]),
+        ("crack_side", &side),
+        ("crack_points", &[0.25; 3]),
+        ("crack_rotation", &[0.0; 9]),
+    ] {
+        (data.field_mut(name)?.entity_mut(e)).copy_from_slice(values);
+    }
+    Ok(Some(cos * cos))
 }
 
 /// Two unit vectors perpendicular to `v` and to each other.
