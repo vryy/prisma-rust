@@ -226,6 +226,10 @@ an equilibrium, so Newton's method corrects displacement and load together.
     }
     println!("output    : {}", folder.display());
 
+    if let Some((count, seconds, report)) = path.preconditioner_report() {
+        println!("\nAMG       : {count} setups, {seconds:.2} s in total. The last one:");
+        report.lines().for_each(|line| println!("  {line}"));
+    }
     let memory = path.memory_report();
     print!("\n{memory}");
     let n = path.data().num_dofs();

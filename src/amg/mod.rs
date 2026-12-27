@@ -561,6 +561,7 @@ impl<'a> Amg<'a> {
             Coarse::Direct(f) if f.dropped > 0 => {
                 format!("dense LDLᵀ ({} singular pivots dropped)", f.dropped)
             }
+            Coarse::Direct(_) if self.opts.indefinite => "dense L|D|Lᵀ".into(),
             Coarse::Direct(_) => "dense LDLᵀ".into(),
             Coarse::Relax { .. } => "Chebyshev relaxation (coarsest level above max_direct)".into(),
         };

@@ -21,7 +21,7 @@ use crate::amg::sparse::{axpy, dot};
 use crate::error::{Error, Result};
 
 /// What a linear solver reports.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Solved {
     /// Iterations, all right-hand sides together. 0 for a direct solver.
     pub iterations: usize,
@@ -31,6 +31,11 @@ pub struct Solved {
     /// the host and on the GPU. 0 if unknown.
     pub host_bytes: usize,
     pub device_bytes: usize,
+    /// Seconds for the setup of the preconditioner, 0 without one.
+    pub setup_seconds: f64,
+    /// Description of the preconditioner, such as [`Amg::report`](crate::amg::Amg::report).
+    /// Empty without one.
+    pub report: String,
 }
 
 /// A system of equations `R(x, λ) = 0`.

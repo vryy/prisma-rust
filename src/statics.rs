@@ -292,7 +292,7 @@ pub fn solve_direct(
         negative: Some(f.negative()),
         // the factors, the symmetric K, and the vectors of the refinement
         host_bytes: f.memory_bytes() + matrix_bytes(&k) + 3 * 8 * k.nrows(),
-        device_bytes: 0,
+        ..Default::default()
     })
 }
 
@@ -313,6 +313,8 @@ pub fn solve_amg_minres(
     Ok(Solved {
         // MINRES itself needs eight vectors
         host_bytes: amg.memory_bytes() + 8 * 8 * k.nrows(),
+        setup_seconds: amg.setup_seconds(),
+        report: amg.report(),
         ..solved
     })
 }
@@ -337,6 +339,8 @@ pub fn solve_amg_minres_gpu<'a>(
             // two vectors for the refinement
             host_bytes: amg.memory_bytes() + 2 * 8 * k.nrows(),
             device_bytes: minres.device_bytes(),
+            setup_seconds: amg.setup_seconds(),
+            report: amg.report(),
             ..solved
         })
     }
@@ -416,6 +420,8 @@ struct PathEquilibrium<'a> {
     /// Largest so far, in bytes: `K` for the linear solver, and the memory of the solver
     /// on the host and on the GPU.
     memory: [usize; 3],
+    /// Of the preconditioners: number, seconds for the setup, description of the last.
+    preconditioner: (usize, f64, String),
 }
 
 impl<'a> LoadPath<'a> {
@@ -437,6 +443,7 @@ impl<'a> LoadPath<'a> {
                 gpu: None,
                 linear_solver: None,
                 memory: [0; 3],
+                preconditioner: Default::default(),
             },
             path: ArcLength::new(x, 0.0),
         })
@@ -509,6 +516,13 @@ impl<'a> LoadPath<'a> {
             m.add("linear solver", MemSpace::Device, solver_device, note);
         }
         m
+    }
+
+    /// How many preconditioners were built and the seconds that took, and a description of
+    /// the last one, for example the AMG hierarchy. `None` for a solver without one.
+    pub fn preconditioner_report(&self) -> Option<(usize, f64, &str)> {
+        let (count, seconds, report) = &self.problem.preconditioner;
+        (*count > 0).then_some((*count, *seconds, report))
     }
 
     /// Go to the next equilibrium. History is not committed; do that after every step.
@@ -596,6 +610,11 @@ impl PathProblem for PathEquilibrium<'_> {
         let used = [matrix_bytes(&k), solved.host_bytes, solved.device_bytes];
         for (largest, used) in self.memory.iter_mut().zip(used) {
             *largest = used.max(*largest);
+        }
+        if !solved.report.is_empty() {
+            self.preconditioner.0 += 1;
+            self.preconditioner.1 += solved.setup_seconds;
+            self.preconditioner.2.clone_from(&solved.report);
         }
         tangent.copy_from_slice(&x.pop().expect("one for the load"));
         if let Some(x) = x.pop() {

@@ -356,6 +356,14 @@ fn memory_report_has_all_parts() {
             (s.solves, s.systems),
             (s.iterations + 2, 2 * s.iterations + 2)
         );
+        // one for each matrix, if there is one
+        if let Some((count, seconds, report)) = path.preconditioner_report() {
+            assert!(count == s.solves && seconds > 0.0 && report.contains("SA-AMG"));
+        }
+        assert_eq!(
+            path.preconditioner_report().is_some(),
+            s.linear_iterations > 0
+        );
         let m = path.memory_report();
         assert!(m.items.iter().all(|i| i.bytes > 0), "{m}");
         (
