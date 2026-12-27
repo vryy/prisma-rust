@@ -23,7 +23,8 @@
 //!
 //! Run: `cargo run --release --example l_panel_crack [element size in mm]
 //! [--shape t3|q4] [--end <u>] [--step <du>] [--shear <b>] [--energy <G_f>]
-//! [--out <folder>] [--f32] [--cpu]`
+//! [--out <folder>] [--f32] [--cpu]
+//! [--no-line-search] [--verbose]`
 //!
 //! The defaults are 10 mm, `--shape t3`, `--end 1`, `--step 0.005` and `--shear 1`. The size has to
 //! divide 10 mm, so that there is a node under the load. Assembly and
@@ -47,6 +48,16 @@
 //!   method of [`GpuGmres`], set up for each `K`, which never leaves the device. On
 //!   the CPU it is AMG for a symmetric approximation, a panel with soft elements in
 //!   place of the crack.
+//!
+//! # Newton's method
+//!
+//! Each step starts from the last two states, continued along a straight line. As long as
+//! nothing cracks the body is linear elastic, so this is already the solution, and the
+//! table shows 0 Newton and 0 GMRES iterations.
+//!
+//! The line search is on. A full Newton step is tried first, and shortened only if it does
+//! not lower the residual; each shortening is a backtrack. `--no-line-search` turns it
+//! off, and `--verbose` prints every iteration.
 //!
 //! # Crack tracking
 //!
@@ -123,7 +134,7 @@
 #[path = "common/crack.rs"]
 mod crack;
 
-use crack::{Problem, device, largest_opening, print_memory, print_solver};
+use crack::{Problem, device, largest_opening, print_memory, print_search, print_solver};
 use prisma::elements::cracked_solid::{faces, insert};
 use prisma::elements::embedded_crack::commit;
 use prisma::elements::{CrackedSolidPlugin, EmbeddedCrackPlugin, Shape};
@@ -161,6 +172,8 @@ struct Args {
     out: std::path::PathBuf,
     cpu: bool,
     f32: bool,
+    line_search: bool,
+    verbose: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
@@ -174,6 +187,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         out: std::path::PathBuf::new(),
         cpu: false,
         f32: false,
+        line_search: true,
+        verbose: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -197,6 +212,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
             "--f32" => a.f32 = true,
+            "--no-line-search" => a.line_search = false,
+            "--verbose" => a.verbose = true,
             _ => a.h = number(arg)?,
         }
     }
@@ -666,13 +683,15 @@ fn main() -> Result<()> {
 
     let mut path = Path::new(&data, args.h)?;
     let mut panel = Problem::new(ctx.as_ref(), precision, data, &plugins, fixed, vec![load])?;
+    panel.line_search = args.line_search;
+    panel.verbose = args.verbose;
     let mut x = vec![0.0; panel.data.num_dofs()];
     let mut before = x.clone();
     let (mut work, mut last_force, mut peak) = (0.0, 0.0, (0.0, 0.0));
     let mut newton = 0;
     let steps = (args.end / args.step - 1e-9).ceil() as usize;
     let frames = steps.div_ceil(20);
-    println!("\n   step   u [mm]   force [N]  crack [mm]  elements  Newton  GMRES");
+    println!("\n   step   u [mm]   force [N]  crack [mm]  elements  Newton  GMRES  backtracks");
     for step in 1..=steps {
         let u = (step as f64 * args.step).min(args.end);
         let du = u - x[load];
@@ -685,6 +704,7 @@ fn main() -> Result<()> {
         before = start;
 
         let (mut its, mut lin) = (0, 0);
+        let searched = panel.search.backtracks;
         loop {
             let mut stats = NewtonStats::default();
             panel.equilibrium(&mut x, &mut stats)?;
@@ -706,8 +726,9 @@ fn main() -> Result<()> {
         writeln!(csv, "{u},{force},{length},{its},{lin}").map_err(io_error)?;
         if step % frames == 0 || step == steps {
             println!(
-                "{step:7}  {u:7.4}  {force:10.1}  {length:10.1}  {:8}  {its:6}  {lin:5}",
-                path.segments.len()
+                "{step:7}  {u:7.4}  {force:10.1}  {length:10.1}  {:8}  {its:6}  {lin:5}  {:10}",
+                path.segments.len(),
+                panel.search.backtracks - searched
             );
             let frame = step.div_ceil(frames);
             let file = |name: &str| dir.join(format!("{name}_{frame:03}.vtk"));
@@ -780,6 +801,7 @@ fn main() -> Result<()> {
             newton as f64 / steps as f64
         ),
     );
+    print_search(&panel);
     print_solver(&panel, seconds);
     println!("\nResults in {}:", dir.display());
     println!("  panel_*.vtk, crack_*.vtk  panel and crack line, two series for ParaView");

@@ -17,7 +17,8 @@
 //!
 //! Run: `cargo run --release --example beam_crack [element size in mm]
 //! [--crack rotating|fixed|plane] [--shape t4|q4|h8] [--limit <l>] [--distort <d>]
-//! [--width <w>] [--end <u>] [--step <du>] [--shear <b>] [--out <folder>] [--f32] [--cpu]`
+//! [--width <w>] [--end <u>] [--step <du>] [--shear <b>] [--out <folder>] [--f32] [--cpu]
+//! [--no-line-search] [--verbose]`
 //!
 //! The defaults are 10 mm, `--crack rotating`, `--shape t4`, `--limit 0.2`,
 //! `--distort 0.15`, `--width 50`, `--end 0.8`, `--step 0.02` and `--shear 1`. The size has
@@ -64,6 +65,16 @@
 //! Many elements can crack or unload in one step. If Newton's method then fails, the step is
 //! repeated with half its size.
 //!
+//! # Newton's method
+//!
+//! Each step starts from the last two states, continued along a straight line. As long as
+//! nothing cracks the body is linear elastic, so this is already the solution, and the
+//! table shows 0 Newton and 0 GMRES iterations.
+//!
+//! The line search is on. A full Newton step is tried first, and shortened only if it does
+//! not lower the residual; each shortening is a backtrack. `--no-line-search` turns it
+//! off, and `--verbose` prints every iteration.
+//!
 //! # Output
 //!
 //! In `target/beam_crack`: `load.csv` with the force and the opening of the notch over `u`,
@@ -73,7 +84,7 @@
 #[path = "common/crack.rs"]
 mod crack;
 
-use crack::{Problem, device, largest_opening, print_memory, print_solver};
+use crack::{Problem, device, largest_opening, print_memory, print_search, print_solver};
 use prisma::elements::cracked_solid::{alignment, insert, orient, principal};
 use prisma::elements::embedded_crack::commit;
 use prisma::elements::{CrackedSolidPlugin, Shape};
@@ -121,6 +132,8 @@ struct Args {
     shear: f64,
     out: std::path::PathBuf,
     f32: bool,
+    line_search: bool,
+    verbose: bool,
     cpu: bool,
 }
 
@@ -137,6 +150,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         shear: 1.0,
         out: "target/beam_crack".into(),
         f32: false,
+        line_search: true,
+        verbose: false,
         cpu: false,
     };
     let mut args = std::env::args().skip(1);
@@ -171,6 +186,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--shear" => a.shear = number(value()?)?,
             "--out" => a.out = value()?.into(),
             "--f32" => a.f32 = true,
+            "--no-line-search" => a.line_search = false,
+            "--verbose" => a.verbose = true,
             "--cpu" => a.cpu = true,
             _ => a.h = number(arg)?,
         }
@@ -523,13 +540,18 @@ fn main() -> Result<()> {
     .map_err(io_error)?;
 
     let mut beam = Problem::new(ctx.as_ref(), precision, data, &plugins, fixed, load.clone())?;
+    beam.line_search = args.line_search;
+    beam.verbose = args.verbose;
     let mut x = vec![0.0; beam.data.num_dofs()];
     let mut before = x.clone();
     let mut sides = Sides(vec![None; beam.data.num_nodes()]);
     let (mut last_u, mut last_du) = (0.0, 0.0);
     let (mut work, mut last_force, mut peak, mut newton) = (0.0, 0.0, (0.0, 0.0), 0);
     let (mut size, mut step, mut frame, mut gmres) = (args.step, 0, 0, (0, 0));
-    println!("\n   step   u [mm]   force [N]  mouth [mm]   cracked      open  Newton  GMRES");
+    let mut shown = 0;
+    println!(
+        "\n   step   u [mm]   force [N]  mouth [mm]   cracked      open  Newton  GMRES  backtracks"
+    );
     while last_u < args.end - 1e-9 {
         // end at the multiples of the given step, also after smaller ones
         let next = ((last_u / args.step + 1e-6).floor() + 1.0) * args.step;
@@ -595,12 +617,14 @@ fn main() -> Result<()> {
         if u * 20.0 / args.end > f64::from(frame + 1) - 1e-6 {
             frame = (u * 20.0 / args.end + 1e-6) as i32;
             println!(
-                "{step:7}  {u:7.4}  {force:10.1}  {opening:10.4}  {:8}  {open:8}  {:6}  {:5}",
+                "{step:7}  {u:7.4}  {force:10.1}  {opening:10.4}  {:8}  {open:8}  {:6}  {:5}  {:10}",
                 all.len(),
                 gmres.0,
-                gmres.1
+                gmres.1,
+                beam.search.backtracks - shown
             );
             gmres = (0, 0);
+            shown = beam.search.backtracks;
             let file = dir.join(format!("beam_{frame:03}.vtk"));
             io::write_vtk(&beam.data, file).map_err(io_error)?;
         }
@@ -647,6 +671,7 @@ fn main() -> Result<()> {
             newton as f64 / step.max(1) as f64
         ),
     );
+    print_search(&beam);
     print_solver(&beam, seconds);
     println!("\nResults in {}:", dir.display());
     println!("  beam_*.vtk  a series for ParaView");

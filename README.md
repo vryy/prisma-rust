@@ -454,6 +454,7 @@ Force in N with 10 mm elements. With `--crack plane` the crack is given, on the 
 * **The force is too high**: the maximum by 6 % compared with the given plane, more and more as the beam softens, 25 % at 0.7 mm and 50 % at 0.8 mm. Use the result up to about 0.6 mm. Close to the load, tension turns into compression within a few elements, and the crack gets two elements wide.
 * **Smaller elements** help at first. With 5 mm, on a beam 10 mm wide, the difference is 1 % at 0.4 mm and 4 % at 0.5 mm, instead of 5 % and 7 % with 10 mm. That run stops at u = 0.64 mm, where the linear solver fails.
 * **Give the plane if you know it.** It is more accurate and several times faster.
+* **Newton's method** starts each step from the last two states, continued along a straight line. Before the first crack that is already the solution, so the table shows 0 iterations. The line search is on (`--no-line-search`). It is not needed up to about 0.86 mm, and after that it does not help either, because there the linear solver fails. `--verbose` prints every iteration, also in `l_panel_crack`.
 
 ## Fluid dynamics
 

@@ -84,6 +84,16 @@ pub struct Linear {
     memory: Option<MemoryReport>,
 }
 
+/// What the line search of Newton's method did, also in attempts that failed.
+#[derive(Default)]
+pub struct Search {
+    /// Newton steps taken in full, and shortened ones.
+    pub full: usize,
+    pub shortened: usize,
+    /// Number of times a step was shortened; one step can be more than once.
+    pub backtracks: usize,
+}
+
 /// A body with embedded cracks, for given displacements.
 pub struct Problem<'a> {
     pub data: GlobalData,
@@ -102,6 +112,11 @@ pub struct Problem<'a> {
     /// Or when the last correction is below this part of the displacement.
     dx_tol: f64,
     linear: Linear,
+    /// Shorten Newton steps that do not lower the residual. On by default.
+    pub line_search: bool,
+    /// Print every Newton iteration.
+    pub verbose: bool,
+    pub search: Search,
 }
 
 impl NonlinearProblem for Problem<'_> {
@@ -221,6 +236,9 @@ impl<'a> Problem<'a> {
             tol,
             dx_tol,
             linear,
+            line_search: true,
+            verbose: false,
+            search: Search::default(),
         })
     }
 
@@ -267,9 +285,24 @@ impl<'a> Problem<'a> {
             tol: self.tol.max(round_off),
             dx_tol: self.dx_tol,
             max_iter: 40,
+            line_search: self.line_search,
             ..Default::default()
         };
-        newton::solve(self, x, &opts, stats)?;
+        let result = newton::solve(self, x, &opts, stats);
+        let full = stats.steps.iter().filter(|&&s| s == 1.0).count();
+        self.search.full += full;
+        self.search.shortened += stats.steps.len() - full;
+        self.search.backtracks += stats.backtracks;
+        if self.verbose {
+            for (i, step) in stats.steps.iter().enumerate() {
+                let (r0, r1) = (stats.residuals[i], stats.residuals[i + 1]);
+                println!(
+                    "           Newton {:2}: |R| {r0:.1e} -> {r1:.1e} N, step length {step:.3}",
+                    i + 1
+                );
+            }
+        }
+        result?;
         if let Some(gpu) = &self.gpu {
             for name in OUTPUT {
                 if self.data.field(name).is_ok() {
@@ -279,6 +312,18 @@ impl<'a> Problem<'a> {
         }
         Ok(())
     }
+}
+
+/// A line on the line search.
+pub fn print_search(problem: &Problem) {
+    let s = &problem.search;
+    println!(
+        "\nNewton    : line search {}, {} steps taken in full, {} shortened, {} backtracks",
+        if problem.line_search { "on" } else { "off" },
+        s.full,
+        s.shortened,
+        s.backtracks
+    );
 }
 
 /// Iterations, times and levels of the linear solver.
