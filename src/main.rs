@@ -2,11 +2,18 @@
 //! file and writes every field to `result.vtk`.
 //!
 //! The load is applied in equal increments of the size given on `*STATIC`,
-//! each solved with Newton's method and SA-AMG-PCG, with a line search if it
-//! does not converge otherwise. Assembly runs on the GPU, or on the CPU if
-//! there is none.
+//! each solved with Newton's method, with a line search if it does not converge
+//! otherwise. An increment without convergence is halved, down to the smallest size
+//! on `*STATIC`. The linear solver is SA-AMG-PCG, or GMRES with an incomplete LU if
+//! the material has an unsymmetric tangent (Mohr-Coulomb). Assembly runs on the GPU,
+//! or on the CPU if there is none.
 
+#[path = "../examples/common/amg_pcg.rs"]
+mod amg_pcg;
+
+use amg_pcg::Solver;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::newton::Criterion;
 use prisma::statics::{Statics, StaticsOptions};
 use prisma::*;
 use std::ffi::OsString;
@@ -104,6 +111,9 @@ fn check_writable(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// An increment is halved at most this often in a row.
+const MAX_CUTS: usize = 8;
+
 const PLASTIC_STRAIN: &str = "equivalent_plastic_strain";
 
 /// Where element residuals and stiffness matrices are computed.
@@ -132,6 +142,16 @@ impl<'c> Assembler<'c> {
             }
         }
         Ok(())
+    }
+    /// `R` for the last displacement of Newton's method: at prescribed dofs, the reaction.
+    fn residual(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<Vec<f64>> {
+        match self {
+            Assembler::Gpu(asm) => {
+                asm.assemble();
+                asm.download_residual()
+            }
+            Assembler::Cpu => Ok(cpu::assemble(data, plugins)?.1),
+        }
     }
     /// Stress, von Mises stress and history at the solution.
     fn post_process(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<()> {
@@ -194,7 +214,7 @@ fn run(args: &Args) -> Result<()> {
             .inspect_err(|e| println!("warning : {e}; using the CPU"))
             .ok(),
     };
-    let (asm, tol) = match &gpu {
+    let (asm, tol): (_, f64) = match &gpu {
         None => {
             println!("device  : CPU [F64]");
             (Assembler::Cpu, 1e-8)
@@ -210,39 +230,134 @@ fn run(args: &Args) -> Result<()> {
         }
     };
 
-    let options = StaticsOptions {
-        tol,
-        ..Default::default()
+    let unsymmetric = model.is_unsymmetric();
+    let mut solver = match unsymmetric {
+        true => Solver::gmres(true, prescribed.len()),
+        false => Solver::new(None, prescribed.len()),
+    };
+    let method = if unsymmetric { "GMRES" } else { "CG" };
+    let options = match unsymmetric {
+        // there is no potential energy
+        true => StaticsOptions {
+            tol: tol.max(1e-7),
+            max_iter: 15,
+            max_iter_line_search: 30,
+            criterion: Criterion::Residual,
+            ..Default::default()
+        },
+        false => StaticsOptions {
+            tol,
+            ..Default::default()
+        },
     };
     let load = data.field(names::EXTERNAL_FORCE)?.data.clone();
-    let increments = (model.step.as_ref()).map_or(1, |s| s.increments.count());
-    for i in 1..=increments {
-        // Accept the history of the last increment. Not right after it: the
-        // stress is evaluated again after the last one, from the same history.
-        if i > 1 {
-            asm.commit(&mut data, &plugins)?;
-        }
-        let t = i as f64 / increments as f64;
-        data.field_mut(names::EXTERNAL_FORCE)?.data = load.iter().map(|f| t * f).collect();
-        let bc: Vec<_> = prescribed.iter().map(|&(d, v)| (d, t * v)).collect();
-        let stats = Statics::new(&mut data, &plugins, &bc)
-            .gpu(asm.gpu())
-            .solve(&options)
-            .map_err(|e| {
-                let hint = "use a smaller initial increment on *STATIC";
-                Error::Solver(format!("increment {i} of {increments}: {e}; {hint}"))
-            })?;
-        let n = &stats.newton;
-        print!(
-            "solve   : increment {i}/{increments}, {} Newton iteration(s)",
-            n.iterations
+    let step = model.step.as_ref().map(|s| s.increments);
+    let increments = step.map_or(1, |s| s.count());
+    let period = step.map_or(1.0, |s| s.period);
+    let smallest = step.map_or(1.0, |s| s.min / s.period);
+    let dim = data.ndof_per_node;
+    let moved: Vec<usize> = (prescribed.iter())
+        .filter(|(_, v)| *v != 0.0)
+        .map(|p| p.0)
+        .collect();
+    if !moved.is_empty() {
+        println!(
+            "          force: sum over the {} dofs with a prescribed displacement other than \
+             zero, in each direction",
+            moved.len()
         );
-        if stats.line_search {
-            let shortest = n.steps.iter().copied().fold(1.0, f64::min);
-            print!(
-                " with line search (shortest step {shortest:.2}), after {} without",
-                stats.discarded
-            );
+    }
+
+    let mut done = 0.0; // fraction of the load
+    let mut last: Option<(f64, Vec<f64>)> = None; // increment and its displacement
+    let full = 1.0 / increments as f64;
+    let mut size = full;
+    for i in 1..=increments {
+        let end = i as f64 / increments as f64;
+        let (mut newton, mut linear, mut searches, mut discarded) = (0, 0, 0, 0);
+        let (mut shortest, mut parts, mut cuts) = (1.0f64, 0, 0);
+        while done < end {
+            // Accept the history of the last increment. Not right after it: the
+            // stress is evaluated again after the last one, from the same history.
+            if done > 0.0 {
+                asm.commit(&mut data, &plugins)?;
+            }
+            let start = data.field(names::DISPLACEMENT)?.data.clone();
+            let mut tries = 0;
+            let (t, stats) = loop {
+                // no tiny rest
+                let t = match done + 1.001 * size < end {
+                    true => done + size,
+                    false => end,
+                };
+                size = t - done;
+                if let (true, Some((s, du))) = (unsymmetric, &last) {
+                    // the same soil goes on yielding
+                    let u = &mut data.field_mut(names::DISPLACEMENT)?.data;
+                    (u.iter_mut().zip(du)).for_each(|(u, d)| *u += d * size / s);
+                }
+                data.field_mut(names::EXTERNAL_FORCE)?.data = load.iter().map(|f| t * f).collect();
+                if let Ok(dt) = data.field_mut("time_increment") {
+                    dt.fill(size * period);
+                    if let Some(asm) = asm.gpu() {
+                        asm.upload_field(&data, "time_increment")?;
+                    }
+                }
+                let bc: Vec<_> = prescribed.iter().map(|&(d, v)| (d, t * v)).collect();
+                let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
+                    solver.solve(k, d, rhs, du)
+                };
+                let result = Statics::new(&mut data, &plugins, &bc)
+                    .gpu(asm.gpu())
+                    .linear_solver(&mut linear)
+                    .solve(&options);
+                match result {
+                    Ok(stats) => break (t, stats),
+                    Err(e) if tries == MAX_CUTS || 0.5 * size < smallest => {
+                        let hint = "use a smaller initial or minimum increment on *STATIC";
+                        return Err(Error::Solver(format!(
+                            "increment {i} of {increments}, time {:.4e}: {e}; {hint}",
+                            t * period
+                        )));
+                    }
+                    Err(_) => {}
+                }
+                data.field_mut(names::DISPLACEMENT)?.data = start.clone();
+                tries += 1;
+                size *= 0.5;
+            };
+            let u = &data.field(names::DISPLACEMENT)?.data;
+            let du = u.iter().zip(&start).map(|(u, s)| u - s).collect();
+            last = Some((size, du));
+            done = t;
+            parts += 1;
+            cuts += tries;
+            if tries == 0 {
+                size = (2.0 * size).min(full);
+            }
+            newton += stats.newton.iterations;
+            linear += stats.newton.linear_iterations;
+            if stats.line_search {
+                searches += 1;
+                discarded += stats.discarded;
+                shortest = stats.newton.steps.iter().copied().fold(shortest, f64::min);
+            }
+        }
+        print!(
+            "solve   : increment {i}/{increments}, {newton} Newton iteration(s), {linear} {method}"
+        );
+        if searches > 0 {
+            print!(" with line search (shortest step {shortest:.2}), after {discarded} without");
+        }
+        if cuts > 0 {
+            print!(", halved {cuts} time(s), {parts} parts");
+        }
+        if !moved.is_empty() {
+            let r = asm.residual(&mut data, &plugins)?;
+            let mut force = vec![0.0; dim];
+            moved.iter().for_each(|&d| force[d % dim] += r[d]);
+            let force: Vec<String> = force.iter().map(|f| format!("{f:.4e}")).collect();
+            print!(", force {}", force.join(" "));
         }
         println!();
     }
@@ -257,8 +372,14 @@ fn run(args: &Args) -> Result<()> {
         let max = max_abs(&p.data);
         println!("result  : max equivalent plastic strain (element average) = {max:.4e}");
     }
+    let r = asm.residual(&mut data, &plugins)?;
+    data.register_field(FieldSpec::node("reaction_force", dim))?;
+    let reaction = &mut data.field_mut("reaction_force")?.data;
+    prescribed.iter().for_each(|&(d, _)| reaction[d] = r[d]);
     io::write_vtk(&data, &args.output).map_err(cannot_write)?;
     println!("output  : {}", args.output.display());
+    solver.print_summary();
+    solver.print_memory(&data, asm.gpu());
     Ok(())
 }
 

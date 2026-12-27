@@ -19,6 +19,7 @@ use crate::cpu;
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::gpu::{GpuAssembler, GpuContext, GpuMinres, GpuPreconditioner, Precision};
+use crate::ilu::{BlockIlu, IluPattern};
 use crate::ldl::SparseLdl;
 use crate::memory::{MemSpace, MemoryReport};
 use crate::newton::{self, Criterion, NewtonOptions, NewtonStats, NonlinearProblem};
@@ -27,8 +28,8 @@ use crate::solver;
 use crate::sparsity::CsrMatrix;
 
 /// Solves `K du = rhs`, with the boundary conditions already applied, and
-/// returns the iterations. `du` is zero on entry. Must fail if `K` is not
-/// positive definite, as conjugate gradients do.
+/// returns the iterations. `du` is zero on entry. For [`Criterion::Work`] it must fail
+/// if `K` is not positive definite, as conjugate gradients do.
 pub type LinearSolver<'a> =
     dyn FnMut(&CsrMatrix, &GlobalData, &[f64], &mut [f64]) -> Result<usize> + 'a;
 
@@ -52,6 +53,10 @@ pub struct StaticsOptions {
     /// The same with line search, which needs more in large steps.
     pub max_iter_line_search: usize,
     pub line_search: LineSearch,
+    /// When the line search accepts a step. [`Criterion::Work`], the default, needs a
+    /// symmetric positive definite `K`. For materials with an unsymmetric tangent, such as
+    /// [`MohrCoulomb`](crate::materials::MohrCoulomb), use [`Criterion::Residual`].
+    pub criterion: Criterion,
 }
 
 impl Default for StaticsOptions {
@@ -61,6 +66,7 @@ impl Default for StaticsOptions {
             max_iter: 20,
             max_iter_line_search: 50,
             line_search: LineSearch::WhenNeeded,
+            criterion: Criterion::Work,
         }
     }
 }
@@ -73,6 +79,33 @@ pub struct StaticsStats {
     pub line_search: bool,
     /// Linear solves spent on an attempt without line search that failed.
     pub discarded: usize,
+}
+
+/// GMRES with SA-AMG on the CPU, for [`Statics::linear_solver`]. `K` need not be symmetric
+/// or positive definite, but the further it is from that, the more iterations it takes.
+pub fn solve_amg_gmres(
+    k: &CsrMatrix,
+    data: &GlobalData,
+    rhs: &[f64],
+    du: &mut [f64],
+) -> Result<usize> {
+    let mut amg = Amg::for_model(k, data, &AmgOptions::default())?;
+    Ok(solver::gmres_with(k, rhs, du, &mut amg, 1e-10, 2000)?.iterations)
+}
+
+/// GMRES with an incomplete LU ([`BlockIlu`]) on the CPU, for [`Statics::linear_solver`].
+/// For the unsymmetric `K` of nonassociated plasticity near failure it needs far fewer
+/// iterations than [`solve_amg_gmres`], at least on 2-D meshes; for large meshes in 3-D the
+/// factors take much memory.
+pub fn solve_ilu_gmres(
+    k: &CsrMatrix,
+    data: &GlobalData,
+    rhs: &[f64],
+    du: &mut [f64],
+) -> Result<usize> {
+    let pattern = IluPattern::new(&k.pattern, data.ndof_per_node, 2);
+    let mut ilu = BlockIlu::new(&pattern, k)?;
+    Ok(solver::gmres_with(k, rhs, du, &mut ilu, 1e-10, 2000)?.iterations)
 }
 
 /// One load increment. Dead loads in `external_force` and any kinematics and
@@ -105,7 +138,8 @@ impl<'a> Statics<'a> {
         self.gpu = asm;
         self
     }
-    /// Use this instead of SA-AMG-PCG on the CPU.
+    /// Use this instead of SA-AMG-PCG on the CPU, for example [`solve_ilu_gmres`] or
+    /// [`solve_amg_gmres`] if `K` is not symmetric.
     pub fn linear_solver(mut self, solver: &'a mut LinearSolver<'a>) -> Self {
         self.linear_solver = Some(solver);
         self
@@ -200,7 +234,7 @@ impl Equilibrium<'_> {
                 false => opts.max_iter,
             } - first.is_some() as usize,
             line_search: search,
-            criterion: Criterion::Work,
+            criterion: opts.criterion,
             min_step: 1e-4,
         };
         let result = newton::solve(self, x, &options, stats);
