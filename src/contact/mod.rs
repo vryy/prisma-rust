@@ -166,8 +166,8 @@ fn norm(v: &[f64]) -> f64 {
 pub struct ContactOptions {
     /// Converged when the active set stays the same and the forces that are out of
     /// balance are at most this, relative to all forces, those of the supports and
-    /// the contact included. Or, for bodies without forces, when the last correction
-    /// is at most this relative to the displacement. The gaps of nodes in contact have to
+    /// the contact included. Or, where round-off does not allow this, when the last
+    /// correction is at most this relative to the displacement. The gaps of nodes in contact have to
     /// be closed to the same accuracy. About 1e-4 for assembly in f32.
     pub tol: f64,
     /// Linear solves without line search before giving up.
@@ -708,9 +708,12 @@ impl<'a> Contact<'a> {
             transposed.view().spmv(&loaded, &mut free);
             (free.iter_mut().zip(held)).for_each(|(f, h)| *f *= f64::from(u8::from(!h)));
             stats.residual = norm(&free) / norm(&r).max(f64::MIN_POSITIVE);
-            // all forces are round-off, so there is nothing to compare the residual with
+            // A tiny correction ends the iteration only if the residual cannot get smaller:
+            // where all forces are round-off, or, in f32, at the accuracy of the assembly.
             let stiffest = self.stiffness.values().fold(0.0f64, |m, k| m.max(*k));
             let unloaded = norm(&r) <= 0.01 * opts.tol * stiffest * norm(&u);
+            let stagnates = (self.log.last()).is_some_and(|l| stats.residual > 0.5 * l.residual);
+            let exhausted = small && (unloaded || stagnates);
             self.log.push(Iteration {
                 step: stats.steps.last().copied().unwrap_or(0.0),
                 backtracks: stats.backtracks - solved.0,
@@ -727,7 +730,7 @@ impl<'a> Contact<'a> {
             integrate = !fresh
                 && !self.small_sliding
                 && settled
-                && ((small && unloaded) || stats.residual <= opts.tol.max(SETTLED));
+                && (exhausted || stats.residual <= opts.tol.max(SETTLED));
             if integrate {
                 // the same iteration, seen with the new integrals
                 stats.history.pop();
@@ -741,7 +744,7 @@ impl<'a> Contact<'a> {
             let there = prescribed.iter().all(|&(d, v)| u[d] == v);
             // after a shortened step the constraints are met only in part
             let full = stats.steps.last().is_none_or(|s| *s == 1.0);
-            if same && there && full && ((small && unloaded) || stats.residual <= opts.tol) {
+            if same && there && full && (exhausted || stats.residual <= opts.tol) {
                 stats.dissipated = (self.nodes.iter().zip(&self.friction).zip(&slip))
                     .map(|((s, t), w)| s.area * dot(*t, *w))
                     .sum();
