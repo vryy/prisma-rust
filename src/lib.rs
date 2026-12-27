@@ -27,6 +27,8 @@
 //!   [`statics`] applies it to the equilibrium of solids. The arc-length method
 //!   ([`arc_length`]) follows the path beyond limit points, for snap-through and
 //!   snap-back.
+//! * **Contact** ([`contact`]): contact of two bodies with non-matching meshes,
+//!   with or without friction, by the mortar method.
 //! * **Phase field** ([`cahn_hilliard`]): the Cahn-Hilliard equation.
 //! * **Fluid dynamics** ([`flow`]): the Navier-Stokes equations for liquids and
 //!   gases, Newtonian or not, from low to supersonic Mach numbers.
@@ -56,6 +58,7 @@ pub mod arc_length;
 pub mod cahn_hilliard;
 pub mod coloring;
 pub mod constitutive;
+pub mod contact;
 pub mod cpu;
 pub mod data;
 pub mod error;
