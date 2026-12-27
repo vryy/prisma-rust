@@ -9,11 +9,17 @@
 //! println!("{} iterations", stats.newton.iterations);
 //! # Ok(()) }
 //! ```
+//!
+//! [`LoadPath`] follows the equilibrium beyond limit points, where the load that a
+//! structure carries falls, with the [arc-length method](crate::arc_length).
 
+use crate::amg::{Amg, AmgOptions};
+use crate::arc_length::{ArcLength, ArcLengthOptions, PathProblem, PathStep, Solved};
 use crate::cpu;
 use crate::data::{GlobalData, names};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::gpu::GpuAssembler;
+use crate::ldl::SparseLdl;
 use crate::newton::{self, Criterion, NewtonOptions, NewtonStats, NonlinearProblem};
 use crate::plugin::PluginManager;
 use crate::solver;
@@ -250,5 +256,249 @@ impl NonlinearProblem for Equilibrium<'_> {
         let result = self.solve_system(&mut rhs.to_vec(), dx, &fixed);
         self.fixed = fixed;
         result
+    }
+}
+
+/// Solves `K x_i = rhs_i` for every `i`, with the boundary conditions already applied.
+/// `x` is zero on entry. `K` is symmetric if the material's tangent is, but not
+/// positive definite on unstable parts of the path.
+pub type PathSolver<'a> =
+    dyn FnMut(&CsrMatrix, &GlobalData, &[Vec<f64>], &mut [Vec<f64>]) -> Result<Solved> + 'a;
+
+/// Direct solution with [`SparseLdl`], the default of [`LoadPath`]. Counts the negative
+/// eigenvalues. For symmetric `K`.
+pub fn solve_direct(
+    k: &CsrMatrix,
+    data: &GlobalData,
+    rhs: &[Vec<f64>],
+    x: &mut [Vec<f64>],
+) -> Result<Solved> {
+    // After assembly in f32, K is symmetric only to round-off. Close to a limit point
+    // that is as large as its smallest eigenvalue.
+    let mut k = k.clone();
+    let asymmetry = k.symmetrize();
+    if asymmetry > 1e-5 {
+        return Err(Error::Solver(format!(
+            "K is not symmetric (relative difference {asymmetry:.1e}); use another linear solver"
+        )));
+    }
+    let f = SparseLdl::new(&k, data.ndof_per_node)?;
+    for (b, x) in rhs.iter().zip(x) {
+        f.solve_refined(&k, b, x)?;
+    }
+    Ok(Solved {
+        iterations: 0,
+        negative: Some(f.negative()),
+    })
+}
+
+/// MINRES with SA-AMG, for [`LoadPath::linear_solver`]. For symmetric `K`. Needs less
+/// memory than [`solve_direct`] on large compact meshes, but does not count the negative
+/// eigenvalues.
+pub fn solve_amg_minres(
+    k: &CsrMatrix,
+    data: &GlobalData,
+    rhs: &[Vec<f64>],
+    x: &mut [Vec<f64>],
+) -> Result<Solved> {
+    let options = AmgOptions {
+        indefinite: true,
+        ..Default::default()
+    };
+    let mut amg = Amg::for_model(k, data, &options)?;
+    let mut iterations = 0;
+    for (b, x) in rhs.iter().zip(x) {
+        let s = solver::minres_with(k, b, x, &mut amg, 1e-9, 5000)?;
+        iterations += s.iterations;
+        // round-off near a limit point is no problem, anything more is
+        if s.rel_residual > 1e-5 {
+            let r = s.rel_residual;
+            return Err(Error::Solver(format!(
+                "MINRES stopped at a residual of {r:.1e}"
+            )));
+        }
+    }
+    Ok(Solved {
+        iterations,
+        negative: None,
+    })
+}
+
+/// The equilibrium path of a solid under loads that grow in proportion to a load factor
+/// `λ`, stable or not. Follows it through snap-through, where the load falls, and
+/// snap-back, where the displacement of the load falls too.
+///
+/// ```no_run
+/// # use prisma::{*, arc_length::ArcLengthOptions, statics::LoadPath};
+/// # fn f(data: &mut GlobalData, plugins: &PluginManager, bc: &[(usize, f64)]) -> Result<()> {
+/// // `external_force` holds the load at the load factor 1
+/// let mut path = LoadPath::new(data, plugins, bc)?;
+/// while path.load() < 1.0 {
+///     let step = path.step(&ArcLengthOptions::default())?;
+///     let u = path.data().field(names::DISPLACEMENT)?;
+///     println!("{} {} {:?}", step.load, u.get(0, 0), step.negative);
+/// }
+/// # Ok(()) }
+/// ```
+///
+/// It goes straight on where another path branches off. To follow the other one, for
+/// buckling, give the mesh or the load a small imperfection.
+pub struct LoadPath<'a> {
+    problem: PathEquilibrium<'a>,
+    path: ArcLength,
+}
+
+struct PathEquilibrium<'a> {
+    data: &'a mut GlobalData,
+    plugins: &'a PluginManager,
+    /// Loads and prescribed displacements at the load factor 1.
+    force: Vec<f64>,
+    prescribed: &'a [(usize, f64)],
+    cpu: Option<cpu::CpuAssembler>,
+    gpu: Option<&'a GpuAssembler<'a>>,
+    linear_solver: Option<&'a mut PathSolver<'a>>,
+}
+
+impl<'a> LoadPath<'a> {
+    /// `external_force` and `prescribed`, as `(dof, displacement)`, hold the values at
+    /// the load factor 1. The path starts at `displacement` with the load factor 0.
+    pub fn new(
+        data: &'a mut GlobalData,
+        plugins: &'a PluginManager,
+        prescribed: &'a [(usize, f64)],
+    ) -> Result<Self> {
+        let x = data.field(names::DISPLACEMENT)?.data.clone();
+        Ok(Self {
+            problem: PathEquilibrium {
+                force: data.field(names::EXTERNAL_FORCE)?.data.clone(),
+                data,
+                plugins,
+                prescribed,
+                cpu: None,
+                gpu: None,
+                linear_solver: None,
+            },
+            path: ArcLength::new(x, 0.0),
+        })
+    }
+    /// `displacement` is the equilibrium at this load factor instead, for example from
+    /// [`Statics`].
+    pub fn start_at(mut self, load: f64) -> Self {
+        self.path = ArcLength::new(self.path.x().to_vec(), load);
+        self
+    }
+    /// Assemble on the GPU instead of the CPU.
+    pub fn gpu(mut self, asm: Option<&'a GpuAssembler<'a>>) -> Self {
+        self.problem.gpu = asm;
+        self
+    }
+    /// Use this instead of [`solve_direct`]. It must allow an indefinite `K`; conjugate
+    /// gradients do not.
+    pub fn linear_solver(mut self, solver: &'a mut PathSolver<'a>) -> Self {
+        self.problem.linear_solver = Some(solver);
+        self
+    }
+
+    /// Load factor of the current point.
+    pub fn load(&self) -> f64 {
+        self.path.load()
+    }
+    /// The model, with `displacement` and `external_force` at the current point.
+    pub fn data(&self) -> &GlobalData {
+        self.problem.data
+    }
+    /// To compute stresses, or to commit the history of the material after a step.
+    /// Changing `displacement` or `external_force` has no effect on the path.
+    pub fn data_mut(&mut self) -> &mut GlobalData {
+        self.problem.data
+    }
+
+    /// Go to the next equilibrium. History is not committed; do that after every step.
+    /// After an error the model is as it was before the step.
+    pub fn step(&mut self, opts: &ArcLengthOptions) -> Result<PathStep> {
+        let result = self.path.step(&mut self.problem, opts);
+        if result.is_err() {
+            let (x, load) = (self.path.x(), self.path.load());
+            self.problem.apply(x, load)?;
+        }
+        result
+    }
+}
+
+impl PathEquilibrium<'_> {
+    fn apply(&mut self, x: &[f64], load: f64) -> Result<()> {
+        let u = &mut self.data.field_mut(names::DISPLACEMENT)?.data;
+        u.copy_from_slice(x);
+        let f = &mut self.data.field_mut(names::EXTERNAL_FORCE)?.data;
+        (f.iter_mut().zip(&self.force)).for_each(|(f, p)| *f = load * p);
+        Ok(())
+    }
+}
+
+impl PathProblem for PathEquilibrium<'_> {
+    /// At prescribed dofs, the distance from the prescribed value.
+    fn residual(&mut self, x: &[f64], load: f64, r: &mut [f64]) -> Result<()> {
+        self.apply(x, load)?;
+        let values = match self.gpu {
+            Some(asm) => {
+                asm.upload_field(self.data, names::DISPLACEMENT)?;
+                asm.upload_field(self.data, names::EXTERNAL_FORCE)?;
+                asm.assemble();
+                asm.download_residual()?
+            }
+            None => {
+                let data = &mut *self.data;
+                let cpu = (self.cpu).get_or_insert_with(|| cpu::CpuAssembler::new(data));
+                cpu.assemble(data, self.plugins)?;
+                cpu.residual()
+            }
+        };
+        r.copy_from_slice(&values);
+        for &(d, v) in self.prescribed {
+            r[d] = x[d] - load * v;
+        }
+        Ok(())
+    }
+
+    fn solve_linear(
+        &mut self,
+        r: Option<&[f64]>,
+        tangent: &mut [f64],
+        correction: &mut [f64],
+    ) -> Result<Solved> {
+        let mut k = match (self.gpu, &self.cpu) {
+            (Some(asm), _) => asm.download_stiffness()?,
+            (None, cpu) => (cpu.as_ref())
+                .expect("assembled with the residual")
+                .stiffness(),
+        };
+        // The elimination of the prescribed dofs changes K, so their part of the second
+        // right-hand side comes first.
+        let mut rhs = Vec::new();
+        if let Some(r) = r {
+            let mut b: Vec<f64> = r.iter().map(|r| -r).collect();
+            let mut fixed = vec![0.0; b.len()];
+            self.prescribed.iter().for_each(|&(d, _)| fixed[d] = -r[d]);
+            if fixed.iter().any(|&f| f != 0.0) {
+                let mut kf = vec![0.0; b.len()];
+                k.spmv(&fixed, &mut kf);
+                b.iter_mut().zip(&kf).for_each(|(b, f)| *b -= f);
+            }
+            self.prescribed.iter().for_each(|&(d, _)| b[d] = fixed[d]);
+            rhs.push(b);
+        }
+        let mut load = self.force.clone();
+        solver::apply_dirichlet(&mut k, &mut load, self.prescribed);
+        rhs.push(load);
+        let mut x = vec![vec![0.0; tangent.len()]; rhs.len()];
+        let solved = match &mut self.linear_solver {
+            Some(solve) => solve(&k, self.data, &rhs, &mut x)?,
+            None => solve_direct(&k, self.data, &rhs, &mut x)?,
+        };
+        tangent.copy_from_slice(&x.pop().expect("one for the load"));
+        if let Some(x) = x.pop() {
+            correction.copy_from_slice(&x);
+        }
+        Ok(solved)
     }
 }

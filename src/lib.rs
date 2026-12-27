@@ -21,9 +21,12 @@
 //! * **Input** ([`io::abaqus`]): Abaqus `.inp` decks are read into a
 //!   format-neutral [`Model`], which builds the global data and plugins.
 //! * **Linear solver** ([`solver`]): preconditioned CG on the host, with
-//!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]), and GMRES.
+//!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]), and GMRES. Direct
+//!   for symmetric indefinite systems ([`ldl::SparseLdl`]).
 //! * **Nonlinear solver** ([`newton`]): Newton-Raphson with line search;
-//!   [`statics`] applies it to the equilibrium of solids.
+//!   [`statics`] applies it to the equilibrium of solids. The arc-length method
+//!   ([`arc_length`]) follows the path beyond limit points, for snap-through and
+//!   snap-back.
 //! * **Phase field** ([`cahn_hilliard`]): the Cahn-Hilliard equation.
 //! * **Fluid dynamics** ([`flow`]): the Navier-Stokes equations for liquids and
 //!   gases, Newtonian or not, from low to supersonic Mach numbers.
@@ -49,6 +52,7 @@
 #![allow(clippy::needless_range_loop)] // index loops read best in tensor code
 
 pub mod amg;
+pub mod arc_length;
 pub mod cahn_hilliard;
 pub mod coloring;
 pub mod constitutive;
@@ -62,6 +66,7 @@ pub mod ilu;
 pub mod io;
 pub mod kernel;
 pub mod kinematics;
+pub mod ldl;
 pub mod memory;
 pub mod mesh_gen;
 pub mod model;

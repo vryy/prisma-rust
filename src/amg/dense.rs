@@ -48,6 +48,11 @@ impl DenseLdl {
         }
     }
 
+    /// Solve with `L |D| Lᵀ` instead, which is positive definite.
+    pub fn make_definite(&mut self) {
+        self.dinv.iter_mut().for_each(|d| *d = d.abs());
+    }
+
     pub fn solve(&self, b: &[f64], x: &mut [f64]) {
         let n = self.n;
         x.copy_from_slice(b);

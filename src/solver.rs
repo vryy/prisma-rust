@@ -148,6 +148,94 @@ pub fn pcg_with<'a>(
     )))
 }
 
+/// Preconditioned MINRES from the initial guess in `x`, for symmetric matrices with
+/// eigenvalues of both signs, on which conjugate gradients break down. `m` must be
+/// symmetric positive definite, such as [`Amg`] with [`AmgOptions::indefinite`]. Stops
+/// when `‖b − A x‖ ≤ rtol·‖b‖`, or when round-off does not let it fall any more, so
+/// check `rel_residual`. That happens for an almost singular matrix, where `x` is large.
+/// Like [`pcg_with`], bit-identical for any number of threads. Needs eight vectors.
+pub fn minres_with<'a>(
+    a: impl Into<CsrRef<'a>>,
+    b: &[f64],
+    x: &mut [f64],
+    m: &mut dyn Preconditioner,
+    rtol: f64,
+    max_iter: usize,
+) -> Result<CgStats> {
+    let a: CsrRef<'a> = a.into();
+    let n = a.nrows;
+    let target = rtol * dot(b, b).sqrt().max(f64::MIN_POSITIVE);
+    let mut iterations = 0;
+    let fail = |why: String| Err(Error::Solver(format!("MINRES {why}")));
+    let mut last = f64::INFINITY;
+    // The recurrence minimises the residual in the norm of `m`. The true one decides;
+    // if it is still too large, start again with a smaller tolerance.
+    loop {
+        let mut v = vec![0.0; n];
+        a.residual(b, x, &mut v);
+        let true_norm = dot(&v, &v).sqrt();
+        if true_norm <= target || true_norm > 0.5 * last {
+            return Ok(CgStats {
+                iterations,
+                rel_residual: rtol * true_norm / target,
+            });
+        }
+        if !true_norm.is_finite() {
+            return fail("diverged".into());
+        }
+        if iterations >= max_iter {
+            return fail(format!("did not converge in {max_iter} iterations"));
+        }
+        last = true_norm;
+        let mut z = vec![0.0; n];
+        m.apply(&v, &mut z);
+        let mut gamma = dot(&z, &v).sqrt();
+        if gamma.is_nan() || gamma == 0.0 {
+            return fail("breakdown: the preconditioner is not positive definite".into());
+        }
+        let enough = 0.3 * gamma * target / true_norm;
+        let mut v_old = vec![0.0; n];
+        let (mut w, mut w_old) = (vec![0.0; n], vec![0.0; n]);
+        let mut av = vec![0.0; n];
+        let (mut eta, mut gamma_old) = (gamma, 1.0);
+        let (mut s, mut s_old, mut c, mut c_old) = (0.0, 0.0, 1.0, 1.0);
+        while eta.abs() > enough && iterations < max_iter {
+            z.par_iter_mut().for_each(|z| *z /= gamma);
+            a.spmv(&z, &mut av);
+            iterations += 1;
+            let delta = dot(&av, &z);
+            // Lanczos: the next v is A z - delta / gamma v - gamma / gamma_old v_old
+            let (p, q) = (delta / gamma, gamma / gamma_old);
+            (v_old.par_iter_mut().zip(&v).zip(&av))
+                .for_each(|((o, v), av)| *o = av - p * v - q * *o);
+            std::mem::swap(&mut v, &mut v_old);
+            let mut z_new = vec![0.0; n];
+            m.apply(&v, &mut z_new);
+            let gamma_new = dot(&z_new, &v).max(0.0).sqrt();
+            // Givens rotations
+            let a0 = c * delta - c_old * s * gamma;
+            let a1 = a0.hypot(gamma_new);
+            let a2 = s * delta + c_old * c * gamma;
+            let a3 = s_old * gamma;
+            if a1.is_nan() || a1 == 0.0 {
+                return fail("breakdown: the matrix is singular or not finite".into());
+            }
+            (c_old, c) = (c, a0 / a1);
+            (s_old, s) = (s, gamma_new / a1);
+            (w_old.par_iter_mut().zip(&w).zip(&z))
+                .for_each(|((o, w), z)| *o = (z - a3 * *o - a2 * w) / a1);
+            std::mem::swap(&mut w, &mut w_old);
+            axpy(c * eta, &w, x);
+            eta *= -s;
+            z = z_new;
+            (gamma_old, gamma) = (gamma, gamma_new);
+            if gamma == 0.0 {
+                break; // the solution is in the space
+            }
+        }
+    }
+}
+
 /// Basis vectors [`gmres_with`] keeps before it restarts.
 pub const GMRES_RESTART: usize = 50;
 
