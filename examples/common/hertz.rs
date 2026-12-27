@@ -1,0 +1,110 @@
+//! Mesh and theory shared by the contact examples: a cylinder or a sphere on a block.
+
+#![allow(dead_code)] // each example uses a part
+
+use prisma::contact::Contact;
+use prisma::elements::Shape;
+use prisma::*;
+use std::f64::consts::PI;
+
+/// Radius of the round body in mm.
+pub const RADIUS: f64 = 50.0;
+/// Height of each body, and its width on each side of the axis.
+pub const SIZE: f64 = 20.0;
+
+/// Contact of two half-spaces, one of them round, without friction (Hertz 1882).
+pub struct Hertz {
+    pub dim: usize,
+    /// `1 / E*`
+    pub compliance: f64,
+}
+
+impl Hertz {
+    /// For `[E, nu]` of the two bodies.
+    pub fn new(dim: usize, bodies: [[f64; 2]; 2]) -> Self {
+        let part = |[young, poisson]: [f64; 2]| (1.0 - poisson * poisson) / young;
+        Self {
+            dim,
+            compliance: part(bodies[0]) + part(bodies[1]),
+        }
+    }
+    /// Force for the contact radius `a`.
+    pub fn force(&self, a: f64) -> f64 {
+        match self.dim {
+            2 => PI * a * a / (4.0 * RADIUS * self.compliance),
+            _ => 4.0 * a.powi(3) / (3.0 * RADIUS * self.compliance),
+        }
+    }
+    /// Contact radius (half the width in 2-D) for a force on a sphere, or on 1 mm of a
+    /// cylinder.
+    pub fn radius(&self, force: f64) -> f64 {
+        match self.dim {
+            2 => (4.0 * force * RADIUS * self.compliance / PI).sqrt(),
+            _ => (0.75 * force * RADIUS * self.compliance).cbrt(),
+        }
+    }
+    /// Pressure at the distance `r` from the axis.
+    pub fn pressure(&self, force: f64, r: f64) -> f64 {
+        let a = self.radius(force);
+        let largest = match self.dim {
+            2 => 2.0 * force / (PI * a),
+            _ => 1.5 * force / (PI * a * a),
+        };
+        largest * (1.0 - (r / a).powi(2)).max(0.0).sqrt()
+    }
+}
+
+/// Position in the mesh for `v` from 0 to 1. The outermost cells are about 20 times as
+/// large as those at the axis.
+fn grade(v: f64) -> f64 {
+    SIZE * (3.7 * v).sinh() / 3.7f64.sinh()
+}
+
+/// Height of the lower face of the round body.
+pub fn face(x: &[f64]) -> f64 {
+    RADIUS - (RADIUS * RADIUS - distance(x).powi(2)).sqrt()
+}
+
+/// Block or `round` body with small elements near the contact. `n` are the cells in each
+/// direction, the height last. The mesh begins at the planes `x_i = 0`, or with `both`
+/// it extends to both sides of the axis in the direction x.
+pub fn body(shape: Shape, n: [usize; 2], round: bool, both: bool) -> (Vec<f64>, Vec<u32>) {
+    let d = shape.dim();
+    let across = if both { 2 * n[0] } else { n[0] };
+    let cells = match d {
+        2 => [across, n[1], 0],
+        _ => [across, n[0], n[1]],
+    };
+    let (mut coords, conn) = mesh_gen::box_mesh(shape, cells, [1.0; 3]);
+    for p in coords.chunks_mut(d) {
+        if both {
+            p[0] = 2.0 * p[0] - 1.0;
+        }
+        (p[..d - 1].iter_mut()).for_each(|x| *x = grade(x.abs()).copysign(*x));
+        let t = p[d - 1];
+        p[d - 1] = match round {
+            false => -grade(1.0 - t),
+            true => {
+                let face = face(p);
+                face + (SIZE - face) * grade(t) / SIZE
+            }
+        };
+    }
+    (coords, conn)
+}
+
+/// Distance from the axis.
+pub fn distance(x: &[f64]) -> f64 {
+    x[..x.len() - 1].iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+/// Slave nodes on the axis x, from left to right: `x` and the index of the node.
+pub fn line(data: &GlobalData, contact: &Contact) -> Vec<(f64, usize)> {
+    let mut line: Vec<(f64, usize)> = (contact.nodes().iter().enumerate())
+        .map(|(a, s)| (data.coords().entity(s.node as usize), a))
+        .filter(|(x, _)| x[1..x.len() - 1].iter().all(|y| y.abs() < 1e-9))
+        .map(|(x, a)| (x[0], a))
+        .collect();
+    line.sort_by(|a, b| a.0.total_cmp(&b.0));
+    line
+}

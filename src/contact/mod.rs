@@ -1,5 +1,5 @@
-//! Frictionless contact of two bodies whose meshes do not match, with the mortar
-//! method.
+//! Contact of two bodies whose meshes do not match, with or without friction, by the
+//! mortar method.
 //!
 //! ```no_run
 //! # use prisma::{contact::*, *};
@@ -8,7 +8,7 @@
 //! // `lower` and `upper` are the ranges of elements returned by `add_block`
 //! let slave = Surface::boundary(data, lower, |x| x[1] == 0.0)?;
 //! let master = Surface::boundary(data, upper, |x| x[1] < 0.5)?;
-//! let mut contact = Contact::new(data, &slave, &master, bc, 0.5)?;
+//! let mut contact = Contact::new(data, &slave, &master, bc, 0.5)?.friction(0.3);
 //! // `external_force` holds the load, `displacement` the state to start from
 //! let stats = contact.solve(data, plugins, bc, &ContactOptions::default())?;
 //! println!("{} nodes in contact", stats.active);
@@ -37,12 +37,33 @@
 //!
 //! The meshes may be arbitrarily different. A uniform pressure is transferred exactly.
 //!
+//! # Friction
+//!
+//! [`Contact::friction`] adds Coulomb's law for the traction `t` along the surface and the
+//! slip `w` of the slave relative to the master:
+//!
+//! ```text
+//! |t| <= mu p,   w = 0 where |t| < mu p (stick),   t = mu p w / |w| elsewhere (slip)
+//! ```
+//!
+//! * `t` is a multiplier like `p`. Where a node **sticks**, its whole displacement
+//!   follows from the master nodes and is eliminated.
+//! * Where it **slips**, `t` is a load. In 3-D its direction is found with the other
+//!   unknowns, which adds a symmetric positive semidefinite matrix.
+//! * The bound `mu p` is that of the last iteration. The exact derivative of `p` would
+//!   make the matrix unsymmetric; without it conjugate gradients still work, at the
+//!   price of linear instead of quadratic convergence. This is a fixed point iteration,
+//!   which need not converge for large `mu`.
+//! * **History:** `w` counts from the start of each load increment, so the result
+//!   depends on the path, as friction does. Use small increments where the direction
+//!   of the slip or the size of the contact changes.
+//!
 //! # Limits
 //!
 //! * **Small displacements.** `D`, `M` and the normals are those of the undeformed
 //!   bodies, so sliding must be small compared to the elements. The gap itself
 //!   follows the displacement.
-//! * No friction, and one pair of surfaces.
+//! * One pair of surfaces.
 //! * Elements with straight edges: `Q4` (plane strain or plane stress), `H8`, `T4`.
 //!   With another `thickness` than 1 the pressure is multiplied by it. Axisymmetric
 //!   elements do not work, as the integrals lack the radius.
@@ -62,13 +83,52 @@ use crate::memory::MemoryReport;
 use crate::plugin::PluginManager;
 use crate::solver::{apply_dirichlet, pcg_with};
 use crate::sparsity::{CsrMatrix, CsrPattern};
-use mortar::position;
+use mortar::{V3, dot, position};
 use std::time::Instant;
 
 /// Nodal field with the pressure at slave nodes, zero elsewhere.
 pub const PRESSURE: &str = "contact_pressure";
 /// Nodal field with the gap at slave nodes, a mean around the node. Zero elsewhere.
 pub const GAP: &str = "contact_gap";
+/// Nodal vector field with the friction per area by which the slave drags the master.
+pub const FRICTION: &str = "contact_friction";
+/// Nodal field with the [`Status`]: 0 open, 1 stick, 2 slip.
+pub const STATUS: &str = "contact_status";
+
+/// State of a slave node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Status {
+    #[default]
+    Open,
+    /// In contact, without relative motion.
+    Stick,
+    /// In contact and free to slide, the only state in contact without friction.
+    Slip,
+}
+
+impl Status {
+    pub fn closed(self) -> bool {
+        self != Status::Open
+    }
+}
+
+/// Friction at a slipping node for the next linear solve: the traction
+/// `bound * along + stiffness * w`, with the part of `w` across `along`.
+#[derive(Clone, Copy, Default)]
+struct Slide {
+    along: V3,
+    bound: f64,
+    stiffness: f64,
+}
+
+type M3 = [V3; 3];
+
+fn times(m: &M3, v: V3) -> V3 {
+    m.map(|r| dot(r, v))
+}
+fn length(v: V3) -> f64 {
+    dot(v, v).sqrt()
+}
 
 fn norm(v: &[f64]) -> f64 {
     dot_n(v, v).sqrt()
@@ -107,6 +167,10 @@ pub struct ContactStats {
     pub history: Vec<usize>,
     /// Nodes in contact at the end.
     pub active: usize,
+    /// Those of them that stick. Zero without friction.
+    pub stick: usize,
+    /// Work of the friction in this increment, turned into heat.
+    pub dissipated: f64,
     /// Forces out of balance at the end, relative to all forces. Without any force
     /// this is round-off divided by round-off.
     pub residual: f64,
@@ -121,8 +185,14 @@ pub struct ContactStats {
 /// from one load increment to the next.
 pub struct Contact<'a> {
     nodes: Vec<SlaveNode>,
-    active: Vec<bool>,
+    status: Vec<Status>,
     pressure: Vec<f64>,
+    /// Coefficient of friction.
+    mu: f64,
+    /// Friction per area, of the slave on the master.
+    friction: Vec<V3>,
+    /// Stiffness of each slave node per area, to compare slip with friction.
+    stiffness: Vec<f64>,
     /// Gaps up to this count as closed at the start of an increment.
     touch: f64,
     gpu: Option<(&'a GpuContext, &'a GpuAssembler<'a>)>,
@@ -134,7 +204,7 @@ pub struct Contact<'a> {
 
 impl<'a> Contact<'a> {
     /// Integrate over the common part of the two surfaces and register the fields
-    /// [`PRESSURE`] and [`GAP`]; create a [`GpuAssembler`] after this.
+    /// [`PRESSURE`], [`GAP`], [`FRICTION`] and [`STATUS`]; create a [`GpuAssembler`] after this.
     ///
     /// The slave should be the surface with the finer mesh or of the softer body.
     /// Parts further apart than `reach` never come into contact. `prescribed` has the
@@ -162,10 +232,15 @@ impl<'a> Contact<'a> {
         }
         data.register_field(FieldSpec::node(PRESSURE, 1))?;
         data.register_field(FieldSpec::node(GAP, 1))?;
+        data.register_field(FieldSpec::node(FRICTION, data.dim))?;
+        data.register_field(FieldSpec::node(STATUS, 1))?;
         let size = (data.coords().data.iter()).fold(0.0f64, |m, x| m.max(x.abs()));
         Ok(Self {
-            active: vec![false; nodes.len()],
+            status: vec![Status::Open; nodes.len()],
             pressure: vec![0.0; nodes.len()],
+            mu: 0.0,
+            friction: vec![[0.0; 3]; nodes.len()],
+            stiffness: Vec::new(),
             nodes,
             touch: 1e-10 * size,
             gpu: None,
@@ -181,23 +256,35 @@ impl<'a> Contact<'a> {
         self
     }
 
+    /// Coefficient of Coulomb friction, 0 by default.
+    pub fn friction(mut self, mu: f64) -> Self {
+        assert!(mu >= 0.0 && mu.is_finite(), "coefficient of friction {mu}");
+        self.mu = mu;
+        self
+    }
+
     /// Slave nodes that can come into contact.
     pub fn nodes(&self) -> &[SlaveNode] {
         &self.nodes
     }
-    /// Whether each of [`nodes`](Self::nodes) is in contact.
-    pub fn active(&self) -> &[bool] {
-        &self.active
+    /// State of each of [`nodes`](Self::nodes).
+    pub fn status(&self) -> &[Status] {
+        &self.status
     }
     /// Pressure at each of [`nodes`](Self::nodes).
     pub fn pressure(&self) -> &[f64] {
         &self.pressure
     }
-    /// Force of the slave on the master.
+    /// Friction per area at each of [`nodes`](Self::nodes), with which the slave drags
+    /// the master.
+    pub fn traction(&self) -> &[[f64; 3]] {
+        &self.friction
+    }
+    /// Force of the slave on the master, pressure and friction.
     pub fn force(&self) -> [f64; 3] {
         let part = |i: usize| {
-            (self.nodes.iter().zip(&self.pressure))
-                .map(|(s, p)| p * s.area * s.normal[i])
+            (self.nodes.iter().zip(&self.pressure).zip(&self.friction))
+                .map(|((s, p), t)| s.area * (p * s.normal[i] + t[i]))
                 .sum()
         };
         [part(0), part(1), part(2)]
@@ -227,12 +314,91 @@ impl<'a> Contact<'a> {
             .collect()
     }
 
+    /// Projection onto the directions in which friction can act on a slave node: along
+    /// the surface, without those that a support holds.
+    fn tangent(s: &SlaveNode, dim: usize, held: &[bool]) -> M3 {
+        let mut m = [[0.0; 3]; 3];
+        for i in (0..dim).filter(|&i| !held[s.node as usize * dim + i]) {
+            m[i][i] = 1.0;
+            (0..dim).for_each(|j| m[i][j] -= s.normal[i] * s.normal[j]);
+        }
+        m
+    }
+    /// Projection onto the directions that are eliminated in the state `status`.
+    fn eliminated(s: &SlaveNode, status: Status, tangent: &M3) -> M3 {
+        let mut m = match status {
+            Status::Open => return [[0.0; 3]; 3],
+            Status::Stick => *tangent,
+            Status::Slip => [[0.0; 3]; 3],
+        };
+        for i in 0..3 {
+            (0..3).for_each(|j| m[i][j] += s.normal[i] * s.normal[j]);
+        }
+        m
+    }
+    /// Displacement of each slave node relative to the master, along the surface.
+    fn relative(&self, dim: usize, tangents: &[M3], u: &[f64]) -> Vec<V3> {
+        let at = |n: u32| {
+            let u = &u[n as usize * dim..][..dim];
+            [u[0], u[1], u.get(2).copied().unwrap_or(0.0)]
+        };
+        (self.nodes.iter().zip(tangents))
+            .map(|(s, tangent)| {
+                let own = at(s.node);
+                let mut d = [0.0; 3];
+                for &(b, m) in &s.master {
+                    let other = at(b);
+                    (0..3).for_each(|i| d[i] += m / s.area * (own[i] - other[i]));
+                }
+                times(tangent, d)
+            })
+            .collect()
+    }
+    /// Add the forces on both bodies, as part of `f_int`, that the traction `t` of the
+    /// slave on the master causes.
+    fn add_traction(s: &SlaveNode, dim: usize, t: V3, force: &mut [f64]) {
+        for c in 0..dim {
+            force[s.node as usize * dim + c] += s.area * t[c];
+            for &(b, m) in &s.master {
+                force[b as usize * dim + c] -= m * t[c];
+            }
+        }
+    }
+    /// Compare slip and friction with Coulomb's law at a node in contact.
+    fn coulomb(&self, a: usize, slip: V3, tolerance: f64) -> (Status, Slide) {
+        let bound = self.mu * self.pressure[a].max(0.0);
+        let c = self.stiffness[a];
+        let trial = [0, 1, 2].map(|i| self.friction[a][i] + c * slip[i]);
+        let size = length(trial);
+        if self.mu > 0.0 && size <= bound + tolerance {
+            return (Status::Stick, Slide::default());
+        }
+        if bound == 0.0 {
+            return (Status::Slip, Slide::default());
+        }
+        let slide = Slide {
+            along: trial.map(|v| v / size),
+            bound,
+            // `bound / |slip|` once it slips; the limit keeps `K` well conditioned
+            stiffness: (bound * c / (size - bound)).min(1e3 * c),
+        };
+        (Status::Slip, slide)
+    }
+
+    fn assembled_stiffness(&self) -> Result<CsrMatrix> {
+        match (self.gpu, &self.cpu) {
+            (Some((_, asm)), _) => asm.download_stiffness(),
+            (_, Some(cpu)) => Ok(cpu.stiffness()),
+            _ => unreachable!("one of the assemblers exists"),
+        }
+    }
+
     /// Find the equilibrium, starting from `displacement`, with the dead loads in
     /// `external_force` and `(dof, displacement)` prescribed at the end of the
     /// increment. History is not committed.
     ///
     /// A body may be held by the contact alone if it touches the other one at the
-    /// start. After an error `displacement` is the one before.
+    /// start, and along the surface by friction as long as some nodes stick. After an error `displacement` is the one before.
     pub fn solve(
         &mut self,
         data: &mut GlobalData,
@@ -257,11 +423,15 @@ impl<'a> Contact<'a> {
             self.cpu = Some(CpuAssembler::new(data));
         }
         let start = data.field(names::DISPLACEMENT)?.data.clone();
-        let before = (self.active.clone(), self.pressure.clone());
+        let before = (
+            self.status.clone(),
+            self.pressure.clone(),
+            self.friction.clone(),
+        );
         let result = self.iterate(data, plugins, prescribed, &held, opts);
         if result.is_err() {
             data.field_mut(names::DISPLACEMENT)?.data = start;
-            (self.active, self.pressure) = before;
+            (self.status, self.pressure, self.friction) = before;
         }
         result
     }
@@ -276,6 +446,12 @@ impl<'a> Contact<'a> {
     ) -> Result<ContactStats> {
         let mut stats = ContactStats::default();
         let mut u = data.field(names::DISPLACEMENT)?.data.clone();
+        let dim = data.dim;
+        let tangents: Vec<M3> = (self.nodes.iter())
+            .map(|s| Self::tangent(s, dim, held))
+            .collect();
+        let origin = self.relative(dim, &tangents, &u);
+        let mut released = vec![false; self.nodes.len()];
         let mut small = false; // the last correction
         loop {
             let clock = Instant::now();
@@ -287,40 +463,79 @@ impl<'a> Contact<'a> {
 
             let gaps = self.gaps(data, &u);
             // `R = f_int - f_ext` of a slave node is the contact force on it
-            for (s, (p, on)) in self
-                .nodes
-                .iter()
-                .zip(self.pressure.iter_mut().zip(&self.active))
-            {
-                let first = s.node as usize * data.dim;
-                let force: f64 = (0..data.dim).map(|c| s.normal[c] * r[first + c]).sum();
-                *p = if *on { -force / s.area } else { 0.0 };
+            for (a, s) in self.nodes.iter().enumerate() {
+                let r = &r[s.node as usize * dim..][..dim];
+                let r = [r[0], r[1], r.get(2).copied().unwrap_or(0.0)];
+                let (p, t) = match self.status[a].closed() {
+                    true => (-dot(s.normal, r) / s.area, times(&tangents[a], r)),
+                    false => (0.0, [0.0; 3]),
+                };
+                self.pressure[a] = p;
+                self.friction[a] = match self.mu > 0.0 {
+                    true => t.map(|t| -t / s.area),
+                    false => [0.0; 3],
+                };
             }
+            if self.stiffness.is_empty() {
+                let k = self.assembled_stiffness()?;
+                let mean = |s: &SlaveNode| {
+                    let dofs = (0..dim).map(|c| data.dof(s.node as usize, c));
+                    dofs.map(|d| k.get(d, d)).sum::<f64>() / dim as f64
+                };
+                self.stiffness = self.nodes.iter().map(|s| mean(s) / s.area).collect();
+            }
+            let slip: Vec<V3> = (self.relative(dim, &tangents, &u).iter().zip(&origin))
+                .map(|(u, o)| [0, 1, 2].map(|i| u[i] - o[i]))
+                .collect();
             let largest = self.pressure.iter().fold(0.0f64, |m, p| m.max(*p));
             let limit = match stats.iterations {
                 0 => self.touch,
                 _ => -self.touch,
             };
-            let next: Vec<bool> = (0..gaps.len())
-                .map(|a| match self.active[a] {
-                    true => self.pressure[a] >= -opts.tol * largest,
-                    false => gaps[a] <= limit,
+            let next: Vec<(Status, Slide)> = (0..gaps.len())
+                .map(|a| match self.status[a] {
+                    Status::Open if gaps[a] > limit => Default::default(),
+                    // The friction is not known yet. To stick is the better guess, and
+                    // can hold a free body, but a node that this pulls off again would
+                    // open and close for ever.
+                    Status::Open if self.mu > 0.0 && !released[a] => {
+                        (Status::Stick, Slide::default())
+                    }
+                    Status::Open => (Status::Slip, Slide::default()),
+                    _ if self.pressure[a] < -opts.tol * largest => Default::default(),
+                    _ => self.coulomb(a, slip[a], opts.tol * self.mu * largest),
                 })
                 .collect();
-            let same = next == self.active;
-            self.active = next;
-            stats.active = self.active.iter().filter(|a| **a).count();
+            for (a, n) in next.iter().enumerate() {
+                released[a] |= self.status[a].closed() && !n.0.closed();
+            }
+            let same = next.iter().zip(&self.status).all(|(n, s)| n.0 == *s);
+            self.status = next.iter().map(|n| n.0).collect();
+            let slides: Vec<Slide> = next.iter().map(|n| n.1).collect();
+            stats.active = self.status.iter().filter(|s| s.closed()).count();
+            stats.stick = (self.status.iter().filter(|s| **s == Status::Stick)).count();
             stats.history.push(stats.active);
 
             let clock = Instant::now();
-            let (t, c) = self.elimination(data, &gaps);
+            let removed: Vec<M3> = (self.nodes.iter().zip(&self.status).zip(&tangents))
+                .map(|((s, status), t)| Self::eliminated(s, *status, t))
+                .collect();
+            let (t, c) = self.elimination(data, &removed, &gaps, &slip);
             let transposed = t.view().transpose();
+            let mut loaded = r.clone();
+            for (s, slide) in self.nodes.iter().zip(&slides) {
+                let t = slide.along.map(|e| slide.bound * e);
+                Self::add_traction(s, dim, t, &mut loaded);
+            }
             let mut free = vec![0.0; r.len()];
-            transposed.view().spmv(&r, &mut free);
+            transposed.view().spmv(&loaded, &mut free);
             (free.iter_mut().zip(held)).for_each(|(f, h)| *f *= f64::from(u8::from(!h)));
             stats.residual = norm(&free) / norm(&r).max(f64::MIN_POSITIVE);
             let there = prescribed.iter().all(|&(d, v)| u[d] == v);
             if same && there && (small || stats.residual <= opts.tol) {
+                stats.dissipated = (self.nodes.iter().zip(&self.friction).zip(&slip))
+                    .map(|((s, t), w)| s.area * dot(*t, *w))
+                    .sum();
                 break;
             }
             if stats.iterations == opts.max_iter {
@@ -331,16 +546,25 @@ impl<'a> Contact<'a> {
                 )));
             }
 
-            let k = match (self.gpu, &self.cpu) {
-                (Some((_, asm)), _) => asm.download_stiffness()?,
-                (_, Some(cpu)) => cpu.stiffness(),
-                _ => unreachable!("one of the assemblers exists"),
-            };
-            let (mut k, mut rhs) = self.condense(data, &k, &r, &t, &transposed, &c);
+            let k = self.assembled_stiffness()?;
+            let across = self.slides_across(u.len(), dim, &tangents, &slides);
+            if let Some(g) = &across {
+                // the friction that the present slip causes across its direction
+                let mut w = vec![0.0; g.nrows];
+                for (a, w) in w.chunks_mut(dim).enumerate() {
+                    let scale = (slides[a].stiffness * self.nodes[a].area).sqrt();
+                    let e = slides[a].along;
+                    let part = dot(e, slip[a]);
+                    (0..dim).for_each(|i| w[i] = scale * (slip[a][i] - part * e[i]));
+                }
+                g.view().transpose().view().spmv_add(&w, &mut loaded);
+            }
+            let system = (&t, &transposed, across.as_ref());
+            let (mut k, mut rhs) = self.condense(data, &k, &loaded, system, &removed, &c);
             let jump: Vec<_> = prescribed.iter().map(|&(d, v)| (d, v - u[d])).collect();
             apply_dirichlet(&mut k, &mut rhs, &jump);
             let mut v = vec![0.0; u.len()];
-            self.linear_solve(data, &k, &rhs, &mut v, opts, clock, &mut stats)?;
+            self.linear_solve(data, &k, &rhs, &mut v, &removed, opts, clock, &mut stats)?;
             stats.iterations += 1;
             let mut du = c;
             t.view().spmv_add(&v, &mut du);
@@ -356,6 +580,14 @@ impl<'a> Contact<'a> {
         for (name, values) in [(PRESSURE, &self.pressure), (GAP, &gaps)] {
             let field = data.field_mut(name)?;
             (self.nodes.iter().zip(values)).for_each(|(s, v)| field.set(s.node as usize, 0, *v));
+        }
+        for (a, s) in self.nodes.iter().enumerate() {
+            let traction = &self.friction[a][..dim];
+            data.field_mut(FRICTION)?
+                .entity_mut(s.node as usize)
+                .copy_from_slice(traction);
+            let status = f64::from(self.status[a] as u8);
+            data.field_mut(STATUS)?.set(s.node as usize, 0, status);
         }
         Ok(stats)
     }
@@ -375,18 +607,22 @@ impl<'a> Contact<'a> {
         }
     }
 
-    /// `T` and `c` of `du = T v + c`, which closes the gaps of the nodes in contact
-    /// for any `v`. For those nodes `T` removes the normal component of `v`.
-    fn elimination(&self, data: &GlobalData, gaps: &[f64]) -> (SpMat, Vec<f64>) {
+    /// `T` and `c` of `du = T v + c`, which closes the gaps of the nodes in contact and
+    /// takes back the slip of those that stick, for any `v`. `T` removes the components
+    /// `removed` of `v`.
+    fn elimination(
+        &self,
+        data: &GlobalData,
+        removed: &[M3],
+        gaps: &[f64],
+        slip: &[V3],
+    ) -> (SpMat, Vec<f64>) {
         let (n, dim) = (data.num_dofs(), data.dim);
         let mut in_contact = vec![usize::MAX; data.num_nodes()];
-        for (a, s) in self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(a, _)| self.active[*a])
-        {
-            in_contact[s.node as usize] = a;
+        for (a, s) in self.nodes.iter().enumerate() {
+            if self.status[a].closed() {
+                in_contact[s.node as usize] = a;
+            }
         }
         let mut c = vec![0.0; n];
         let mut t = SpMat {
@@ -402,17 +638,19 @@ impl<'a> Contact<'a> {
                     t.idx.push(row as u32);
                     t.val.push(1.0);
                 } else {
-                    let s = &self.nodes[a];
-                    let ni = s.normal[i];
-                    c[row] = ni * gaps[a];
+                    let (s, q) = (&self.nodes[a], &removed[a][i]);
+                    c[row] = s.normal[i] * gaps[a];
+                    if self.status[a] == Status::Stick {
+                        c[row] -= slip[a][i];
+                    }
                     for j in 0..dim {
                         t.idx.push((node * dim + j) as u32);
-                        t.val.push(f64::from(u8::from(i == j)) - ni * s.normal[j]);
+                        t.val.push(f64::from(u8::from(i == j)) - q[j]);
                     }
-                    for (b, m) in s.master.iter().filter(|_| ni != 0.0) {
-                        for j in (0..dim).filter(|&j| s.normal[j] != 0.0) {
+                    for (b, m) in &s.master {
+                        for j in (0..dim).filter(|&j| q[j] != 0.0) {
                             t.idx.push(*b * dim as u32 + j as u32);
-                            t.val.push(ni * m / s.area * s.normal[j]);
+                            t.val.push(m / s.area * q[j]);
                         }
                     }
                 }
@@ -422,15 +660,52 @@ impl<'a> Contact<'a> {
         (t, c)
     }
 
-    /// `T^T K T` and `-T^T (R + K c)`. The normal components removed by `T` get the
-    /// stiffness of their node, which keeps them zero and the matrix definite.
+    /// `G`, with `G^T G` the stiffness that friction adds across the direction of the
+    /// slip, in rows of `dim` for each slave node. `None` in 2-D, where there is no such
+    /// direction, and without slip.
+    fn slides_across(
+        &self,
+        dofs: usize,
+        dim: usize,
+        tangents: &[M3],
+        slides: &[Slide],
+    ) -> Option<SpMat> {
+        if dim == 2 || slides.iter().all(|s| s.stiffness == 0.0) {
+            return None;
+        }
+        let mut g = SpMat {
+            nrows: self.nodes.len() * dim,
+            ncols: dofs,
+            ptr: vec![0],
+            ..Default::default()
+        };
+        for ((s, tangent), slide) in self.nodes.iter().zip(tangents).zip(slides) {
+            let scale = (slide.stiffness * s.area).sqrt();
+            for i in 0..dim {
+                for j in (0..dim).filter(|_| scale > 0.0) {
+                    let v = scale * (tangent[i][j] - slide.along[i] * slide.along[j]);
+                    g.idx.push(s.node * dim as u32 + j as u32);
+                    g.val.push(v);
+                    for (b, m) in &s.master {
+                        g.idx.push(*b * dim as u32 + j as u32);
+                        g.val.push(-m / s.area * v);
+                    }
+                }
+                g.ptr.push(g.idx.len() as u32);
+            }
+        }
+        Some(g)
+    }
+
+    /// `T^T (K + G^T G) T` and `-T^T (R + K c)`; `G c` is zero. The components removed by
+    /// `T` get the stiffness of their node, which keeps them zero and the matrix definite.
     fn condense(
         &self,
         data: &GlobalData,
         k: &CsrMatrix,
         r: &[f64],
-        t: &SpMat,
-        transposed: &SpMat,
+        (t, transposed, across): (&SpMat, &SpMat, Option<&SpMat>),
+        removed: &[M3],
         c: &[f64],
     ) -> (CsrMatrix, Vec<f64>) {
         let kr = CsrRef::from(k);
@@ -439,7 +714,12 @@ impl<'a> Contact<'a> {
         let mut rhs = vec![0.0; r.len()];
         transposed.view().spmv(&force, &mut rhs);
         rhs.iter_mut().for_each(|r| *r = -*r);
-        let m = transposed.view().matmul(kr.matmul(t.view()).view());
+        let mut m = transposed.view().matmul(kr.matmul(t.view()).view());
+        if let Some(g) = across {
+            let gt = g.view().matmul(t.view());
+            let friction = gt.view().transpose().view().matmul(gt.view());
+            m = m.view().add_scaled(1.0, friction.view(), 1.0, None);
+        }
         let mut condensed = CsrMatrix {
             pattern: CsrPattern {
                 nrows: m.nrows,
@@ -448,14 +728,17 @@ impl<'a> Contact<'a> {
             },
             values: m.val,
         };
-        for (s, _) in self.nodes.iter().zip(&self.active).filter(|(_, on)| **on) {
+        for (a, s) in self.nodes.iter().enumerate() {
+            if !self.status[a].closed() {
+                continue;
+            }
             let dofs = |i: usize| data.dof(s.node as usize, i);
             let scale = (0..data.dim).map(|i| k.get(dofs(i), dofs(i))).sum::<f64>();
             for i in 0..data.dim {
                 for j in 0..data.dim {
                     let slot = (condensed.pattern.find(dofs(i), dofs(j)))
                         .expect("T has the whole block of a node in contact");
-                    condensed.values[slot] += scale / data.dim as f64 * s.normal[i] * s.normal[j];
+                    condensed.values[slot] += scale / data.dim as f64 * removed[a][i][j];
                 }
             }
         }
@@ -469,19 +752,22 @@ impl<'a> Contact<'a> {
         k: &CsrMatrix,
         rhs: &[f64],
         v: &mut [f64],
+        removed: &[M3],
         opts: &ContactOptions,
         clock: Instant,
         stats: &mut ContactStats,
     ) -> Result<()> {
-        // rigid body modes of the unknowns `v`, which have no normal component
+        // rigid body modes of the unknowns `v`, without the removed components
         let dim = data.dim;
         let mut modes = NearNullspace::rigid_body_modes(&data.coords().data, dim);
-        for (s, _) in self.nodes.iter().zip(&self.active).filter(|(_, on)| **on) {
+        for (s, q) in self.nodes.iter().zip(removed) {
             let first = s.node as usize * dim;
             for m in 0..modes.k {
                 let at = |i: usize| (first + i) * modes.k + m;
-                let along: f64 = (0..dim).map(|i| s.normal[i] * modes.data[at(i)]).sum();
-                (0..dim).for_each(|i| modes.data[at(i)] -= along * s.normal[i]);
+                let old: Vec<f64> = (0..dim).map(|i| modes.data[at(i)]).collect();
+                for i in 0..dim {
+                    modes.data[at(i)] -= (0..dim).map(|j| q[i][j] * old[j]).sum::<f64>();
+                }
             }
         }
         let blocks = DofBlocks::uniform(rhs.len(), dim);

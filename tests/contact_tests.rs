@@ -1,6 +1,8 @@
-//! Mortar contact: patch tests, a gap that closes, separation, Hertz, GPU.
+//! Mortar contact: patch tests, a gap that closes, separation, Hertz, friction, GPU.
 
-use prisma::contact::{Contact, ContactOptions, ContactStats, GAP, PRESSURE, Surface};
+use prisma::contact::{
+    Contact, ContactOptions, ContactStats, FRICTION, GAP, PRESSURE, STATUS, Status, Surface,
+};
 use prisma::elements::{Shape, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::LinearElastic;
@@ -120,12 +122,16 @@ impl Pair {
 
 /// The conditions of contact, each to round-off.
 fn check_conditions(c: &Contact, data: &GlobalData, scale: f64) {
-    for ((s, on), p) in c.nodes().iter().zip(c.active()).zip(c.pressure()) {
+    for ((s, on), p) in c.nodes().iter().zip(c.status()).zip(c.pressure()) {
         let gap = data.field(GAP).unwrap().get(s.node as usize, 0);
         assert_eq!(*p, data.field(PRESSURE).unwrap().get(s.node as usize, 0));
         assert!(*p >= -1e-7 * scale, "pressure {p}");
         assert!(gap > -1e-9, "gap {gap}");
-        assert!(if *on { gap.abs() < 1e-9 } else { *p == 0.0 });
+        assert!(if on.closed() {
+            gap.abs() < 1e-9
+        } else {
+            *p == 0.0
+        });
     }
 }
 
@@ -390,12 +396,303 @@ fn gpu_matches_cpu() {
                 ..Default::default()
             };
             let stats = c.solve(&mut m.data, &m.plugins, &bc, &opts).unwrap();
-            assert_eq!(c.active(), reference.active());
+            assert_eq!(c.status(), reference.status());
             let largest = reference.pressure().iter().fold(0.0f64, |m, p| m.max(*p));
             let error = (c.pressure().iter().zip(reference.pressure()))
                 .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
             eprintln!("{shape:?} {precision:?}: {:.1e} {stats:?}", error / largest);
             assert!(error / largest < max_error);
+        }
+    }
+}
+
+/// Prescribe the whole displacement of the top and of the bottom.
+fn grip(m: &Pair, top: &[f64]) -> Vec<(usize, f64)> {
+    let d = m.data.dim;
+    let mut bc = Vec::new();
+    for n in 0..m.data.num_nodes() {
+        let z = m.data.coords().get(n, d - 1);
+        if z.abs() < 1e-12 {
+            bc.extend((0..d).map(|c| (n * d + c, 0.0)));
+        } else if (z - 2.0).abs() < 1e-9 {
+            bc.extend((0..d).map(|c| (n * d + c, top[c])));
+        }
+    }
+    bc
+}
+
+fn length(v: &[f64]) -> f64 {
+    v.iter().map(|v| v * v).sum::<f64>().sqrt()
+}
+
+/// Coulomb's law at each node, and the fields.
+fn check_friction(c: &Contact, data: &GlobalData, mu: f64, scale: f64) {
+    let d = data.dim;
+    for (a, s) in c.nodes().iter().enumerate() {
+        let (p, t) = (c.pressure()[a], &c.traction()[a]);
+        let node = s.node as usize;
+        assert_eq!(t[..d], *data.field(FRICTION).unwrap().entity(node));
+        assert_eq!(
+            c.status()[a] as u8 as f64,
+            data.field(STATUS).unwrap().get(node, 0)
+        );
+        let along: f64 = t.iter().zip(&s.normal).map(|(t, n)| t * n).sum();
+        assert!(along.abs() < 1e-9 * scale);
+        match c.status()[a] {
+            Status::Open => assert_eq!(length(t), 0.0),
+            Status::Stick => assert!(length(t) <= mu * p + 1e-6 * scale),
+            Status::Slip => assert!((length(t) - mu * p).abs() < 1e-6 * scale, "{t:?} {p}"),
+        }
+    }
+}
+
+/// With matching meshes and enough friction the two bodies are one.
+#[test]
+fn sticking_bodies_are_like_one() {
+    for (shape, n) in [(Shape::Q4, 6), (Shape::H8, 4)] {
+        let d = shape.dim();
+        let mut top = vec![0.004; d];
+        top[d - 1] = -0.02;
+        let mut m = boxes(shape, [n; 2], [1.0; 2], [100.0; 2], 0.0, true, |_| ());
+        m.fixed = grip(&m, &top);
+        let bc = m.fixed.clone();
+        let mut c = m.contact().friction(2.0);
+        let stats = m.solve(&mut c, &bc).unwrap();
+        assert_eq!(stats.stick, c.nodes().len(), "{stats:?}");
+        check_friction(&c, &m.data, 2.0, 1.0);
+
+        // the same nodes, with those of the interface merged
+        let lower = m.data.blocks[0].elems.clone();
+        let first = lower
+            .flat_map(|e| m.data.element_nodes(e).to_vec())
+            .max()
+            .unwrap()
+            + 1;
+        let same = |a: u32, b: u32| {
+            let x = |n: u32| m.data.coords().entity(n as usize).to_vec();
+            let d: Vec<f64> = x(a).iter().zip(&x(b)).map(|(a, b)| a - b).collect();
+            length(&d) < 1e-9
+        };
+        let merged: Vec<u32> = (0..m.data.num_nodes() as u32)
+            .map(|n| match n >= first {
+                true => (0..first).find(|&o| same(n, o)).unwrap_or(n),
+                false => n,
+            })
+            .collect();
+        let conn: Vec<u32> = (m.data.connectivity.iter())
+            .map(|&n| merged[n as usize])
+            .collect();
+        let mut one = GlobalData::new(d, d, m.data.coords().data.clone()).unwrap();
+        let kernel = m.data.blocks[0].kernels[0].clone();
+        one.add_block("one", shape.num_nodes(), &conn, &[&kernel])
+            .unwrap();
+        m.plugins.setup(&mut one).unwrap();
+        one.field_mut("youngs_modulus").unwrap().fill(100.0);
+        one.field_mut("poisson_ratio").unwrap().fill(NU);
+        // the nodes that are left over
+        let mut bc = bc.clone();
+        for n in (0..merged.len()).filter(|&n| merged[n] as usize != n) {
+            bc.extend((0..d).map(|c| (n * d + c, 0.0)));
+        }
+        let (mut k, r) = cpu::assemble(&mut one, &m.plugins).unwrap();
+        let mut rhs: Vec<f64> = r.iter().map(|r| -r).collect();
+        solver::apply_dirichlet(&mut k, &mut rhs, &bc);
+        let mut u = vec![0.0; rhs.len()];
+        solver::pcg(&k, &rhs, &mut u, 1e-12, 5000).unwrap();
+        let v = &m.data.field(names::DISPLACEMENT).unwrap().data;
+        for (n, &o) in merged.iter().enumerate() {
+            for c in 0..d {
+                let (a, b) = (v[n * d + c], u[o as usize * d + c]);
+                assert!((a - b).abs() < 1e-9, "{shape:?} node {n}: {a} {b}");
+            }
+        }
+    }
+}
+
+/// Dragged far enough every node slips: the force is `mu P`, in the direction of the
+/// motion, in 3-D also askew to the mesh. When the motion turns round, so does the force,
+/// and in between the bodies stick.
+#[test]
+fn sliding_there_and_back() {
+    let mu = 0.4;
+    for (shape, n) in [
+        (Shape::Q4, [5, 7]),
+        (Shape::H8, [3, 4]),
+        (Shape::T4, [3, 4]),
+    ] {
+        for lower_is_slave in [true, false] {
+            let d = shape.dim();
+            let mut m = boxes(shape, n, [1.0; 2], [100.0; 2], 0.0, lower_is_slave, |_| ());
+            let direction = if d == 2 { vec![1.0] } else { vec![0.8, 0.6] };
+            let top = |slide: f64| -> Vec<f64> {
+                let along = direction.iter().map(|v| v * slide);
+                along.chain([-0.02]).collect()
+            };
+            m.fixed = grip(&m, &top(0.0));
+            let mut c = m.contact().friction(mu);
+            let sign = if lower_is_slave { -1.0 } else { 1.0 };
+            for (slide, sticks, side) in [
+                (0.0, true, 0.0),
+                (0.2, false, 1.0),
+                (0.199, true, 0.0),
+                (-0.2, false, -1.0),
+            ] {
+                let bc = grip(&m, &top(slide));
+                let stats = m.solve(&mut c, &bc).unwrap();
+                check_conditions(&c, &m.data, 1.0);
+                check_friction(&c, &m.data, mu, 1.0);
+                assert_eq!(stats.stick > 0, sticks, "{shape:?} {slide} {stats:?}");
+                if sticks {
+                    continue;
+                }
+                assert!(stats.dissipated > 0.0);
+                // The traction follows the slip, which differs a little from the motion
+                // because the bodies also spread.
+                let f = c.force();
+                let along: f64 = (direction.iter().zip(f))
+                    .map(|(d, f)| d * f * sign * side)
+                    .sum();
+                assert!(
+                    (along / (mu * f[d - 1].abs()) - 1.0).abs() < 0.01,
+                    "{shape:?} {f:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A force beyond the friction moves the body away; one below it does not.
+#[test]
+fn friction_holds_a_body_up_to_its_limit() {
+    let mut m = boxes(Shape::Q4, [5, 7], [1.0; 2], [100.0; 2], 0.0, true, |_| ());
+    // only the lower body is supported
+    let bottom = |f: &(usize, f64)| m.data.coords().get(f.0 / 2, 1) < 1e-12;
+    let held: Vec<_> = m.fixed.iter().copied().filter(bottom).collect();
+    m.fixed = held.clone();
+    let mut c = m.contact().friction(0.5);
+    let total = m.load(1.0);
+    m.solve(&mut c, &held).unwrap();
+    let push = |m: &mut Pair, q: f64| {
+        // near the interface, so that the body does not tilt
+        let nodes = m.master.nodal_areas(&m.data);
+        let f = m.data.field_mut(names::EXTERNAL_FORCE).unwrap();
+        (nodes.iter()).for_each(|&(n, a)| f.set(n as usize, 0, q * a));
+    };
+    push(&mut m, 0.45);
+    m.solve(&mut c, &held).unwrap();
+    check_friction(&c, &m.data, 0.5, 1.0);
+    assert!((c.force()[0].abs() / total - 0.45).abs() < 1e-7);
+    push(&mut m, 0.6);
+    assert!(m.solve(&mut c, &held).is_err());
+}
+
+/// Cattaneo and Mindlin: a round body pressed on a block of the same material and then
+/// pushed with 0.6 of the limit sticks in the middle.
+#[test]
+fn partial_slip_matches_cattaneo() {
+    let (mu, ratio) = (0.3, 0.6);
+    let radius = 8.0;
+    for lower_is_slave in [true, false] {
+        let mut m = boxes(
+            Shape::Q4,
+            [80, 62],
+            [1.0; 2],
+            [100.0; 2],
+            0.0,
+            lower_is_slave,
+            |_| (),
+        );
+        let x = &mut m.data.field_mut(names::COORDS).unwrap().data;
+        // both sides of the axis; the upper body has the higher numbers
+        let first = 2 * 81 * 81;
+        for (i, p) in x.chunks_mut(2).enumerate() {
+            let grade = |v: f64| (3.0 * v).sinh() / 3f64.sinh();
+            p[0] = grade(2.0 * p[0] - 1.0);
+            p[1] = 1.0 + grade(p[1] - 1.0);
+            if 2 * i >= first {
+                let up = radius - (radius * radius - p[0] * p[0]).sqrt();
+                p[1] += up * (2.0 - p[1]);
+            }
+        }
+        m.fixed = grip(&m, &[0.0, 0.0]);
+        let free: Vec<usize> = (m.top.nodal_areas(&m.data).iter())
+            .map(|a| 2 * a.0 as usize)
+            .collect();
+        m.fixed.retain(|f| !free.contains(&f.0));
+        let mut c = m.contact().friction(mu);
+        let mut bc = m.fixed.clone();
+        bc.iter_mut()
+            .filter(|f| free.contains(&(f.0 - f.0 % 2)))
+            .for_each(|f| f.1 = -0.0015);
+        m.solve(&mut c, &bc).unwrap();
+        let force = c.force()[1].abs();
+        let areas = m.top.nodal_areas(&m.data);
+        let f = m.data.field_mut(names::EXTERNAL_FORCE).unwrap();
+        (areas.iter()).for_each(|&(n, a)| f.set(n as usize, 0, 0.5 * a * ratio * mu * force));
+        let stats = m.solve(&mut c, &bc).unwrap();
+        check_friction(&c, &m.data, mu, 1.0);
+
+        let force = c.force()[1].abs();
+        let compliance = 2.0 * (1.0 - NU * NU) / 100.0;
+        let a = (4.0 * force * radius * compliance / std::f64::consts::PI).sqrt();
+        let stick = a * (1.0 - ratio).sqrt();
+        eprintln!("a = {a:.4}, c = {stick:.4}, {stats:?}");
+        assert!(a > 0.05 && a < 0.15, "{a}");
+        for (s, status) in c.nodes().iter().zip(c.status()) {
+            let x = m.data.coords().get(s.node as usize, 0).abs();
+            if x < 0.85 * stick {
+                assert_eq!(*status, Status::Stick, "{x}");
+            } else if x > 1.15 * stick && x < 0.9 * a {
+                assert_eq!(*status, Status::Slip, "{x}");
+            } else if x > 1.1 * a {
+                assert_eq!(*status, Status::Open, "{x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn friction_on_the_gpu_matches_the_cpu() {
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipping GPU test: {e}"),
+    };
+    for (shape, n) in [(Shape::Q4, [6, 8]), (Shape::H8, [3, 4])] {
+        let d = shape.dim();
+        let make = || {
+            let mut m = boxes(shape, n, [1.0; 2], [100.0; 2], 0.0, true, |_| ());
+            m.fixed = grip(&m, &vec![0.0; d]);
+            m
+        };
+        // some nodes slip and others stick
+        let mut top = vec![if d == 2 { 0.036 } else { 0.024 }; d];
+        top[d - 1] = -0.02;
+        let mut host = make();
+        let bc = grip(&host, &top);
+        let mut reference = host.contact().friction(0.3);
+        let stats = host.solve(&mut reference, &bc).unwrap();
+        assert!(stats.stick > 0 && stats.stick < stats.active, "{stats:?}");
+        for (precision, tol, max_error) in
+            [(Precision::F32, 1e-4, 2e-3), (Precision::F64, 1e-8, 1e-6)]
+        {
+            if precision == Precision::F64 && !ctx.supports_f64() {
+                continue;
+            }
+            let mut m = make();
+            let c = m.contact().friction(0.3);
+            let asm = GpuAssembler::with_precision(&ctx, &m.data, &m.plugins, precision).unwrap();
+            let mut c = c.gpu(Some((&ctx, &asm)));
+            let opts = ContactOptions {
+                tol,
+                ..Default::default()
+            };
+            c.solve(&mut m.data, &m.plugins, &bc, &opts).unwrap();
+            assert_eq!(c.status(), reference.status());
+            let error = (c.traction().iter().flatten())
+                .zip(reference.traction().iter().flatten())
+                .fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+            eprintln!("{shape:?} {precision:?}: {error:.1e}");
+            assert!(error < max_error);
         }
     }
 }

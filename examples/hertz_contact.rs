@@ -48,13 +48,13 @@ use prisma::materials::LinearElastic;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
 use prisma::*;
-use std::f64::consts::PI;
 use std::io::Write;
 use std::time::Instant;
 
-const RADIUS: f64 = 50.0;
-/// Height of each body, and its width on each side of the axis.
-const SIZE: f64 = 20.0;
+#[path = "common/hertz.rs"]
+mod hertz;
+use hertz::{Hertz, SIZE, body, distance, face, line};
+
 /// Young's modulus and Poisson's ratio of the block and of the round body.
 const LOWER: [f64; 2] = [70_000.0, 0.33];
 const UPPER: [f64; 2] = [210_000.0, 0.3];
@@ -118,74 +118,12 @@ fn parse_args() -> std::result::Result<Args, String> {
     Ok(a)
 }
 
-/// Contact of two half-spaces, one of them round, without friction (Hertz 1882).
-struct Hertz {
-    dim: usize,
-    /// `1 / E*`
-    compliance: f64,
-}
-
-impl Hertz {
-    /// Force for the contact radius `a`: on a sphere, or on 1 mm of a cylinder.
-    fn force(&self, a: f64) -> f64 {
-        match self.dim {
-            2 => PI * a * a / (4.0 * RADIUS * self.compliance),
-            _ => 4.0 * a.powi(3) / (3.0 * RADIUS * self.compliance),
-        }
-    }
-    fn radius(&self, force: f64) -> f64 {
-        match self.dim {
-            2 => (4.0 * force * RADIUS * self.compliance / PI).sqrt(),
-            _ => (0.75 * force * RADIUS * self.compliance).cbrt(),
-        }
-    }
-    /// Pressure at the distance `r` from the axis.
-    fn pressure(&self, force: f64, r: f64) -> f64 {
-        let a = self.radius(force);
-        let largest = match self.dim {
-            2 => 2.0 * force / (PI * a),
-            _ => 1.5 * force / (PI * a * a),
-        };
-        largest * (1.0 - (r / a).powi(2)).max(0.0).sqrt()
-    }
-}
-
-/// `n` cells across and `m` along the height, small near the contact. `up` is the height
-/// of the lower face of the round body at a distance from the axis; the block has none.
-fn body(shape: Shape, n: usize, m: usize, up: Option<fn(f64) -> f64>) -> (Vec<f64>, Vec<u32>) {
-    let d = shape.dim();
-    let cells = if d == 2 { [n, m, 0] } else { [n, n, m] };
-    let (mut coords, conn) = mesh_gen::box_mesh(shape, cells, [1.0; 3]);
-    // the outermost cells are about 20 times as large as those at the axis
-    let grade = |v: f64| SIZE * (3.7 * v).sinh() / 3.7f64.sinh();
-    for p in coords.chunks_mut(d) {
-        p[..d - 1].iter_mut().for_each(|x| *x = grade(*x));
-        let t = p[d - 1];
-        p[d - 1] = match up {
-            None => -grade(1.0 - t),
-            Some(up) => {
-                let face = up(distance(p));
-                face + (SIZE - face) * grade(t) / SIZE
-            }
-        };
-    }
-    (coords, conn)
-}
-
-/// Distance from the axis.
-fn distance(x: &[f64]) -> f64 {
-    x[..x.len() - 1].iter().map(|x| x * x).sum::<f64>().sqrt()
-}
-
 /// Edge of the contact, between the outermost node with contact and the next one along
 /// the x axis.
 fn edge(data: &GlobalData, contact: &Contact) -> [f64; 2] {
-    let mut line: Vec<(f64, bool)> = (contact.nodes().iter().zip(contact.active()))
-        .map(|(s, on)| (data.coords().entity(s.node as usize), *on))
-        .filter(|(x, _)| x[1..x.len() - 1].iter().all(|y| y.abs() < 1e-9))
-        .map(|(x, on)| (x[0], on))
+    let line: Vec<(f64, bool)> = (line(data, contact).into_iter())
+        .map(|(x, a)| (x, contact.status()[a].closed()))
         .collect();
-    line.sort_by(|a, b| a.0.total_cmp(&b.0));
     let last = line.iter().rposition(|l| l.1);
     let next = last.map_or(0, |i| (i + 1).min(line.len() - 1));
     [last.map_or(0.0, |i| line[i].0), line[next].0]
@@ -206,9 +144,8 @@ fn main() -> Result<()> {
         2 => ([cells(60.0), cells(47.0)], [cells(40.0), cells(31.0)]),
         _ => ([cells(20.0), cells(17.0)], [cells(12.0), cells(10.0)]),
     };
-    let (mut coords, lower) = body(shape, n[0], m[0], None);
-    let round = |r: f64| RADIUS - (RADIUS * RADIUS - r * r).sqrt();
-    let (above, upper) = body(shape, n[1], m[1], Some(round));
+    let (mut coords, lower) = body(shape, [n[0], m[0]], false, false);
+    let (above, upper) = body(shape, [n[1], m[1]], true, false);
     let first = (coords.len() / d) as u32;
     coords.extend(above);
     let upper: Vec<u32> = upper.iter().map(|n| n + first).collect();
@@ -242,7 +179,7 @@ fn main() -> Result<()> {
     // Contact, before the assembler is created, because it adds fields
     let flat = Surface::boundary(&data, block, |x| x[x.len() - 1].abs() < 1e-9)?;
     let curved = Surface::boundary(&data, punch.clone(), |x| {
-        (x[x.len() - 1] - RADIUS + (RADIUS * RADIUS - distance(x).powi(2)).sqrt()).abs() < 1e-9
+        (x[x.len() - 1] - face(x)).abs() < 1e-9
     })?;
     let top = Surface::boundary(&data, punch, |x| x[x.len() - 1] > SIZE * (1.0 - 1e-9))?;
     let (slave, master) = match args.swap {
@@ -271,11 +208,7 @@ fn main() -> Result<()> {
 
     // The model is one half of the cylinder or a quarter of the sphere.
     let part = if d == 2 { 0.5 } else { 0.25 };
-    let compliance = |[young, poisson]: [f64; 2]| (1.0 - poisson * poisson) / young;
-    let hertz = Hertz {
-        dim: d,
-        compliance: compliance(LOWER) + compliance(UPPER),
-    };
+    let hertz = Hertz::new(d, [LOWER, UPPER]);
     let radius = args.load.unwrap_or(if d == 2 { 1.0 } else { 2.0 });
     let full = hertz.force(radius);
 
