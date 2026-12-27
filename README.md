@@ -488,16 +488,16 @@ The theory is for undeformed bodies, so a small difference remains on fine meshe
 
 The stick radius lies between the two nodes given. The force `Q` was applied in 4, 4, 2, 2 and 1 steps. The theory is for a flat contact between undeformed bodies; that this one is slightly curved leaves about 2 % on fine meshes. For the sphere the theory itself is approximate, as it neglects friction across the direction of `Q`. In a cycle, the area of the loop of force over displacement and the work of the friction in the contact differ by 2.0 %, 0.3 % and 0.1 % with 4, 8 and 16 steps from 0 to `Q`, because the area is computed with straight lines between the steps.
 
-`examples/sliding_cylinder.rs` slides over many elements in 3-D: a steel cylinder of finite length lies on a softer block of polyurethane, is pressed into it (`--press <mm>`) and moved over it (`--slide <mm>`, `--steps <pressing> <sliding>`). There is no friction unless `--friction <mu>` turns it on. Default mesh, 31,152 dofs, pressed by 0.5 mm and moved by 20 mm in 10 steps of 1.6 elements each:
+`examples/ironing.rs` has large strain and large sliding in 3-D: a stiff cylindrical die is pressed deep into a soft slab, by almost half of its height, and slides along it. This is the ironing problem of Puso and Laursen (2004), but **with dimensions, materials and distances from memory, not compared with the paper**; they are constants at the top of the file. Both bodies are neo-Hookean. There is no friction unless `--friction <mu>` turns it on. Steps that do not converge are cut into halves. Default mesh, 9,210 dofs, pressed by 1.4 in 7 steps and moved by 4 in 20:
 
-| while sliding | without friction | `--friction 0.3` |
+| | without friction | `--friction 0.3` |
 |---|---|---|
-| Force `P` | 1145–1150 N | 1143–1152 N |
-| `Q / P` | 0.0000 | 0.2987–0.2988 |
-| Largest pressure in the middle / Hertz | 1.02 | 1.02 |
-| Linear systems per step, PCG iterations per system | 9.6, 43 | 17, 43 |
+| `P` when pressed | 10.33 | 11.23 |
+| Largest `P` while sliding | 10.90 | 11.77 |
+| Largest `Q` while sliding | 0.33 | 3.99 |
+| Linear systems, PCG iterations per system | 538, 23 | 531, 24 |
 
-Hertz is taken for the force per length in the middle of the cylinder; at its sharp ends the pressure has a peak that depends on the mesh. The work of `Q` and the heat from friction differ by 0.5 %, which halves with twice the steps. The softer body is the slave surface; with the cylinder as the slave (`--swap`) PCG needs three to five times as many iterations. The example always computes in f64, on the CPU if the GPU has none: with a body this stiff, f32 leaves more than 10 % of the forces out of balance.
+Without friction `P` is symmetric about the middle of the way and `Q` antisymmetric, to 5e-6. With friction all nodes slip after 1.4, and `Q / P` reaches 0.35, more than `μ`, because the surface is not level. On a mesh 1.4 times as fine `P` in the middle of the way changes by 0.1 % without friction. With friction that mesh needs about 100 linear systems in the steps in which the last nodes begin to slip, because the friction converges only linearly.
 
 ## Cahn–Hilliard phase field
 
@@ -747,7 +747,7 @@ cargo run --release --example navier_stokes -- --case channel --fluid bingham   
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
-cargo run --release --example sliding_cylinder     # 3-D, a cylinder slides far over a softer block, without friction (--friction 0.3 turns it on, --press, --slide, --steps 2 10, --shape, --swap, --cpu)
+cargo run --release --example ironing              # 3-D, a die is pressed deep into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --press, --slide, --steps 7 20, --shape, --cpu)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
