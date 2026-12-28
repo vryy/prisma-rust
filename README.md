@@ -542,7 +542,7 @@ soil.set_initial_stress(&mut data, &element, elems, 1.0, |x| {  // OCR 1; weight
 * **Reduced `H20`** fails in normally consolidated ground, which has no shear stiffness between the two directions of equal stress. `H20` and `H27`, also reduced, work.
 * **Not included:** small-strain stiffness, softening, end of dilation, tension cut-off, pore pressure.
 
-`examples/strip_footing_hardening_soil.rs` is the strip footing above on such soil, embedded so that a surcharge acts beside it. For associated flow the pressure at failure is again known (Prandtl, Reissner). With `φ = ψ = 20°`, `q8r`, `--settlement 1000 --steps 200`:
+`strip_footing --hardening-soil` is the strip footing above on such soil, embedded so that a surcharge acts beside it. Besides cohesion, friction and dilatancy angle it takes the parameters `--e50`, `--eoed`, `--eur`, `--power`, `--pref`, `--poisson`, `--k0` and `--failure-ratio`, and the state of the ground, `--surcharge`, `--weight` and `--ocr`. For associated flow the pressure at failure is again known (Prandtl, Reissner). With `φ = ψ = 20°`, `q8r`, `--settlement 1000 --steps 200`:
 
 | cells below half the footing | pressure / exact |
 |---|---|
@@ -564,11 +564,11 @@ let element = Solid::with_kinematics(Shape::Q8, TotalLagrangian, PullBack(Finite
 
 * **Formulation:** `F = F_e F_p` and the logarithmic elastic strain, as for [Mohr–Coulomb](#mohrcoulomb-in-finite-strain). Yield, `pp` and the stiffness refer to the Cauchy stress. The stiffness is constant within an increment; at its end the elastic strain is replaced by the one that gives the same stress with the stiffness of the next.
 * **The two formulations** give the same `K`, `R` and history. The output `stress` is the Cauchy stress or the second Piola–Kirchhoff stress.
-* **Example:** `strip_footing_hardening_soil --updated-lagrangian` or `--total-lagrangian`. After 200 mm (4 cells, `ψ = 10°`) the pressure is 249.4 kPa, against 239.0 kPa in small strain, and it goes on rising. Beyond 300 to 500 mm the run can stop, because the surcharge folds over the soft element beside the edge of the footing; with `--surcharge 0`, `--rough` or `--shape q4` it reaches 1000 mm.
+* **Example:** `strip_footing --hardening-soil --updated-lagrangian` or `--total-lagrangian`. After 200 mm (4 cells, `ψ = 10°`) the pressure is 249.4 kPa, against 239.0 kPa in small strain, and it goes on rising. Beyond 300 to 500 mm the run can stop, because the surcharge folds over the soft element beside the edge of the footing; with `--surcharge 0`, `--rough` or `--shape q4` it reaches 1000 mm.
 
 ### Hardening soil footing as an input file
 
-`--inp <file>` writes the model as an [input file](#hardening-soil-in-input-files) for the program `prisma`, for the 2-D shapes and without `--unload`. `examples/decks/strip_footing_hardening_soil.inp` is that of `strip_footing_hardening_soil 4 --inp`; the program gives the same force with it as the example.
+`--inp <file>` writes the model as an [input file](#hardening-soil-in-input-files) for the program `prisma`, for the 2-D shapes and without `--unload`. `examples/decks/strip_footing_hardening_soil.inp` is that of `strip_footing --hardening-soil 4 --inp`; the program gives the same force with it as the example.
 
 ## Reduced integration
 
@@ -1037,8 +1037,8 @@ cargo run --release --example necking              # necking of a bar in tension
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--porosity, --nucleation, --no-coalescence, --no-voids, --amg)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--updated-lagrangian, --total-lagrangian or --small-strain, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
-cargo run --release --example strip_footing        # bearing capacity of soil, Mohr-Coulomb, against Prandtl (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --small-strain, --updated-lagrangian or --total-lagrangian, --rough, --amg, --inp, --f32, --cpu)
-cargo run --release --example strip_footing_hardening_soil  # the same on hardening soil with initial stress (cells, --e50, --eoed, --eur, --power, --surcharge, --weight, --ocr, --unload, --inp, and more)
+cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --rough, --amg, --inp, --f32, --cpu)
+cargo run --release --example strip_footing -- --hardening-soil  # the same on hardening soil with initial stress (instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio, --surcharge, --weight, --ocr)
 cargo run --release --example snap_through         # slender frame, arc-length method (elements per bar, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
 cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; elements per edge, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
 cargo run --release --example snap_back            # Lee's frame, arc-length method (elements per bar, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)

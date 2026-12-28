@@ -72,6 +72,7 @@ fn decks_are_kept() {
     for deck in [
         "cantilever",
         "strip_footing",
+        "strip_footing_hardening_soil",
         "necking",
         "necking_gtn",
         "necking_johnson_cook",

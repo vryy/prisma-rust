@@ -391,7 +391,7 @@ fn footing_force(out: &str) -> f64 {
     line.split_whitespace().last().unwrap().parse().unwrap()
 }
 
-/// The deck written by the example `strip_footing_hardening_soil 4 --inp`, up to a tenth of
+/// The deck written by the example `strip_footing --hardening-soil 4 --inp`, up to a tenth of
 /// the settlement, with the result of the example.
 #[test]
 fn strip_footing_on_hardening_soil() {

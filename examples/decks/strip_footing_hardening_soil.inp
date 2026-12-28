@@ -1,7 +1,7 @@
 *HEADING
 Rigid strip footing on hardening soil (kN, m, kPa)
 One half in plane strain, 2 m wide footing.
-Written by the example strip_footing_hardening_soil with --inp.
+Written by the example strip_footing with --hardening-soil --inp.
 The material is an extension of Prisma, not a keyword of Abaqus.
 Pressure below the footing: minus its vertical force, divided by 1 m2.
 *NODE

@@ -1136,7 +1136,7 @@ fn mohr_coulomb_kinematics_and_cohesion() {
         let a = build(&deck.replace("NLGEOM=NO", &format!("NLGEOM={nlgeom}")));
         assert!(a.plugins.kernel(kernel).is_ok(), "{nlgeom}");
     }
-    let c = "*MOHR COULOMB HARDENING\n10.0, 0.\n";
+    let c = "*MOHR COULOMB HARDENING\n10.0, 0.0\n";
     assert!(deck.contains(c));
     build_fails(&deck.replace(c, ""), "cohesion is missing");
     let warned = |d: &str| {
