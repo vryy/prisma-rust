@@ -1,5 +1,6 @@
 //! Hardening soil: plasticity with a stiffness that depends on the stress, after Schanz,
-//! Vermeer and Bonnier (1999), for small strain.
+//! Vermeer and Bonnier (1999): [`HardeningSoil`] for small strain, [`FiniteHardeningSoil`]
+//! for [finite strain](#finite-strain).
 //!
 //! [Mohr-Coulomb](crate::materials::mohr_coulomb) soil is linear elastic until it fails.
 //! Real soil yields from the start of loading, is stiffer the deeper it lies, and is
@@ -63,6 +64,21 @@
 //! That is a property of the edges of the cone. In 3-D it can free the modes without
 //! strain of the reduced H20.
 //!
+//! # Finite strain
+//!
+//! [`FiniteHardeningSoil`] splits the deformation gradient, `F = F_e F_p`, and relates the
+//! Kirchhoff stress to the logarithmic elastic strain, as
+//! [Mohr-Coulomb](crate::materials::mohr_coulomb#finite-strain) does. The update above is made
+//! in the principal axes of the trial state.
+//!
+//! * **Cauchy stress** is what the yield conditions, `pp` and the stiffness refer to.
+//! * **Stiffness.** That of an increment is constant. At its end the elastic strain is
+//!   replaced by the one that gives the same stress with the stiffness of the next, so the
+//!   stress does not jump. As in small strain the elastic law therefore has no potential
+//!   energy.
+//! * **Any rotation** is allowed, also within an increment.
+//! * **Dilation never ends**, which becomes unrealistic at large strain unless `psi` is small.
+//!
 //! # Initial stress
 //!
 //! The stiffness depends on the stress, so soil should start with that of its own weight:
@@ -79,6 +95,14 @@
 //! | 6-11 | strain at the end of the last increment |
 //! | 12 | `gamma`, element average in the field `plastic_shear_strain` |
 //! | 13 | `pp`, element average in the field `preconsolidation_pressure` |
+//!
+//! In finite strain:
+//!
+//! | | |
+//! |---|---|
+//! | 0-5 | `C_p^-1 - I` with `C_p = F_p^T F_p`, for the stiffness of the next increment |
+//! | 6 | smallest pressure at the end of the last increment |
+//! | 7, 8 | `gamma` and `pp` |
 
 use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
 use crate::data::GlobalData;
@@ -86,7 +110,8 @@ use crate::elements::Solid;
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kernel::ElementKernel;
-use crate::materials::log_strain::{MATH_WGSL, PAIRS};
+use crate::kinematics::StrainMeasure;
+use crate::materials::log_strain::{LOG_STRAIN_WGSL, LogStrain, MATH_WGSL, PAIRS};
 use crate::tensor::{EIGEN_WGSL, Mat3, eigen_descending, mat3};
 use std::ops::Range;
 
@@ -115,6 +140,21 @@ use std::ops::Range;
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardeningSoil;
+
+/// The law for large deformation, with [`UpdatedLagrangian`](crate::UpdatedLagrangian); see
+/// [finite strain](self#finite-strain). For [`TotalLagrangian`](crate::TotalLagrangian) use
+/// [`PullBack`](crate::materials::PullBack). Parameters, initial stress and output are those
+/// of [`HardeningSoil`].
+///
+/// ```no_run
+/// # use prisma::{*, elements::*, materials::*};
+/// # fn f(plugins: &mut PluginManager) -> Result<()> {
+/// let soil = Solid::with_kinematics(Shape::Q8, UpdatedLagrangian, FiniteHardeningSoil)?;
+/// plugins.add(SolidPlugin::from(soil.reduced()?))?;            // "q8r_ul_hardening_soil"
+/// # Ok(()) }
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FiniteHardeningSoil;
 
 /// Parameters of [`HardeningSoil`]. Pressures and stiffnesses in the same unit.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,6 +188,10 @@ const NUM_PARAMETERS: usize = 11;
 /// History variables of the plastic shear strain and the preconsolidation pressure.
 const GAMMA: usize = 12;
 const PP: usize = 13;
+/// The same in finite strain, after the smallest pressure.
+const PRESSURE: usize = 6;
+const FINITE_GAMMA: usize = 7;
+const FINITE_PP: usize = 8;
 /// The elastic stiffness is not reduced further below this fraction of the pressure
 /// `pref + a`, so that soil in tension keeps some.
 const MIN_PRESSURE: f64 = 0.01;
@@ -208,9 +252,12 @@ impl HardeningSoilParameters {
         let name = ElementKernel::name(element).to_string();
         for e in elems {
             let mut states = Vec::new();
-            for x in element.integration_points(data, e) {
+            let points = element.integration_points(data, e);
+            let components = data.field(&format!("{name}_state"))?.spec.ncomp;
+            let finite = components == points.len() * (FINITE_PP + 1);
+            for x in points {
                 let s = stress(x);
-                let (p, _) = eigen_descending(&matrix(&s));
+                let (p, n) = eigen_descending(&matrix(&s));
                 // now, and under the largest pressure so far
                 let now = p.map(|p| point.a - p);
                 let largest = -p[2].min(0.0) * ocr;
@@ -222,8 +269,18 @@ impl HardeningSoilParameters {
                     )));
                 };
                 let pp = point.cap_size(now).max(point.cap_size(past)) - point.a;
-                states.extend(s);
-                states.extend([0.0; 6]);
+                if finite {
+                    // b_e - I of the elastic strain that belongs to the stress
+                    let b = (point.elastic_strain(p, now[0])).map(|e| (2.0 * e).exp_m1());
+                    let sum = |(r, c): (usize, usize)| {
+                        (0..3).map(|i| b[i] * n[i][r] * n[i][c]).sum::<f64>()
+                    };
+                    states.extend(PAIRS.map(sum));
+                    states.push(-p[0]);
+                } else {
+                    states.extend(s);
+                    states.extend([0.0; 6]);
+                }
                 states.extend([g1.max(g2), pp.max(0.0)]);
             }
             for suffix in ["_state", "_state_old"] {
@@ -423,13 +480,98 @@ fn hs_split(x: vec3<real>, vol: real, dev: real) -> vec3<real> {
     return dev * (x - vec3<real>(mean)) + vec3<real>(vol * mean);
 }
 
+struct HsUpdate {
+    x: vec3<real>,
+    t: mat3x3<real>,        // d x_i / d trial_j at [j][i]
+    by_j: vec3<real>,       // d x / d ln J, if K and G are divided by J
+    flow: real,
+    size: real,
+}
+// The stress update for the trial pressures, the smallest first
+fn hs_update(p: ptr<function, HsPar>, trial: vec3<real>, K: real, G: real, s: real, gamma: real, size0: real) -> HsUpdate {
+    var r = hs_shear(p, trial, K, G, s, gamma);
+    var size = size0;
+    var x = r.x;
+    var t = r.t;
+    var by_j = vec3<real>();
+    let ratio = 3.0 * G / (K * (*p)[9]);
+    var mu = real(0.0);
+    var lo = real(0.0);
+    var hi = real(-1.0);
+    // mu: flow of the cap. The first pass, with mu = 0, decides whether there is any.
+    for (var i = 0u; i < 80u; i++) {
+        let cv = 1.0 / (1.0 + mu);
+        let cd = 1.0 / (1.0 + ratio * mu);
+        if (i > 0u) { r = hs_shear(p, hs_split(trial, cv, cd), K * cv, G * cd, s, gamma); }
+        x = r.x;
+        let m = (x.x + x.y + x.z) / 3.0;
+        let dev = x - vec3<real>(m);
+        // size of the cap for its plastic volume
+        size = size0;
+        let volume = mu * m / K;
+        if (volume > 0.0) {
+            let z0 = size0 / (*p)[5];
+            let b = (*p)[10] / (*p)[5] * volume;
+            let k = 1.0 - (*p)[3];
+            if (k < 1e-3) { size = size0 * pl_exp(b); } else { size = (*p)[5] * hs_pow(hs_pow(z0, k) + k * b, 1.0 / k); }
+        }
+        let hard = (*p)[10] * hs_pow(max(size, real(0.0)) / (*p)[5], (*p)[3]);
+        let f = 1.5 * dot(dev, dev) / (*p)[9] + (m - size) * (m + size);
+        // derivative of the pressures by the trial pressures and by mu
+        t = mat3x3<real>();
+        for (var j = 0u; j < 3u; j++) {
+            var e = vec3<real>();
+            e[j] = 1.0;
+            t[j] = r.t * hs_split(e, cv, cd);
+        }
+        let dx = -(t * hs_split(x, real(1.0), ratio));
+        let c = 3.0 / (*p)[9] * dev + vec3<real>((2.0 * m - 2.0 * size * hard * mu / K) / 3.0);
+        let df = dot(c, dx) - 2.0 * size * hard * m / K;
+        if (i == 0u && !(f > 0.0 && m > 0.0)) { by_j = -(t * (x - trial)); break; }
+        if (f > 0.0) { lo = mu; } else { hi = mu; }
+        var next = mu - f / df;
+        if (hi < 0.0) {
+            if (!(next > lo && next < 1e6)) { next = 2.0 * lo + 1.0; }
+        } else if (!(next >= lo && next <= hi) || i % 8u == 7u) { next = 0.5 * (lo + hi); }
+        if (abs(next - mu) <= 4.0 * REAL_EPSILON * (REAL_EPSILON + mu) || i == 79u) {
+            let q = (transpose(t) * c) / df;
+            for (var j = 0u; j < 3u; j++) { t[j] -= dx * q[j]; }
+            by_j = dx * (2.0 * size * hard * volume / df) - t * (hs_split(x, 1.0 + mu, 1.0 + ratio * mu) - trial);
+            break;
+        }
+        mu = next;
+    }
+    return HsUpdate(x, t, by_j, r.flow, size);
+}
+
+fn hs_young(p: ptr<function, HsPar>, x0: real) -> real {
+    return (*p)[7] * pl_pow(max(x0 / (*p)[5], real(0.01)), (*p)[3]);
+}
+// Sine of the dilation angle for the state at the start of the increment
+fn hs_dilatancy(p: ptr<function, HsPar>, gamma: real, x0: real) -> real {
+    let n = (*p)[1] * hs_cone(p, gamma, x0).rho;
+    let sm = n / (2.0 + n);
+    return max((sm - (*p)[2]) / (1.0 - sm * (*p)[2]), real(0.0));
+}
+// (stress_i - stress_k) / (trial_i - trial_k) for k = i + 1, or the limit
+fn hs_secant(u: HsUpdate, trial: vec3<real>, i: u32) -> real {
+    let k = (i + 1u) % 3u;
+    let gap = abs(trial[i] - trial[k]);
+    if (gap > 8.0 * REAL_EPSILON * (abs(trial[i]) + abs(trial[k]))) { return min(abs(u.x[i] - u.x[k]) / gap, real(1.0)); }
+    return max(u.t[i][i] - u.t[k][i], real(0.0));
+}
+fn hs_parameters(mp: ptr<function, MaterialPoint>, p: ptr<function, HsPar>) -> bool {
+    for (var i = 0u; i < 11u; i++) { (*p)[i] = hardening_soil_get((*mp).elem, i); }
+    if ((*p)[5] > 0.0) { return true; }
+    for (var i = 0u; i < 6u; i++) { (*mp).stress[i] = -1.0 / max(min((*p)[5], real(0.0)), real(0.0)); }
+    return false;
+}
+"#;
+
+const SMALL_WGSL: &str = r#"
 fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     var p: HsPar;
-    for (var i = 0u; i < 11u; i++) { p[i] = hardening_soil_get((*mp).elem, i); }
-    if (!(p[5] > 0.0)) {
-        for (var i = 0u; i < 6u; i++) { (*mp).stress[i] = -1.0 / max(min(p[5], real(0.0)), real(0.0)); }
-        return;
-    }
+    if (!hs_parameters(mp, &p)) { return; }
     // elastic stiffness and dilatancy from the start of the increment
     let z = &(*mp).state;
     var a = mat3x3<real>(vec3<real>((*z)[0], (*z)[3], (*z)[5]), vec3<real>((*z)[3], (*z)[1], (*z)[4]),
@@ -438,13 +580,11 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     eigen_descending(&a);
     let start = p[0] - a[0][0];
     let gamma = (*z)[12];
-    let E = p[7] * hs_pow(max(start / p[5], real(0.01)), p[3]);
+    let E = hs_young(&p, start);
     let G = 0.5 * E / (1.0 + p[8]);
     let K = E / (3.0 * (1.0 - 2.0 * p[8]));
     let L = K - 2.0 * G / 3.0;
-    let nr = p[1] * hs_cone(&p, gamma, start).rho;
-    let sm = nr / (2.0 + nr);
-    let s = max((sm - p[2]) / (1.0 - sm * p[2]), real(0.0));
+    let s = hs_dilatancy(&p, gamma, start);
 
     // trial pressures
     var d: array<real, 6>;
@@ -455,57 +595,9 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     var n = eigen_descending(&a);
     let trial = vec3<real>(p[0]) - vec3<real>(a[0][0], a[1][1], a[2][2]);
 
-    var r = hs_shear(&p, trial, K, G, s, gamma);
-    let size0 = (*z)[13] + p[0];
-    var size = size0;
-    var x = r.x;
-    var t = r.t;
-    let ratio = 3.0 * G / (K * p[9]);
-    var mu = real(0.0);
-    var lo = real(0.0);
-    var hi = real(-1.0);
-    // mu: flow of the cap. The first pass, with mu = 0, decides whether there is any.
-    for (var i = 0u; i < 80u; i++) {
-        let cv = 1.0 / (1.0 + mu);
-        let cd = 1.0 / (1.0 + ratio * mu);
-        if (i > 0u) { r = hs_shear(&p, hs_split(trial, cv, cd), K * cv, G * cd, s, gamma); }
-        x = r.x;
-        let m = (x.x + x.y + x.z) / 3.0;
-        let dev = x - vec3<real>(m);
-        // size of the cap for its plastic volume
-        size = size0;
-        let volume = mu * m / K;
-        if (volume > 0.0) {
-            let z0 = size0 / p[5];
-            let b = p[10] / p[5] * volume;
-            let k = 1.0 - p[3];
-            if (k < 1e-3) { size = size0 * pl_exp(b); } else { size = p[5] * hs_pow(hs_pow(z0, k) + k * b, 1.0 / k); }
-        }
-        let hard = p[10] * hs_pow(max(size, real(0.0)) / p[5], p[3]);
-        let f = 1.5 * dot(dev, dev) / p[9] + (m - size) * (m + size);
-        // derivative of the pressures by the trial pressures and by mu
-        t = mat3x3<real>();
-        for (var j = 0u; j < 3u; j++) {
-            var e = vec3<real>();
-            e[j] = 1.0;
-            t[j] = r.t * hs_split(e, cv, cd);
-        }
-        let dx = -(t * hs_split(x, real(1.0), ratio));
-        let c = 3.0 / p[9] * dev + vec3<real>((2.0 * m - 2.0 * size * hard * mu / K) / 3.0);
-        let df = dot(c, dx) - 2.0 * size * hard * m / K;
-        if (i == 0u && !(f > 0.0 && m > 0.0)) { break; }
-        if (f > 0.0) { lo = mu; } else { hi = mu; }
-        var next = mu - f / df;
-        if (hi < 0.0) {
-            if (!(next > lo && next < 1e6)) { next = 2.0 * lo + 1.0; }
-        } else if (!(next >= lo && next <= hi) || i % 8u == 7u) { next = 0.5 * (lo + hi); }
-        if (abs(next - mu) <= 4.0 * REAL_EPSILON * (REAL_EPSILON + mu) || i == 79u) {
-            let q = (transpose(t) * c) / df;
-            for (var j = 0u; j < 3u; j++) { t[j] -= dx * q[j]; }
-            break;
-        }
-        mu = next;
-    }
+    var u = hs_update(&p, trial, K, G, s, gamma, (*z)[13] + p[0]);
+    let x = u.x;
+    let t = u.t;
 
     // derivative of the principal stresses by the strains, and back to the axes of the model
     var rows = array<u32, 6>(0u, 1u, 2u, 0u, 1u, 0u);
@@ -515,9 +607,7 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     for (var i = 0u; i < 3u; i++) { for (var c = 0u; c < 6u; c++) { md[i][c] = n[i][rows[c]] * n[i][cols[c]]; } }
     for (var i = 0u; i < 3u; i++) {
         let l = (i + 1u) % 3u;
-        let gap = abs(trial[i] - trial[l]);
-        var shear = G * max(t[i][i] - t[l][i], real(0.0));      // for equal trial stresses
-        if (gap > 8.0 * REAL_EPSILON * (abs(trial[i]) + abs(trial[l]))) { shear = G * min(abs(x[i] - x[l]) / gap, real(1.0)); }
+        let shear = G * hs_secant(u, trial, i);
         for (var q = 0u; q < 6u; q++) {
             let mo = n[i][rows[q]] * n[l][cols[q]] + n[l][rows[q]] * n[i][cols[q]];
             (*mp).stress[q] += (p[0] - x[i]) * md[i][q];
@@ -533,8 +623,51 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
         (*mp).state[i] = (*mp).stress[i];
         (*mp).state[6u + i] = (*mp).strain[i];
     }
-    (*mp).state[12] = gamma + r.flow;
-    (*mp).state[13] = size - p[0];
+    (*mp).state[12] = gamma + u.flow;
+    (*mp).state[13] = u.size - p[0];
+}
+"#;
+
+const FINITE_WGSL: &str = r#"
+fn constitutive_law(mp: ptr<function, MaterialPoint>) {
+    var p: HsPar;
+    if (!hs_parameters(mp, &p)) { return; }
+    let e = ls_trial(mp);
+    if (!e.valid) { return; }
+    // elastic stiffness and dilatancy from the start of the increment
+    let start = (*mp).state[6] + p[0];
+    let gamma = (*mp).state[7];
+    let nu = p[8];
+    let E = hs_young(&p, start);
+    let G = 0.5 * E / (1.0 + nu);
+    let K = E / (3.0 * (1.0 - 2.0 * nu));
+    let L = K - 2.0 * G / 3.0;
+    let s = hs_dilatancy(&p, gamma, start);
+
+    // Cauchy stress
+    let ji = 1.0 / e.j;
+    let old = (2.0 * G * e.eps + vec3<real>(L * (e.eps.x + e.eps.y + e.eps.z))) * ji;
+    let trial = vec3<real>(p[0]) - old;
+    var u = hs_update(&p, trial, K * ji, G * ji, s, gamma, (*mp).state[8] + p[0]);
+    let tau = (vec3<real>(p[0]) - u.x) * e.j;
+    // derivative of tau by the elastic trial strains, which also change J
+    let sum = u.t[0] + u.t[1] + u.t[2];
+    let all = L * sum + tau - e.j * (u.t * old + u.by_j);
+    var d: mat3x3<real>;
+    var shear: vec3<real>;
+    for (var i = 0u; i < 3u; i++) {
+        d[i] = 2.0 * G * u.t[i] + all;
+        shear[i] = G * hs_secant(u, trial, i);
+    }
+    ls_output(mp, e, tau, d, shear);
+
+    // the elastic strain that gives this stress with the stiffness of the next increment
+    let En = hs_young(&p, u.x.x);
+    let next = ((1.0 + nu) * tau - vec3<real>(nu * (tau.x + tau.y + tau.z))) / En;
+    ls_flow(mp, e, e.eps - next);
+    (*mp).state[6] = u.x.x - p[0];
+    (*mp).state[7] = gamma + u.flow;
+    (*mp).state[8] = u.size - p[0];
 }
 "#;
 
@@ -591,7 +724,46 @@ struct Return {
     flow: f64,
 }
 
+/// Result of the stress update.
+struct Update {
+    /// Pressures and their derivative by the trial ones.
+    x: Vec3,
+    t: Mat3,
+    /// Derivative of the pressures by `ln J`, if the elastic moduli are divided by `J`.
+    by_j: Vec3,
+    /// Increment of the plastic shear strain.
+    flow: f64,
+    /// Size of the cap.
+    size: f64,
+}
+
+impl Update {
+    /// `(s_i - s_l) / (trial_i - trial_l)` of the stresses for `l = i + 1`, or its limit.
+    fn secant(&self, trial: Vec3, i: usize) -> f64 {
+        let l = (i + 1) % 3;
+        let gap = (trial[i] - trial[l]).abs();
+        match gap > 8.0 * f64::EPSILON * (trial[i].abs() + trial[l].abs()) {
+            true => ((self.x[i] - self.x[l]).abs() / gap).min(1.0),
+            false => (self.t[i][i] - self.t[i][l]).max(0.0),
+        }
+    }
+}
+
 impl Point {
+    /// Young's modulus for the smallest pressure `x0`.
+    fn young(&self, x0: f64) -> f64 {
+        self.eur * (x0 / self.pref).max(MIN_PRESSURE).powf(self.m)
+    }
+    /// Bulk and shear modulus.
+    fn moduli(&self, young: f64) -> (f64, f64) {
+        let nu = self.nu;
+        (young / (3.0 * (1.0 - 2.0 * nu)), 0.5 * young / (1.0 + nu))
+    }
+    /// Principal elastic strains for the principal stresses, at the smallest pressure `x0`.
+    fn elastic_strain(&self, stress: Vec3, x0: f64) -> Vec3 {
+        let (young, sum) = (self.young(x0), stress.iter().sum::<f64>());
+        stress.map(|s| ((1.0 + self.nu) * s - self.nu * sum) / young)
+    }
     fn values(&self) -> [f64; NUM_PARAMETERS] {
         [
             self.a,
@@ -786,22 +958,29 @@ impl Point {
         (size, self.h * (size / self.pref).powf(self.m))
     }
 
-    /// Pressures for the trial ones, their derivative, the increment of the plastic shear
-    /// strain and the new size of the cap.
-    fn update(&self, trial: Vec3, k: f64, g: f64, s: f64, old: (f64, f64)) -> (Return, f64) {
+    /// For the trial pressures, the smallest first, and the old plastic shear strain and size
+    /// of the cap.
+    fn update(&self, trial: Vec3, k: f64, g: f64, s: f64, old: (f64, f64)) -> Update {
         let (gamma, size0) = old;
         let ratio = 3.0 * g / (k * self.alpha2);
         let (mut mu, mut lo, mut hi) = (0.0, 0.0, f64::INFINITY);
         // mu: flow of the cap. The first pass, with mu = 0, decides whether there is any.
         for i in 0.. {
             let (cv, cd) = (1.0 / (1.0 + mu), 1.0 / (1.0 + ratio * mu));
-            let mut r = self.shear(split(trial, cv, cd), k * cv, g * cd, s, gamma);
+            let r = self.shear(split(trial, cv, cd), k * cv, g * cd, s, gamma);
             let m = mean(r.x);
             let dev = r.x.map(|x| x - m);
             let (size, hard) = self.harden(size0, mu * m / k);
             let f = 1.5 * dot(dev, dev) / self.alpha2 + (m - size) * (m + size);
             if i == 0 && !(f > 0.0 && m > 0.0) {
-                return (r, size);
+                let given = [0, 1, 2].map(|i| trial[i] - r.x[i]);
+                return Update {
+                    x: r.x,
+                    t: r.t,
+                    by_j: r.t.map(|row| dot(row, given)),
+                    flow: r.flow,
+                    size,
+                };
             }
             // derivative of the pressures by the trial pressures and by mu
             let t = r.t.map(|row| split(row, cv, cd));
@@ -825,8 +1004,17 @@ impl Point {
             }
             if (next - mu).abs() <= 4.0 * f64::EPSILON * (f64::EPSILON + mu) || i == 79 {
                 let q = [0, 1, 2].map(|j| (0..3).map(|i| c[i] * t[i][j]).sum::<f64>() / df);
-                r.t = mat3(|i, j| t[i][j] - dx[i] * q[j]);
-                return (r, size);
+                let t = mat3(|i, j| t[i][j] - dx[i] * q[j]);
+                let back = split(r.x, 1.0 + mu, 1.0 + ratio * mu);
+                let given = [0, 1, 2].map(|i| trial[i] - back[i]);
+                let cap = 2.0 * size * hard * (mu * m / k) / df;
+                return Update {
+                    x: r.x,
+                    t,
+                    by_j: [0, 1, 2].map(|i| dot(t[i], given) + dx[i] * cap),
+                    flow: r.flow,
+                    size,
+                };
             }
             mu = next;
         }
@@ -851,7 +1039,7 @@ impl ConstitutiveLaw for HardeningSoil {
         ]
     }
     fn wgsl(&self) -> String {
-        format!("{EIGEN_WGSL}{MATH_WGSL}{WGSL}")
+        format!("{EIGEN_WGSL}{MATH_WGSL}{WGSL}{SMALL_WGSL}")
     }
     fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
         Some(self)
@@ -869,9 +1057,7 @@ impl CpuConstitutiveLaw for HardeningSoil {
         let (gamma, pp) = (mp.state[GAMMA], mp.state[PP]);
         let old = matrix(&mp.state[..6]);
         let start = point.a - eigen_descending(&old).0[0];
-        let young = point.eur * (start / point.pref).max(MIN_PRESSURE).powf(point.m);
-        let g = 0.5 * young / (1.0 + point.nu);
-        let k = young / (3.0 * (1.0 - 2.0 * point.nu));
+        let (k, g) = point.moduli(point.young(start));
         let lame = k - 2.0 * g / 3.0;
         let s = point.dilatancy(point.cone(gamma, start).rho);
 
@@ -883,7 +1069,7 @@ impl CpuConstitutiveLaw for HardeningSoil {
             old[i][j] + 2.0 * g * de[i][j] + if i == j { volume } else { 0.0 }
         }));
         let trial = p.map(|p| point.a - p);
-        let (r, size) = point.update(trial, k, g, s, (gamma, pp + point.a));
+        let r = point.update(trial, k, g, s, (gamma, pp + point.a));
 
         // derivative of the principal stresses by the strains, and back to the axes of the
         // model: n_i n_i, and n_i n_l + n_l n_i for l = i + 1
@@ -892,11 +1078,7 @@ impl CpuConstitutiveLaw for HardeningSoil {
             let l = (i + 1) % 3;
             let mo = PAIRS.map(|(r, c)| n[i][r] * n[l][c] + n[l][r] * n[i][c]);
             let sum: f64 = r.t[i].iter().sum();
-            let gap = (trial[i] - trial[l]).abs();
-            let shear = match gap > 8.0 * f64::EPSILON * (trial[i].abs() + trial[l].abs()) {
-                true => g * ((r.x[i] - r.x[l]).abs() / gap).min(1.0),
-                false => g * (r.t[i][i] - r.t[i][l]).max(0.0), // the limit
-            };
+            let shear = g * r.secant(trial, i);
             for q in 0..6 {
                 mp.stress[q] += (point.a - r.x[i]) * md[i][q];
                 for c in 0..6 {
@@ -910,6 +1092,71 @@ impl CpuConstitutiveLaw for HardeningSoil {
         mp.state[..6].copy_from_slice(&mp.stress);
         mp.state[6..12].copy_from_slice(&mp.strain);
         mp.state[GAMMA] = gamma + r.flow;
-        mp.state[PP] = size - point.a;
+        mp.state[PP] = r.size - point.a;
+    }
+}
+
+impl ConstitutiveLaw for FiniteHardeningSoil {
+    fn name(&self) -> &str {
+        "hardening_soil"
+    }
+    fn accepts(&self, measure: StrainMeasure) -> bool {
+        measure == StrainMeasure::Almansi
+    }
+    fn fields(&self) -> Vec<FieldSpec> {
+        HardeningSoil.fields()
+    }
+    fn num_state(&self) -> usize {
+        FINITE_PP + 1
+    }
+    fn averages(&self) -> Vec<(&str, usize)> {
+        vec![
+            ("plastic_shear_strain", FINITE_GAMMA),
+            ("preconsolidation_pressure", FINITE_PP),
+        ]
+    }
+    fn wgsl(&self) -> String {
+        format!("{EIGEN_WGSL}{MATH_WGSL}{LOG_STRAIN_WGSL}{WGSL}{FINITE_WGSL}")
+    }
+    fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
+        Some(self)
+    }
+}
+
+impl CpuConstitutiveLaw for FiniteHardeningSoil {
+    fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint) {
+        let Some(point) = Point::new(data, mp.elem) else {
+            mp.stress = [f64::NEG_INFINITY; 6];
+            return;
+        };
+        let Some(e) = LogStrain::trial(mp) else {
+            return;
+        };
+        // elastic stiffness and dilatancy from the start of the increment
+        let (gamma, pp) = (mp.state[FINITE_GAMMA], mp.state[FINITE_PP]);
+        let start = mp.state[PRESSURE] + point.a;
+        let (k, g) = point.moduli(point.young(start));
+        let lame = k - 2.0 * g / 3.0;
+        let s = point.dilatancy(point.cone(gamma, start).rho);
+
+        // Cauchy stress
+        let volume = lame * e.strain.iter().sum::<f64>();
+        let old = e.strain.map(|e_i| (2.0 * g * e_i + volume) / e.j);
+        let trial = old.map(|p| point.a - p);
+        let r = point.update(trial, k / e.j, g / e.j, s, (gamma, pp + point.a));
+        let tau = r.x.map(|x| e.j * (point.a - x));
+        // derivative of tau by the elastic trial strains, which also change J
+        let t = mat3(|i, j| {
+            let sum: f64 = r.t[i].iter().sum();
+            2.0 * g * r.t[i][j] + lame * sum + tau[i] - e.j * (dot(r.t[i], old) + r.by_j[i])
+        });
+        e.output(mp, tau, &t, [0, 1, 2].map(|i| g * r.secant(trial, i)));
+
+        // the elastic strain that gives this stress with the stiffness of the next increment
+        let next = point.elastic_strain(tau, r.x[0]);
+        e.flow(&mut mp.state, [0, 1, 2].map(|i| e.strain[i] - next[i]));
+        mp.state[PRESSURE] = r.x[0] - point.a;
+        mp.state[FINITE_GAMMA] = gamma + r.flow;
+        mp.state[FINITE_PP] = r.size - point.a;
     }
 }

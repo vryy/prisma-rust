@@ -115,7 +115,7 @@ pub mod materials {
     pub mod st_venant_kirchhoff;
     pub mod viscosity;
     pub use gurson::{Gtn, GtnParameters};
-    pub use hardening_soil::{HardeningSoil, HardeningSoilParameters};
+    pub use hardening_soil::{FiniteHardeningSoil, HardeningSoil, HardeningSoilParameters};
     pub use linear_elastic::LinearElastic;
     pub use mohr_coulomb::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
     pub use neo_hookean::NeoHookean;

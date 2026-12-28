@@ -1204,9 +1204,15 @@ fn hardening_soil_needs_a_consistent_deck() {
     );
     let steep = INITIAL.replace("0.4264235636489539", "0.1");
     build_fails(&soil_deck(SOIL, &steep, FIRST), "exceeds the strength");
-    let nlgeom =
-        soil_deck(SOIL, INITIAL, FIRST).replace("*STEP\n*STATIC", "*STEP, NLGEOM\n*STATIC");
-    build_fails(&nlgeom, "small strain only");
+    // small strain, or updated Lagrangian with NLGEOM
+    for (step, kernel) in [
+        ("", "hex8_hardening_soil"),
+        (", NLGEOM", "hex8_ul_hardening_soil"),
+    ] {
+        let deck = soil_deck(SOIL, INITIAL, FIRST);
+        let deck = deck.replace("*STEP\n*STATIC", &format!("*STEP{step}\n*STATIC"));
+        assert_eq!(build(&deck).data.blocks[0].kernels[0], kernel);
+    }
     let modes = soil_deck(SOIL, INITIAL, FIRST).replace("TYPE=C3D8,", "TYPE=C3D8I,");
     build_fails(&modes, "incompatible modes");
     // with cohesion soil may start without stress

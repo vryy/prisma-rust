@@ -4,7 +4,7 @@
 
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::{HardeningSoil, HardeningSoilParameters};
+use prisma::materials::{FiniteHardeningSoil, HardeningSoil, HardeningSoilParameters, PullBack};
 use prisma::newton::Criterion;
 use prisma::statics::{Statics, StaticsOptions, solve_ilu_gmres};
 use prisma::*;
@@ -502,7 +502,13 @@ fn update_converges_with_the_increments() {
 
 // --------------------------------------------------------------- in elements ---
 
-fn elements() -> [Solid; 5] {
+fn updated(shape: Shape) -> Solid {
+    Solid::with_kinematics(shape, UpdatedLagrangian, FiniteHardeningSoil).unwrap()
+}
+fn total(shape: Shape) -> Solid {
+    Solid::with_kinematics(shape, TotalLagrangian, PullBack(FiniteHardeningSoil)).unwrap()
+}
+fn elements() -> [Solid; 8] {
     let solid = |shape| Solid::new(shape, HardeningSoil);
     [
         solid(Shape::H8),
@@ -510,6 +516,9 @@ fn elements() -> [Solid; 5] {
         solid(Shape::T10),
         solid(Shape::Q8).reduced().unwrap(),
         solid(Shape::Q8).reduced().unwrap().axisymmetric().unwrap(),
+        updated(Shape::H8),
+        updated(Shape::Q8).reduced().unwrap(),
+        total(Shape::Q8).reduced().unwrap(),
     ]
 }
 /// Isotropic, so that nothing depends on the orientation of the element.
@@ -567,7 +576,8 @@ fn stiffness_is_consistent() {
 #[test]
 fn initial_stress_is_in_equilibrium_with_the_weight() {
     let soil = sand();
-    for element in elements().into_iter().take(4) {
+    let axisymmetric = |e: &Solid| ElementKernel::name(e).contains("_ax_");
+    for element in elements().into_iter().filter(|e| !axisymmetric(e)) {
         let shape = element.shape();
         let (dim, up) = (shape.dim(), shape.dim() - 1);
         let (mut data, plugins, name) = model(element.clone(), [2, 2, 2], 0.0, soil);
@@ -694,6 +704,210 @@ fn newton_converges_quadratically() {
     }
     let last = stresses[9] - stresses[8];
     assert!(last < 0.0 && last / stresses[0] < 0.5, "{stresses:?}");
+}
+
+// ----------------------------------------------------------- large deformation ---
+
+/// Displacement for a deformation gradient (rows), added to nothing.
+fn set_gradient(data: &mut GlobalData, f: [[f64; 3]; 3]) {
+    let dim = data.ndof_per_node;
+    for n in 0..data.num_nodes() {
+        let x: Vec<f64> = (0..dim).map(|c| data.coords().get(n, c)).collect();
+        for i in 0..dim {
+            let y: f64 = (0..dim).map(|j| f[i][j] * x[j]).sum();
+            let d = data.dof(n, i);
+            data.field_mut(names::DISPLACEMENT).unwrap().data[d] = y - x[i];
+        }
+    }
+}
+fn stress(data: &GlobalData) -> Vec<f64> {
+    data.field("stress").unwrap().entity(0).to_vec()
+}
+fn block(
+    element: Solid,
+    soil: HardeningSoilParameters,
+    s: [f64; 6],
+) -> (GlobalData, PluginManager) {
+    let (mut data, plugins, _) = model(element.clone(), [1; 3], 0.0, soil);
+    (soil.set_initial_stress(&mut data, &element, 0..1, 1.0, |_| s)).unwrap();
+    (data, plugins)
+}
+
+/// For small strain the finite strain law is the other one, up to the strain and to the ratio of
+/// initial stress to stiffness: volume and rotation change the stress that is there already.
+#[test]
+fn finite_strain_agrees_for_small_strain() {
+    for soil in soils() {
+        let k = soil.k0_nc;
+        let s = [-80.0 * k, -80.0, -80.0 * k, 0.0, 0.0, 0.0];
+        let mut errors = Vec::new();
+        for scale in [1e-3, 1e-4, 1e-5] {
+            let run = |element: Solid| {
+                let (mut data, plugins) = block(element, soil, s);
+                for i in 1..=5 {
+                    let e = scale * i as f64;
+                    let f = [
+                        [1.0 + 0.4 * e, 0.3 * e, 0.0],
+                        [0.5 * e, 1.0 - 1.5 * e, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ];
+                    set_gradient(&mut data, f);
+                    cpu::assemble(&mut data, &plugins).unwrap();
+                    commit(&mut data, &plugins);
+                }
+                stress(&data)
+                    .iter()
+                    .zip(s)
+                    .map(|(a, b)| a - b)
+                    .collect::<Vec<_>>()
+            };
+            let small = run(Solid::new(Shape::H8, HardeningSoil));
+            errors.push(rel_err(&run(updated(Shape::H8)), &small));
+        }
+        eprintln!("{errors:?}");
+        let limit = 80.0 / (soil.e50 * 0.5);
+        assert!(errors[0] < 0.03 && errors[2] < limit, "{errors:?} {limit}");
+    }
+}
+
+/// `K` against finite differences and both formulations against each other, for strains of
+/// tens of percent in few increments, with rotation.
+#[test]
+fn large_deformation_is_consistent() {
+    for soil in soils() {
+        let mut results: Vec<(Vec<f64>, Vec<f64>)> = Vec::new();
+        for element in [updated(Shape::H8), total(Shape::H8)] {
+            let (mut data, plugins, name) = model(element.clone(), [2, 1, 1], 0.05, soil);
+            start(&mut data, &element, soil);
+            for step in 1..=3 {
+                let e = 0.12 * step as f64;
+                let (s, c) = (2.0 * e).sin_cos();
+                let (a, b) = (1.0 + 0.8 * e, 1.0 - e);
+                set_gradient(
+                    &mut data,
+                    [
+                        [c * a, -s * b, 0.2 * e],
+                        [s * a, c * b, 0.0],
+                        [0.0, 0.1 * e, 1.0],
+                    ],
+                );
+                deform(&mut data, 0.02, 100 * step);
+                let (k, r) = cpu::assemble(&mut data, &plugins).unwrap();
+                let h = 1e-7;
+                let mut err = 0.0f64;
+                for j in 0..data.num_dofs() {
+                    let r = |s: f64| {
+                        let mut d = data.clone();
+                        d.field_mut(names::DISPLACEMENT).unwrap().data[j] += s * h;
+                        cpu::assemble(&mut d, &plugins).unwrap().1
+                    };
+                    let (p, m) = (r(1.0), r(-1.0));
+                    for i in 0..data.num_dofs() {
+                        let kij = k.pattern.find(i, j).map_or(0.0, |s| k.values[s]);
+                        err = err.max(((p[i] - m[i]) / (2.0 * h) - kij).abs());
+                    }
+                }
+                err /= max_abs(&k.values);
+                eprintln!("{name} {step}: {err:.1e}");
+                assert!(err < 1e-5, "{name} {step}: {err:e}");
+                results.push((k.values, r));
+                commit(&mut data, &plugins);
+            }
+        }
+        for i in 0..3 {
+            let (u, t) = (&results[i], &results[3 + i]);
+            assert!(rel_err(&t.0, &u.0) < 1e-9 && rel_err(&t.1, &u.1) < 1e-9);
+        }
+    }
+}
+
+/// A rotation turns the stress with it, whatever the increment, and nothing yields. Then the
+/// material goes on as if it had not been turned.
+#[test]
+fn rotation_turns_the_stress() {
+    let soil = sand();
+    let s = [-50.0, -100.0, -55.0, 0.0, 0.0, 0.0];
+    let turn = |s: &[f64], c: f64, n: f64| {
+        // R s R^T about z
+        let (a, b, t) = (s[0], s[1], s[3]);
+        [
+            c * c * a + n * n * b - 2.0 * c * n * t,
+            n * n * a + c * c * b + 2.0 * c * n * t,
+            s[2],
+            c * n * (a - b) + (c * c - n * n) * t,
+        ]
+    };
+    let stretch = [[1.02, 0.01, 0.0], [0.0, 0.97, 0.0], [0.0, 0.0, 1.0]];
+    let (mut data, plugins) = block(updated(Shape::H8), soil, s);
+    set_gradient(&mut data, stretch);
+    cpu::assemble(&mut data, &plugins).unwrap();
+    let straight = stress(&data);
+    for increments in [1, 7] {
+        let (mut data, plugins) = block(updated(Shape::H8), soil, s);
+        let (n, c) = 1.1f64.sin_cos();
+        for i in 1..=increments {
+            let (n, c) = (1.1 * i as f64 / increments as f64).sin_cos();
+            set_gradient(&mut data, [[c, -n, 0.0], [n, c, 0.0], [0.0, 0.0, 1.0]]);
+            cpu::assemble(&mut data, &plugins).unwrap();
+            assert!(rel_err(&stress(&data)[..4], &turn(&s, c, n)) < 1e-9);
+            commit(&mut data, &plugins);
+        }
+        let f = |i: usize, j: usize| {
+            let r = [[c, -n, 0.0], [n, c, 0.0], [0.0, 0.0, 1.0]];
+            (0..3).map(|k| r[i][k] * stretch[k][j]).sum::<f64>()
+        };
+        set_gradient(&mut data, [0, 1, 2].map(|i| [0, 1, 2].map(|j| f(i, j))));
+        cpu::assemble(&mut data, &plugins).unwrap();
+        assert!(rel_err(&stress(&data)[..4], &turn(&straight, c, n)) < 1e-8);
+    }
+}
+
+/// Triaxial test up to a third of the height: the true stress at failure is that of Mohr and
+/// Coulomb, and the volume grows with the logarithmic plastic strain.
+#[test]
+fn triaxial_test_in_finite_strain() {
+    for soil in soils() {
+        let p = 100.0;
+        let (mut data, plugins) = block(updated(Shape::H8), soil, [-p, -p, -p, 0.0, 0.0, 0.0]);
+        let mut volumes = Vec::new();
+        let n = 200;
+        for i in 1..=n {
+            let z = (-0.4 * i as f64 / n as f64).exp();
+            // side stretch for a constant pressure
+            let (mut lo, mut hi) = (0.8, 1.6);
+            for _ in 0..60 {
+                let side = 0.5 * (lo + hi);
+                set_gradient(
+                    &mut data,
+                    [[side, 0.0, 0.0], [0.0, side, 0.0], [0.0, 0.0, z]],
+                );
+                cpu::assemble(&mut data, &plugins).unwrap();
+                if stress(&data)[0] > -p {
+                    hi = side
+                } else {
+                    lo = side
+                }
+            }
+            commit(&mut data, &plugins);
+            let gamma = data.field("plastic_shear_strain").unwrap().data[0];
+            volumes.push((2.0 * lo.ln() + z.ln(), gamma));
+        }
+        let phi = soil.friction_angle.to_radians().sin();
+        let m = (1.0 + phi) / (1.0 - phi);
+        close(
+            -stress(&data)[2],
+            m * p + 2.0 * soil.cohesion * m.sqrt(),
+            1e-6,
+        );
+        let (a, b) = (volumes[n - 20], volumes[n - 1]);
+        let sin_psi = soil.dilation_angle.to_radians().sin();
+        // the elastic volume changes a little, as it goes with the Kirchhoff stress
+        let ratio = (b.0 - a.0) / (b.1 - a.1);
+        assert!(
+            (ratio - sin_psi).abs() < 2e-3 + 0.01 * sin_psi,
+            "{ratio} {sin_psi}"
+        );
+    }
 }
 
 // --------------------------------------------------------------------- GPU ---

@@ -12,9 +12,9 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
 use crate::materials::{
-    FiniteMohrCoulomb, FlowStress, Gtn, GtnParameters, HardeningSoil, HardeningSoilParameters,
-    IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic, MetalPlasticity,
-    MohrCoulomb, MohrCoulombParameters, NeoHookean, StVenantKirchhoff,
+    FiniteHardeningSoil, FiniteMohrCoulomb, FlowStress, Gtn, GtnParameters, HardeningSoil,
+    HardeningSoilParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic,
+    MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean, StVenantKirchhoff,
 };
 use crate::plugin::{Plugin, PluginManager};
 use crate::plugins::VonMisesPlugin;
@@ -103,7 +103,7 @@ pub enum Law {
     Elastic { young: f64, poisson: f64 },
     /// [`NeoHookean`], finite strain only.
     NeoHooke { young: f64, poisson: f64 },
-    /// [`HardeningSoil`], small strain only. `ocr` is the largest pressure so far over the
+    /// [`HardeningSoil`], or [`FiniteHardeningSoil`] with `nlgeom`. `ocr` is the largest pressure so far over the
     /// initial one; it needs an [`InitialStress`].
     HardeningSoil {
         soil: HardeningSoilParameters,
@@ -330,7 +330,10 @@ fn solid(
         (Law::Elastic { .. }, None, true) => {
             Solid::with_kinematics(shape, UpdatedLagrangian, StVenantKirchhoff::Spatial)
         }
-        (Law::HardeningSoil { .. }, None, _) => Ok(Solid::new(shape, HardeningSoil)),
+        (Law::HardeningSoil { .. }, None, _) => match nlgeom {
+            false => Ok(Solid::new(shape, HardeningSoil)),
+            true => Solid::with_kinematics(shape, UpdatedLagrangian, FiniteHardeningSoil),
+        },
         (Law::NeoHooke { .. }, None, _) => {
             Solid::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)
         }
@@ -489,11 +492,6 @@ impl Model {
                 }
                 Law::HardeningSoil { soil, .. } => (soil.eur, soil.poisson_ur),
             };
-            if matches!(law, Law::HardeningSoil { .. }) && nlgeom {
-                return err(format!(
-                    "material '{name}': hardening soil is for small strain only (NLGEOM=NO)"
-                ));
-            }
             if matches!(law, Law::NeoHooke { .. }) && !nlgeom {
                 return err(format!(
                     "material '{name}': the neo-Hookean material needs finite strain (NLGEOM)"

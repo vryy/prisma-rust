@@ -21,6 +21,14 @@
 //!
 //! with the surcharge `p`. With less dilation soil carries a little less, and with weight more.
 //!
+//! **Large deformation** (`--updated-lagrangian` or `--total-lagrangian`). The solution above is
+//! for small strain. With large deformation the pressure does not become constant, because
+//! the footing sinks into the soil and pushes up the ground beside it. Hardening soil needs a
+//! large settlement to fail, so this matters more than for `strip_footing`. The pressure and the
+//! surcharge refer to the undeformed area. Beyond the default settlement the run can stop with an
+//! error, at 300 to 500 mm: the surcharge pushes on the soft element beside the edge of the
+//! footing until it folds over. With `--surcharge 0`, `--rough` or `--shape q4` it goes on to 1000 mm.
+//!
 //! The model is one half of the ground in plane strain, 6 footing widths to the side and
 //! 4 deep, with rollers at the sides and a fixed base. The settlement of the footing is
 //! prescribed. An increment that does not converge is halved. The stiffness for unloading
@@ -45,6 +53,7 @@
 //! | `--ocr <ratio>` | largest vertical pressure in the past over the present one | 1 |
 //! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 200, 100 |
 //! | `--unload` | unload to a fifth of the pressure at half the settlement, then go on | |
+//! | `--small-strain`, `--updated-lagrangian`, `--total-lagrangian` | the last two are for large deformation, `NLGEOM` in input files, and give the same pressure; `stress` is the Cauchy or the second Piola-Kirchhoff stress | small strain |
 //! | `--shape <name>` | shape functions, as for `strip_footing` | `q8r` |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
@@ -64,15 +73,23 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/lagrangian.rs"]
+mod lagrangian;
 
 use amg_pcg::Solver;
-use prisma::elements::{Shape, Solid, SolidPlugin};
+use lagrangian::Strain;
+use prisma::elements::{Integration, Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::{HardeningSoil, HardeningSoilParameters};
+use prisma::materials::{FiniteHardeningSoil, HardeningSoil, HardeningSoilParameters};
+use prisma::model::{
+    ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Material, Section, Step,
+    StressField,
+};
 use prisma::newton::Criterion;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 /// Footing width and size of the ground, m.
@@ -123,7 +140,7 @@ fn arguments() -> Result<usize> {
     while let Some(a) = args.next() {
         if OPTIONS.contains(&a.as_str()) {
             args.next();
-        } else if !FLAGS.contains(&a.as_str()) {
+        } else if !FLAGS.contains(&a.as_str()) && !Strain::FLAGS.contains(&a.as_str()) {
             cells = (a.parse().ok().filter(|&n| n > 0))
                 .ok_or_else(|| Error::Input(format!("unknown argument '{a}'")))?;
         }
@@ -142,7 +159,7 @@ fn option(name: &str, default: f64) -> Result<f64> {
     (value.filter(|v| *v >= 0.0))
         .ok_or_else(|| Error::Input(format!("{name} needs a number that is not negative")))
 }
-fn element() -> Result<(Solid, Shape)> {
+fn element(strain: Strain) -> Result<(Solid, Shape)> {
     let mut args = std::env::args().skip_while(|a| a != "--shape");
     let name = match args.next() {
         None => "q8r".to_string(),
@@ -160,7 +177,10 @@ fn element() -> Result<(Solid, Shape)> {
         "t10" => Shape::T10,
         _ => return Err(Error::Input(format!("--shape: unknown element '{name}'"))),
     };
-    let e = Solid::new(shape, HardeningSoil);
+    let e = match strain.is_small() {
+        true => strain.solid(shape, HardeningSoil)?,
+        false => strain.solid(shape, FiniteHardeningSoil)?,
+    };
     let e = match &name[base.len()..] {
         "" => e,
         "r" => e.reduced()?,
@@ -194,31 +214,15 @@ fn bearing_capacity(friction_angle: f64) -> (f64, f64) {
     ((nq - 1.0) / phi.tan(), nq)
 }
 
-/// The element of an input file.
-fn deck_type(shape: Shape, kernel: &str) -> Result<&'static str> {
-    Ok(
-        match (
-            shape,
-            kernel.starts_with("q8r") || kernel.starts_with("q9r"),
-        ) {
-            (Shape::Q4, _) => "CPE4",
-            (Shape::Q8, false) => "CPE8",
-            (Shape::Q8, true) => "CPE8R",
-            (Shape::Q9, false) => "CPE9",
-            (Shape::Q9, true) => "CPE9R",
-            _ => return Err(Error::Input("--inp needs a 2-D --shape".into())),
-        },
-    )
-}
-
-/// The model as an input file for the program `prisma`.
+/// The model for an input file: that of the program, with the loads that hold the initial
+/// stress in a step of their own.
 struct Deck<'a> {
     data: &'a GlobalData,
-    element: &'a str,
-    soil: HardeningSoilParameters,
+    element: ElementType,
+    law: Law,
+    strain: Strain,
     surcharge: f64,
     weight: f64,
-    ocr: f64,
     settlement: f64,
     steps: f64,
     fixed: &'a [(usize, f64)],
@@ -227,14 +231,14 @@ struct Deck<'a> {
 
 impl Deck<'_> {
     /// Nodal forces of the surcharge beside the footing.
-    fn surcharge_forces(&self) -> Vec<(usize, f64)> {
+    fn surcharge_forces(&self) -> Vec<(u32, usize, f64)> {
         let x = self.data.coords();
         let mut top: Vec<usize> = (0..self.data.num_nodes())
             .filter(|&i| x.get(i, 1).abs() < 1e-9 && x.get(i, 0) > 0.5 * WIDTH - 1e-9)
             .collect();
         top.sort_by(|&a, &b| x.get(a, 0).total_cmp(&x.get(b, 0)));
-        let weights: &[f64] = match self.element {
-            "CPE4" => &[0.5, 0.5],
+        let weights: &[f64] = match self.element.num_nodes() {
+            4 => &[0.5, 0.5],
             _ => &[1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0], // Simpson's rule
         };
         let mut forces = vec![0.0; top.len()];
@@ -244,100 +248,104 @@ impl Deck<'_> {
             (weights.iter().enumerate())
                 .for_each(|(k, w)| forces[i + k] -= self.surcharge * length * w);
         }
-        top.into_iter().zip(forces).collect()
+        (top.iter().zip(forces))
+            .map(|(&n, f)| (n as u32, 1, f))
+            .collect()
     }
-}
 
-impl std::fmt::Display for Deck<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let s = self.soil;
-        let lines = |v: &[String], end: &str| {
-            let v: Vec<String> = v.chunks(12).map(|c| c.join(", ")).collect();
-            v.join(end)
-        };
-        let set = |dofs: Vec<usize>| {
-            let nodes: Vec<String> = dofs.iter().map(|d| (d / 2 + 1).to_string()).collect();
-            lines(&nodes, "\n")
-        };
-        writeln!(f, "*HEADING")?;
-        writeln!(f, "Rigid strip footing on hardening soil (kN, m, kPa)")?;
-        writeln!(f, "** One half in plane strain, {WIDTH} m wide footing.")?;
-        writeln!(
-            f,
-            "** Written by the example strip_footing_hardening_soil with --inp. Run with"
-        )?;
-        writeln!(f, "**   cargo run --release -- -i <this file>")?;
-        writeln!(
-            f,
-            "** *HARDENING SOIL is an extension of Prisma, not a keyword of Abaqus."
-        )?;
-        writeln!(
-            f,
-            "** Pressure below the footing: minus the vertical force printed, divided by"
-        )?;
-        writeln!(f, "** {} m2.", 0.5 * WIDTH)?;
-        writeln!(f, "*NODE")?;
-        for i in 0..self.data.num_nodes() {
-            let x = self.data.coords();
-            writeln!(f, "{}, {:.9}, {:.9}", i + 1, x.get(i, 0), x.get(i, 1))?;
-        }
-        writeln!(f, "*ELEMENT, TYPE={}, ELSET=SOIL", self.element)?;
-        for e in 0..self.data.num_elements() {
-            let nodes = self.data.element_nodes(e).iter().map(|n| n + 1);
-            let v: Vec<String> = std::iter::once(e as u32 + 1)
-                .chain(nodes)
-                .map(|n| n.to_string())
-                .collect();
-            writeln!(f, "{}", lines(&v, ",\n"))?;
-        }
+    fn model(&self, k0: f64) -> Model {
+        let dofs = |d: &usize| ((d / 2) as u32, d % 2);
+        let mut constraints: Vec<(u32, usize, f64)> = Vec::new();
+        let mut node_sets = BTreeMap::new();
         for c in 0..2 {
-            let dofs = self.fixed.iter().map(|b| b.0).filter(|d| d % 2 == c);
-            writeln!(f, "*NSET, NSET=FIX{}\n{}", c + 1, set(dofs.collect()))?;
+            let nodes = self.fixed.iter().map(|b| dofs(&b.0)).filter(|d| d.1 == c);
+            let mut nodes: Vec<u32> = nodes.map(|d| d.0).collect();
+            nodes.sort_unstable();
+            constraints.extend(nodes.iter().map(|&n| (n, c, 0.0)));
+            node_sets.insert(format!("FIX{}", c + 1), nodes);
         }
-        writeln!(f, "*NSET, NSET=FOOTING\n{}", set(self.footing.to_vec()))?;
-        writeln!(f, "*SOLID SECTION, ELSET=SOIL, MATERIAL=SOIL")?;
-        writeln!(f, "*MATERIAL, NAME=SOIL")?;
-        writeln!(f, "** c, phi, psi, E50, Eoed, Eur, nu_ur, m")?;
-        writeln!(f, "** pref, K0, Rf")?;
-        writeln!(f, "*HARDENING SOIL, OCR={:?}", self.ocr)?;
-        let v = [
-            s.cohesion,
-            s.friction_angle,
-            s.dilation_angle,
-            s.e50,
-            s.eoed,
-            s.eur,
-        ];
-        let v = v.map(|v| format!("{v:?}")).join(", ");
-        writeln!(f, "{v}, {:?}, {:?}", s.poisson_ur, s.power)?;
-        let (pref, k0) = (s.reference_pressure, s.k0_nc);
-        writeln!(f, "{pref:?}, {k0:?}, {:?}", s.failure_ratio)?;
-        if self.weight > 0.0 {
-            writeln!(f, "** t/m3\n*DENSITY\n{:?}", self.weight / GRAVITY)?;
+        let mut footing: Vec<u32> = self.footing.iter().map(|d| dofs(d).0).collect();
+        footing.sort_unstable();
+        let held = constraints.iter().map(|c| (c.0, c.1));
+        let geostatic = Geostatic {
+            point_loads: match self.surcharge > 0.0 {
+                true => self.surcharge_forces(),
+                false => Vec::new(),
+            },
+            gravity: match self.weight > 0.0 {
+                true => vec![Gravity {
+                    elements: (0..self.data.num_elements() as u32).collect(),
+                    acceleration: [0.0, -GRAVITY, 0.0],
+                }],
+                false => Vec::new(),
+            },
+            fixed: held.chain(footing.iter().map(|&n| (n, 1))).collect(),
+        };
+        constraints.extend(footing.iter().map(|&n| (n, 1, -self.settlement)));
+        node_sets.insert("FOOTING".into(), footing);
+
+        let count = self.data.num_elements();
+        let all: Vec<u32> = (0..count as u32).collect();
+        let x = self.data.coords();
+        Model {
+            title: format!(
+                "Rigid strip footing on hardening soil (kN, m, kPa)\n\
+                 One half in plane strain, {WIDTH} m wide footing.\n\
+                 Written by the example strip_footing_hardening_soil with --inp.\n\
+                 The material is an extension of Prisma, not a keyword of Abaqus.\n\
+                 Pressure below the footing: minus its vertical force, divided by {} m2.",
+                0.5 * WIDTH
+            ),
+            coords: (0..self.data.num_nodes())
+                .map(|i| [x.get(i, 0), x.get(i, 1), 0.0])
+                .collect(),
+            node_labels: (1..=self.data.num_nodes() as u32).collect(),
+            elements: (0..count)
+                .map(|e| self.data.element_nodes(e).to_vec())
+                .collect(),
+            elem_types: vec![self.element; count],
+            elem_labels: (1..=count as u32).collect(),
+            node_sets,
+            elem_sets: BTreeMap::from([("SOIL".into(), all.clone())]),
+            materials: BTreeMap::from([(
+                "SOIL".into(),
+                Material {
+                    law: Some(self.law),
+                    density: (self.weight > 0.0).then_some(self.weight / GRAVITY),
+                    ..Default::default()
+                },
+            )]),
+            sections: vec![Section {
+                elem_set: "SOIL".into(),
+                material: "SOIL".into(),
+                thickness: 1.0,
+            }],
+            constraints,
+            initial_stress: vec![InitialStress {
+                elements: all,
+                stress: StressField::Layered {
+                    vertical: [
+                        (-self.surcharge - self.weight * DEPTH, -DEPTH),
+                        (-self.surcharge, 0.0),
+                    ],
+                    lateral: [k0; 2],
+                },
+            }],
+            step: Some(Step {
+                name: "SETTLEMENT".into(),
+                nlgeom: !self.strain.is_small(),
+                increments: Increments {
+                    initial: 1.0 / self.steps,
+                    period: 1.0,
+                    min: 1e-6,
+                    max: 1.0 / self.steps,
+                },
+                point_loads: geostatic.point_loads.clone(),
+                gravity: geostatic.gravity.clone(),
+            }),
+            geostatic: Some(geostatic),
+            ..Default::default()
         }
-        writeln!(f, "** vertical stress and height at two points, K0")?;
-        writeln!(f, "*INITIAL CONDITIONS, TYPE=STRESS, GEOSTATIC")?;
-        let (top, base) = (-self.surcharge, -self.surcharge - self.weight * DEPTH);
-        writeln!(f, "SOIL, {base:?}, {:?}, {top:?}, 0., {k0:?}", -DEPTH)?;
-        writeln!(f, "*BOUNDARY\nFIX1, 1, 1\nFIX2, 2, 2")?;
-        writeln!(f, "** The loads that hold the initial stress")?;
-        writeln!(f, "*STEP, NAME=INITIAL, UNSYMM=YES\n*GEOSTATIC")?;
-        writeln!(f, "*BOUNDARY\nFOOTING, 2, 2")?;
-        if self.surcharge > 0.0 {
-            writeln!(f, "** surcharge beside the footing\n*CLOAD")?;
-            for (n, force) in self.surcharge_forces() {
-                writeln!(f, "{}, 2, {force:.12}", n + 1)?;
-            }
-        }
-        if self.weight > 0.0 {
-            writeln!(f, "*DLOAD\nSOIL, GRAV, {GRAVITY:?}, 0., -1.")?;
-        }
-        writeln!(f, "*END STEP")?;
-        writeln!(f, "*STEP, NAME=SETTLEMENT, INC=10000, UNSYMM=YES")?;
-        let size = 1.0 / self.steps;
-        writeln!(f, "*STATIC\n{size:.15}, 1., 1e-6, {size:.15}")?;
-        writeln!(f, "*BOUNDARY\nFOOTING, 2, 2, {:?}", -self.settlement)?;
-        writeln!(f, "*NODE PRINT, NSET=FOOTING, TOTALS=YES\nRF\n*END STEP")
     }
 }
 
@@ -350,6 +358,7 @@ enum Phase {
 }
 
 fn main() -> Result<()> {
+    let strain = Strain::from_args(&[Strain::Small, Strain::Updated, Strain::Total])?;
     let n = arguments()?;
     let mut soil = HardeningSoilParameters::new(
         option("--cohesion", 10.0)?,
@@ -376,7 +385,7 @@ fn main() -> Result<()> {
     }
 
     // mesh: box with unit cells, then moved to the graded positions
-    let (element, shape) = element()?;
+    let (element, shape) = element(strain)?;
     let dim = shape.dim();
     let size = 0.5 * WIDTH / n as f64;
     let mut xs: Vec<f64> = (0..n).map(|i| i as f64 * size).collect();
@@ -443,18 +452,21 @@ fn main() -> Result<()> {
         }
         let deck = Deck {
             data: &data,
-            element: deck_type(shape, &kernel)?,
-            soil,
+            element: match (dim, kernel.starts_with(&format!("q{}r", shape.num_nodes()))) {
+                (3, _) => return Err(Error::Input("--inp needs a 2-D --shape".into())),
+                (_, true) => ElementType::solid(shape).with_integration(Integration::Reduced),
+                (_, false) => ElementType::solid(shape),
+            },
+            law: Law::HardeningSoil { soil, ocr },
+            strain,
             surcharge,
             weight,
-            ocr,
             settlement,
             steps: steps.round(),
             fixed: &fixed,
             footing: &footing,
         };
-        std::fs::write(&file, deck.to_string())
-            .map_err(|e| Error::Input(format!("cannot write {file}: {e}")))?;
+        io::abaqus::write(&deck.model(soil.k0_nc), &file)?;
         println!("output  : {file}");
         return Ok(());
     }
@@ -530,6 +542,7 @@ fn main() -> Result<()> {
         "ground    : surcharge {surcharge} kPa, weight {weight} kN/m3, K0 = {:.3}, OCR = {ocr}",
         soil.k0_nc
     );
+    println!("strain    : {}", strain.describe());
     println!(
         "footing   : {WIDTH} m wide, rigid, {}",
         if flag("--rough") { "rough" } else { "smooth" }
