@@ -3,7 +3,9 @@
 use super::{TYPES, element_type};
 use crate::error::{Error, Result};
 use crate::materials::{GtnParameters, JohnsonCookParameters};
-use crate::model::{ElementType, Law, Material, Model, Plasticity, Step};
+use crate::model::{
+    ElementType, Geostatic, Gravity, Law, Material, Model, Plasticity, Step, StressField,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
@@ -41,12 +43,22 @@ pub fn to_text(model: &Model) -> Result<String> {
         w.material(m)
             .map_err(|e| Error::Input(format!("material '{n}': {e}")))?;
     }
+    w.initial_stress()?;
     let (fixed, moved): (Vec<_>, Vec<_>) = model.constraints.iter().partition(|c| c.2 == 0.0);
+    // dofs that only the step holds belong there
+    let held = |c: &&(u32, usize, f64)| match &model.geostatic {
+        None => true,
+        Some(g) => g.fixed.contains(&(c.0, c.1)),
+    };
+    let (fixed, later): (Vec<_>, Vec<_>) = fixed.into_iter().partition(held);
     w.boundary(&fixed)?;
+    if let Some(g) = &model.geostatic {
+        w.geostatic(g, &fixed)?;
+    }
     match &model.step {
-        Some(s) => w.step(s, &moved)?,
-        None if moved.is_empty() => {}
-        None => return err("a displacement other than zero needs a step"),
+        Some(s) => w.step(s, &moved, &later)?,
+        None if moved.is_empty() && model.geostatic.is_none() => {}
+        None => return err("a displacement other than zero, or a geostatic state, needs a step"),
     }
     Ok(w.text)
 }
@@ -189,6 +201,14 @@ impl Writer<'_> {
                 self.line("** C10, D1\n*HYPERELASTIC, NEO HOOKE");
                 self.line(numbers([mu / 2.0, 2.0 / k]));
             }
+            Some(Law::HardeningSoil { soil: s, ocr }) => {
+                self.line("** c, phi, psi, E50, Eoed, Eur, nu_ur, m\n** pref, K0, Rf");
+                self.line(format!("*HARDENING SOIL, OCR={}", number(ocr)));
+                let strength = [s.cohesion, s.friction_angle, s.dilation_angle];
+                let stiffness = [s.e50, s.eoed, s.eur, s.poisson_ur, s.power];
+                self.line(format!("{}, {}", numbers(strength), numbers(stiffness)));
+                self.line(numbers([s.reference_pressure, s.k0_nc, s.failure_ratio]));
+            }
         }
         match &m.plasticity {
             None => {}
@@ -261,6 +281,35 @@ impl Writer<'_> {
         Ok(())
     }
 
+    fn initial_stress(&mut self) -> Result<()> {
+        for s in &self.model.initial_stress {
+            let v = match s.stress {
+                StressField::Uniform([xx, yy, zz, xy, yz, xz]) => {
+                    self.line("** stresses 11, 22, 33, 12, 13, 23");
+                    self.line("*INITIAL CONDITIONS, TYPE=STRESS");
+                    numbers([xx, yy, zz, xy, xz, yz])
+                }
+                StressField::Layered { vertical, lateral } => {
+                    self.line("** vertical stress and height at two points, horizontal / vertical");
+                    self.line("*INITIAL CONDITIONS, TYPE=STRESS, GEOSTATIC");
+                    let [(s1, h1), (s2, h2)] = vertical;
+                    numbers([s1, h1, s2, h2, lateral[0], lateral[1]])
+                }
+            };
+            for t in self.elem_targets(&s.elements)? {
+                self.line(format!("{t}, {v}"));
+            }
+        }
+        Ok(())
+    }
+    /// The set with these elements, or their labels.
+    fn elem_targets(&self, elements: &[u32]) -> Result<Vec<String>> {
+        match self.model.elem_sets.iter().find(|s| s.1 == elements) {
+            Some((s, _)) => Ok(vec![name(s)?]),
+            None => Ok(elements.iter().map(|&e| self.elem(e).to_string()).collect()),
+        }
+    }
+
     /// `*BOUNDARY`, by sets where they have the same nodes. Returns these sets.
     fn boundary(&mut self, constraints: &[&(u32, usize, f64)]) -> Result<Vec<String>> {
         // nodes with the same component and value; the bits, as numbers have no order
@@ -291,29 +340,23 @@ impl Writer<'_> {
         Ok(targets)
     }
 
-    fn step(&mut self, s: &Step, moved: &[&(u32, usize, f64)]) -> Result<()> {
-        let nlgeom = if s.nlgeom { "YES" } else { "NO" };
-        let unsymmetric = match self.model.is_unsymmetric() {
-            true => ", UNSYMM=YES",
-            false => "",
-        };
-        let step = name(&s.name)?;
-        self.line(format!(
-            "*STEP, NAME={step}, NLGEOM={nlgeom}, INC=10000{unsymmetric}"
-        ));
-        let i = s.increments;
-        self.line(format!(
-            "*STATIC\n{}",
-            numbers([i.initial, i.period, i.min, i.max])
-        ));
-        let mut moved = self.boundary(moved)?;
-        if !s.point_loads.is_empty() {
-            self.line("*CLOAD");
-            for &(n, c, f) in &s.point_loads {
+    /// Loads of a step.
+    fn loads(
+        &mut self,
+        point_loads: &[(u32, usize, f64)],
+        gravity: &[Gravity],
+        op: &str,
+    ) -> Result<()> {
+        if !point_loads.is_empty() || !op.is_empty() {
+            self.line(format!("*CLOAD{op}"));
+            for &(n, c, f) in point_loads {
                 self.line(format!("{}, {}, {}", self.node(n), c + 1, number(f)));
             }
         }
-        for g in &s.gravity {
+        if !op.is_empty() {
+            self.line("*DLOAD, OP=NEW"); // removes all
+        }
+        for g in gravity {
             let size = g.acceleration.iter().map(|a| a * a).sum::<f64>().sqrt();
             if size == 0.0 {
                 continue;
@@ -322,15 +365,65 @@ impl Writer<'_> {
             let [x, y, z] = g.acceleration.map(|a| a / size);
             let load = numbers([size, x, y, z]);
             let all = g.elements.len() == self.model.elements.len();
-            let set = self.model.elem_sets.iter().find(|s| *s.1 == g.elements);
-            let targets = match set {
-                _ if all => vec![String::new()],
-                Some((s, _)) => vec![name(s)?],
-                None => (g.elements.iter().map(|&e| self.elem(e).to_string())).collect(),
+            let targets = match all {
+                true => vec![String::new()],
+                false => self.elem_targets(&g.elements)?,
             };
             for t in targets {
                 self.line(format!("{t}, GRAV, {load}"));
             }
+        }
+        Ok(())
+    }
+
+    /// The step that holds the initial stress. `fixed` is held already.
+    fn geostatic(&mut self, g: &Geostatic, fixed: &[&(u32, usize, f64)]) -> Result<()> {
+        let nlgeom = self.nlgeom(self.model.step.as_ref().is_some_and(|s| s.nlgeom));
+        self.line("** The loads that hold the initial stress");
+        self.line(format!("*STEP, NAME=INITIAL{nlgeom}\n*GEOSTATIC"));
+        let fixed: BTreeSet<_> = fixed.iter().map(|c| (c.0, c.1)).collect();
+        let more = g.fixed.iter().filter(|c| !fixed.contains(c));
+        let more: Vec<_> = more.map(|&(n, c)| (n, c, 0.0)).collect();
+        self.boundary(&more.iter().collect::<Vec<_>>())?;
+        self.loads(&g.point_loads, &g.gravity, "")?;
+        self.line("*END STEP");
+        Ok(())
+    }
+    /// Further parameters of `*STEP`.
+    fn nlgeom(&self, on: bool) -> String {
+        let nlgeom = if on { "YES" } else { "NO" };
+        let unsymmetric = match self.model.is_unsymmetric() {
+            true => ", UNSYMM=YES",
+            false => "",
+        };
+        format!(", NLGEOM={nlgeom}, INC=10000{unsymmetric}")
+    }
+
+    /// `later` are zero displacements that begin with this step.
+    fn step(
+        &mut self,
+        s: &Step,
+        moved: &[&(u32, usize, f64)],
+        later: &[&(u32, usize, f64)],
+    ) -> Result<()> {
+        let (step, more) = (name(&s.name)?, self.nlgeom(s.nlgeom));
+        self.line(format!("*STEP, NAME={step}{more}"));
+        let i = s.increments;
+        self.line(format!(
+            "*STATIC\n{}",
+            numbers([i.initial, i.period, i.min, i.max])
+        ));
+        self.boundary(later)?;
+        let mut moved = self.boundary(moved)?;
+        // the loads of the geostatic step stay, unless they are removed
+        let (mut op, model) = ("", self.model);
+        let mut same = false;
+        if let Some(g) = &model.geostatic {
+            op = ", OP=NEW";
+            same = (&g.point_loads, &g.gravity) == (&s.point_loads, &s.gravity);
+        }
+        if !same {
+            self.loads(&s.point_loads, &s.gravity, op)?;
         }
         moved.sort();
         moved.dedup();

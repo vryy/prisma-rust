@@ -5,9 +5,11 @@
 //! each solved with Newton's method, with a line search if it does not converge
 //! otherwise. An increment without convergence is halved, down to the smallest size
 //! on `*STATIC`. The linear solver is SA-AMG-PCG, or GMRES with an incomplete LU if
-//! the material has an unsymmetric tangent (Mohr-Coulomb,
-//! metals with voids). Assembly runs on the GPU,
-//! or on the CPU if there is none.
+//! the material has an unsymmetric tangent (Mohr-Coulomb, hardening soil, metals with
+//! voids). Assembly runs on the GPU, or on the CPU if there is none.
+//!
+//! The loads of a step with `*GEOSTATIC` act in full from the start. If they do not balance
+//! the initial stress, that state is found first, in one increment.
 
 #[path = "../examples/common/amg_pcg.rs"]
 mod amg_pcg;
@@ -117,6 +119,19 @@ const MAX_CUTS: usize = 8;
 
 const PLASTIC_STRAIN: &str = "equivalent_plastic_strain";
 const POROSITY: &str = "porosity";
+/// Results of hardening soil.
+const SHEAR_STRAIN: &str = "plastic_shear_strain";
+const PRECONSOLIDATION: &str = "preconsolidation_pressure";
+/// Element fields to fetch from the GPU at the end.
+const RESULTS: [&str; 7] = [
+    "stress",
+    "von_mises",
+    PLASTIC_STRAIN,
+    POROSITY,
+    "temperature_rise",
+    SHEAR_STRAIN,
+    PRECONSOLIDATION,
+];
 
 /// Where element residuals and stiffness matrices are computed.
 #[allow(clippy::large_enum_variant)] // there is only one
@@ -167,16 +182,7 @@ impl<'c> Assembler<'c> {
                 asm.assemble();
                 asm.run_stage(Stage::PostProcess);
                 let written = |n: &str| {
-                    [
-                        "stress",
-                        "von_mises",
-                        PLASTIC_STRAIN,
-                        POROSITY,
-                        "temperature_rise",
-                    ]
-                    .contains(&n)
-                        || n.ends_with("_state")
-                        || n.ends_with("_state_old")
+                    RESULTS.contains(&n) || n.ends_with("_state") || n.ends_with("_state_old")
                 };
                 let names = data.fields.iter().map(|(_, f)| f.spec.name.clone());
                 for name in names.filter(|n| written(n)).collect::<Vec<_>>() {
@@ -198,6 +204,7 @@ fn run(args: &Args) -> Result<()> {
         mut data,
         plugins,
         prescribed,
+        geostatic,
         warnings,
         ..
     } = model.build()?;
@@ -278,6 +285,47 @@ fn run(args: &Args) -> Result<()> {
         );
     }
 
+    // forces and displacements at the start of the step
+    let mut load0 = vec![0.0; load.len()];
+    let mut commit = false; // there is history to accept
+    if let Some(g) = geostatic {
+        load0 = g.external_force;
+        data.field_mut(names::EXTERNAL_FORCE)?.data = load0.clone();
+        if let Some(asm) = asm.gpu() {
+            asm.upload_field(&data, names::EXTERNAL_FORCE)?;
+        }
+        let r = asm.residual(&mut data, &plugins)?;
+        let mut free = r.clone();
+        g.fixed.iter().for_each(|&d| free[d] = 0.0);
+        let error = max_abs(&free) / max_abs(&r).max(max_abs(&load0)).max(f64::MIN_POSITIVE);
+        print!("geostat.: {error:.1e} of the largest force is out of balance");
+        // the input file has rounded numbers
+        if error > tol.max(1e-6) {
+            let bc: Vec<_> = g.fixed.iter().map(|&d| (d, 0.0)).collect();
+            let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
+                solver.solve(k, d, rhs, du)
+            };
+            let stats = Statics::new(&mut data, &plugins, &bc)
+                .gpu(asm.gpu())
+                .linear_solver(&mut linear)
+                .solve(&options)
+                .map_err(|e| {
+                    let hint =
+                        "the loads of the geostatic step are too far from the initial stress";
+                    Error::Solver(format!("{e}; {hint}"))
+                })?;
+            commit = true;
+            print!(
+                "; balanced in {} Newton iteration(s), {} {method}, largest displacement {:.4e}",
+                stats.newton.iterations,
+                stats.newton.linear_iterations,
+                max_abs(&data.field(names::DISPLACEMENT)?.data)
+            );
+        }
+        println!();
+    }
+    let u0 = data.field(names::DISPLACEMENT)?.data.clone();
+
     let mut done = 0.0; // fraction of the load
     let mut last: Option<(f64, Vec<f64>)> = None; // increment and its displacement
     let full = 1.0 / increments as f64;
@@ -289,7 +337,7 @@ fn run(args: &Args) -> Result<()> {
         while done < end {
             // Accept the history of the last increment. Not right after it: the
             // stress is evaluated again after the last one, from the same history.
-            if done > 0.0 {
+            if commit {
                 asm.commit(&mut data, &plugins)?;
             }
             let start = data.field(names::DISPLACEMENT)?.data.clone();
@@ -306,14 +354,20 @@ fn run(args: &Args) -> Result<()> {
                     let u = &mut data.field_mut(names::DISPLACEMENT)?.data;
                     (u.iter_mut().zip(du)).for_each(|(u, d)| *u += d * size / s);
                 }
-                data.field_mut(names::EXTERNAL_FORCE)?.data = load.iter().map(|f| t * f).collect();
+                data.field_mut(names::EXTERNAL_FORCE)?.data = load0
+                    .iter()
+                    .zip(&load)
+                    .map(|(a, b)| a + t * (b - a))
+                    .collect();
                 if let Ok(dt) = data.field_mut("time_increment") {
                     dt.fill(size * period);
                     if let Some(asm) = asm.gpu() {
                         asm.upload_field(&data, "time_increment")?;
                     }
                 }
-                let bc: Vec<_> = prescribed.iter().map(|&(d, v)| (d, t * v)).collect();
+                let bc: Vec<_> = (prescribed.iter())
+                    .map(|&(d, v)| (d, u0[d] + t * (v - u0[d])))
+                    .collect();
                 let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
                     solver.solve(k, d, rhs, du)
                 };
@@ -340,6 +394,7 @@ fn run(args: &Args) -> Result<()> {
             let du = u.iter().zip(&start).map(|(u, s)| u - s).collect();
             last = Some((size, du));
             done = t;
+            commit = true;
             parts += 1;
             cuts += tries;
             if tries == 0 {
@@ -385,6 +440,12 @@ fn run(args: &Args) -> Result<()> {
     if let Ok(f) = data.field(POROSITY) {
         let max = max_abs(&f.data);
         println!("result  : max porosity (element average) = {max:.4e}");
+    }
+    if let Ok(g) = data.field(SHEAR_STRAIN) {
+        let max = max_abs(&g.data);
+        println!(
+            "result  : max plastic shear strain of hardening soil (element average) = {max:.4e}"
+        );
     }
     let r = asm.residual(&mut data, &plugins)?;
     data.register_field(FieldSpec::node("reaction_force", dim))?;
