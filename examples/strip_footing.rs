@@ -11,24 +11,33 @@
 //!
 //! The strength is the same, so the pressure at failure is too, but not the way there.
 //!
-//! # Material parameters
+//! # Parameters of Mohr-Coulomb
 //!
-//! | option | | Mohr-Coulomb | hardening soil |
-//! |---|---|---|---|
-//! | `--cohesion <kPa>` | cohesion `c` | 10 | 10 |
-//! | `--friction <deg>` | friction angle `phi`; above 0 for hardening soil | 20 | 20 |
-//! | `--dilatancy <deg>` | dilatancy angle `psi` at failure, up to the friction angle, which is associated flow; also `--dilation` | 10 | 10 |
-//! | `--young <kPa>` | Young's modulus | 50000 | |
-//! | `--poisson <nu>` | Poisson's ratio, below 0.5; for hardening soil that of unloading and reloading | 0.3 | 0.2 |
-//! | `--e50 <kPa>` | `E50`: secant stiffness in the triaxial test at half the strength, cell pressure `pref` | | 15000 |
-//! | `--eoed <kPa>` | `Eoed`: tangent stiffness in the oedometer at the vertical pressure `pref` | | `E50` |
-//! | `--eur <kPa>` | `Eur`: Young's modulus for unloading and reloading at the pressure `pref` | | 3 `E50` |
-//! | `--power <m>` | exponent `m` of the dependence of the three on the stress, 0 to 1 | | 0.5 |
-//! | `--pref <kPa>` | reference pressure `pref` | | 100 |
-//! | `--k0 <ratio>` | `K0`: horizontal over vertical pressure of normally consolidated soil | | 1 - sin(phi) |
-//! | `--failure-ratio <Rf>` | strength over the asymptote of the hyperbola in the triaxial test, 0 to below 1 | | 0.9 |
+//! | option | | default |
+//! |---|---|---|
+//! | `--cohesion <kPa>` | cohesion `c` | 10 |
+//! | `--friction <deg>` | friction angle `phi` | 20 |
+//! | `--dilatancy <deg>` | dilatancy angle `psi`, up to the friction angle, which is associated flow; also `--dilation` | 10 |
+//! | `--young <kPa>` | Young's modulus | 50000 |
+//! | `--poisson <nu>` | Poisson's ratio, below 0.5 | 0.3 |
 //!
-//! Hardening soil also needs the state of the ground at the start:
+//! # Additional parameters of hardening soil
+//!
+//! `--cohesion`, `--friction` (above 0) and `--dilatancy` (reached at failure) are those above, with
+//! the same defaults. These take the place of `--young` and `--poisson`:
+//!
+//! | option | | default |
+//! |---|---|---|
+//! | `--e50 <kPa>` | `E50`: secant stiffness in the triaxial test at half the strength, cell pressure `pref` | 15000 |
+//! | `--eoed <kPa>` | `Eoed`: tangent stiffness in the oedometer at the vertical pressure `pref` | `E50` |
+//! | `--eur <kPa>` | `Eur`: Young's modulus for unloading and reloading at the pressure `pref` | 3 `E50` |
+//! | `--poisson <nu>` | Poisson's ratio for unloading and reloading, below 0.5 | 0.2 |
+//! | `--power <m>` | exponent `m` of the dependence of the three stiffnesses on the stress, 0 to 1 | 0.5 |
+//! | `--pref <kPa>` | reference pressure `pref` | 100 |
+//! | `--k0 <ratio>` | `K0`: horizontal over vertical pressure of normally consolidated soil | 1 - sin(phi) |
+//! | `--failure-ratio <Rf>` | strength over the asymptote of the hyperbola in the triaxial test, 0 to below 1 | 0.9 |
+//!
+//! And the state of the ground at the start:
 //!
 //! | option | | default |
 //! |---|---|---|
