@@ -82,6 +82,14 @@ pub fn small_strain_force(elongation: f64) -> f64 {
     bisect(0.0, largest, &|force| elongation_at(force) < elongation) / 1000.0
 }
 
+/// The hardening curve as a table of yield stress and plastic strain.
+pub fn curve() -> Vec<(f64, f64)> {
+    (0..POINTS)
+        .map(|i| SATURATED * (i as f64 / (POINTS - 1) as f64).powi(2))
+        .map(|p| (yield_stress(p), p))
+        .collect()
+}
+
 /// Set the elastic constants and the hardening curve.
 pub fn set_steel(
     table: &IsotropicHardening,
@@ -90,11 +98,7 @@ pub fn set_steel(
 ) -> Result<()> {
     data.field_mut("youngs_modulus")?.fill(YOUNG);
     data.field_mut("poisson_ratio")?.fill(POISSON);
-    let curve: Vec<(f64, f64)> = (0..POINTS)
-        .map(|i| SATURATED * (i as f64 / (POINTS - 1) as f64).powi(2))
-        .map(|p| (yield_stress(p), p))
-        .collect();
-    table.set_curve(data, elems, &curve)?;
+    table.set_curve(data, elems, &curve())?;
     data.field_mut("hardening_modulus")?.fill(H); // beyond the table
     Ok(())
 }

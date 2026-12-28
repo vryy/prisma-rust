@@ -77,6 +77,9 @@
 //! in 3-D 3, and twice that for linear elements. The default elongation is 14 mm, for
 //! `--gtn` in small strain 24 mm, in 100 increments.
 //!
+//! `--inp <file>` only writes the model as an Abaqus input file, for example
+//! `examples/decks/necking_gtn.inp`. Johnson-Cook needs `--isothermal` for that.
+//!
 //! Prints the residual, the step length and the CG iterations of every Newton
 //! iteration, and at the end the results, a summary of the solvers and the memory
 //! footprint; `--gtn` prints one line for each increment. Writes `necking.csv`, the force
@@ -87,6 +90,8 @@
 mod amg_pcg;
 #[path = "common/cylinder.rs"]
 mod cylinder;
+#[path = "common/necking_deck.rs"]
+mod necking_deck;
 #[path = "common/necking_gtn.rs"]
 mod necking_gtn;
 #[path = "common/newton_log.rs"]
@@ -155,7 +160,7 @@ fn arguments() -> Result<(Material, Option<usize>)> {
         return bad("choose one of --small-strain and --finite-strain".into());
     }
     // options with a value, and those without
-    let mut values = vec!["--shape", "--elongation", "--steps"];
+    let mut values = vec!["--shape", "--elongation", "--steps", "--inp"];
     let mut flags = vec!["--mises", "--johnson-cook", "--gtn", "--f32", "--cpu"];
     flags.extend(["--small-strain", "--finite-strain"]);
     match material {
@@ -243,14 +248,20 @@ fn main() -> Result<()> {
     if steps == 0 || elongation == 0.0 {
         return Err(Error::Input("no steps or elongation".into()));
     }
-    if material == Material::Gtn {
-        return necking_gtn::run(shape, n, elongation, steps);
-    }
-    let johnson_cook = material == Material::JohnsonCook;
     let rate = option("--rate", 1000.0)?;
     if rate == 0.0 {
         return Err(Error::Input("--rate must be positive".into()));
     }
+    let mut args = std::env::args().skip_while(|a| a != "--inp");
+    if args.next().is_some() {
+        let file = (args.next().filter(|f| !f.starts_with("--")))
+            .ok_or_else(|| Error::Input("--inp needs a file name".into()))?;
+        return necking_deck::write(&file, shape, n, material, [elongation, rate], steps);
+    }
+    if material == Material::Gtn {
+        return necking_gtn::run(shape, n, elongation, steps);
+    }
+    let johnson_cook = material == Material::JohnsonCook;
     let heat_fraction = if flag("--isothermal") {
         0.0
     } else {

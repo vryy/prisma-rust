@@ -770,3 +770,66 @@ fn mohr_coulomb() {
     cube("*STEP, UNSYMM=YES\n*STATIC\n*END STEP\n");
     cube_fails("*STEP, UNSYMM=MAYBE\n*STATIC\n*END STEP\n", &["UNSYMM"]);
 }
+
+#[test]
+fn porous_metal_plasticity() {
+    use prisma::materials::GtnParameters;
+    use prisma::model::Plasticity;
+    let mat = |s: &str| format!("*MATERIAL, NAME=M\n*ELASTIC\n1., 0.3\n{s}\n");
+    let voids = |s: &str| parse(&mat(s)).unwrap().materials["M"].voids;
+    let porous = |s: &str| mat(&format!("*POROUS METAL PLASTICITY\n{s}"));
+
+    // the order of *PLASTIC does not matter
+    let all = "*POROUS METAL PLASTICITY, RELATIVE DENSITY=0.75\n1.5, 1., 2.25\n\
+               *VOID NUCLEATION\n0.3, 0.1, 0.04\n*POROUS FAILURE CRITERIA\n0.4, 0.3\n";
+    let expected = GtnParameters {
+        initial_porosity: 0.25,
+        coalescence: Some((0.3, 0.4)),
+        ..Default::default()
+    };
+    for text in [
+        format!("{all}*PLASTIC\n2., 0."),
+        format!("*PLASTIC\n2., 0.\n{all}"),
+    ] {
+        let m = parse(&mat(&text)).unwrap();
+        assert_eq!(m.materials["M"].voids, Some(expected));
+        let curve = Plasticity::Mises(vec![(2., 0.)]);
+        assert_eq!(m.materials["M"].plasticity, Some(curve));
+        assert!(m.warnings.iter().any(|w| w.contains("Abaqus/Explicit")));
+    }
+    // neither voids at the start nor nucleation nor coalescence without the options
+    let v = voids("*POROUS METAL PLASTICITY\n1., 1., 1.").unwrap();
+    assert_eq!((v.initial_porosity, v.nucleated_porosity), (0., 0.));
+    assert_eq!(v.coalescence, None);
+    assert_eq!(voids("*PLASTIC\n2., 0."), None);
+
+    fails(&porous("0., 1., 1."), &["<input>:5:", "must be positive"]);
+    fails(&porous("1., 1., 1.1"), &["q3"]);
+    fails(&porous("1., 1., 1., 20."), &["at most 3"]); // temperature
+    fails(
+        &mat("*POROUS METAL PLASTICITY, RELATIVE DENSITY=1.1\n1., 1., 1."),
+        &["<input>:4:", "RELATIVE DENSITY"],
+    );
+    fails(
+        &porous("1., 1., 1.\n*POROUS METAL PLASTICITY\n1., 1., 1."),
+        &["already has a porous"],
+    );
+    for (option, line) in [
+        ("*VOID NUCLEATION", "0.3, 0.1, 0.04"),
+        ("*POROUS FAILURE CRITERIA", "0.25, 0.15"),
+    ] {
+        let one = format!("{option}\n{line}");
+        fails(&mat(&one), &["must follow *POROUS METAL PLASTICITY"]);
+        let twice = porous(&format!("1., 1., 1.\n{one}\n{one}"));
+        fails(&twice, &["<input>:8:", "already has"]);
+    }
+    let after = |s: &str| porous(&format!("1.5, 1., 2.25\n{s}"));
+    fails(&after("*VOID NUCLEATION\n0.3, 0., 0.04"), &["deviation"]);
+    fails(&after("*VOID NUCLEATION\n0.3, 0.1, 1."), &["volume"]);
+    // critical porosity first
+    fails(
+        &after("*POROUS FAILURE CRITERIA\n0.15, 0.25"),
+        &["<input>:7:", "must be smaller"],
+    );
+    fails(&after("*POROUS FAILURE CRITERIA\n0.9, 0.7"), &["0.6667"]);
+}

@@ -12,9 +12,9 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
 use crate::materials::{
-    FiniteMohrCoulomb, FlowStress, IsotropicHardening, JohnsonCook, JohnsonCookParameters,
-    LinearElastic, MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean,
-    StVenantKirchhoff,
+    FiniteMohrCoulomb, FlowStress, Gtn, GtnParameters, IsotropicHardening, JohnsonCook,
+    JohnsonCookParameters, LinearElastic, MetalPlasticity, MohrCoulomb, MohrCoulombParameters,
+    NeoHookean, StVenantKirchhoff,
 };
 use crate::plugin::{Plugin, PluginManager};
 use crate::plugins::VonMisesPlugin;
@@ -120,6 +120,8 @@ pub enum Plasticity {
 pub struct Material {
     pub law: Option<Law>,
     pub plasticity: Option<Plasticity>,
+    /// Voids in the material: [`Gtn`] with the curve of [`Plasticity::Mises`], which it needs.
+    pub voids: Option<GtnParameters>,
     pub density: Option<f64>,
 }
 
@@ -220,6 +222,7 @@ fn solid(
     shape: Shape,
     law: Law,
     plasticity: Option<&Plasticity>,
+    voids: bool,
     nlgeom: bool,
     points: usize,
 ) -> Result<Solid> {
@@ -231,6 +234,13 @@ fn solid(
                 Solid::with_kinematics(shape, UpdatedLagrangian, law)
             }
         }
+    }
+    if voids {
+        let matrix = IsotropicHardening::table(points);
+        return match nlgeom {
+            false => Ok(Solid::new(shape, Gtn::small_strain(matrix))),
+            true => Solid::with_kinematics(shape, UpdatedLagrangian, Gtn::finite_strain(matrix)),
+        };
     }
     match (law, plasticity, nlgeom) {
         (_, Some(Plasticity::Mises(_)), _) => {
@@ -279,8 +289,8 @@ impl Model {
     /// [`solve_ilu_gmres`](crate::statics::solve_ilu_gmres).
     pub fn is_unsymmetric(&self) -> bool {
         (self.sections.iter())
-            .filter_map(|s| self.materials.get(&s.material)?.plasticity.as_ref())
-            .any(|p| matches!(p, Plasticity::MohrCoulomb(_)))
+            .filter_map(|s| self.materials.get(&s.material))
+            .any(|m| m.voids.is_some() || matches!(m.plasticity, Some(Plasticity::MohrCoulomb(_))))
     }
 
     /// Create the global data, plugins and boundary conditions.
@@ -293,7 +303,7 @@ impl Model {
     ///   `hex8_ul_neo_hooke` with `nlgeom`, and `hex8r_...` for reduced
     ///   integration; `h20_...`, `h20r_...`, `q4i_ps_...` etc. for the other
     ///   elements, see [`solid`](crate::elements::solid). With plasticity they end
-    ///   in `_mises`, `_johnson_cook` or `_mohr_coulomb` and come with their `_commit` kernel; the
+    ///   in `_mises`, `_gtn`, `_johnson_cook` or `_mohr_coulomb` and come with their `_commit` kernel; the
     ///   caller must run [`COMMIT_STATE`](crate::COMMIT_STATE) between increments.
     ///   `time_increment` is that of [`Increments::count`] increments. `stress` is the Cauchy stress in all of them, and
     ///   `von_mises` runs in the post-processing stage.
@@ -372,6 +382,7 @@ impl Model {
         let mut elem_map = vec![u32::MAX; self.elements.len()];
         let mut props = Vec::with_capacity(self.elements.len()); // E, nu, density, thickness
         let mut plastic = Vec::new(); // elements and their plasticity
+        let mut porous = Vec::new(); // elements and their voids
         let points = (self.sections.iter())
             .filter_map(|s| match &self.materials.get(&s.material)?.plasticity {
                 Some(Plasticity::Mises(curve)) => Some(curve.len()),
@@ -407,6 +418,11 @@ impl Model {
                     "material '{name}': the cohesion is missing (*MOHR COULOMB HARDENING)"
                 ));
             }
+            if mat.voids.is_some() && !matches!(plasticity, Some(Plasticity::Mises(_))) {
+                return err(format!(
+                    "material '{name}': porous metal plasticity needs isotropic hardening (*PLASTIC)"
+                ));
+            }
             let Some(set) = self.elem_sets.get(&s.elem_set) else {
                 return err(format!("element set '{}' is not defined", s.elem_set));
             };
@@ -433,6 +449,20 @@ impl Model {
                          incompatible modes fails where the soil reaches its limit in tension"
                     ));
                 }
+                if let (
+                    Some(_),
+                    ElementType::Solid {
+                        integration, state, ..
+                    },
+                ) = (mat.voids, ty)
+                    && (integration == Integration::Incompatible
+                        || state == StressState::PlaneStress)
+                {
+                    warnings.push(format!(
+                        "material '{name}': porous metal plasticity in plane stress or with \
+                         incompatible modes fails beyond a few percent of strain"
+                    ));
+                }
                 let mut conn = Vec::new();
                 for &e in set {
                     let e = e as usize;
@@ -450,11 +480,19 @@ impl Model {
                     let nodes = self.elements[e].iter();
                     conn.extend(nodes.map(|&n| node_map[n as usize].expect("node is used")));
                 }
-                let element = solid(ty.shape(), law, plasticity, nlgeom, points)?;
+                let element = solid(
+                    ty.shape(),
+                    law,
+                    plasticity,
+                    mat.voids.is_some(),
+                    nlgeom,
+                    points,
+                )?;
                 let kernels = add_element(&mut plugins, element, ty)?;
                 let mut kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
                 kernels.push("von_mises");
                 let elems = data.add_block(&s.elem_set, ty.num_nodes(), &conn, &kernels)?;
+                porous.extend(mat.voids.map(|v| (elems.clone(), v)));
                 plastic.extend(plasticity.map(|p| (elems, p)));
             }
         }
@@ -473,6 +511,9 @@ impl Model {
             data.field_mut("thickness")?.data = props.iter().map(|p| p.3).collect();
         }
 
+        for (elems, voids) in porous {
+            voids.apply(&mut data, elems)?;
+        }
         for (elems, plasticity) in plastic {
             match plasticity {
                 Plasticity::Mises(curve) => {

@@ -78,6 +78,24 @@ impl Element {
             _ => None,
         }
     }
+    /// The element in an Abaqus input file, if there is one.
+    #[allow(dead_code)] // not every example needs it
+    pub fn abaqus_type(self) -> Option<&'static str> {
+        Some(match (self.shape, self.rule) {
+            (Shape::Q4, Rule::Full) => "CAX4",
+            (Shape::Q4, Rule::Incompatible) => "CAX4I",
+            (Shape::Q8, Rule::Full) => "CAX8",
+            (Shape::Q8, Rule::Reduced) => "CAX8R",
+            (Shape::H8, Rule::Full) => "C3D8",
+            (Shape::H8, Rule::Reduced) => "C3D8R",
+            (Shape::H8, Rule::Incompatible) => "C3D8I",
+            (Shape::H20, Rule::Full) => "C3D20",
+            (Shape::H20, Rule::Reduced) => "C3D20R",
+            (Shape::T4, Rule::Full) => "C3D4",
+            (Shape::T10, Rule::Full) => "C3D10",
+            _ => return None,
+        })
+    }
     pub fn dim(self) -> usize {
         self.shape.dim()
     }

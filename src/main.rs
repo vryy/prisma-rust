@@ -5,7 +5,8 @@
 //! each solved with Newton's method, with a line search if it does not converge
 //! otherwise. An increment without convergence is halved, down to the smallest size
 //! on `*STATIC`. The linear solver is SA-AMG-PCG, or GMRES with an incomplete LU if
-//! the material has an unsymmetric tangent (Mohr-Coulomb). Assembly runs on the GPU,
+//! the material has an unsymmetric tangent (Mohr-Coulomb,
+//! metals with voids). Assembly runs on the GPU,
 //! or on the CPU if there is none.
 
 #[path = "../examples/common/amg_pcg.rs"]
@@ -115,6 +116,7 @@ fn check_writable(path: &Path) -> std::io::Result<()> {
 const MAX_CUTS: usize = 8;
 
 const PLASTIC_STRAIN: &str = "equivalent_plastic_strain";
+const POROSITY: &str = "porosity";
 
 /// Where element residuals and stiffness matrices are computed.
 #[allow(clippy::large_enum_variant)] // there is only one
@@ -165,7 +167,14 @@ impl<'c> Assembler<'c> {
                 asm.assemble();
                 asm.run_stage(Stage::PostProcess);
                 let written = |n: &str| {
-                    ["stress", "von_mises", PLASTIC_STRAIN, "temperature_rise"].contains(&n)
+                    [
+                        "stress",
+                        "von_mises",
+                        PLASTIC_STRAIN,
+                        POROSITY,
+                        "temperature_rise",
+                    ]
+                    .contains(&n)
                         || n.ends_with("_state")
                         || n.ends_with("_state_old")
                 };
@@ -231,6 +240,7 @@ fn run(args: &Args) -> Result<()> {
     };
 
     let unsymmetric = model.is_unsymmetric();
+    let plastic = data.fields.contains(PLASTIC_STRAIN) || unsymmetric;
     let mut solver = match unsymmetric {
         true => Solver::gmres(true, prescribed.len()),
         false => Solver::new(None, prescribed.len()),
@@ -291,8 +301,8 @@ fn run(args: &Args) -> Result<()> {
                     false => end,
                 };
                 size = t - done;
-                if let (true, Some((s, du))) = (unsymmetric, &last) {
-                    // the same soil goes on yielding
+                if let (true, Some((s, du))) = (plastic, &last) {
+                    // the same material goes on yielding
                     let u = &mut data.field_mut(names::DISPLACEMENT)?.data;
                     (u.iter_mut().zip(du)).for_each(|(u, d)| *u += d * size / s);
                 }
@@ -371,6 +381,10 @@ fn run(args: &Args) -> Result<()> {
     if let Ok(p) = data.field(PLASTIC_STRAIN) {
         let max = max_abs(&p.data);
         println!("result  : max equivalent plastic strain (element average) = {max:.4e}");
+    }
+    if let Ok(f) = data.field(POROSITY) {
+        let max = max_abs(&f.data);
+        println!("result  : max porosity (element average) = {max:.4e}");
     }
     let r = asm.residual(&mut data, &plugins)?;
     data.register_field(FieldSpec::node("reaction_force", dim))?;

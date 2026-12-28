@@ -328,3 +328,53 @@ fn strip_footing() {
     std::fs::write(dir.join("c.inp"), coarse).unwrap();
     fails(&dir, &["-i", "c.inp", "--cpu"], 1, "minimum increment");
 }
+
+/// The decks written by the example `necking --inp`, with the results of the example. The
+/// first is the bar with voids, which breaks at the end.
+#[test]
+fn necking() {
+    let dir = folder("necking");
+    let force = |out: &str, increment: &str| -> f64 {
+        let start = format!("solve   : increment {increment}/");
+        let line = out.lines().find(|l| l.starts_with(&start)).expect(out);
+        line.split_whitespace().last().unwrap().parse().unwrap()
+    };
+    let gtn = include_str!("../examples/decks/necking_gtn.inp");
+    let mises = include_str!("../examples/decks/necking.inp");
+    let johnson_cook = include_str!("../examples/decks/necking_johnson_cook.inp");
+    for (deck, expected) in [
+        (gtn, [("40", 77.136e3), ("60", 62.983e3), ("70", 0.912e3)]),
+        (
+            mises,
+            [("40", 77.227e3), ("60", 68.999e3), ("100", 22.498e3)],
+        ),
+        (
+            johnson_cook,
+            [("40", 130.306e3), ("60", 111.20e3), ("100", 26.761e3)],
+        ),
+    ] {
+        std::fs::write(dir.join("a.inp"), deck).unwrap();
+        for args in [&["-i", "a.inp", "--cpu"][..], &["-i", "a.inp"]] {
+            let out = succeeds(&dir, args);
+            for (increment, expected) in expected {
+                // the bar is broken: small rests of the force
+                let tol = if expected < 1e3 { 0.1 } else { 1e-3 };
+                let f = force(&out, increment);
+                assert!((f / expected - 1.0).abs() < tol, "{increment}: {f}\n{out}");
+            }
+            assert_eq!(out.contains("max porosity"), deck == gtn, "{out}");
+        }
+        let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();
+        assert_eq!(vtk.contains("porosity"), deck == gtn);
+    }
+    // voids without hardening curve
+    let i = gtn.find("** yield stress").unwrap();
+    let j = gtn.find("** q1").unwrap();
+    std::fs::write(dir.join("b.inp"), format!("{}{}", &gtn[..i], &gtn[j..])).unwrap();
+    fails(
+        &dir,
+        &["-i", "b.inp", "--cpu"],
+        1,
+        "needs isotropic hardening",
+    );
+}

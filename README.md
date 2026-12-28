@@ -334,7 +334,7 @@ GtnParameters { initial_porosity: 0.001, ..Default::default() }.apply(&mut data,
 * **The mesh matters** once the strain localises, because there is no nonlocal regularisation. The element size in the fracture zone acts as a parameter of the material.
 * **Output:** element averages `porosity` and `equivalent_plastic_strain` (of the matrix).
 * **Elements:** reduced integration. Incompatible modes and plane stress work only up to small strains.
-* **Not included:** the rate and temperature of `JohnsonCook`, void shape and shear modifications, nucleation by stress, removal of elements, and Abaqus input (`*POROUS METAL PLASTICITY`).
+* **Not included:** the rate and temperature of `JohnsonCook`, void shape and shear modifications, nucleation by stress, and removal of elements.
 
 `necking --gtn` pulls the bar of [`necking`](#metal-plasticity) until it breaks. In finite strain, the default, it necks, fails on the axis and then breaks outwards (100 axisymmetric `q8r`, 100 increments up to 14 mm):
 
@@ -349,6 +349,7 @@ GtnParameters { initial_porosity: 0.001, ..Default::default() }.apply(&mut data,
 * **Mesh:** with 5, 8 and 10 cells along the radius the force at 8.4 mm is the same to 0.001 kN. The first element fails at 9.24, 9.06 and 9.03 mm, and the bar is broken at 9.80, 9.52 and 9.45 mm.
 * **Increments:** with 400 instead of 100, 63.33 kN at 8.4 mm, and broken at 9.96 mm.
 * **Small strain** (`--small-strain`): the bar also necks, but only because of the voids, with the largest force of 91.2 kN at 10.6 mm, and it fails at 21.1 mm. During that fracture also tiny increments fail and the run stops, with 5 cells at about a fifth of the largest force, with 8 almost at once.
+* **Input files:** `*POROUS METAL PLASTICITY`, `*VOID NUCLEATION` and `*POROUS FAILURE CRITERIA`, see [below](#abaqus-input-files). `necking --gtn --inp <file>` writes the bar as such a file. With `examples/decks/necking_gtn.inp`, up to 9.8 mm, the program `prisma` gives the forces of the table. `--mises` and `--johnson-cook --isothermal` work too.
 
 ## Soils: Mohr–Coulomb
 
@@ -853,7 +854,7 @@ cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
-cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --finite-strain or --small-strain, --shape, --steps, --elongation, --no-line-search, --f32, --cpu)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --finite-strain or --small-strain, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--porosity, --nucleation, --no-coalescence, --no-voids, --amg)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--shape, --small-strain, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
@@ -893,11 +894,12 @@ let Analysis { data, plugins, prescribed, warnings, .. } = model.build()?;
 ```
 cargo run --release -- -i examples/decks/cantilever.inp -o cantilever
 cargo run --release -- -i examples/decks/strip_footing.inp -o strip_footing
+cargo run --release -- -i examples/decks/necking_gtn.inp -o necking_gtn      # also necking.inp, necking_johnson_cook.inp
 ```
 
 * **Increments** have the initial size given on `*STATIC`. One that does not converge is halved, up to eight times in a row and down to the minimum size given there.
 * **Forces.** With prescribed displacements other than zero, every increment prints the sum of the reaction forces there. The result has them as the field `reaction_force`.
-* **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB`, whose stiffness is unsymmetric. Its summary and the memory footprint are printed at the end.
+* **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB` and `*POROUS METAL PLASTICITY`, whose stiffness is unsymmetric. Its summary and the memory footprint are printed at the end.
 
 A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comments, continuation lines and defaults. Anything else that could change the solution is an error naming the file and line; only output requests are ignored.
 
@@ -911,6 +913,9 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*HYPERELASTIC, NEO HOOKE` | `D1 > 0` | `NeoHookean` with the same initial shear and bulk modulus |
 | `*PLASTIC` | `HARDENING=ISOTROPIC`: table of yield stress and plastic strain, constant beyond the last point; `HARDENING=JOHNSON COOK` | [`MetalPlasticity`](#metal-plasticity) on top of `*ELASTIC`, in finite strain with `NLGEOM` |
 | `*RATE DEPENDENT` | `TYPE=JOHNSON COOK` | `C` and the reference rate; the time is that of `*STATIC` |
+| `*POROUS METAL PLASTICITY` | `RELATIVE DENSITY`; `q1`, `q2`, `q3` | [`Gtn`](#ductile-fracture-gursontvergaardneedleman), with an isotropic `*PLASTIC` for the matrix |
+| `*VOID NUCLEATION` | mean strain, standard deviation, volume fraction | |
+| `*POROUS FAILURE CRITERIA` | porosity at failure, critical porosity; in Abaqus only in Explicit | |
 | `*MOHR COULOMB` | friction and dilation angle | [`MohrCoulomb`](#soils-mohrcoulomb) on top of `*ELASTIC`, or [`FiniteMohrCoulomb`](#mohrcoulomb-in-finite-strain) with `NLGEOM` |
 | `*MOHR COULOMB HARDENING` | one line: the cohesion | |
 | `*DENSITY` | | field `density` |
@@ -920,7 +925,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*HEADING`, `*INCLUDE` | | |
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
-* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does not; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; and the two neo-Hookean energies differ at large volume change.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does not; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; and the two neo-Hookean energies differ at large volume change.
 * **Temperature** is not read. It is zero everywhere and stays so, also with `HARDENING=JOHNSON COOK`.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **2-D decks** must lie in the plane z = 0 and cannot be mixed with 3-D elements.

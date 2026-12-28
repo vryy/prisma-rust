@@ -33,8 +33,8 @@ const MAX_CUTS: usize = 10;
 /// The bar counts as broken when the force is this fraction of the largest one.
 const BROKEN: f64 = 0.05;
 
-/// `n` cells along the radius, pulled to `elongation` in `steps` increments.
-pub fn run(shape: Element, n: usize, elongation: f64, steps: usize) -> Result<()> {
+/// The voids chosen on the command line.
+pub fn voids() -> Result<GtnParameters> {
     let defaults = GtnParameters::default();
     let mut voids = GtnParameters {
         initial_porosity: option("--porosity", defaults.initial_porosity)?,
@@ -47,6 +47,12 @@ pub fn run(shape: Element, n: usize, elongation: f64, steps: usize) -> Result<()
     if flag("--no-voids") {
         (voids.initial_porosity, voids.nucleated_porosity) = (0.0, 0.0);
     }
+    Ok(voids)
+}
+
+/// `n` cells along the radius, pulled to `elongation` in `steps` increments.
+pub fn run(shape: Element, n: usize, elongation: f64, steps: usize) -> Result<()> {
+    let voids = voids()?;
 
     // element, mesh and material
     let table = IsotropicHardening::table(POINTS);

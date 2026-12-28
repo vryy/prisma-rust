@@ -26,6 +26,9 @@
 //! | `*RATE DEPENDENT` | `TYPE=JOHNSON COOK`, after such a `*PLASTIC` |
 //! | `*MOHR COULOMB` | friction and dilation angle in degrees, one temperature |
 //! | `*MOHR COULOMB HARDENING` | one line, the cohesion: no hardening |
+//! | `*POROUS METAL PLASTICITY` | `RELATIVE DENSITY`; `q1`, `q2`, `q3`, one temperature; with an isotropic `*PLASTIC` for the matrix |
+//! | `*VOID NUCLEATION` | mean strain, standard deviation and volume fraction, after `*POROUS METAL PLASTICITY` |
+//! | `*POROUS FAILURE CRITERIA` | porosity at failure, critical porosity, after `*POROUS METAL PLASTICITY` |
 //! | `*DENSITY` | one temperature |
 //! | `*BOUNDARY` | displacements and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
 //! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM` |
@@ -68,7 +71,7 @@ mod reader;
 
 use crate::elements::{Integration, Shape, StressState};
 use crate::error::Result;
-use crate::materials::{JohnsonCookParameters, MohrCoulombParameters};
+use crate::materials::{GtnParameters, JohnsonCookParameters, MohrCoulombParameters};
 use crate::model::{
     ElementType, Gravity, Increments, Law, Material, Model, Plasticity, Section, Step,
 };
@@ -228,6 +231,9 @@ impl Parser {
                 | "RATE DEPENDENT"
                 | "MOHR COULOMB"
                 | "MOHR COULOMB HARDENING"
+                | "POROUS METAL PLASTICITY"
+                | "VOID NUCLEATION"
+                | "POROUS FAILURE CRITERIA"
                 | "DENSITY"
         ) {
             self.material = None;
@@ -245,6 +251,9 @@ impl Parser {
             | "RATE DEPENDENT"
             | "MOHR COULOMB"
             | "MOHR COULOMB HARDENING"
+            | "POROUS METAL PLASTICITY"
+            | "VOID NUCLEATION"
+            | "POROUS FAILURE CRITERIA"
             | "DENSITY" => Some(false),
             "STATIC" | "CLOAD" | "DLOAD" | "END STEP" => Some(true),
             _ => None,
@@ -279,6 +288,9 @@ impl Parser {
             "RATE DEPENDENT" => self.rate_dependent(b),
             "MOHR COULOMB" => self.mohr_coulomb(b),
             "MOHR COULOMB HARDENING" => self.cohesion(b),
+            "POROUS METAL PLASTICITY" => self.porous_metal(b),
+            "VOID NUCLEATION" => self.void_nucleation(b),
+            "POROUS FAILURE CRITERIA" => self.porous_failure(b),
             "DENSITY" => self.density(b),
             "BOUNDARY" => self.boundary(b),
             "STEP" => self.step(b),
@@ -663,6 +675,109 @@ impl Parser {
         Ok(())
     }
 
+    fn porous_metal(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["RELATIVE DENSITY"])?;
+        let density = match b.get("RELATIVE DENSITY")? {
+            None => 1.0,
+            Some(v) => match v.parse::<f64>() {
+                Ok(r) if r > 0.0 && r <= 1.0 => r,
+                _ => return b.err("RELATIVE DENSITY must be above 0 and at most 1"),
+            },
+        };
+        let l = b.one_line()?;
+        let f = l.fields(3)?; // a fourth value would be a temperature
+        let (q1, q2, q3) = (
+            l.real(&f, 0, 0.0)?,
+            l.real(&f, 1, 0.0)?,
+            l.real(&f, 2, 0.0)?,
+        );
+        if q1 <= 0.0 || q2 <= 0.0 {
+            return l.loc.err("q1 and q2 must be positive");
+        }
+        if q3 < 0.0 || q3 > q1 * q1 * (1.0 + 1e-12) {
+            return l.loc.err("q3 must be between 0 and q1^2");
+        }
+        let voids = GtnParameters {
+            q1,
+            q2,
+            q3,
+            initial_porosity: 1.0 - density,
+            nucleated_porosity: 0.0,
+            coalescence: None,
+            ..Default::default()
+        };
+        if self.current_material(b)?.voids.replace(voids).is_some() {
+            return b.err("the material already has a porous metal plasticity");
+        }
+        Ok(())
+    }
+
+    fn voids(&mut self, b: &Block) -> Result<&mut GtnParameters> {
+        match &mut self.current_material(b)?.voids {
+            Some(v) => Ok(v),
+            None => b.err("must follow *POROUS METAL PLASTICITY"),
+        }
+    }
+
+    fn void_nucleation(&mut self, b: &Block) -> Result<()> {
+        b.allow(&[])?;
+        let l = b.one_line()?;
+        let f = l.fields(3)?; // a fourth value would be a temperature
+        let (mean, deviation, volume) = (
+            l.real(&f, 0, 0.0)?,
+            l.real(&f, 1, 0.0)?,
+            l.real(&f, 2, 0.0)?,
+        );
+        if mean < 0.0 || deviation <= 0.0 {
+            return l
+                .loc
+                .err("the mean strain must not be negative and the standard deviation positive");
+        }
+        let v = self.voids(b)?;
+        if !(volume > 0.0 && volume + v.initial_porosity < 1.0) {
+            return l
+                .loc
+                .err("the volume fraction must be positive and leave some material");
+        }
+        if v.nucleated_porosity > 0.0 {
+            return b.err("the material already has a void nucleation");
+        }
+        v.nucleation_strain = mean;
+        v.nucleation_deviation = deviation;
+        v.nucleated_porosity = volume;
+        Ok(())
+    }
+
+    fn porous_failure(&mut self, b: &Block) -> Result<()> {
+        b.allow(&[])?;
+        let l = b.one_line()?;
+        let f = l.fields(2)?;
+        let (failure, critical) = (l.real(&f, 0, 0.0)?, l.real(&f, 1, 0.0)?);
+        if !(critical >= 0.0 && critical < failure && failure < 1.0) {
+            return l.loc.err(
+                "needs the porosity at failure, below 1, and then the critical porosity, which \
+                 must be smaller and not negative",
+            );
+        }
+        let v = self.voids(b)?;
+        // porosity at which the matrix has no strength
+        let ultimate = 1.0 / (v.q1 + (v.q1 * v.q1 - v.q3).max(0.0).sqrt());
+        if critical >= ultimate {
+            return l.loc.err(format!(
+                "the critical porosity must be below {ultimate:.4}, where no strength is left"
+            ));
+        }
+        if v.coalescence.replace((failure, critical)).is_some() {
+            return b.err("the material already has porous failure criteria");
+        }
+        v.coalescence = Some((critical, failure));
+        self.warn(
+            "*POROUS FAILURE CRITERIA is an option of Abaqus/Explicit, which removes elements that \
+             have failed. Prisma does not: they keep 2 % of their strength",
+        );
+        Ok(())
+    }
+
     fn density(&mut self, b: &Block) -> Result<()> {
         b.allow(&[])?;
         let l = b.one_line()?;
@@ -891,12 +1006,19 @@ impl Parser {
                 .model
                 .materials
                 .values()
-                .any(|m| m.plasticity.is_some())
+                .any(|m| m.plasticity.is_some() && m.voids.is_none())
         {
             self.warn(
                 "*PLASTIC with NLGEOM: elastic law and yield stress refer to the Kirchhoff stress, \
                  in Abaqus to the Cauchy stress. They differ by the elastic change of volume, for \
                  metals usually less than 1 %",
+            );
+        }
+        if nlgeom && self.model.materials.values().any(|m| m.voids.is_some()) {
+            self.warn(
+                "*POROUS METAL PLASTICITY with NLGEOM: the yield stress refers to the Cauchy \
+                 stress, as in Abaqus, but the elastic law to the Kirchhoff stress. They differ by \
+                 the change of volume, which grows with the voids",
             );
         }
         if nlgeom && self.model.materials.values().any(elastic) {
