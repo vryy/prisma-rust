@@ -418,6 +418,18 @@ GtnParameters { initial_porosity: 0.001, ..Default::default() }.apply(&mut data,
 | 9.80 mm | 0.91 kN | 60.8 kN (CalculiX) | 0.367, broken |
 
 * **Check without voids:** `--no-voids` gives 77.34, 69.17 and 22.77 kN at 5.6, 8.4 and 14 mm; CalculiX, whose yield stress is the Cauchy stress as well, 77.38, 69.18 and 22.80 kN with the same mesh.
+* **Voids:** `--f0` sets the initial porosity and `--fN` the one that nucleates. More of either breaks the bar earlier:
+
+  | `--f0` | `--fN` | largest force | first element fails | broken |
+  |---|---|---|---|---|
+  | 0 | 0.02 | 77.24 kN | 10.50 mm | 11.06 mm |
+  | 0 | 0.04 (default) | 77.14 kN | 9.24 mm | 9.80 mm |
+  | 0 | 0.08 | 76.96 kN | 7.89 mm | 8.12 mm |
+  | 0.001 | 0.04 | 77.00 kN | 9.20 mm | 9.66 mm |
+  | 0.01 | 0.04 | 75.69 kN | 8.79 mm | 9.10 mm |
+  | 0.05 | 0.04 | 69.96 kN | 7.59 mm | 7.73 mm |
+  | 0.01 | 0 | 75.88 kN | 11.06 mm | 11.76 mm |
+
 * **Mesh:** with 5, 8 and 10 cells along the radius the force at 8.4 mm is the same to 0.001 kN. The first element fails at 9.24, 9.06 and 9.03 mm, and the bar is broken at 9.80, 9.52 and 9.45 mm.
 * **Increments:** with 400 instead of 100, 63.33 kN at 8.4 mm, and broken at 9.96 mm.
 * **In f32** the results are the same to 0.1 % until the first element fails. After that round-off changes how the bar breaks: at 9.80 mm it still carries between 0.9 and 4.5 kN.
@@ -1035,7 +1047,7 @@ cargo run --release --example cantilever -- --total-lagrangian  # finite strain,
 cargo run --release --example cantilever -- --load tip --updated-lagrangian  # large bending of a soft beam, Newton with adaptive load steps and AMG-PCG on the GPU (or --total-lagrangian, --small-strain; --cpu-solve, --no-line-search, --one-step)
 cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
-cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--porosity, --nucleation, --no-coalescence, --no-voids, --amg)
+cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --no-coalescence, --no-voids, --amg)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--updated-lagrangian, --total-lagrangian or --small-strain, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
 cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --rough, --amg, --inp, --f32, --cpu)
 cargo run --release --example strip_footing -- --hardening-soil  # the same on hardening soil with initial stress (instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio, --surcharge, --weight, --ocr)

@@ -20,7 +20,8 @@
 //!   in the middle of the neck, and join. The force then drops steeply and the bar breaks.
 //!   The constants of the voids are those of Tvergaard and Needleman for the fracture of
 //!   round bars (from memory, please check), not fitted to this steel. Options:
-//!   `--porosity <f0>` (initial, 0), `--nucleation <fN>` (porosity that nucleates, 0.04), `--no-coalescence` (voids do not
+//!   `--f0 <porosity>` at the start, default 0; `--fN <porosity>` that nucleates, default
+//!   0.04 (`--porosity` and `--nucleation` mean the same); `--no-coalescence` (voids do not
 //!   join), `--no-voids` (for comparison), `--amg` (instead of an incomplete LU).
 //!
 //! `--shape` is `q8r` (default), `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
@@ -223,7 +224,7 @@ fn arguments() -> Result<(Material, Option<usize>)> {
             flags.extend(["--no-line-search", "--isothermal"]);
         }
         Material::Gtn => {
-            values.extend(["--porosity", "--nucleation"]);
+            values.extend(["--f0", "--fN", "--porosity", "--nucleation"]);
             flags.extend(["--no-coalescence", "--no-voids", "--amg"]);
         }
     }
@@ -359,12 +360,24 @@ fn max(data: &GlobalData, field: &str) -> f64 {
 
 /// The voids chosen on the command line.
 fn voids() -> Result<GtnParameters> {
+    let porosity = |name: &str, long: &str, default: f64| {
+        if flag(name) && flag(long) {
+            let m = format!("{name} and {long} are the same option");
+            return Err(Error::Input(m));
+        }
+        option(if flag(long) { long } else { name }, default)
+    };
     let defaults = GtnParameters::default();
     let mut voids = GtnParameters {
-        initial_porosity: option("--porosity", defaults.initial_porosity)?,
-        nucleated_porosity: option("--nucleation", defaults.nucleated_porosity)?,
+        initial_porosity: porosity("--f0", "--porosity", defaults.initial_porosity)?,
+        nucleated_porosity: porosity("--fN", "--nucleation", defaults.nucleated_porosity)?,
         ..defaults
     };
+    if voids.initial_porosity + voids.nucleated_porosity >= 1.0 {
+        return Err(Error::Input(
+            "--f0 and --fN must add up to less than 1".into(),
+        ));
+    }
     if flag("--no-coalescence") {
         voids.coalescence = None;
     }
