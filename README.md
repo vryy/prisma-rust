@@ -144,7 +144,7 @@ impl Plugin for BodyForcePlugin {
 }
 ```
 
-The version in `examples/cantilever.rs` works for every shape, with tables filled by `ElementKernel::init_fields`. Several kernels can run on the same block, for example `&["hex8_elastic", "hex8_body_force", "von_mises"]`. WGSL compile errors are reported with the offending source line.
+The version in `examples/cantilever.rs` (used with `--load weight`) works for every shape, with tables filled by `ElementKernel::init_fields`. Several kernels can run on the same block, for example `&["hex8_elastic", "hex8_body_force", "von_mises"]`. WGSL compile errors are reported with the offending source line.
 
 ## Elements
 
@@ -582,11 +582,11 @@ plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;               
 
 `K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
 
-The examples with finite strain (`cantilever_finite_strain`, `necking`, `upsetting`, `ironing`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`.
+The examples with finite strain (`cantilever`, `necking`, `upsetting`, `ironing`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`.
 
 #### Notes
 
-* **Solving.** The problem is nonlinear; see [Nonlinear statics](#nonlinear-statics). `examples/cantilever_finite_strain.rs` adds adaptive load steps. `coords` stays the undeformed mesh throughout.
+* **Solving.** The problem is nonlinear; see [Nonlinear statics](#nonlinear-statics). `examples/cantilever.rs` adds adaptive load steps. `coords` stays the undeformed mesh throughout.
 * **`stress` output** is the second Piola–Kirchhoff stress with `TotalLagrangian` and the Cauchy stress with `UpdatedLagrangian`. Use `UpdatedLagrangian` if you want a meaningful `von_mises`.
 * **Inverted elements** (`det F ≤ 0`) make `R` and `K` non-finite with `NeoHookean`. `statics` then shortens the step; check for it in a Newton loop of your own.
 * **Loads** in `external_force` are dead loads. Follower loads such as pressure need their own kernel.
@@ -605,7 +605,7 @@ let stats = Statics::new(&mut data, &plugins, &prescribed)
 
 * **Newton's method with line search.** By default (`LineSearch::WhenNeeded`) full steps are tried first, as they need fewer iterations where they converge. If they do not, the increment starts again with line search. `Always` and `Never` are the alternatives.
 * **Criterion.** A step is shortened until the work `du·R` at its end is no longer clearly positive, so that it does not overshoot the minimum of the potential energy (`newton::Criterion::Work`). `‖R‖` itself has to rise when a slender part bends, so requiring it to fall, as for Cahn–Hilliard, makes no progress there.
-* **What it brings.** `cantilever_finite_strain --one-step` applies the full load (PL²/EI = 10, bending by 0.82 L) in a single increment and converges in 17 iterations, to the same solution as the default run with about ten load steps. Without line search, full steps fail beyond an increment of roughly PL²/EI = 0.5 from the straight beam. With small increments it saves nothing.
+* **What it brings.** `cantilever --load tip --updated-lagrangian --one-step` applies the full load (PL²/EI = 10, bending by 0.82 L) in a single increment and converges in 17 iterations, to the same solution as the default run with about ten load steps. Without line search, full steps fail beyond an increment of roughly PL²/EI = 0.5 from the straight beam. With small increments it saves nothing.
 * **Limits.** `K` must stay positive definite: past a limit or bifurcation point the solution fails, and so can a large increment in strong compression. *Prescribed displacements* are applied in one full step, which the line search cannot shorten, and need small increments: a bar was stretched reliably in increments of 5 to 10 % of its length, but not of 20 %. After a failure `displacement` is restored, so the increment can be repeated with less load.
 * **Unsymmetric `K`,** as with [Mohr–Coulomb](#soils-mohrcoulomb): `.linear_solver(&mut statics::solve_ilu_gmres)`, or `solve_amg_gmres`, and `criterion: Criterion::Residual` in the options, which asks `‖R‖` to fall instead.
 * **History** is not committed; do that after `solve`, see [Writing a constitutive law](#writing-a-constitutive-law).
@@ -960,12 +960,13 @@ asm.download_field(&mut data, "von_mises")?;
 
 ```
 cargo test --release
-cargo run --release --example cantilever            # 80x6x6 steel cantilever under self-weight
+cargo run --release --example cantilever            # 80x6x6 steel cantilever under self-weight, small strain
 cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
-cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--updated-lagrangian or --total-lagrangian, --shape, --f64, --cpu-solve, --no-line-search, --one-step)
+cargo run --release --example cantilever -- --total-lagrangian  # finite strain, or --updated-lagrangian; the same here, because it hardly bends
+cargo run --release --example cantilever -- --load tip --updated-lagrangian  # large bending of a soft beam, Newton with adaptive load steps and AMG-PCG on the GPU (or --total-lagrangian, --small-strain; --cpu-solve, --no-line-search, --one-step)
 cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--porosity, --nucleation, --no-coalescence, --no-voids, --amg)
@@ -994,9 +995,9 @@ cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
 
-Both cantilever examples take `--shape` with `hex8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `q4`, `q8`, `q9`, and `hex8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `nx ny nz` are cells along the length, width and height; a cell has six tetrahedra, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
+`cantilever` takes `--shape` with `hex8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `q4`, `q8`, `q9`, and `hex8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `nx ny nz` are cells along the length, width and height; a cell has six tetrahedra, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
 
-Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %, and by much more on finer meshes, because the example does not use `restore_translations` (see [GPU assembly](#gpu-assembly)).
+Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %, and by much more on finer meshes, because the example does not use `restore_translations` (see [GPU assembly](#gpu-assembly)). With `--updated-lagrangian` or `--total-lagrangian` Newton's method removes that error: 0.989 for Hex8 also in f32.
 
 ## Abaqus input files
 
@@ -1279,7 +1280,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 |---|---|
 | GPU vs f64 CPU reference, distorted mesh, heterogeneous material | rel. error 1.5e-7 (f32), 3e-16 (f64) |
 | Displacement patch test (arbitrary linear field, distorted hexes) | nodal error < 1e-4 · u_max, uniform stress, interior R ≈ 0 |
-| Large bending (`examples/cantilever_finite_strain.rs`, 80×4×4, PL²/EI = 10) | tip deflection 0.8221 L; beam theory with axial stretch and shear 0.8225 L, elastica 0.8106 L |
+| Large bending (`cantilever --load tip --updated-lagrangian`, 80×4×4, PL²/EI = 10) | tip deflection 0.8221 L; beam theory with axial stretch and shear 0.8225 L, elastica 0.8106 L |
 | Nonlinear statics (`tests/statics_tests.rs`, `tests/inp_cli_tests.rs`) | bending by 0.8 L in one increment with line search equals 40 increments of full steps (1e-7), also from an input file; GPU matches CPU (1e-3 in f32, 1e-7 in f64); linear problems take the same steps as without; stretching by 10 % with prescribed displacements gives the same in 1 and 5 increments |
 | Arc-length method (`tests/arc_length_tests.rs`, `src/arc_length.rs`) | truss with a spring: closed form of the path and its limit loads, snap-through and snap-back; Williams' toggle: limit loads within 1 % of the beam; Lee's frame: limit loads within 1 % and 2.5 % of a geometrically exact beam, one negative eigenvalue exactly where the load falls; arch: every state equals the one `Statics` finds with the displacement prescribed (1e-6), and the reaction is the load; same limit loads for other step lengths, constraints and MINRES (0.2 %); GPU matches CPU (1.5e-3 in f32, 1e-12 in f64); a failed step restores the state |
 | Indefinite solvers (`src/ldl.rs`, `tests/arc_length_tests.rs`) | number of negative eigenvalues; MINRES equals LDLᵀ where PCG breaks down; bit-identical on 1 and 3 threads |
@@ -1321,12 +1322,12 @@ Every major container reports its own allocation as a `MemoryReport`, which prin
 * `path.memory_report()`: everything a `LoadPath` holds, including its linear solver.
 * `memory::process_rss()`: current and peak resident memory of the process (Linux).
 
-Both cantilever examples print all of these at the end. For the 80×6×6 Hex8 mesh of `cantilever` (11,907 dofs):
+`cantilever` prints all of these at the end. For its default mesh of 80×6×6 Hex8 (11,907 dofs):
 
 | | f32 device | f64 device |
 |---|---|---|
-| Host total (data + pattern + K + SA-AMG-PCG) | 22.4 MiB | 22.4 MiB |
-| Host total with `--jacobi` | 13.3 MiB | 13.3 MiB |
+| Host total (data + pattern + K + SA-AMG-PCG) | 22.5 MiB | 22.5 MiB |
+| Host total with `--jacobi` | 13.4 MiB | 13.4 MiB |
 | GPU persistent buffers | 9.7 MiB | 13.0 MiB |
 | GPU peak incl. readback staging | 12.7 MiB | 19.0 MiB |
 | GPU per element | 4.5 KiB | 6.8 KiB |

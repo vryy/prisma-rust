@@ -18,6 +18,10 @@ pub struct Solver<'a> {
     /// Device for the linear solves; `None` solves on the CPU.
     gpu: Option<(&'a GpuContext, Precision)>,
     num_bc: usize,
+    /// Point Jacobi instead of SA-AMG, for CG.
+    pub jacobi: bool,
+    /// Tolerance of the residual, relative to the right-hand side.
+    pub rtol: f64,
     /// AMG hierarchy and memory of the most recent linear solve.
     amg_report: String,
     memory: MemoryReport,
@@ -65,6 +69,8 @@ impl<'a> Solver<'a> {
             ilu: None,
             gpu,
             num_bc,
+            jacobi: false,
+            rtol: 1e-8,
             amg_report: String::new(),
             memory: MemoryReport::new(""),
             gpu_memory: None,
@@ -93,23 +99,33 @@ impl<'a> Solver<'a> {
         rhs: &[f64],
         du: &mut [f64],
     ) -> Result<usize> {
-        let (rtol, max_iter) = (1e-8, 2000);
+        let rtol = self.rtol;
+        let max_iter = if self.jacobi { 20_000 } else { 2000 };
         if let Some(its) = self.solve_ilu(k, data, rhs, du, rtol) {
             return Ok(its);
         }
         let t = Instant::now();
-        let mut amg = Amg::for_model(k, data, &AmgOptions::default())?;
+        let mut amg = match self.jacobi {
+            true => None,
+            false => Some(Amg::for_model(k, data, &AmgOptions::default())?),
+        };
         self.totals.solves += 1;
         self.totals.amg_setup += t.elapsed().as_secs_f64();
-        self.amg_report = amg.report().to_string();
-        self.memory = solver_memory(k, &amg, self.num_bc, self.gpu.is_some(), self.gmres);
+        self.amg_report = amg
+            .as_ref()
+            .map_or(String::new(), |a| a.report().to_string());
+        self.memory = solver_memory(k, amg.as_ref(), self.num_bc, self.gpu.is_some(), self.gmres);
         if let Some(ilu) = &self.ilu {
             ilu.add_memory(&mut self.memory);
         }
 
         let its = if let Some((ctx, precision)) = self.gpu {
             let t = Instant::now();
-            let pcg = GpuPcg::new(ctx, k, GpuPreconditioner::Amg(&amg), precision)?;
+            let pre = match &amg {
+                Some(amg) => GpuPreconditioner::Amg(amg),
+                None => GpuPreconditioner::Jacobi,
+            };
+            let pcg = GpuPcg::new(ctx, k, pre, precision)?;
             self.totals.gpu_setup += t.elapsed().as_secs_f64();
             self.gpu_memory = Some(pcg.memory_report());
             let t = Instant::now();
@@ -131,7 +147,10 @@ impl<'a> Solver<'a> {
             } else {
                 solver::pcg_with
             };
-            let st = solve(k, rhs, du, &mut amg, rtol, max_iter);
+            let st = match &mut amg {
+                Some(amg) => solve(k, rhs, du, amg, rtol, max_iter),
+                None => solver::pcg(k, rhs, du, rtol, max_iter),
+            };
             self.totals.iteration += t.elapsed().as_secs_f64();
             st?.iterations
         };
@@ -192,17 +211,24 @@ impl<'a> Solver<'a> {
             }
         }
         println!(
-            "AMG     : {} linear solves, {} {} iterations ({:.0} per solve)",
+            "{:<8}: {} linear solves, {} {} iterations ({:.0} per solve)",
+            if self.jacobi { "Jacobi" } else { "AMG" },
             n.solves,
             n.cg,
             self.method(),
             n.cg as f64 / n.solves as f64
         );
-        print!("          AMG setup {:.2} s, ", n.amg_setup);
+        print!("          ");
+        if !self.jacobi {
+            print!("AMG setup {:.2} s, ", n.amg_setup);
+        }
         if self.gpu.is_some() {
             print!("GPU solver setup {:.2} s, ", n.gpu_setup);
         }
         println!("iteration {:.2} s", n.iteration);
+        if self.jacobi {
+            return;
+        }
         println!("          hierarchy of the last solve:");
         for line in self.amg_report.lines() {
             println!("          {line}");
@@ -273,7 +299,7 @@ impl<'a> Solver<'a> {
 /// Host memory of one Newton iteration's linear system and its solver.
 fn solver_memory(
     k: &CsrMatrix,
-    amg: &Amg,
+    amg: Option<&Amg>,
     num_bc: usize,
     gpu_solve: bool,
     gmres: bool,
@@ -290,13 +316,20 @@ fn solver_memory(
         } else {
             ("PCG work vectors", 4, "f64: r, z, p, Ap")
         },
+        (
+            "Jacobi preconditioner",
+            amg.is_none() as usize,
+            "f64: diag^-1",
+        ),
     ];
-    for (name, count, what) in vectors {
+    for (name, count, what) in vectors.into_iter().filter(|v| v.1 > 0) {
         let note = format!("{what} ({count} x {n})");
         m.add(name, MemSpace::Host, count * n * 8, note);
     }
     let bytes = num_bc * std::mem::size_of::<(usize, f64)>();
     m.add("Dirichlet list", MemSpace::Host, bytes, "");
-    m.extend(amg.memory_report());
+    if let Some(amg) = amg {
+        m.extend(amg.memory_report());
+    }
     m
 }
