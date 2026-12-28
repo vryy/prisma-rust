@@ -38,6 +38,8 @@
 //! * `--friction <mu>` turns friction on. Without it, or with 0, there is none.
 //! * `--steps <pressing> <sliding>`: number of load steps of each part (default 7 10). A step
 //!   that does not converge is cut into halves.
+//! * `--speed <speed>`: how fast the die moves, as distance per unit of time. Only for a
+//!   `johnson-cook` material with `C` above 0; see [Speed](#speed).
 //! * `--shape`: element of the slab. `h8` (hexahedra, default if it is linear), `h8r`
 //!   (one integration point and hourglass control, default if it is plastic, because the
 //!   others are too stiff in plastic flow), `h8i` (incompatible modes) or `t4`
@@ -67,9 +69,35 @@
 //!
 //! * The defaults of the plastic constants only show plastic flow; they are not those of any
 //!   metal.
-//! * **Rate:** `C` needs `--speed`, the distance the edges move per unit of time. Without it
-//!   the rate has no effect.
+//! * **Rate:** `C` needs [`--speed`](#speed). Without it the rate has no effect.
 //! * **Temperature** has none without `Tmelt` above `Tref`.
+//!
+//! # Speed
+//!
+//! `--speed` is the constant speed of the upper edges of the die, down while it is pressed
+//! and along x while it slides. The analysis is static, without inertia, and has no time of
+//! its own. The speed gives every load step its duration, which a material that depends on
+//! the strain rate needs:
+//!
+//! ```text
+//! dt = distance the edges move in the step / speed
+//! p' = increase of the plastic strain in the step / dt
+//! ```
+//!
+//! With the defaults, a step of sliding is 4 / 10 = 0.4 long, so `--speed 2` makes `dt` = 0.2.
+//! If the plastic strain at a point grows by 0.05 in this step, `p'` is 0.25.
+//!
+//! * **Effect:** Johnson-Cook multiplies the yield stress by `1 + C ln(p' / rate0)`, so a
+//!   faster die meets a harder slab. With `C` = 0.05, ten times the speed adds about
+//!   0.05 ln 10 = 0.12 to this factor. At rates below `rate0` the factor is 1, and the speed
+//!   has no effect.
+//! * **Unit:** the unit of length over that of time in which `rate0` is given. Only the ratio
+//!   of `--speed` to `rate0` matters.
+//! * **Not affected:** `linear`, `mises`, `johnson-cook` with `C` = 0, and friction. Heat from
+//!   plastic work stays where it arises at any speed; there is no conduction.
+//! * **Steps:** their number does not change the speed. With more steps each is shorter.
+//! * **Without `--speed`** both bodies are taken to deform so slowly that the factor is 1. If `C`
+//!   is above 0 a warning says so.
 //!
 //! # Strain
 //!
@@ -146,7 +174,8 @@ struct Args {
     die: Material,
     slab: Material,
     finite: bool,
-    /// Distance per time, 0 if the time has no effect.
+    /// Of the edges of the die, distance per time. It turns the way of a step into its
+    /// duration, for the strain rate. 0 if not given: the rate has no effect.
     speed: f64,
     friction: f64,
     press: f64,
@@ -534,6 +563,8 @@ fn main() -> Result<()> {
             let next = [0, 1].map(|i| start[i] + (done + part) * (goal[i] - start[i]));
             (fixed[supports..sideways].iter_mut()).for_each(|f| f.1 = -next[0]);
             (fixed[sideways..].iter_mut()).for_each(|f| f.1 = next[1]);
+            // The analysis is static, so only the strain rate needs the duration of a step. It
+            // is that of the part that is solved now, if the step was cut.
             if args.speed > 0.0 && data.fields.contains("time_increment") {
                 let distance = (next[0] - at[0]).hypot(next[1] - at[1]);
                 (data.field_mut("time_increment")?).fill(distance / args.speed);
