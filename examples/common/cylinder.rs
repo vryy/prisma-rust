@@ -95,13 +95,19 @@ impl Element {
         if self.shape.is_quadratic() { n } else { 2 * n }
     }
 
-    /// The element with this material.
+    /// The element with metal plasticity.
     pub fn build(self, flow: impl FlowStress + 'static) -> Result<Solid> {
-        let e = if self.small_strain {
-            Solid::new(self.shape, MetalPlasticity::small_strain(flow))
-        } else {
-            let law = MetalPlasticity::finite_strain(flow);
-            Solid::with_kinematics(self.shape, UpdatedLagrangian, law)?
+        self.build_with(match self.small_strain {
+            true => MetalPlasticity::small_strain(flow),
+            false => MetalPlasticity::finite_strain(flow),
+        })
+    }
+    /// The element with any material, which must be written for small or finite strain
+    /// to match.
+    pub fn build_with(self, law: impl ConstitutiveLaw + 'static) -> Result<Solid> {
+        let e = match self.small_strain {
+            true => Solid::new(self.shape, law),
+            false => Solid::with_kinematics(self.shape, UpdatedLagrangian, law)?,
         };
         let e = match self.rule {
             Rule::Full => e,

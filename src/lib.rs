@@ -99,6 +99,7 @@ pub mod elements {
 }
 
 pub mod materials {
+    pub mod gurson;
     pub mod linear_elastic;
     mod log_strain;
     pub mod mohr_coulomb;
@@ -106,6 +107,7 @@ pub mod materials {
     pub mod plasticity;
     pub mod st_venant_kirchhoff;
     pub mod viscosity;
+    pub use gurson::{Gtn, GtnParameters};
     pub use linear_elastic::LinearElastic;
     pub use mohr_coulomb::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
     pub use neo_hookean::NeoHookean;

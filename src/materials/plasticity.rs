@@ -111,12 +111,12 @@ pub struct IsotropicHardening {
 
 impl IsotropicHardening {
     /// Linear hardening.
-    pub fn linear() -> Self {
+    pub const fn linear() -> Self {
         Self { points: 1 }
     }
     /// Curves with up to `points` points, set with [`set_curve`](Self::set_curve).
     /// All elements of a model must use the same number. Panics if it is zero.
-    pub fn table(points: usize) -> Self {
+    pub const fn table(points: usize) -> Self {
         assert!(points > 0, "a hardening curve needs a point");
         Self { points }
     }

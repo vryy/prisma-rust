@@ -4,9 +4,25 @@
 //!
 //! Dimensions and material are those of Simo and co-workers: length 53.334 mm,
 //! radius 6.413 mm, reduced by 1.8 % in the middle and linearly in between, so
-//! that the neck forms there; von Mises plasticity with the hardening
+//! that the neck forms there; the yield stress is
 //! `sigma_y = s0 + h p + (s1 - s0) (1 - exp(-d p))`. The mesh is finer
 //! towards the neck. The ends move apart and are free to contract.
+//!
+//! **Material**, one of
+//!
+//! * `--mises` (default): von Mises plasticity with the hardening above.
+//! * `--johnson-cook`: 4340 steel with the constants of Johnson and Cook, as in the example
+//!   `upsetting`. `--rate <1/s>` is the speed of the elongation over the length of the bar,
+//!   default 1000; it raises the yield stress, and there is no inertia. The plastic work
+//!   heats the steel, which softens it (`--isothermal`: not).
+//! * `--gtn`: the steel of `--mises` with voids, by the model of Gurson, Tvergaard and
+//!   Needleman. Voids open around particles, grow where the mean stress is high, which is
+//!   in the middle of the neck, and join. The force then drops steeply and the bar breaks.
+//!   The constants of the voids are those of Tvergaard and Needleman for the fracture of
+//!   round bars (from memory, please check), not fitted to this steel. See
+//!   `common/necking_gtn.rs`, also for its solver. Options: `--porosity <f0>` (initial, 0),
+//!   `--nucleation <fN>` (porosity that nucleates, 0.04), `--no-coalescence` (voids do not
+//!   join), `--no-voids` (for comparison), `--amg` (instead of an incomplete LU).
 //!
 //! `--shape` is `q8r` (default), `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
 //! or in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`,
@@ -16,9 +32,12 @@
 //! also with small increments: they solve for their modes from zero every time, which
 //! no longer converges where the strain concentrates.
 //!
-//! `--small-strain` uses small strain. The equilibrium then ignores that the bar
+//! `--finite-strain` is the default. `--small-strain` uses small strain. The equilibrium then ignores that the bar
 //! becomes thinner, so there is no largest force and no neck, and the force goes on
-//! rising with the hardening. The result is compared with a 1-D bar.
+//! rising with the hardening. With `--mises` the result is compared with a 1-D bar. With
+//! `--gtn` the bar necks also in small strain, because the voids soften it.
+//!
+//! What follows is for `--mises` and `--johnson-cook`.
 //!
 //! Increments are solved with Newton's method with line search and
 //! SA-AMG-preconditioned CG, assembled and solved on the GPU, or with `--cpu` on
@@ -32,14 +51,15 @@
 //! unloading and a full step overshoots. With the default mesh and increments full
 //! steps converge as well (`--no-line-search`).
 //!
-//! Two references are printed in finite strain:
+//! Two references are printed in finite strain, the first only with `--mises`:
 //!
 //! * `CalculiX`: the mesh of the default, 100 `q8r`, and 100 increments in CalculiX
 //!   2.21, with `CAX8R` and `NLGEOM`. Its yield stress is the Cauchy stress and not
 //!   the Kirchhoff stress, which makes the force about 0.15 % larger.
 //! * Considère's criterion for the largest force, where the hardening no longer
 //!   makes up for the loss of area, `d sigma_y / d p = sigma_y`. It is exact for
-//!   a uniform rigid-plastic bar.
+//!   a uniform rigid-plastic bar. With `--johnson-cook` the curve is that for the rate
+//!   at the start and includes the heating.
 //!
 //! Beyond an elongation of about 10 mm the result depends on the size of the
 //! increments and on the mesh: with ever smaller increments the force at 14 mm is
@@ -50,82 +70,146 @@
 //! D. M. Norris et al., J. Mech. Phys. Solids 26, 1-19 (1978); A. Considère,
 //! Annales des Ponts et Chaussées 9, 574-775 (1885).
 //!
-//! Run: `cargo run --release --example necking [cells] [--shape <name>] [--small-strain] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
+//! Run: `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--finite-strain | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
+//! and the options of the materials.
 //!
 //! `cells` along the radius, four times as many along half the length. The default is 5,
-//! in 3-D 3, and twice that for linear elements.
+//! in 3-D 3, and twice that for linear elements. The default elongation is 14 mm, for
+//! `--gtn` in small strain 24 mm, in 100 increments.
+//!
 //! Prints the residual, the step length and the CG iterations of every Newton
 //! iteration, and at the end the results, a summary of the solvers and the memory
-//! footprint. Writes `necking.csv`, the force and the neck in every increment, and
-//! `necking.vtk`.
+//! footprint; `--gtn` prints one line for each increment. Writes `necking.csv`, the force
+//! and the neck in every increment, and `necking.vtk`; with the other materials
+//! `necking_johnson_cook` and `necking_gtn`.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
 #[path = "common/cylinder.rs"]
 mod cylinder;
+#[path = "common/necking_gtn.rs"]
+mod necking_gtn;
 #[path = "common/newton_log.rs"]
 mod newton_log;
+#[path = "common/steel_bar.rs"]
+mod steel_bar;
 
 use amg_pcg::Solver;
 use cylinder::Element;
 use newton_log::NewtonLog;
 use prisma::elements::SolidPlugin;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::IsotropicHardening;
+use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters};
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::f64::consts::PI;
 use std::fmt::Write;
 use std::time::Instant;
-
-/// mm; the radius in the middle is `NECK * RADIUS`.
-const HALF_LENGTH: f64 = 26.667;
-const RADIUS: f64 = 6.413;
-const NECK: f64 = 0.982;
-/// MPa
-const YOUNG: f64 = 206_900.0;
-const POISSON: f64 = 0.29;
-const S0: f64 = 450.0;
-const S1: f64 = 715.0;
-const H: f64 = 129.24;
-const D: f64 = 16.93;
-/// Points of the hardening curve, up to where only the linear part is left.
-const POINTS: usize = 60;
-const SATURATED: f64 = 1.0;
+use steel_bar::*;
 
 const DEFAULT_ELONGATION: f64 = 14.0;
 const DEFAULT_STEPS: usize = 100;
-/// CalculiX: elongation (mm), force (kN) and radius of the neck over `RADIUS`.
-const CALCULIX: [[f64; 3]; 10] = [
-    [1.4, 66.760, 0.9684],
-    [2.8, 72.906, 0.9550],
-    [4.2, 76.133, 0.9404],
-    [5.6, 77.376, 0.9191],
-    [7.0, 75.213, 0.8694],
-    [8.4, 69.177, 0.7983],
-    [9.8, 60.787, 0.7113],
-    [11.2, 50.142, 0.6084],
-    [12.6, 36.977, 0.4880],
-    [14.0, 22.803, 0.3508],
-];
 
-fn yield_stress(p: f64) -> f64 {
-    S0 + H * p + (S1 - S0) * (1.0 - (-D * p).exp())
+/// 4340 steel (Johnson and Cook, 1983) in mm, N, s, K, t; stresses in MPa.
+const JC_STEEL: JohnsonCookParameters = JohnsonCookParameters {
+    a: 792.0,
+    b: 510.0,
+    n: 0.26,
+    c: 0.014,
+    rate0: 1.0,
+    m: 1.03,
+    reference_temperature: 293.0,
+    melting_temperature: 1793.0,
+};
+const JC_YOUNG: f64 = 200e3;
+const DENSITY: f64 = 7.83e-9;
+const SPECIFIC_HEAT: f64 = 477e6;
+const HEAT_FRACTION: f64 = 0.9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Material {
+    Mises,
+    JohnsonCook,
+    Gtn,
 }
 
-/// Strain and stress, by Considère's criterion, at the largest force.
-fn considere() -> (f64, f64) {
-    let (mut lo, mut hi) = (0.0, 1.0);
-    for _ in 0..60 {
-        let p = 0.5 * (lo + hi);
-        let slope = H + (S1 - S0) * D * (-D * p).exp();
-        if slope > yield_stress(p) {
-            lo = p;
-        } else {
-            hi = p;
+/// Material and number of cells, if given. Fails for options that do not exist, or that
+/// the material does not have.
+fn arguments() -> Result<(Material, Option<usize>)> {
+    let bad = |m: String| Err(Error::Input(m));
+    let chosen: Vec<Material> = [
+        ("--mises", Material::Mises),
+        ("--johnson-cook", Material::JohnsonCook),
+        ("--gtn", Material::Gtn),
+    ]
+    .into_iter()
+    .filter(|m| flag(m.0))
+    .map(|m| m.1)
+    .collect();
+    let material = match chosen[..] {
+        [] => Material::Mises,
+        [m] => m,
+        _ => return bad("choose one of --mises, --johnson-cook and --gtn".into()),
+    };
+    if flag("--small-strain") && flag("--finite-strain") {
+        return bad("choose one of --small-strain and --finite-strain".into());
+    }
+    // options with a value, and those without
+    let mut values = vec!["--shape", "--elongation", "--steps"];
+    let mut flags = vec!["--mises", "--johnson-cook", "--gtn", "--f32", "--cpu"];
+    flags.extend(["--small-strain", "--finite-strain"]);
+    match material {
+        Material::Mises => flags.push("--no-line-search"),
+        Material::JohnsonCook => {
+            values.push("--rate");
+            flags.extend(["--no-line-search", "--isothermal"]);
+        }
+        Material::Gtn => {
+            values.extend(["--porosity", "--nucleation"]);
+            flags.extend(["--no-coalescence", "--no-voids", "--amg"]);
         }
     }
-    (lo, yield_stress(lo))
+    let mut cells = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        if values.contains(&a.as_str()) {
+            args.next();
+        } else if !flags.contains(&a.as_str()) {
+            match a.parse() {
+                Ok(n) if n > 0 && cells.is_none() => cells = Some(n),
+                _ => return bad(format!("unknown argument '{a}', or not for this material")),
+            }
+        }
+    }
+    Ok((material, cells))
+}
+
+/// Strain and stress, by Considère's criterion, at the largest force: the first strain at
+/// which the stress `curve` no longer rises faster than its value. `curve` is called with
+/// rising strains.
+fn considere(mut curve: impl FnMut(f64) -> f64) -> (f64, f64) {
+    let dp = 1e-5;
+    let (mut p, mut sigma) = (dp, curve(dp));
+    loop {
+        let next = curve(p + dp);
+        if (next - sigma) / dp <= sigma {
+            return (p, sigma);
+        }
+        (p, sigma) = (p + dp, next);
+    }
+}
+/// Johnson-Cook stress for rising strains at a constant rate, with the heating.
+fn johnson_cook_curve(rate: f64, heat_fraction: f64) -> impl FnMut(f64) -> f64 {
+    let s = JC_STEEL;
+    let speed = 1.0 + s.c * (rate / s.rate0).max(1.0).ln();
+    let (mut last, mut rise) = (0.0, 0.0f64);
+    move |p| {
+        let heat = 1.0 - (rise / (s.melting_temperature - s.reference_temperature)).powf(s.m);
+        let sigma = (s.a + s.b * p.powf(s.n)) * speed * heat;
+        rise += heat_fraction * sigma * (p - last) / (DENSITY * SPECIFIC_HEAT);
+        last = p;
+        sigma
+    }
 }
 
 fn flag(name: &str) -> bool {
@@ -137,75 +221,52 @@ fn option(name: &str, default: f64) -> Result<f64> {
         return Ok(default);
     }
     let value = args.next().and_then(|v| v.parse().ok());
-    (value.filter(|v| *v > 0.0))
-        .ok_or_else(|| Error::Input(format!("{name} needs a positive number")))
+    (value.filter(|v| *v >= 0.0 && f64::is_finite(*v)))
+        .ok_or_else(|| Error::Input(format!("{name} needs a number that is not negative")))
 }
 
-/// Radius of the undeformed bar at the distance `z` from the middle.
-fn initial_radius(z: f64) -> f64 {
-    RADIUS * (NECK + (1.0 - NECK) * z / HALF_LENGTH)
-}
-
-/// Force (kN) for an elongation of the bar in small strain, if every cross-section
-/// is under uniform tension: the elongation for a given force follows from the
-/// stress `F / A` along the bar, and the force by bisection.
-fn small_strain_force(elongation: f64) -> f64 {
-    let bisect = |mut lo: f64, mut hi: f64, below: &dyn Fn(f64) -> bool| {
-        for _ in 0..60 {
-            let x = 0.5 * (lo + hi);
-            if below(x) {
-                lo = x;
-            } else {
-                hi = x;
-            }
-        }
-        lo
-    };
-    let strain = |sigma: f64| {
-        let plastic = match sigma > S0 {
-            true => bisect(0.0, 10.0, &|p| yield_stress(p) < sigma),
-            false => 0.0,
-        };
-        sigma / YOUNG + plastic
-    };
-    let elongation_at = |force: f64| {
-        let n = 100;
-        let z = (0..n).map(|i| HALF_LENGTH * (i as f64 + 0.5) / n as f64);
-        let stress = z.map(|z| force / (PI * initial_radius(z).powi(2)));
-        2.0 * HALF_LENGTH / n as f64 * stress.map(strain).sum::<f64>()
-    };
-    let largest = 2.0 * S1 * PI * RADIUS * RADIUS;
-    bisect(0.0, largest, &|force| elongation_at(force) < elongation) / 1000.0
-}
-
-fn max_plastic_strain(data: &GlobalData) -> Result<f64> {
-    let p = &data.field("equivalent_plastic_strain")?.data;
-    Ok(p.iter().copied().fold(0.0, f64::max))
+fn max(data: &GlobalData, field: &str) -> f64 {
+    data.field(field)
+        .map_or(0.0, |f| f.data.iter().copied().fold(0.0, f64::max))
 }
 
 fn main() -> Result<()> {
+    let (material, cells) = arguments()?;
     let shape = Element::from_args()?;
-    let n: usize = (std::env::args().nth(1))
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(shape.default_cells());
-    let elongation = option("--elongation", DEFAULT_ELONGATION)?;
+    let n = cells.unwrap_or(shape.default_cells());
+    let default = match material == Material::Gtn && shape.small_strain {
+        true => 24.0,
+        false => DEFAULT_ELONGATION,
+    };
+    let elongation = option("--elongation", default)?;
     let steps = option("--steps", DEFAULT_STEPS as f64)? as usize;
-    if n == 0 || steps == 0 {
-        return Err(Error::Input("no cells or steps".into()));
+    if steps == 0 || elongation == 0.0 {
+        return Err(Error::Input("no steps or elongation".into()));
     }
+    if material == Material::Gtn {
+        return necking_gtn::run(shape, n, elongation, steps);
+    }
+    let johnson_cook = material == Material::JohnsonCook;
+    let rate = option("--rate", 1000.0)?;
+    if rate == 0.0 {
+        return Err(Error::Input("--rate must be positive".into()));
+    }
+    let heat_fraction = if flag("--isothermal") {
+        0.0
+    } else {
+        HEAT_FRACTION
+    };
 
     // element, mesh and material
     let table = IsotropicHardening::table(POINTS);
-    let element = shape.build(table)?;
+    let element = match johnson_cook {
+        true => shape.build(JohnsonCook)?,
+        false => shape.build(table)?,
+    };
     let kernel = ElementKernel::name(&element).to_string();
     let commit = format!("{kernel}_commit"); // accepts the plastic strain after each step
     let (rows, dim) = (4 * n, shape.dim());
-    // the last row is about seven times as high as the first
-    let height = |row: f64| {
-        let t = row / rows as f64;
-        HALF_LENGTH * t * (0.25 + 0.75 * t)
-    };
-    let (coords, conn) = shape.mesh(n, rows, height, initial_radius);
+    let (coords, conn) = shape.mesh(n, rows, |row| height(row / rows as f64), initial_radius);
     let mut data = GlobalData::new(dim, dim, coords)?;
     let elems = data.add_block(
         "bar",
@@ -218,14 +279,21 @@ fn main() -> Result<()> {
         .add(SolidPlugin::from(element))?
         .add(plugins::VonMisesPlugin)?;
     plugins.setup(&mut data)?;
-    data.field_mut("youngs_modulus")?.fill(YOUNG);
-    data.field_mut("poisson_ratio")?.fill(POISSON);
-    let curve: Vec<(f64, f64)> = (0..POINTS)
-        .map(|i| SATURATED * (i as f64 / (POINTS - 1) as f64).powi(2))
-        .map(|p| (yield_stress(p), p))
-        .collect();
-    table.set_curve(&mut data, elems, &curve)?;
-    data.field_mut("hardening_modulus")?.fill(H); // beyond the table
+    if johnson_cook {
+        JC_STEEL.apply(&mut data, elems)?;
+        for (field, value) in [
+            ("youngs_modulus", JC_YOUNG),
+            ("poisson_ratio", POISSON),
+            ("temperature", JC_STEEL.reference_temperature),
+            ("density", DENSITY),
+            ("specific_heat", SPECIFIC_HEAT),
+            ("inelastic_heat_fraction", heat_fraction),
+        ] {
+            data.field_mut(field)?.fill(value);
+        }
+    } else {
+        set_steel(&table, &mut data, elems)?;
+    }
 
     // device
     let ctx = match flag("--cpu") {
@@ -245,6 +313,14 @@ fn main() -> Result<()> {
     println!("device    : {device} [{precision:?}]");
     let (elements, dofs) = (data.num_elements(), data.num_dofs());
     println!("mesh      : {elements} {kernel} elements, {dofs} dofs");
+    if johnson_cook {
+        let heat = if heat_fraction > 0.0 {
+            "adiabatic"
+        } else {
+            "isothermal"
+        };
+        println!("material  : 4340 steel, Johnson-Cook, elongation at {rate} 1/s, {heat}");
+    }
     if let Some(note) = shape.note() {
         println!("note      : {note}");
     }
@@ -326,6 +402,13 @@ fn main() -> Result<()> {
                 (x.iter_mut().zip(&last)).for_each(|(x, d)| *x += ratio * d);
             }
             newton.start(&format!("elongation {next:.2} mm"));
+            if johnson_cook {
+                let dt = (next - u) / (2.0 * HALF_LENGTH * rate);
+                data.field_mut("time_increment")?.fill(dt);
+                if let Some(asm) = &asm {
+                    asm.upload_field(&data, "time_increment")?;
+                }
+            }
             let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
                 newton.solve(rhs, || solver.solve(k, d, rhs, du))
             };
@@ -358,8 +441,10 @@ fn main() -> Result<()> {
             let r = match &asm {
                 Some(asm) => {
                     asm.assemble();
-                    for field in ["equivalent_plastic_strain", "stress"] {
-                        asm.download_field(&mut data, field)?;
+                    for field in ["equivalent_plastic_strain", "stress", "temperature_rise"] {
+                        if data.fields.contains(field) {
+                            asm.download_field(&mut data, field)?;
+                        }
                     }
                     asm.download_residual()?
                 }
@@ -371,7 +456,8 @@ fn main() -> Result<()> {
             }
             let force =
                 shape.sectors() * end.iter().map(|&i| r[dim * i + up]).sum::<f64>() / 1000.0;
-            let (neck, p) = (radius(&data, surface) / RADIUS, max_plastic_strain(&data)?);
+            let neck = radius(&data, surface) / RADIUS;
+            let p = max(&data, "equivalent_plastic_strain");
             if force > largest.0 {
                 largest = (force, u);
             }
@@ -380,7 +466,10 @@ fn main() -> Result<()> {
                 let mut row = format!(
                     "{u:7.2} mm  {force:8.3}  {neck:8.4}  {p:6.3}  {iterations:6}  {shortest:6.3}"
                 );
-                if shape.small_strain {
+                if johnson_cook {
+                    write!(row, "    {:8.1}", max(&data, "temperature_rise"))
+                        .expect("writing to a string");
+                } else if shape.small_strain {
                     write!(row, "    {:8.3}", small_strain_force(u)).expect("writing to a string");
                 } else if let Some(c) = CALCULIX.iter().find(|c| (c[0] - u).abs() < 1e-9) {
                     write!(row, "    {:8.3}  {:8.4}", c[1], c[2]).expect("writing to a string");
@@ -393,6 +482,7 @@ fn main() -> Result<()> {
     cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
 
     let [title, columns] = match shape.small_strain {
+        _ if johnson_cook => ["heating", " max K"],
         true => ["1-D bar", "force kN"],
         false => ["CalculiX, CAX8R", "force kN  neck r/R"],
     };
@@ -404,7 +494,10 @@ fn main() -> Result<()> {
         largest.0, largest.1
     );
     if !shape.small_strain {
-        let (p, sigma) = considere();
+        let (p, sigma) = match johnson_cook {
+            true => considere(johnson_cook_curve(rate, heat_fraction)),
+            false => considere(yield_stress),
+        };
         let area = PI * (NECK * RADIUS).powi(2);
         println!(
             "Considère, thinnest : {:.2} kN at a strain of {p:.3}",
@@ -415,9 +508,13 @@ fn main() -> Result<()> {
     newton.print_summary();
     solver.print_summary();
     let write = |e: std::io::Error| Error::Input(e.to_string());
-    std::fs::write("necking.csv", csv).map_err(write)?;
-    io::write_vtk(&data, "necking.vtk").map_err(write)?;
-    println!("output  : necking.csv, necking.vtk");
+    let name = match johnson_cook {
+        true => "necking_johnson_cook",
+        false => "necking",
+    };
+    std::fs::write(format!("{name}.csv"), csv).map_err(write)?;
+    io::write_vtk(&data, format!("{name}.vtk")).map_err(write)?;
+    println!("output  : {name}.csv, {name}.vtk");
     solver.print_memory(&data, asm.as_ref());
     Ok(())
 }
