@@ -90,8 +90,6 @@
 mod amg_pcg;
 #[path = "common/cylinder.rs"]
 mod cylinder;
-#[path = "common/necking_deck.rs"]
-mod necking_deck;
 #[path = "common/necking_gtn.rs"]
 mod necking_gtn;
 #[path = "common/newton_log.rs"]
@@ -105,6 +103,7 @@ use newton_log::NewtonLog;
 use prisma::elements::SolidPlugin;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters};
+use prisma::model::{Increments, Law, Plasticity, Section, Step};
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::f64::consts::PI;
@@ -235,6 +234,142 @@ fn max(data: &GlobalData, field: &str) -> f64 {
         .map_or(0.0, |f| f.data.iter().copied().fold(0.0, f64::max))
 }
 
+/// The bar as a model for an input file (`--inp`): `n` cells along the radius, pulled to
+/// `elongation` in `steps` increments. `rate` is that of Johnson-Cook.
+fn model(
+    shape: Element,
+    n: usize,
+    material: Material,
+    [elongation, rate]: [f64; 2],
+    steps: usize,
+) -> Result<Model> {
+    let johnson_cook = material == Material::JohnsonCook;
+    if johnson_cook && !flag("--isothermal") {
+        let m = "--inp: input files have no heating; add --isothermal";
+        return Err(Error::Input(m.into()));
+    }
+    let (rows, dim) = (4 * n, shape.dim());
+    let up = dim - 1; // direction of the bar
+    let (coords, conn) = shape.mesh(n, rows, |row| height(row / rows as f64), initial_radius);
+    let data = GlobalData::new(dim, dim, coords)?;
+    let nodes = |keep: &dyn Fn(usize) -> bool| -> Vec<u32> {
+        (0..data.num_nodes())
+            .filter(|&i| keep(i))
+            .map(|i| i as u32)
+            .collect()
+    };
+    let at = |x: f64| nodes(&|i| (data.coords().get(i, up) - x).abs() < 1e-9);
+    let symmetry = shape.symmetry(&data);
+
+    // sets with their direction and displacement
+    let mut sets = vec![
+        ("MIDDLE".to_string(), at(0.0), up, 0.0),
+        ("END".to_string(), at(HALF_LENGTH), up, 0.5 * elongation),
+    ];
+    for c in 0..up {
+        let nodes = nodes(&|i| symmetry.contains(&(dim * i + c)));
+        sets.push((format!("SYMMETRY{}", c + 1), nodes, c, 0.0));
+    }
+    let constraints = (sets.iter())
+        .flat_map(|(_, nodes, c, u)| nodes.iter().map(|&i| (i, *c, *u)))
+        .collect();
+
+    let steel = match johnson_cook {
+        true => model::Material {
+            law: Some(Law::Elastic {
+                young: JC_YOUNG,
+                poisson: POISSON,
+            }),
+            // no effect of temperature
+            plasticity: Some(Plasticity::JohnsonCook(JohnsonCookParameters {
+                m: 1.0,
+                reference_temperature: 0.0,
+                melting_temperature: 0.0,
+                ..JC_STEEL
+            })),
+            ..Default::default()
+        },
+        false => {
+            // the curve goes on as a straight line after the table
+            let far = 10.0;
+            let curve = curve().into_iter().chain([(yield_stress(far), far)]);
+            model::Material {
+                law: Some(Law::Elastic {
+                    young: YOUNG,
+                    poisson: POISSON,
+                }),
+                plasticity: Some(Plasticity::Mises(curve.collect())),
+                voids: (material == Material::Gtn)
+                    .then(necking_gtn::voids)
+                    .transpose()?,
+                ..Default::default()
+            }
+        }
+    };
+    let period = match johnson_cook {
+        true => elongation / (2.0 * HALF_LENGTH * rate),
+        false => 1.0,
+    };
+    let size = period / steps as f64;
+    let (name, option) = match material {
+        Material::Mises => ("von Mises plasticity", "--mises"),
+        Material::JohnsonCook => ("Johnson-Cook plasticity", "--johnson-cook"),
+        Material::Gtn => ("plasticity with voids (GTN)", "--gtn"),
+    };
+    let part = match dim {
+        2 => "Upper half, axisymmetric. The force is the vertical reaction at the end.",
+        _ => "A quarter of the upper half. The force is 4 times the vertical reaction at the end.",
+    };
+    let elements: Vec<Vec<u32>> = conn
+        .chunks(shape.num_nodes())
+        .map(<[u32]>::to_vec)
+        .collect();
+    let count = elements.len();
+    Ok(Model {
+        title: format!(
+            "Necking of a round steel bar, {name} (mm, N, s, MPa)\n{part}\n\
+             Written by the example necking with {option} --inp"
+        ),
+        coords: (0..data.num_nodes())
+            .map(|i| {
+                [0, 1, 2].map(|c| {
+                    if c < dim {
+                        data.coords().get(i, c)
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect(),
+        node_labels: (1..=data.num_nodes() as u32).collect(),
+        elements,
+        elem_types: vec![shape.element_type(); count],
+        elem_labels: (1..=count as u32).collect(),
+        elem_sets: [("BAR".to_string(), (0..count as u32).collect())].into(),
+        node_sets: sets.into_iter().map(|s| (s.0, s.1)).collect(),
+        materials: [("STEEL".to_string(), steel)].into(),
+        sections: vec![Section {
+            elem_set: "BAR".into(),
+            material: "STEEL".into(),
+            thickness: 1.0,
+        }],
+        constraints,
+        step: Some(Step {
+            name: "STEP-1".into(),
+            nlgeom: !shape.small_strain,
+            increments: Increments {
+                initial: size,
+                period,
+                min: 1e-3 * size,
+                max: size,
+            },
+            point_loads: Vec::new(),
+            gravity: Vec::new(),
+        }),
+        warnings: Vec::new(),
+    })
+}
+
 fn main() -> Result<()> {
     let (material, cells) = arguments()?;
     let shape = Element::from_args()?;
@@ -256,7 +391,10 @@ fn main() -> Result<()> {
     if args.next().is_some() {
         let file = (args.next().filter(|f| !f.starts_with("--")))
             .ok_or_else(|| Error::Input("--inp needs a file name".into()))?;
-        return necking_deck::write(&file, shape, n, material, [elongation, rate], steps);
+        let model = model(shape, n, material, [elongation, rate], steps)?;
+        io::abaqus::write(&model, &file)?;
+        println!("wrote {file}: {} elements", model.elements.len());
+        return Ok(());
     }
     if material == Material::Gtn {
         return necking_gtn::run(shape, n, elongation, steps);

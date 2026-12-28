@@ -5,8 +5,9 @@
 //! the last coordinate. Linear 3-D elements have flat sides, so their section is a
 //! little too small (1.1 % with six cells along the radius).
 
-use prisma::elements::{Shape, Solid};
+use prisma::elements::{Integration, Shape, Solid, StressState};
 use prisma::materials::{FlowStress, MetalPlasticity};
+use prisma::model::ElementType;
 use prisma::*;
 use std::collections::HashMap;
 
@@ -78,23 +79,21 @@ impl Element {
             _ => None,
         }
     }
-    /// The element in an Abaqus input file, if there is one.
+    /// The element for a [`Model`].
     #[allow(dead_code)] // not every example needs it
-    pub fn abaqus_type(self) -> Option<&'static str> {
-        Some(match (self.shape, self.rule) {
-            (Shape::Q4, Rule::Full) => "CAX4",
-            (Shape::Q4, Rule::Incompatible) => "CAX4I",
-            (Shape::Q8, Rule::Full) => "CAX8",
-            (Shape::Q8, Rule::Reduced) => "CAX8R",
-            (Shape::H8, Rule::Full) => "C3D8",
-            (Shape::H8, Rule::Reduced) => "C3D8R",
-            (Shape::H8, Rule::Incompatible) => "C3D8I",
-            (Shape::H20, Rule::Full) => "C3D20",
-            (Shape::H20, Rule::Reduced) => "C3D20R",
-            (Shape::T4, Rule::Full) => "C3D4",
-            (Shape::T10, Rule::Full) => "C3D10",
-            _ => return None,
-        })
+    pub fn element_type(self) -> ElementType {
+        let integration = match self.rule {
+            Rule::Full if self.shape == Shape::H8 => return ElementType::Hex8,
+            Rule::Reduced if self.shape == Shape::H8 => return ElementType::Hex8Reduced,
+            Rule::Full => Integration::Full,
+            Rule::Reduced => Integration::Reduced,
+            Rule::Incompatible => Integration::Incompatible,
+        };
+        let e = ElementType::solid(self.shape).with_integration(integration);
+        match self.dim() {
+            2 => e.with_stress_state(StressState::Axisymmetric),
+            _ => e,
+        }
     }
     pub fn dim(self) -> usize {
         self.shape.dim()

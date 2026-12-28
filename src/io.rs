@@ -1,4 +1,4 @@
-//! Model input ([`abaqus`]) and legacy-VTK export of the mesh and *every*
+//! Model input and output ([`abaqus`]) and legacy-VTK export of the mesh and *every*
 //! registered field, including fields added by plugins (open with ParaView /
 //! VisIt). [`write_vtk_line`] exports a line, such as a crack.
 

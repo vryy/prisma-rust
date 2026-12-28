@@ -47,7 +47,7 @@ src/
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
   io.rs           legacy VTK export of every field, and of lines such as cracks
-  io/abaqus/      Abaqus .inp reader                 – input deck → Model
+  io/abaqus/      Abaqus .inp reader and writer      – input deck ↔ Model
   main.rs         the prisma program                 – input deck → VTK
 benches/
   cpu_vs_gpu.rs   run time on the CPU and the GPU    – cargo bench
@@ -889,6 +889,7 @@ Tip deflection of `cantilever` with these default meshes, relative to Euler–Be
 let model = io::abaqus::read("job.inp")?;            // mesh, sets, materials, sections, one step
 let Analysis { data, plugins, prescribed, warnings, .. } = model.build()?;
 // data.external_force holds the load, prescribed goes to solver::apply_dirichlet
+io::abaqus::write(&model, "copy.inp")?;              // the same model as an input file
 ```
 
 ```
@@ -897,6 +898,7 @@ cargo run --release -- -i examples/decks/strip_footing.inp -o strip_footing
 cargo run --release -- -i examples/decks/necking_gtn.inp -o necking_gtn      # also necking.inp, necking_johnson_cook.inp
 ```
 
+* **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --inp`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
 * **Increments** have the initial size given on `*STATIC`. One that does not converge is halved, up to eight times in a row and down to the minimum size given there.
 * **Forces.** With prescribed displacements other than zero, every increment prints the sum of the reaction forces there. The result has them as the field `reaction_force`.
 * **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB` and `*POROUS METAL PLASTICITY`, whose stiffness is unsymmetric. Its summary and the memory footprint are printed at the end.

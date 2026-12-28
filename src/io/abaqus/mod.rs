@@ -1,4 +1,4 @@
-//! Reader for Abaqus input files (`.inp`).
+//! Reader and writer for Abaqus input files (`.inp`).
 //!
 //! ```no_run
 //! let model = prisma::io::abaqus::read("job.inp")?;
@@ -6,6 +6,9 @@
 //! analysis.warnings.iter().for_each(|w| eprintln!("warning: {w}"));
 //! # Ok::<(), prisma::Error>(())
 //! ```
+//!
+//! [`write()`] and [`to_text`] make such a file from a [`Model`], for example one of a
+//! generated mesh, for this program, Abaqus or CalculiX.
 //!
 //! A documented subset of Abaqus/Standard is supported. Whatever could change
 //! the solution and is not in this list, be it a keyword, a parameter or a
@@ -68,6 +71,9 @@
 //! * Units are the user's responsibility, as in Abaqus.
 
 mod reader;
+mod writer;
+
+pub use writer::{to_text, write};
 
 use crate::elements::{Integration, Shape, StressState};
 use crate::error::Result;
@@ -106,6 +112,13 @@ const OUTPUT: &[&str] = &[
     "FILE FORMAT",
     "MONITOR",
     "PRINT",
+];
+
+/// The names that [`element_type`] knows.
+const TYPES: [&str; 27] = [
+    "C3D4", "C3D8", "C3D8I", "C3D8R", "C3D10", "C3D20", "C3D20R", "C3D27", "C3D27R", "CPE4",
+    "CPE4I", "CPE8", "CPE8R", "CPE9", "CPE9R", "CPS4", "CPS4I", "CPS8", "CPS8R", "CPS9", "CPS9R",
+    "CAX4", "CAX4I", "CAX8", "CAX8R", "CAX9", "CAX9R",
 ];
 
 /// The element for an Abaqus type, and how it differs from Abaqus' if it does.

@@ -19,7 +19,8 @@
 //! * **CPU assembly** ([`cpu`]): the same on the host in f64, multithreaded
 //!   with [`cpu::CpuAssembler`].
 //! * **Input** ([`io::abaqus`]): Abaqus `.inp` decks are read into a
-//!   format-neutral [`Model`], which builds the global data and plugins.
+//!   format-neutral [`Model`], which builds the global data and plugins, and
+//!   written from it.
 //! * **Linear solver** ([`solver`]): preconditioned CG on the host, with
 //!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]), and GMRES. Direct
 //!   for symmetric indefinite systems ([`ldl::SparseLdl`]), or MINRES with AMG.
