@@ -12,7 +12,8 @@ use std::io::{BufWriter, Write};
 /// displacement, get a third one, zero: ParaView takes only fields with three
 /// components as vectors, to warp the mesh or to draw arrows. For the same reason,
 /// the six dofs of shells are written as `displacement` and `rotation`, and their
-/// loads as `external_force` and `external_moment`.
+/// loads as `external_force` and `external_moment`. `displacement` is the active vector
+/// of the file, so that *Warp By Vector* takes it by default.
 pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
     let mut w = BufWriter::new(std::fs::File::create(path)?);
     writeln!(
@@ -58,15 +59,20 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
         (Location::Element, "CELL_DATA"),
     ] {
         writeln!(w, "{header} {}", data.count(loc))?;
-        for (_, f) in data.fields.iter().filter(|(_, f)| f.spec.location == loc) {
-            let rotational = match f.spec.name.as_str() {
+        // the displacement first, as programs offer the first vector for warping
+        let (first, others): (Vec<_>, Vec<_>) = (data.fields.iter().map(|(_, f)| f))
+            .filter(|f| f.spec.location == loc)
+            .partition(|f| f.spec.name == names::DISPLACEMENT);
+        for f in first.into_iter().chain(others) {
+            let name = f.spec.name.as_str();
+            let rotational = match name {
                 names::DISPLACEMENT => "rotation",
                 names::EXTERNAL_FORCE => "external_moment",
                 _ => "",
             };
             if shell && !rotational.is_empty() {
-                for (name, first) in [(f.spec.name.as_str(), 0), (rotational, 3)] {
-                    writeln!(w, "FIELD {name} 1\n{name} 3 {} double", f.len_entities())?;
+                for (name, first) in [(name, 0), (rotational, 3)] {
+                    write_header(&mut w, loc, name, 3, f.len_entities())?;
                     for v in f.data.chunks(6) {
                         let v = &v[first..first + 3];
                         writeln!(w, "{:e} {:e} {:e}", v[0], v[1], v[2])?;
@@ -75,14 +81,7 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
                 continue;
             }
             let pad = usize::from(loc == Location::Node && data.dim == 2 && f.ncomp() == 2);
-            writeln!(
-                w,
-                "FIELD {} 1\n{} {} {} double",
-                f.spec.name,
-                f.spec.name,
-                f.ncomp() + pad,
-                f.len_entities()
-            )?;
+            write_header(&mut w, loc, name, f.ncomp() + pad, f.len_entities())?;
             for chunk in f.data.chunks(f.ncomp()) {
                 let values = chunk.iter().chain(&[0.0][..pad]);
                 let s: Vec<String> = values.map(|v| format!("{v:e}")).collect();
@@ -90,7 +89,22 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
             }
         }
     }
-    Ok(())
+    w.flush()
+}
+
+/// Header of an array. The displacement of the nodes is the active vector of the file,
+/// which VTK's filters use if they are not told another.
+fn write_header(
+    w: &mut impl Write,
+    loc: Location,
+    name: &str,
+    ncomp: usize,
+    count: usize,
+) -> std::io::Result<()> {
+    if loc == Location::Node && name == names::DISPLACEMENT && ncomp == 3 {
+        return writeln!(w, "VECTORS {name} double");
+    }
+    writeln!(w, "FIELD {name} 1\n{name} {ncomp} {count} double")
 }
 
 /// Values of one field of a line: name, components, and data for all points or

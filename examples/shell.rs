@@ -16,14 +16,16 @@
 //!
 //! At the end it prints a summary of the result, the solver and the memory.
 //!
-//! Run: `cargo run --release --example shell [n] [--problem <name>] [--cpu] [--f32] [--jacobi] [--gpu-solve]`
+//! Run: `cargo run --release --example shell [n] [--reissner-mindlin] [--problem <name>] [--cpu] [--f32] [--jacobi] [--gpu-solve]`
 //!
-//! `n` is the number of elements along each side, 64 if not given. `--cpu` assembles
+//! `n` is the number of elements along each side, 64 if not given. `--reissner-mindlin`
+//! names the theory of the element, the only one so far. `--cpu` assembles
 //! on the CPU, which also happens without a GPU or without f64 on it. `--f32` assembles
 //! on the GPU in f32 to show why: the bending stiffness of a thin shell is a small
 //! difference of large numbers, and the hemisphere becomes far too soft.
 //! `--jacobi` replaces the SA-AMG preconditioner, and `--gpu-solve` runs the PCG
-//! iteration on the GPU. Writes `shell.vtk`.
+//! iteration on the GPU. Writes `shell_reissner_mindlin.vtk`
+//! and prints a scale for *Warp By Vector* in ParaView.
 
 use prisma::amg::{Amg, AmgOptions};
 use prisma::elements::ShellPlugin;
@@ -214,6 +216,7 @@ impl Options {
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
+                "--reissner-mindlin" => {}
                 "--cpu" => o.cpu = true,
                 "--f32" => o.f32 = true,
                 "--jacobi" => o.jacobi = true,
@@ -279,6 +282,22 @@ impl Assembler<'_> {
             Self::Cpu(asm) => asm.memory_report(),
         }
     }
+}
+
+/// Factor, a power of ten times 1, 2 or 5, that makes the largest displacement about a
+/// tenth of the size of the shell. `u` has `ndof` values per point.
+fn warp_scale(points: &[f64], u: &[f64], ndof: usize) -> f64 {
+    let size = (0..3)
+        .map(|c| {
+            let x = points.iter().skip(c).step_by(3);
+            x.clone().copied().fold(f64::MIN, f64::max) - x.copied().fold(f64::MAX, f64::min)
+        })
+        .fold(0.0, f64::max);
+    let max = (u.chunks(ndof).flat_map(|u| &u[..3])).fold(0.0, |m: f64, u| m.max(u.abs()));
+    let scale = 0.1 * size / max;
+    let power = 10f64.powf(scale.log10().floor());
+    let digit = [5.0, 2.0].into_iter().find(|d| scale >= d * power);
+    (digit.unwrap_or(1.0) * power * 1e9).round() / 1e9
 }
 
 /// Largest von Mises stress on both faces. The normal stress of a face is zero.
@@ -363,7 +382,8 @@ fn main() -> Result<()> {
     // stresses
     data.field_mut(names::DISPLACEMENT)?.data = u;
     asm.stresses(&mut data, &plugins)?;
-    io::write_vtk(&data, "shell.vtk").map_err(|e| Error::Mesh(e.to_string()))?;
+    let path = "shell_reissner_mindlin.vtk";
+    io::write_vtk(&data, path).map_err(|e| Error::Mesh(e.to_string()))?;
 
     // ------------------------------------------------------------- memory ---
     let host_data = data.memory_report();
@@ -470,6 +490,11 @@ fn main() -> Result<()> {
         };
         println!("  process: peak {} resident{driver}", fmt_bytes(peak));
     }
-    println!("\nwrote shell.vtk");
+    let scale = warp_scale(
+        &data.coords().data,
+        &data.field(names::DISPLACEMENT)?.data,
+        6,
+    );
+    println!("\nwrote {path}; to see the deformation, use Warp By Vector with scale {scale}");
     Ok(())
 }

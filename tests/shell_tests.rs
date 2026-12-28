@@ -436,12 +436,10 @@ fn vtk_has_quadrilaterals_and_vectors() {
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     assert!(text.contains("CELL_TYPES 16\n9\n"));
-    for name in [
-        "displacement",
-        "rotation",
-        "external_force",
-        "external_moment",
-    ] {
+    // the first field and the only active vector, for warping
+    assert!(text.contains("\nPOINT_DATA 25\nVECTORS displacement double\n"));
+    assert_eq!(text.matches("VECTORS").count(), 1);
+    for name in ["rotation", "external_force", "external_moment"] {
         assert!(text.contains(&format!("\n{name} 3 25 double\n")), "{name}");
     }
 }
