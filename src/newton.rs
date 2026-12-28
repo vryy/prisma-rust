@@ -22,6 +22,11 @@ pub trait NonlinearProblem {
     fn norm(&self, r: &[f64]) -> f64 {
         dot(r, r).sqrt()
     }
+    /// Whether the step `dx`, which leads to `x`, is so small that it is the last one; see
+    /// [`NewtonOptions::dx_tol`].
+    fn is_last_step(&self, dx: &[f64], x: &[f64], tol: f64) -> bool {
+        dot(dx, dx).sqrt() <= tol * dot(x, x).sqrt()
+    }
 }
 
 /// When the line search accepts a step.
@@ -125,8 +130,7 @@ pub fn solve(
         // a correction this small is not worth a search, and may be round-off
         trial.copy_from_slice(x);
         axpy(1.0, &dx, &mut trial);
-        let last =
-            opts.dx_tol > 0.0 && dot(&dx, &dx).sqrt() <= opts.dx_tol * dot(&trial, &trial).sqrt();
+        let last = opts.dx_tol > 0.0 && problem.is_last_step(&dx, &trial, opts.dx_tol);
         let search = opts.line_search && !last;
         // `dx·R` at the start of the step; negative if `dx` leads downhill
         let work = -dot(&r, &dx);

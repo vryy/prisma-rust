@@ -47,6 +47,37 @@
 //!
 //! Options of the other material are an error.
 //!
+//! # Pore water
+//!
+//! With `--permeability` the ground is saturated with water, which the footing puts under
+//! pressure and which flows out at the surface beside the footing, with either material:
+//!
+//! | option | | default |
+//! |---|---|---|
+//! | `--permeability <m/s>` | hydraulic conductivity `k`; clay below about 1e-9, sand above 1e-5 | dry soil |
+//! | `--duration <days>` | time until the settlement at the end is reached, at a constant rate | 1 |
+//!
+//! `k` times the duration decides. If it is large the water leaves and the pressure at
+//! failure is that of dry soil (**drained**). If it is small the soil keeps its volume
+//! (**undrained**): the mean effective stress cannot grow under the footing, and neither can the
+//! friction. Mohr-Coulomb soil without dilation, weight and surcharge has then the shear strength
+//! `cu = c cos(phi)` everywhere, and the exact pressure at failure is
+//!
+//! ```text
+//! q = (2 + pi) cu
+//! ```
+//!
+//! With the default soil that is a third of the drained one: the same footing fails if it is
+//! loaded fast and stands if it is loaded slowly. Use `--dilatancy 0`. Soil that dilates
+//! without end sucks in water, or cannot, and then gets stronger without limit. In between, where
+//! part of the water leaves, the run without dilation can stop as described under *Limits*; other
+//! `--steps` help.
+//!
+//! The pressure of the water is that in excess of the hydrostatic one, so `--weight` is the weight
+//! under buoyancy. The pressure below the footing includes that of the water. The footing itself,
+//! the sides and the base are impermeable. Needs a quadratic `--shape` and small strain, and has no
+//! `--inp` and `--amg`.
+//!
 //! **Initial stress.** The stiffness of hardening soil depends on the stress, so the ground does
 //! not start without. The vertical pressure is that of the surcharge and the weight, and the
 //! horizontal one `K0` times that. Settlements count from this state, and the pressure below
@@ -110,7 +141,7 @@
 //!
 //! | option | | default |
 //! |---|---|---|
-//! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60; hardening soil 200, 100 |
+//! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60; with pore water 40, 80; hardening soil 200, 100 |
 //! | `--unload` | unload to a fifth of the pressure at half the settlement, then go on | |
 //! | `--small-strain`, `--updated-lagrangian`, `--total-lagrangian` | the last two are for large deformation, `NLGEOM` in Abaqus, and give the same pressure; `stress` is the Cauchy or the second Piola-Kirchhoff stress | small strain |
 //! | `--shape <name>` | shape functions, see below | `q8r` |
@@ -126,7 +157,8 @@
 //!
 //! Newton's method takes full steps, and if that fails starts again with line search. `K`
 //! is unsymmetric, so the linear systems are solved with GMRES on the CPU, preconditioned
-//! by an incomplete LU, which needs far fewer iterations here than SA-AMG (`--amg`). Assembly
+//! by an incomplete LU, which needs far fewer iterations here than SA-AMG (`--amg`), and with pore
+//! water by a complete one. Assembly
 //! runs on the GPU, or with `--cpu` on the CPU. Writes `strip_footing.vtk` and the curve
 //! `strip_footing.csv`.
 //!
@@ -140,7 +172,10 @@ mod lagrangian;
 
 use amg_pcg::Solver;
 use lagrangian::Strain;
-use prisma::elements::{Integration, Shape, Solid, SolidPlugin};
+use prisma::elements::pore_water::{begin_step, idle_dofs, interpolate_pressure, pressure_dof};
+use prisma::elements::{
+    Integration, PoreWater, PoreWaterParameters, PoreWaterPlugin, Shape, Solid, SolidPlugin,
+};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{
     FiniteHardeningSoil, FiniteMohrCoulomb, HardeningSoil, HardeningSoilParameters, MohrCoulomb,
@@ -166,8 +201,14 @@ const DEPTH: f64 = 4.0 * WIDTH;
 const GROWTH: f64 = 1.12;
 /// m/s2, to split the weight for `--inp`.
 const GRAVITY: f64 = 9.81;
+/// Unit weight of water, kN/m3.
+const WATER: f64 = 9.81;
+/// s
+const DAY: f64 = 86400.0;
 /// An increment is halved at most this often.
 const MAX_CUTS: usize = 8;
+/// With pore water, forces out of balance may be this part of the load on the footing.
+const WET_TOL: f64 = 1e-5;
 /// `--unload` stops at this part of the pressure, in increments smaller by this factor.
 const UNLOAD_TO: f64 = 0.2;
 const UNLOAD_STEP: f64 = 0.25;
@@ -355,6 +396,8 @@ fn arguments() -> Result<(bool, usize)> {
         "--settlement",
         "--steps",
         "--shape",
+        "--permeability",
+        "--duration",
     ];
     let mohr_coulomb = ["--young"];
     let hardening_soil = [
@@ -646,9 +689,12 @@ fn main() -> Result<()> {
     let strain = Strain::from_args(&[Strain::Small, Strain::Updated, Strain::Total])?;
     let (hardening, n) = arguments()?;
     let soil = Soil::from_args(hardening)?;
-    let (settlement, steps, surcharge) = match hardening {
-        true => (200.0, 100.0, 20.0),
-        false => (60.0, 60.0, 0.0),
+    let wet = flag("--permeability");
+    let (settlement, steps, surcharge) = match (hardening, wet) {
+        (true, _) => (200.0, 100.0, 20.0),
+        (false, false) => (60.0, 60.0, 0.0),
+        // undrained soil fails after a few mm
+        (false, true) => (40.0, 80.0, 0.0),
     };
     let settlement = option("--settlement", settlement)? / 1000.0;
     let steps = option("--steps", steps)?;
@@ -661,6 +707,19 @@ fn main() -> Result<()> {
     if hardening && cohesion + surcharge == 0.0 {
         let e = "soil without cohesion needs a --surcharge";
         return Err(Error::Input(e.into()));
+    }
+
+    // water in the pores: permeability and time until the end
+    let permeability = option("--permeability", 0.0)?;
+    let duration = option("--duration", 1.0)? * DAY;
+    if wet {
+        let dry_only = ["--amg", "--inp"].into_iter().find(|f| flag(f));
+        if let Some(f) = dry_only.or((!strain.is_small()).then_some("finite strain")) {
+            let e = format!("--permeability does not work with {f}");
+            return Err(Error::Input(e));
+        }
+    } else if flag("--duration") {
+        return Err(Error::Input("--duration needs --permeability".into()));
     }
 
     // mesh: box with unit cells, then moved to the graded positions
@@ -687,11 +746,21 @@ fn main() -> Result<()> {
     // model
     let kernel = ElementKernel::name(&element).to_string();
     let commit = format!("{kernel}_commit"); // accepts the history after each step
-    let mut data = GlobalData::new(dim, dim, coords)?;
-    let elems = data.add_block("soil", shape.num_nodes(), &conn, &[&kernel, &commit])?;
+    let mut data = GlobalData::new(dim, dim + usize::from(wet), coords)?;
+    let mut kernels = vec![kernel.as_str(), &commit];
     let mut plugins = PluginManager::new();
     plugins.add(SolidPlugin::from(element.clone()))?;
+    let water = wet.then(|| PoreWater::new(shape)).transpose()?;
+    let water_kernel = water.as_ref().map(|w| w.name().to_string());
+    kernels.extend(water_kernel.as_deref());
+    if let Some(water) = water {
+        plugins.add(PoreWaterPlugin::from(water))?;
+    }
+    let elems = data.add_block("soil", shape.num_nodes(), &conn, &kernels)?;
     plugins.setup(&mut data)?;
+    if wet {
+        PoreWaterParameters::new(permeability, WATER).apply(&mut data, elems.clone())?;
+    }
     soil.apply(&mut data, &element, elems, |y| weight * y - surcharge)?;
 
     // boundary conditions
@@ -714,6 +783,14 @@ fn main() -> Result<()> {
         if below {
             footing.push(data.dof(i, 1));
         }
+        if wet && near(y, 0.0) && !below {
+            fixed.push((pressure_dof(&data, i), 0.0)); // the water leaves here
+        }
+    }
+    if wet {
+        fixed.extend(idle_dofs(&data));
+        fixed.sort_by_key(|b| b.0);
+        fixed.dedup_by_key(|b| b.0);
     }
 
     let mut args = std::env::args().skip_while(|a| a != "--inp");
@@ -775,6 +852,7 @@ fn main() -> Result<()> {
             Precision::F64 => 1e-7,
             Precision::F32 => 1e-4,
         },
+        residual_tol: 0.0,
         line_search: LineSearch::WhenNeeded,
         max_iter: 15,
         max_iter_line_search: 30,
@@ -801,6 +879,12 @@ fn main() -> Result<()> {
     );
     soil.print()?;
     println!("ground    : surcharge {surcharge} kPa, weight {weight} kN/m3");
+    if wet {
+        println!(
+            "water     : permeability {permeability:.2e} m/s, {} days until the end",
+            duration / DAY
+        );
+    }
     println!("strain    : {}", strain.describe());
     println!(
         "footing   : {WIDTH} m wide, rigid, {}",
@@ -810,17 +894,27 @@ fn main() -> Result<()> {
         "solver    : Newton, with line search if needed; GMRES with {} on the CPU",
         if flag("--amg") {
             "SA-AMG"
+        } else if wet {
+            "a complete LU"
         } else {
             "an incomplete LU (SA-AMG if that fails)"
         }
     );
     let [plastic_strain, symbol, description] = soil.plastic_strain();
+    // one more column with water
+    let (water_text, water_head) = match wet {
+        true => (
+            "\n  max water   largest pressure of the water in excess of the hydrostatic one",
+            "  max water kPa",
+        ),
+        false => ("", ""),
+    };
     println!(
         "
   settlement  of the footing, prescribed
   pressure    mean pressure below the footing, from the reactions
   q/Prandtl   the same relative to Prandtl and Reissner's solution for weightless soil and
-              associated flow, {exact:.2} kPa
+              associated flow, {exact:.2} kPa{water_text}
   stiffness   change of the pressure over that of the settlement, in this increment
   {symbol:<10}  {description}
   Newton      iterations of Newton's method in this increment
@@ -828,10 +922,14 @@ fn main() -> Result<()> {
   GMRES       iterations of the linear solver, all Newton iterations together
   cuts        how often the increment was halved because there was no convergence
 
-step  settlement mm  pressure kPa  q/Prandtl  stiffness MPa/m  {symbol:>9}  Newton  short  GMRES  cuts"
+step  settlement mm  pressure kPa  q/Prandtl{water_head}  stiffness MPa/m  {symbol:>9}  Newton  short  GMRES  cuts"
     );
 
     let mut solver = Solver::gmres(!flag("--amg"), fixed.len() + footing.len());
+    if wet {
+        // undrained soil at failure is too close to singular for an incomplete one
+        solver = solver.complete();
+    }
     let mut csv = format!("settlement_mm,pressure_kpa\n0,{surcharge}\n");
     let time = Instant::now();
     let full = settlement / steps.round();
@@ -858,11 +956,25 @@ step  settlement mm  pressure kPa  q/Prandtl  stiffness MPa/m  {symbol:>9}  Newt
             let mut bc = fixed.clone();
             let target = done + direction * increment;
             bc.extend(footing.iter().map(|&d| (d, -target)));
+            if wet {
+                // with the state before the step, not the guess for its end
+                let guess = std::mem::replace(
+                    &mut data.field_mut(names::DISPLACEMENT)?.data,
+                    start.clone(),
+                );
+                begin_step(&mut data, asm.as_ref(), duration * increment / settlement)?;
+                data.field_mut(names::DISPLACEMENT)?.data = guess;
+            }
             let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
                 solves.set(solves.get() + 1);
                 solver.solve(k, d, rhs, du)
             };
             solves.set(0);
+            // Undrained soil at failure hardly resists, so corrections stay large.
+            let options = StaticsOptions {
+                residual_tol: if wet { WET_TOL * pressure * area } else { 0.0 },
+                ..options
+            };
             let result = Statics::new(&mut data, &plugins, &bc)
                 .gpu(asm.as_ref())
                 .linear_solver(&mut linear)
@@ -896,6 +1008,9 @@ step  settlement mm  pressure kPa  q/Prandtl  stiffness MPa/m  {symbol:>9}  Newt
                 if hardening {
                     results.push("preconsolidation_pressure");
                 }
+                if wet {
+                    results.extend(["pore_pressure", "water_velocity"]);
+                }
                 for field in results {
                     asm.download_field(&mut data, field)?;
                 }
@@ -912,9 +1027,17 @@ step  settlement mm  pressure kPa  q/Prandtl  stiffness MPa/m  {symbol:>9}  Newt
         peak = pressure.max(peak);
         let k = (pressure - before) / (direction * increment) / 1000.0;
         stiffness.push((phase, k));
+        let water = match wet {
+            true => {
+                let u = &data.field(names::DISPLACEMENT)?.data;
+                let p = u.iter().skip(dim).step_by(dim + 1);
+                format!("  {:13.2}", p.copied().fold(0.0, f64::max))
+            }
+            false => String::new(),
+        };
         let p = &data.field(plastic_strain)?.data;
         println!(
-            "{step:4}  {:13.3}  {pressure:12.2}  {:9.4}  {k:15.2}  {:9.4}  {:6}  {:5}  {:5}  {tries:4}",
+            "{step:4}  {:13.3}  {pressure:12.2}  {:9.4}{water}  {k:15.2}  {:9.4}  {:6}  {:5}  {:5}  {tries:4}",
             1000.0 * done,
             pressure / exact,
             p.iter().copied().fold(0.0, f64::max),
@@ -949,6 +1072,13 @@ step  settlement mm  pressure kPa  q/Prandtl  stiffness MPa/m  {symbol:>9}  Newt
             pressure / estimate
         );
     }
+    if wet && !hardening && dilatancy == 0.0 && surcharge == 0.0 && weight == 0.0 {
+        let undrained = bearing_capacity(0.0).0 * cohesion * cos_phi;
+        println!(
+            "undrained, (2 + pi) c cos(phi) : {undrained:8.2} kPa, ratio {:.4}",
+            pressure / undrained
+        );
+    }
     println!(
         "stiffness, first increment     : {:8.2} MPa/m",
         stiffness[0].1
@@ -966,6 +1096,9 @@ step  settlement mm  pressure kPa  q/Prandtl  stiffness MPa/m  {symbol:>9}  Newt
         time.elapsed().as_secs_f64()
     );
     solver.print_summary();
+    if wet {
+        interpolate_pressure(&mut data)?;
+    }
     let io_error = |e: std::io::Error| Error::Input(format!("cannot write the result: {e}"));
     io::write_vtk(&data, "strip_footing.vtk").map_err(io_error)?;
     std::fs::write("strip_footing.csv", csv).map_err(io_error)?;

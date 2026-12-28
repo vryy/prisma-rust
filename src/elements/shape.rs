@@ -159,6 +159,14 @@ impl Shape {
     pub fn is_quadratic(self) -> bool {
         !matches!(self, Shape::Q4 | Shape::T4 | Shape::H8)
     }
+    /// The linear shape with the same corners, which are its first nodes.
+    pub fn corners(self) -> Shape {
+        match self {
+            Shape::Q4 | Shape::Q8 | Shape::Q9 => Shape::Q4,
+            Shape::T4 | Shape::T10 => Shape::T4,
+            Shape::H8 | Shape::H20 | Shape::H27 => Shape::H8,
+        }
+    }
     fn is_tet(self) -> bool {
         matches!(self, Shape::T4 | Shape::T10)
     }
