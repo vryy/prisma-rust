@@ -1,11 +1,12 @@
 //! Materials given on the command line, such as `mises:E=1000,nu=0.3,yield=50,H=100`.
 
+use crate::lagrangian::Strain;
 use prisma::elements::{Shape, Solid};
 use prisma::materials::{
     IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic, MetalPlasticity,
     NeoHookean,
 };
-use prisma::{GlobalData, Result, UpdatedLagrangian};
+use prisma::{GlobalData, Result, TotalLagrangian, UpdatedLagrangian};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,25 +137,25 @@ impl Material {
 
     /// Element with this material. For finite strain the linear one is neo-Hookean, which
     /// is the same as long as the strain is small.
-    pub fn element(&self, shape: Shape, finite: bool) -> Result<Solid> {
+    pub fn element(&self, shape: Shape, strain: Strain) -> Result<Solid> {
         let hardening = IsotropicHardening::linear();
-        match (self.law, finite) {
-            (Law::Linear, false) => Ok(Solid::new(shape, LinearElastic)),
-            (Law::Linear, true) => {
+        match (self.law, strain) {
+            (Law::Linear, Strain::Small) => Ok(Solid::new(shape, LinearElastic)),
+            (Law::Linear, Strain::Total) => {
+                Solid::with_kinematics(shape, TotalLagrangian, NeoHookean::Material)
+            }
+            (Law::Linear, Strain::Updated) => {
                 Solid::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)
             }
-            (Law::Mises, false) => Ok(Solid::new(shape, MetalPlasticity::small_strain(hardening))),
-            (Law::Mises, true) => {
-                let law = MetalPlasticity::finite_strain(hardening);
-                Solid::with_kinematics(shape, UpdatedLagrangian, law)
+            (Law::Mises, Strain::Small) => {
+                strain.solid(shape, MetalPlasticity::small_strain(hardening))
             }
-            (Law::JohnsonCook, false) => {
-                let law = MetalPlasticity::small_strain(JohnsonCook);
-                Ok(Solid::new(shape, law))
+            (Law::Mises, _) => strain.solid(shape, MetalPlasticity::finite_strain(hardening)),
+            (Law::JohnsonCook, Strain::Small) => {
+                strain.solid(shape, MetalPlasticity::small_strain(JohnsonCook))
             }
-            (Law::JohnsonCook, true) => {
-                let law = MetalPlasticity::finite_strain(JohnsonCook);
-                Solid::with_kinematics(shape, UpdatedLagrangian, law)
+            (Law::JohnsonCook, _) => {
+                strain.solid(shape, MetalPlasticity::finite_strain(JohnsonCook))
             }
         }
     }

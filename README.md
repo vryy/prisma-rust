@@ -582,7 +582,7 @@ plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;               
 
 `K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
 
-The examples with finite strain (`cantilever_finite_strain`, `necking`, `upsetting`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`.
+The examples with finite strain (`cantilever_finite_strain`, `necking`, `upsetting`, `ironing`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`.
 
 #### Notes
 
@@ -716,7 +716,7 @@ cargo run --release --example ironing -- --small-strain --press 0.4
 ```
 
 * **Materials:** `--die` and `--block` take `linear`, `mises` or `johnson-cook` with a list of constants; those left out have defaults, which are not those of any metal. See the top of the file for all of them.
-* **Strain:** `--finite-strain` is the default, with neo-Hookean material for `linear`. `--small-strain` is only right for a small `--press`.
+* **Strain:** finite strain is the default, as `--updated-lagrangian`, with neo-Hookean material for `linear`. `--total-lagrangian` gives the same results. `--small-strain` is only right for a small `--press`.
 * **Elements:** a plastic body has reduced integration. A linear slab has plain hexahedra and a linear die incompatible modes, because it bends.
 * **Centred:** both bodies are meshed in full, but the nodes in the middle plane do not move sideways. Pressed by more than about 1.2 without friction, the slab would otherwise escape to one side.
 
@@ -984,7 +984,7 @@ cargo run --release --example navier_stokes -- --case channel --fluid bingham   
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
-cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --finite-strain, --small-strain, --press, --slide, --steps 7 10, --shape, --cpu)
+cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --press, --slide, --steps 7 10, --shape, --cpu)
 cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
