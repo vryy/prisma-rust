@@ -85,7 +85,7 @@ fn output_name() {
     let vtk = std::fs::read_to_string(dir.join("xxx.vtk")).unwrap();
     for part in [
         "POINTS 99",
-        "displacement 3 99",
+        "VECTORS displacement double",
         "stress 6 40",
         "von_mises 1 40",
     ] {

@@ -88,12 +88,14 @@ pub mod elements {
     pub mod embedded_crack;
     pub mod flow;
     pub mod shape;
+    pub mod shell;
     pub mod solid;
     pub use cahn_hilliard::{CahnHilliard, CahnHilliardPlugin};
     pub use cracked_solid::{CrackedSolid, CrackedSolidPlugin};
     pub use embedded_crack::{EmbeddedCrack, EmbeddedCrackPlugin};
     pub use flow::{Flow, FlowPlugin};
     pub use shape::Shape;
+    pub use shell::{Shell, ShellPlugin};
     pub use solid::{
         ElasticityPlugin, Hex8, Hex8Plugin, Integration, Solid, SolidPlugin, StressState,
     };

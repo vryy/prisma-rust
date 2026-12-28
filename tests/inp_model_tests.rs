@@ -562,7 +562,7 @@ fn vtk_export_of_a_deck() {
     for part in [
         "POINTS 99 double",
         "CELLS 40 360",
-        "displacement 3 99",
+        "VECTORS displacement double",
         "density 1 40",
         "von_mises 1 40",
     ] {

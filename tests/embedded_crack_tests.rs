@@ -305,7 +305,9 @@ fn vtk_displacement_in_2d_has_three_components() {
     let text = std::fs::read_to_string(&file).unwrap();
     std::fs::remove_file(&file).unwrap();
     let n = data.num_nodes();
-    assert!(text.contains(&format!("displacement 3 {n} double\n2.5e-1 5e-1 0e0\n")));
+    assert!(text.contains(&format!(
+        "POINT_DATA {n}\nVECTORS displacement double\n2.5e-1 5e-1 0e0\n"
+    )));
     // not a vector in space
     assert!(text.contains(&format!("crack_opening 2 {} double\n", data.num_elements())));
 }

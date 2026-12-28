@@ -4,13 +4,16 @@
 
 pub mod abaqus;
 
-use crate::data::GlobalData;
+use crate::data::{GlobalData, names};
 use crate::field::Location;
 use std::io::{BufWriter, Write};
 
 /// Mesh and fields. In 2-D, nodal fields with two components, such as the
 /// displacement, get a third one, zero: ParaView takes only fields with three
-/// components as vectors, to warp the mesh or to draw arrows.
+/// components as vectors, to warp the mesh or to draw arrows. For the same reason,
+/// the six dofs of shells are written as `displacement` and `rotation`, and their
+/// loads as `external_force` and `external_moment`. `displacement` is the active vector
+/// of the file, so that *Warp By Vector* takes it by default.
 pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
     let mut w = BufWriter::new(std::fs::File::create(path)?);
     writeln!(
@@ -23,6 +26,7 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
         let z = if data.dim > 2 { p[2] } else { 0.0 };
         writeln!(w, "{} {} {}", p[0], p.get(1).copied().unwrap_or(0.0), z)?;
     }
+    let shell = data.dim == 3 && data.ndof_per_node == 6;
     let ne = data.num_elements();
     writeln!(w, "CELLS {ne} {}", ne + data.connectivity.len())?;
     for e in 0..ne {
@@ -36,16 +40,17 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
     writeln!(w, "CELL_TYPES {ne}")?;
     for e in 0..ne {
         let t = match (data.dim, data.element_nodes(e).len()) {
-            (3, 8) => 12,  // hexahedron
-            (3, 4) => 10,  // tetra
-            (2, 4) => 9,   // quad
-            (2, 3) => 5,   // triangle
-            (2, 8) => 23,  // quadratic quad
-            (2, 9) => 28,  // biquadratic quad
-            (3, 10) => 24, // quadratic tetra
-            (3, 20) => 25, // quadratic hexahedron
-            (3, 27) => 29, // triquadratic hexahedron
-            _ => 2,        // poly-vertex fallback
+            (3, 4) if shell => 9, // quad
+            (3, 8) => 12,         // hexahedron
+            (3, 4) => 10,         // tetra
+            (2, 4) => 9,          // quad
+            (2, 3) => 5,          // triangle
+            (2, 8) => 23,         // quadratic quad
+            (2, 9) => 28,         // biquadratic quad
+            (3, 10) => 24,        // quadratic tetra
+            (3, 20) => 25,        // quadratic hexahedron
+            (3, 27) => 29,        // triquadratic hexahedron
+            _ => 2,               // poly-vertex fallback
         };
         writeln!(w, "{t}")?;
     }
@@ -54,16 +59,29 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
         (Location::Element, "CELL_DATA"),
     ] {
         writeln!(w, "{header} {}", data.count(loc))?;
-        for (_, f) in data.fields.iter().filter(|(_, f)| f.spec.location == loc) {
+        // the displacement first, as programs offer the first vector for warping
+        let (first, others): (Vec<_>, Vec<_>) = (data.fields.iter().map(|(_, f)| f))
+            .filter(|f| f.spec.location == loc)
+            .partition(|f| f.spec.name == names::DISPLACEMENT);
+        for f in first.into_iter().chain(others) {
+            let name = f.spec.name.as_str();
+            let rotational = match name {
+                names::DISPLACEMENT => "rotation",
+                names::EXTERNAL_FORCE => "external_moment",
+                _ => "",
+            };
+            if shell && !rotational.is_empty() {
+                for (name, first) in [(name, 0), (rotational, 3)] {
+                    write_header(&mut w, loc, name, 3, f.len_entities())?;
+                    for v in f.data.chunks(6) {
+                        let v = &v[first..first + 3];
+                        writeln!(w, "{:e} {:e} {:e}", v[0], v[1], v[2])?;
+                    }
+                }
+                continue;
+            }
             let pad = usize::from(loc == Location::Node && data.dim == 2 && f.ncomp() == 2);
-            writeln!(
-                w,
-                "FIELD {} 1\n{} {} {} double",
-                f.spec.name,
-                f.spec.name,
-                f.ncomp() + pad,
-                f.len_entities()
-            )?;
+            write_header(&mut w, loc, name, f.ncomp() + pad, f.len_entities())?;
             for chunk in f.data.chunks(f.ncomp()) {
                 let values = chunk.iter().chain(&[0.0][..pad]);
                 let s: Vec<String> = values.map(|v| format!("{v:e}")).collect();
@@ -71,7 +89,22 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
             }
         }
     }
-    Ok(())
+    w.flush()
+}
+
+/// Header of an array. The displacement of the nodes is the active vector of the file,
+/// which VTK's filters use if they are not told another.
+fn write_header(
+    w: &mut impl Write,
+    loc: Location,
+    name: &str,
+    ncomp: usize,
+    count: usize,
+) -> std::io::Result<()> {
+    if loc == Location::Node && name == names::DISPLACEMENT && ncomp == 3 {
+        return writeln!(w, "VECTORS {name} double");
+    }
+    writeln!(w, "FIELD {name} 1\n{name} {ncomp} {count} double")
 }
 
 /// Values of one field of a line: name, components, and data for all points or
