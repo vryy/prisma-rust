@@ -538,7 +538,7 @@ let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?
 * **Dual shape functions** let the multipliers be eliminated node by node. The system stays as large as without contact, symmetric and positive definite, so SA-AMG-PCG works on the CPU and the GPU. It needs about as many iterations as without contact on the same mesh.
 * **Active set:** nodes come into contact when their gap is negative and leave it when their pressure is. This runs in one Newton loop with the material.
 * **Line search:** `ContactOptions::line_search` takes the same `LineSearch` as `Statics`. By default full steps are tried first, and if they do not converge the increment starts again with line search. It is for materials that are not linear: with a punch on a block that yields, full steps fail in increments where the line search needs 6 to 12 iterations. With linear materials all steps are full.
-* **Log:** `contact.log()` has every Newton iteration of the last solve, also of a failed one: step length, residual, overlap of the bodies, nodes in contact. Both examples print it.
+* **Log:** `contact.log()` has every Newton iteration of the last solve, also of a failed one: step length, residual, overlap of the bodies, nodes in contact. The examples print it.
 * **History** is not committed; run `COMMIT_STATE` after `solve`, as with `Statics`.
 * **Friction** follows Coulomb's law. Nodes that stick are eliminated completely; at those that slip the friction is a load with the bound `μp` of the last iteration. This keeps the matrix symmetric, so PCG still works, but the convergence is linear and not guaranteed for large `μ`. Slip counts from the start of each increment, so the result depends on the load path.
 * **Free bodies:** a body may be held by the contact alone if it touches the other one at the start, and sideways by friction. If it lifts off or slides away, `solve` returns an error.
@@ -571,6 +571,32 @@ The theory is for undeformed bodies, so a small difference remains on fine meshe
 | | 1.5 | 176,475 | 0.958–1.136 | 0.941 | 4.4 % | 12 |
 
 The stick radius lies between the two nodes given. The force `Q` was applied in 4, 4, 2, 2 and 1 steps. The theory is for a flat contact between undeformed bodies; that this one is slightly curved leaves about 2 % on fine meshes. For the sphere the theory itself is approximate, as it neglects friction across the direction of `Q`. In a cycle, the area of the loop of force over displacement and the work of the friction in the contact differ by 2.0 %, 0.3 % and 0.1 % with 4, 8 and 16 steps from 0 to `Q`, because the area is computed with straight lines between the steps.
+
+`examples/ironing.rs` has large strain and large sliding in 3-D: a thin, stiff cylindrical die (half of a tube with radius 3, wall 0.2 and width 5.2) is pressed into a soft slab (9 × 4 × 3) and slides along it, centred on its width. This is the ironing problem of Puso and Laursen (2004), but **elastic constants, distances and how the die is held are from memory, not compared with the paper**; they are at the top of the file. There is no friction unless `--friction <mu>` turns it on. Steps that do not converge are cut into halves.
+
+```
+cargo run --release --example ironing -- --friction 0.3 --block mises:E=1,nu=0.3,yield=0.1,H=0.1
+cargo run --release --example ironing -- --die linear:E=2000 --block johnson-cook:A=0.1,B=0.2,n=0.4,C=0.05,rate0=0.1 --speed 1
+cargo run --release --example ironing -- --small-strain --press 0.4
+```
+
+* **Materials:** `--die` and `--block` take `linear`, `mises` or `johnson-cook` with a list of constants; those left out have defaults, which are not those of any metal. See the top of the file for all of them.
+* **Strain:** `--finite-strain` is the default, with neo-Hookean material for `linear`. `--small-strain` is only right for a small `--press`.
+* **Elements:** a plastic body has reduced integration. A linear slab has plain hexahedra and a linear die incompatible modes, because it bends.
+* **Centred:** both bodies are meshed in full, but the nodes in the middle plane do not move sideways. Pressed by more than about 1.2 without friction, the slab would otherwise escape to one side.
+
+Default mesh, 15,375 dofs, the edges of the die pressed by 1.4 in 7 steps and moved by 4 in 10:
+
+| | linear | linear, `--friction 0.3` | `--block mises`, `--friction 0.3` |
+|---|---|---|---|
+| `P` when pressed | 6.38 | 6.74 | 4.06 |
+| Lowest line of the die sinks by | 0.76 | 0.75 | 1.16 |
+| Largest `P` while sliding | 7.06 | 6.64 | 3.53 |
+| Largest `Q` while sliding | 0.33 | 2.01 | 1.53 |
+| Largest plastic strain | – | – | 1.22 |
+| Linear systems, PCG iterations per system | 398, 132 | 319, 129 | 411, 119 |
+
+The die bends, so its lowest line sinks only about half as far as its edges in the linear slab. Without friction and plastic flow `P` is symmetric about the middle of the way and `Q` antisymmetric, to 4e-5. With friction `Q / P` reaches 0.31 in the linear slab, a little more than `μ`, because the surface is not level, and 0.60 in the plastic one, where the die pushes material ahead of it.
 
 ## Cahn–Hilliard phase field
 
@@ -821,6 +847,7 @@ cargo run --release --example navier_stokes -- --case channel --fluid bingham   
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
+cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --finite-strain, --small-strain, --press, --slide, --steps 7 10, --shape, --cpu)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
