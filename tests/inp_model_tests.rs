@@ -1136,7 +1136,7 @@ fn mohr_coulomb_kinematics_and_cohesion() {
         let a = build(&deck.replace("NLGEOM=NO", &format!("NLGEOM={nlgeom}")));
         assert!(a.plugins.kernel(kernel).is_ok(), "{nlgeom}");
     }
-    let c = "*MOHR COULOMB HARDENING\n10.0, 0.\n";
+    let c = "*MOHR COULOMB HARDENING\n10.0, 0.0\n";
     assert!(deck.contains(c));
     build_fails(&deck.replace(c, ""), "cohesion is missing");
     let warned = |d: &str| {
@@ -1145,4 +1145,78 @@ fn mohr_coulomb_kinematics_and_cohesion() {
     };
     assert!(!warned(&deck));
     assert!(warned(&deck.replace("CPE8R", "CPS8R")));
+}
+
+// ------------------------------------------------------------ hardening soil ---
+
+/// A block of soil, 3 high, under its own weight.
+fn soil_deck(material: &str, initial: &str, first: &str) -> String {
+    let (n, l) = ([2, 2, 3], [1.0, 1.0, 3.0]);
+    let base = nodes_where(n, l, |x| x[2] == 0.0);
+    let sides_x = nodes_where(n, l, |x| x[0] == 0.0 || x[0] == 1.0);
+    let sides_y = nodes_where(n, l, |x| x[1] == 0.0 || x[1] == 1.0);
+    format!(
+        "{}*NSET, NSET=BASE\n{base}*NSET, NSET=SX\n{sides_x}*NSET, NSET=SY\n{sides_y}\
+         *SOLID SECTION, ELSET=ALL, MATERIAL=SOIL\n*MATERIAL, NAME=SOIL\n{material}\n\
+         *DENSITY\n2.,\n{initial}*BOUNDARY\nBASE, 3\nSX, 1\nSY, 2\n{first}\
+         *STEP\n*STATIC\n*END STEP\n",
+        box_deck(n, l)
+    )
+}
+const SOIL: &str = "*HARDENING SOIL\n0., 35., 5., 30e3\n100.";
+const INITIAL: &str =
+    "*INITIAL CONDITIONS, TYPE=STRESS, GEOSTATIC\nALL, -60., 0., 0., 3., 0.4264235636489539\n";
+const FIRST: &str = "*STEP\n*GEOSTATIC\n*DLOAD\nALL, GRAV, 10., 0., 0., -1.\n*END STEP\n";
+
+/// The weight in the geostatic step balances the stress that grows with the depth.
+#[test]
+fn geostatic_stress_balances_the_weight() {
+    let deck = soil_deck(SOIL, INITIAL, FIRST);
+    let m = abaqus::parse(&deck).unwrap();
+    assert!(m.is_unsymmetric());
+    let mut a = m.build().unwrap();
+    let g = a.geostatic.clone().unwrap();
+    // the loads stay in the step
+    close(
+        &a.data.field(names::EXTERNAL_FORCE).unwrap().data,
+        &g.external_force,
+        1e-15,
+    );
+    let (_, mut r) = cpu::assemble(&mut a.data, &a.plugins).unwrap();
+    let weight = 2.0 * 10.0 * 3.0;
+    let dofs = (0..r.len()).filter(|d| d % 3 == 2 && g.fixed.contains(d));
+    let base: f64 = dofs.map(|d| r[d]).sum();
+    assert!((base / weight - 1.0).abs() < 1e-12, "{base}");
+    g.fixed.iter().for_each(|&d| r[d] = 0.0);
+    assert!(r.iter().all(|r| r.abs() < 1e-12 * weight), "{r:?}");
+    let stress = &a.data.field("stress").unwrap().data;
+    let max = stress.chunks(6).map(|s| -s[2]).fold(0.0, f64::max);
+    assert!((max - 50.0).abs() < 1e-9, "{max}"); // middle of the lowest elements
+}
+
+#[test]
+fn hardening_soil_needs_a_consistent_deck() {
+    build_fails(&soil_deck(SOIL, INITIAL, ""), "*GEOSTATIC");
+    build_fails(&soil_deck(SOIL, "", FIRST), "needs an initial stress");
+    build_fails(
+        &soil_deck("*ELASTIC\n1e4, 0.3", INITIAL, FIRST),
+        "only hardening soil",
+    );
+    let steep = INITIAL.replace("0.4264235636489539", "0.1");
+    build_fails(&soil_deck(SOIL, &steep, FIRST), "exceeds the strength");
+    // small strain, or updated Lagrangian with NLGEOM
+    for (step, kernel) in [
+        ("", "hex8_hardening_soil"),
+        (", NLGEOM", "hex8_ul_hardening_soil"),
+    ] {
+        let deck = soil_deck(SOIL, INITIAL, FIRST);
+        let deck = deck.replace("*STEP\n*STATIC", &format!("*STEP{step}\n*STATIC"));
+        assert_eq!(build(&deck).data.blocks[0].kernels[0], kernel);
+    }
+    let modes = soil_deck(SOIL, INITIAL, FIRST).replace("TYPE=C3D8,", "TYPE=C3D8I,");
+    build_fails(&modes, "incompatible modes");
+    // with cohesion soil may start without stress
+    let cohesive = SOIL.replace("\n0., 35.", "\n5., 35.");
+    let a = build(&soil_deck(&cohesive, "", ""));
+    assert!(a.geostatic.is_none());
 }

@@ -105,20 +105,24 @@ pub mod elements {
 
 pub mod materials {
     pub mod gurson;
+    pub mod hardening_soil;
     pub mod linear_elastic;
     mod log_strain;
     pub mod mohr_coulomb;
     pub mod neo_hookean;
     pub mod plasticity;
+    pub mod pull_back;
     pub mod st_venant_kirchhoff;
     pub mod viscosity;
     pub use gurson::{Gtn, GtnParameters};
+    pub use hardening_soil::{FiniteHardeningSoil, HardeningSoil, HardeningSoilParameters};
     pub use linear_elastic::LinearElastic;
     pub use mohr_coulomb::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
     pub use neo_hookean::NeoHookean;
     pub use plasticity::{
         FlowStress, IsotropicHardening, JohnsonCook, JohnsonCookParameters, MetalPlasticity,
     };
+    pub use pull_back::PullBack;
     pub use st_venant_kirchhoff::StVenantKirchhoff;
     pub use viscosity::{CarreauYasuda, HerschelBulkley, Newtonian, Sutherland, ViscosityLaw};
 }

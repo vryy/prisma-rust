@@ -1,117 +1,406 @@
-//! Bearing capacity of a strip footing on soil: Mohr-Coulomb plasticity with
-//! nonassociated flow.
+//! Bearing capacity of a strip footing on soil, with Mohr-Coulomb plasticity or hardening
+//! soil.
 //!
 //! A long, rigid footing is pushed into the ground until the soil below fails and is
-//! squeezed out sideways. The soil has cohesion and friction but no weight. For
-//! associated flow (dilatancy angle = friction angle) the pressure at failure is exactly
-//! that of Prandtl (1921),
+//! squeezed out sideways. The soil has cohesion and friction.
+//!
+//! | option | material | stiffness |
+//! |---|---|---|
+//! | `--mohr-coulomb` (default) | [`MohrCoulomb`] | linear elastic until the soil fails |
+//! | `--hardening-soil` | [`HardeningSoil`] | yields from the start, stiffer the higher the stress and several times stiffer for unloading |
+//!
+//! The strength is the same, so the pressure at failure is too, but not the way there.
+//!
+//! # Parameters of Mohr-Coulomb
+//!
+//! | option | | default |
+//! |---|---|---|
+//! | `--cohesion <kPa>` | cohesion `c` | 10 |
+//! | `--friction <deg>` | friction angle `phi` | 20 |
+//! | `--dilatancy <deg>` | dilatancy angle `psi`, up to the friction angle, which is associated flow; also `--dilation` | 10 |
+//! | `--young <kPa>` | Young's modulus | 50000 |
+//! | `--poisson <nu>` | Poisson's ratio, below 0.5 | 0.3 |
+//!
+//! # Additional parameters of hardening soil
+//!
+//! `--cohesion`, `--friction` (above 0) and `--dilatancy` (reached at failure) are those above, with
+//! the same defaults. These take the place of `--young` and `--poisson`:
+//!
+//! | option | | default |
+//! |---|---|---|
+//! | `--e50 <kPa>` | `E50`: secant stiffness in the triaxial test at half the strength, cell pressure `pref` | 15000 |
+//! | `--eoed <kPa>` | `Eoed`: tangent stiffness in the oedometer at the vertical pressure `pref` | `E50` |
+//! | `--eur <kPa>` | `Eur`: Young's modulus for unloading and reloading at the pressure `pref` | 3 `E50` |
+//! | `--poisson <nu>` | Poisson's ratio for unloading and reloading, below 0.5 | 0.2 |
+//! | `--power <m>` | exponent `m` of the dependence of the three stiffnesses on the stress, 0 to 1 | 0.5 |
+//! | `--pref <kPa>` | reference pressure `pref` | 100 |
+//! | `--k0 <ratio>` | `K0`: horizontal over vertical pressure of normally consolidated soil | 1 - sin(phi) |
+//! | `--failure-ratio <Rf>` | strength over the asymptote of the hyperbola in the triaxial test, 0 to below 1 | 0.9 |
+//!
+//! And the state of the ground at the start:
+//!
+//! | option | | default |
+//! |---|---|---|
+//! | `--surcharge <kPa>` | weight of the soil beside the footing, above its base | 20 |
+//! | `--weight <kN/m3>` | weight of the soil below | 0 |
+//! | `--ocr <ratio>` | overconsolidation ratio: largest vertical pressure in the past over the present one | 1 |
+//!
+//! Options of the other material are an error.
+//!
+//! **Initial stress.** The stiffness of hardening soil depends on the stress, so the ground does
+//! not start without. The vertical pressure is that of the surcharge and the weight, and the
+//! horizontal one `K0` times that. Settlements count from this state, and the pressure below
+//! the footing starts at the surcharge. With Mohr-Coulomb the ground has neither weight nor
+//! surcharge.
+//!
+//! # Exact solution
+//!
+//! For weightless soil and associated flow the pressure at failure is that of
+//! Prandtl (1921) and, with the surcharge `p`, Reissner (1924),
 //!
 //! ```text
-//! q = c Nc,   Nc = (tan(45 + phi/2)^2 exp(pi tan(phi)) - 1) / tan(phi)
+//! q = c Nc + p Nq,   Nq = tan(45 + phi/2)^2 exp(pi tan(phi)),   Nc = (Nq - 1) / tan(phi)
 //! ```
 //!
 //! Real soil dilates less than that (nonassociated flow) and then carries less. There is
 //! no exact solution; the estimate of Davis (1968) puts reduced strength parameters
-//! into Prandtl's formula,
+//! into this formula,
 //!
 //! ```text
 //! c* = b c,   tan(phi*) = b tan(phi),   b = cos(psi) cos(phi) / (1 - sin(psi) sin(phi))
 //! ```
 //!
-//! The model is one half of the ground in plane strain, 6 footing widths to the side and
+//! Hardening soil needs more settlement to fail than the default:
+//! `--settlement 1000 --steps 200`.
+//!
+//! # Model
+//!
+//! One half of the ground in plane strain, 6 footing widths to the side and
 //! 4 deep, with rollers at the sides and a fixed base. The settlement of the footing is
 //! prescribed, not its load, because `K` is singular at failure. An increment that does
 //! not converge is halved.
 //!
-//! **Finite strain** (`--finite-strain`). The solutions above are for small strain: failure
-//! means that the pressure stays constant. With large deformation it does not, because
-//! the footing sinks into the soil and pushes up the ground beside it. Use a larger
-//! `--settlement` to see the difference. The pressure refers to the undeformed area.
+//! **Finite strain** (`--updated-lagrangian` or `--total-lagrangian`). The solutions above are for
+//! small strain: failure means that the pressure stays constant. With large deformation it does
+//! not, because the footing sinks into the soil and pushes up the ground beside it. Use a larger
+//! `--settlement` to see the difference. The pressure and the surcharge refer to the undeformed
+//! area.
 //!
-//! **Limits.** With much less dilation than friction the equilibrium is not unique, and
-//! Newton's method has trouble at failure, the more so the finer the mesh. With 20 degrees
-//! of friction and less than 10 of dilation, expect many halved increments and long runs,
-//! and with more friction or almost no dilation also errors; other `--steps` can help.
-//! This is a property of nonassociated plasticity without regularisation, not of the
-//! element. Associated flow has no such problem.
+//! # Limits
 //!
-//! Run: `cargo run --release --example strip_footing [cells] [options]`, with `cells`
-//! below half the footing, default 6.
+//! * **Much less dilation than friction:** the equilibrium is not unique, and
+//!   Newton's method has trouble at failure, the more so the finer the mesh. With 20 degrees
+//!   of friction and less than 10 of dilation, expect many halved increments and long runs,
+//!   and with more friction or almost no dilation also errors; other `--steps` can help.
+//!   This is a property of nonassociated plasticity without regularisation, not of the
+//!   element. Associated flow has no such problem.
+//! * **Increments:** `Eur` and the dilatancy of hardening soil are those of the start of an
+//!   increment, so the curve depends a little on `--steps`.
+//! * **Hardening soil in finite strain** can stop with an error at 300 to 500 mm: the surcharge
+//!   pushes on the soft element beside the edge of the footing until it folds over. With
+//!   `--surcharge 0`, `--rough` or `--shape q4` it goes on to 1000 mm.
+//! * **`h20r` with hardening soil** needs `--ocr` above 1: normally consolidated soil has no
+//!   shear stiffness between the two horizontal directions, whose stresses are equal, and that
+//!   frees the modes without strain of this element.
+//!
+//! # Running
+//!
+//! `cargo run --release --example strip_footing -- [cells] [--mohr-coulomb | --hardening-soil] [options]`,
+//! with `cells` below half the footing, default 6. Besides those of the materials:
 //!
 //! | option | | default |
 //! |---|---|---|
-//! | `--friction <deg>` | friction angle | 20 |
-//! | `--dilatancy <deg>` | dilatancy angle, up to the friction angle, which is associated flow; also `--dilation` | 10 |
-//! | `--cohesion <kPa>` | | 10 |
-//! | `--poisson <nu>` | Poisson's ratio, below 0.5 | 0.3 |
-//! | `--young <kPa>` | Young's modulus | 50000 |
+//! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60; hardening soil 200, 100 |
+//! | `--unload` | unload to a fifth of the pressure at half the settlement, then go on | |
+//! | `--small-strain`, `--updated-lagrangian`, `--total-lagrangian` | the last two are for large deformation, `NLGEOM` in Abaqus, and give the same pressure; `stress` is the Cauchy or the second Piola-Kirchhoff stress | small strain |
 //! | `--shape <name>` | shape functions, see below | `q8r` |
-//! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60 |
-//! | `--finite-strain` | large deformation: updated Lagrangian, `NLGEOM` in Abaqus | small strain |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
-//! | `--inp <file>` | only write the model as an Abaqus input file | |
+//! | `--inp <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; hardening soil: for `prisma` only, 2-D shapes | |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
 //! `--shape` is `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
 //! one cell without strain across it, which is the same problem. Append `r` for reduced
 //! integration (not `q4`, `t4`). `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
-//! linear elements are too stiff by far. Incompatible modes do not work with this law.
+//! linear elements are too stiff by far. Incompatible modes do not work with these laws.
 //!
 //! Newton's method takes full steps, and if that fails starts again with line search. `K`
 //! is unsymmetric, so the linear systems are solved with GMRES on the CPU, preconditioned
-//! by an incomplete LU, which needs far fewer iterations here than SA-AMG (`--amg`). Assembly runs on the GPU, or with
-//! `--cpu` on the CPU. Writes `strip_footing.vtk` and the curve `strip_footing.csv`.
+//! by an incomplete LU, which needs far fewer iterations here than SA-AMG (`--amg`). Assembly
+//! runs on the GPU, or with `--cpu` on the CPU. Writes `strip_footing.vtk` and the curve
+//! `strip_footing.csv`.
+//!
+//! [`MohrCoulomb`]: prisma::materials::MohrCoulomb
+//! [`HardeningSoil`]: prisma::materials::HardeningSoil
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/lagrangian.rs"]
+mod lagrangian;
 
 use amg_pcg::Solver;
-use prisma::elements::{Shape, Solid, SolidPlugin};
+use lagrangian::Strain;
+use prisma::elements::{Integration, Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
+use prisma::materials::{
+    FiniteHardeningSoil, FiniteMohrCoulomb, HardeningSoil, HardeningSoilParameters, MohrCoulomb,
+    MohrCoulombParameters,
+};
+use prisma::model::{
+    ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Plasticity, Section, Step,
+    StressField,
+};
 use prisma::newton::Criterion;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::time::Instant;
 
 /// Footing width and size of the ground, m.
 const WIDTH: f64 = 2.0;
 const SIDE: f64 = 6.0 * WIDTH;
 const DEPTH: f64 = 4.0 * WIDTH;
-/// Options with a value, and those without.
-const OPTIONS: [&str; 10] = [
-    "--inp",
-    "--friction",
-    "--dilatancy",
-    "--dilation",
-    "--cohesion",
-    "--poisson",
-    "--young",
-    "--shape",
-    "--settlement",
-    "--steps",
-];
-const FLAGS: [&str; 5] = ["--finite-strain", "--rough", "--amg", "--f32", "--cpu"];
 /// Every cell is larger than its neighbour by this factor, away from the footing.
 const GROWTH: f64 = 1.12;
+/// m/s2, to split the weight for `--inp`.
+const GRAVITY: f64 = 9.81;
 /// An increment is halved at most this often.
 const MAX_CUTS: usize = 8;
+/// `--unload` stops at this part of the pressure, in increments smaller by this factor.
+const UNLOAD_TO: f64 = 0.2;
+const UNLOAD_STEP: f64 = 0.25;
 
-/// The number of cells. Fails for options that do not exist.
-fn arguments() -> Result<usize> {
-    let mut cells = 6;
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        if OPTIONS.contains(&a.as_str()) {
-            args.next();
-        } else if !FLAGS.contains(&a.as_str()) {
-            cells = (a.parse().ok().filter(|&n| n > 0))
-                .ok_or_else(|| Error::Input(format!("unknown argument '{a}'")))?;
+/// The material with its parameters.
+#[derive(Clone, Copy)]
+enum Soil {
+    MohrCoulomb {
+        strength: MohrCoulombParameters,
+        young: f64,
+        poisson: f64,
+    },
+    Hardening {
+        soil: HardeningSoilParameters,
+        ocr: f64,
+    },
+}
+
+impl Soil {
+    fn from_args(hardening: bool) -> Result<Self> {
+        let cohesion = option("--cohesion", 10.0)?;
+        let friction_angle = option("--friction", 20.0)?;
+        let dilation_angle = option("--dilatancy", option("--dilation", 10.0)?)?;
+        if hardening {
+            let e50 = option("--e50", 15e3)?;
+            let usual = HardeningSoilParameters::new(cohesion, friction_angle, dilation_angle, e50);
+            let soil = HardeningSoilParameters {
+                eoed: option("--eoed", usual.eoed)?,
+                eur: option("--eur", usual.eur)?,
+                poisson_ur: option("--poisson", usual.poisson_ur)?,
+                power: option("--power", usual.power)?,
+                reference_pressure: option("--pref", usual.reference_pressure)?,
+                k0_nc: option("--k0", usual.k0_nc)?,
+                failure_ratio: option("--failure-ratio", usual.failure_ratio)?,
+                ..usual
+            };
+            soil.cap()?; // checks the parameters
+            let ocr = option("--ocr", 1.0)?;
+            return Ok(Self::Hardening { soil, ocr });
+        }
+        let (young, poisson) = (option("--young", 50e3)?, option("--poisson", 0.3)?);
+        if young == 0.0 || poisson >= 0.5 {
+            let e = "needs --young above 0 and --poisson below 0.5";
+            return Err(Error::Input(e.into()));
+        }
+        let strength = MohrCoulombParameters {
+            cohesion,
+            friction_angle,
+            dilation_angle,
+        };
+        Ok(Self::MohrCoulomb {
+            strength,
+            young,
+            poisson,
+        })
+    }
+    /// Cohesion, friction and dilatancy angle.
+    fn strength(&self) -> [f64; 3] {
+        match self {
+            Self::MohrCoulomb { strength: s, .. } => {
+                [s.cohesion, s.friction_angle, s.dilation_angle]
+            }
+            Self::Hardening { soil: s, .. } => [s.cohesion, s.friction_angle, s.dilation_angle],
         }
     }
-    Ok(cells)
+    /// The field with the plastic strain, its symbol and description.
+    fn plastic_strain(&self) -> [&'static str; 3] {
+        match self {
+            Self::MohrCoulomb { .. } => [
+                "equivalent_plastic_strain",
+                "max p",
+                "largest equivalent plastic strain (element average)",
+            ],
+            Self::Hardening { .. } => [
+                "plastic_shear_strain",
+                "max gamma",
+                "largest plastic shear strain (element average)",
+            ],
+        }
+    }
+    fn solid(&self, shape: Shape, strain: Strain) -> Result<Solid> {
+        match (self, strain.is_small()) {
+            (Self::MohrCoulomb { .. }, true) => strain.solid(shape, MohrCoulomb),
+            (Self::MohrCoulomb { .. }, false) => strain.solid(shape, FiniteMohrCoulomb),
+            (Self::Hardening { .. }, true) => strain.solid(shape, HardeningSoil),
+            (Self::Hardening { .. }, false) => strain.solid(shape, FiniteHardeningSoil),
+        }
+    }
+    /// Parameters and initial stress. `vertical` is the vertical stress at a height.
+    fn apply(
+        &self,
+        data: &mut GlobalData,
+        element: &Solid,
+        elems: Range<usize>,
+        vertical: impl Fn(f64) -> f64,
+    ) -> Result<()> {
+        match *self {
+            Self::MohrCoulomb {
+                strength,
+                young,
+                poisson,
+            } => {
+                data.field_mut("youngs_modulus")?.fill(young);
+                data.field_mut("poisson_ratio")?.fill(poisson);
+                strength.apply(data, elems)
+            }
+            Self::Hardening { soil, ocr } => {
+                soil.apply(data, elems.clone())?;
+                soil.set_initial_stress(data, element, elems, ocr, |x| {
+                    let v = vertical(x[1]);
+                    [soil.k0_nc * v, v, soil.k0_nc * v, 0.0, 0.0, 0.0]
+                })
+            }
+        }
+    }
+    /// For an input file.
+    fn material(&self) -> model::Material {
+        let (law, plasticity) = match *self {
+            Self::MohrCoulomb {
+                strength,
+                young,
+                poisson,
+            } => (
+                Law::Elastic { young, poisson },
+                Some(Plasticity::MohrCoulomb(strength)),
+            ),
+            Self::Hardening { soil, ocr } => (Law::HardeningSoil { soil, ocr }, None),
+        };
+        model::Material {
+            law: Some(law),
+            plasticity,
+            ..Default::default()
+        }
+    }
+    fn print(&self) -> Result<()> {
+        let [c, phi, psi] = self.strength();
+        let flow = match psi == phi {
+            true => "associated",
+            false => "nonassociated",
+        };
+        let name = match self {
+            Self::MohrCoulomb { .. } => "Mohr-Coulomb",
+            Self::Hardening { .. } => "hardening soil",
+        };
+        println!("material  : {name}");
+        println!("strength  : c = {c} kPa, phi = {phi} deg, psi = {psi} deg ({flow})");
+        match self {
+            Self::MohrCoulomb { young, poisson, .. } => {
+                println!("stiffness : E = {young} kPa, nu = {poisson}");
+            }
+            Self::Hardening { soil: s, ocr } => {
+                println!(
+                    "stiffness : E50 = {} kPa, Eoed = {} kPa, Eur = {} kPa at pref = {} kPa",
+                    s.e50, s.eoed, s.eur, s.reference_pressure
+                );
+                println!(
+                    "            m = {}, nu_ur = {}, Rf = {}",
+                    s.power, s.poisson_ur, s.failure_ratio
+                );
+                let (alpha, h) = s.cap()?;
+                println!("cap       : alpha = {alpha:.3}, H = {h:.0} kPa, from Eoed and K0");
+                println!("history   : K0 = {:.3}, OCR = {ocr}", s.k0_nc);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether the material is hardening soil, and the number of cells. Fails for options that
+/// do not exist or belong to the other material.
+fn arguments() -> Result<(bool, usize)> {
+    let bad = |m: String| Err(Error::Input(m));
+    let hardening = flag("--hardening-soil");
+    if hardening && flag("--mohr-coulomb") {
+        return bad("choose one of --mohr-coulomb and --hardening-soil".into());
+    }
+    // options with a value, and those without
+    let common = [
+        "--inp",
+        "--friction",
+        "--dilatancy",
+        "--dilation",
+        "--cohesion",
+        "--poisson",
+        "--settlement",
+        "--steps",
+        "--shape",
+    ];
+    let mohr_coulomb = ["--young"];
+    let hardening_soil = [
+        "--e50",
+        "--eoed",
+        "--eur",
+        "--power",
+        "--pref",
+        "--k0",
+        "--failure-ratio",
+        "--surcharge",
+        "--weight",
+        "--ocr",
+    ];
+    let flags = [
+        "--mohr-coulomb",
+        "--hardening-soil",
+        "--unload",
+        "--rough",
+        "--amg",
+        "--f32",
+        "--cpu",
+    ];
+    let mut cells = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let a = a.as_str();
+        if common.contains(&a) {
+            args.next();
+        } else if mohr_coulomb.contains(&a) || hardening_soil.contains(&a) {
+            if hardening != hardening_soil.contains(&a) {
+                let other = match hardening {
+                    true => "--mohr-coulomb",
+                    false => "--hardening-soil",
+                };
+                return bad(format!("{a} is an option of {other}"));
+            }
+            args.next();
+        } else if !flags.contains(&a) && !Strain::FLAGS.contains(&a) {
+            match a.parse() {
+                Ok(n) if n > 0 && cells.is_none() => cells = Some(n),
+                _ => return bad(format!("unknown argument '{a}'")),
+            }
+        }
+    }
+    Ok((hardening, cells.unwrap_or(6)))
 }
 fn flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
@@ -125,7 +414,7 @@ fn option(name: &str, default: f64) -> Result<f64> {
     (value.filter(|v| *v >= 0.0))
         .ok_or_else(|| Error::Input(format!("{name} needs a number that is not negative")))
 }
-fn element() -> Result<(Solid, Shape)> {
+fn element(soil: &Soil, strain: Strain) -> Result<(Solid, Shape)> {
     let mut args = std::env::args().skip_while(|a| a != "--shape");
     let name = match args.next() {
         None => "q8r".to_string(),
@@ -143,115 +432,13 @@ fn element() -> Result<(Solid, Shape)> {
         "t10" => Shape::T10,
         _ => return Err(Error::Input(format!("--shape: unknown element '{name}'"))),
     };
-    let e = match flag("--finite-strain") {
-        false => Solid::new(shape, MohrCoulomb),
-        true => Solid::with_kinematics(shape, UpdatedLagrangian, FiniteMohrCoulomb)?,
-    };
+    let e = soil.solid(shape, strain)?;
     let e = match &name[base.len()..] {
         "" => e,
         "r" => e.reduced()?,
         _ => return Err(Error::Input(format!("--shape: unknown element '{name}'"))),
     };
     Ok((e, shape))
-}
-
-/// Abaqus' name of the element.
-fn abaqus_type(kernel: &str) -> Result<&'static str> {
-    let name = kernel.trim_end_matches("_mohr_coulomb");
-    Ok(match name.trim_end_matches("_ul") {
-        "q4" => "CPE4",
-        "q8" => "CPE8",
-        "q8r" => "CPE8R",
-        "t4" => "C3D4",
-        "t10" => "C3D10",
-        "h8" | "hex8" => "C3D8",
-        "h20" => "C3D20",
-        "h20r" => "C3D20R",
-        _ => return Err(Error::Input("--inp: Abaqus has no such element".into())),
-    })
-}
-
-/// The model as an input file for Abaqus, CalculiX or the program `prisma`.
-struct Deck<'a> {
-    data: &'a GlobalData,
-    element: &'a str,
-    soil: MohrCoulombParameters,
-    young: f64,
-    poisson: f64,
-    settlement: f64,
-    steps: f64,
-    fixed: &'a [(usize, f64)],
-    footing: &'a [usize],
-}
-
-impl std::fmt::Display for Deck<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let (dim, soil) = (self.data.dim, self.soil);
-        // at most 16 labels per line; elements go on after a comma
-        let lines = |v: &[String], end: &str| {
-            let v: Vec<String> = v.chunks(12).map(|c| c.join(", ")).collect();
-            v.join(end)
-        };
-        let set = |dofs: Vec<usize>| {
-            let nodes: Vec<String> = dofs.iter().map(|d| (d / dim + 1).to_string()).collect();
-            lines(&nodes, "\n")
-        };
-        writeln!(
-            f,
-            "*HEADING\nRigid strip footing on Mohr-Coulomb soil (kN, m, kPa)"
-        )?;
-        writeln!(f, "** One half in plane strain, {WIDTH} m wide footing.")?;
-        writeln!(
-            f,
-            "** Written by the example strip_footing with --inp. Run with"
-        )?;
-        writeln!(f, "**   cargo run --release -- -i <this file>")?;
-        writeln!(
-            f,
-            "** Pressure below the footing: its vertical reaction force divided by"
-        )?;
-        writeln!(f, "** {} m2.", footing_area(dim, self.data))?;
-        writeln!(f, "*NODE")?;
-        for i in 0..self.data.num_nodes() {
-            let x = (0..dim).map(|c| format!("{:.9}", self.data.coords().get(i, c)));
-            writeln!(f, "{}, {}", i + 1, x.collect::<Vec<_>>().join(", "))?;
-        }
-        writeln!(f, "*ELEMENT, TYPE={}, ELSET=SOIL", self.element)?;
-        for e in 0..self.data.num_elements() {
-            let nodes = self.data.element_nodes(e).iter().map(|n| n + 1);
-            let v: Vec<String> = std::iter::once(e as u32 + 1)
-                .chain(nodes)
-                .map(|n| n.to_string())
-                .collect();
-            writeln!(f, "{}", lines(&v, ",\n"))?;
-        }
-        for c in 0..dim {
-            let dofs = self.fixed.iter().map(|b| b.0).filter(|d| d % dim == c);
-            writeln!(f, "*NSET, NSET=FIX{}\n{}", c + 1, set(dofs.collect()))?;
-        }
-        writeln!(f, "*NSET, NSET=FOOTING\n{}", set(self.footing.to_vec()))?;
-        writeln!(f, "*SOLID SECTION, ELSET=SOIL, MATERIAL=SOIL")?;
-        writeln!(f, "*MATERIAL, NAME=SOIL")?;
-        writeln!(f, "*ELASTIC\n{:?}, {:?}", self.young, self.poisson)?;
-        writeln!(f, "** friction angle, dilation angle")?;
-        let (phi, psi) = (soil.friction_angle, soil.dilation_angle);
-        writeln!(f, "*MOHR COULOMB\n{phi:?}, {psi:?}")?;
-        writeln!(f, "** cohesion, plastic strain")?;
-        writeln!(f, "*MOHR COULOMB HARDENING\n{:?}, 0.", soil.cohesion)?;
-        writeln!(f, "*BOUNDARY")?;
-        for c in 1..=dim {
-            writeln!(f, "FIX{c}, {c}, {c}")?;
-        }
-        // the stiffness is unsymmetric
-        let nlgeom = if flag("--finite-strain") { "YES" } else { "NO" };
-        writeln!(f, "*STEP, NLGEOM={nlgeom}, INC=10000, UNSYMM=YES")?;
-        let size = 1.0 / self.steps;
-        // CalculiX reads at most 20 characters
-        writeln!(f, "*STATIC\n{size:.15}, 1., 1e-6, {size:.15}")?;
-        writeln!(f, "*BOUNDARY\nFOOTING, 2, 2, {:?}", -self.settlement)?;
-        writeln!(f, "*NODE PRINT, NSET=FOOTING, TOTALS=YES\nRF")?;
-        writeln!(f, "*OUTPUT, FIELD, VARIABLE=PRESELECT\n*END STEP")
-    }
 }
 
 /// Area of half the footing: 1 m thick in 2-D, one cell in 3-D.
@@ -271,36 +458,213 @@ fn graded(start: f64, end: f64, size: f64) -> Vec<f64> {
         .collect()
 }
 
-/// Prandtl's bearing capacity for the cohesion `c` and `tan(phi)`.
-fn prandtl(c: f64, tan_phi: f64) -> f64 {
+/// Factors `Nc` and `Nq` of Prandtl and Reissner for `tan(phi)`.
+fn bearing_capacity(tan_phi: f64) -> (f64, f64) {
     if tan_phi < 1e-9 {
-        return c * (2.0 + std::f64::consts::PI);
+        return (2.0 + std::f64::consts::PI, 1.0);
     }
     let n = (std::f64::consts::FRAC_PI_4 + 0.5 * tan_phi.atan()).tan();
-    c * (n * n * (std::f64::consts::PI * tan_phi).exp() - 1.0) / tan_phi
+    let nq = n * n * (std::f64::consts::PI * tan_phi).exp();
+    ((nq - 1.0) / tan_phi, nq)
+}
+
+/// The element for an input file.
+fn element_type(kernel: &str, shape: Shape, soil: &Soil) -> Result<ElementType> {
+    let reduced = kernel.split('_').next().is_some_and(|e| e.ends_with('r'));
+    if shape.dim() == 3 && matches!(soil, Soil::Hardening { .. }) {
+        let e = "--inp needs a 2-D --shape for hardening soil";
+        return Err(Error::Input(e.into()));
+    }
+    Ok(match (shape, reduced) {
+        (Shape::H8, false) => ElementType::Hex8,
+        (_, false) => ElementType::solid(shape),
+        (_, true) => ElementType::solid(shape).with_integration(Integration::Reduced),
+    })
+}
+
+/// The model for an input file. For hardening soil the loads that hold the initial stress are in
+/// a step of their own.
+struct Deck<'a> {
+    data: &'a GlobalData,
+    element: ElementType,
+    soil: Soil,
+    strain: Strain,
+    surcharge: f64,
+    weight: f64,
+    settlement: f64,
+    steps: f64,
+    fixed: &'a [(usize, f64)],
+    footing: &'a [usize],
+}
+
+impl Deck<'_> {
+    fn hardening(&self) -> Option<HardeningSoilParameters> {
+        match self.soil {
+            Soil::Hardening { soil, .. } => Some(soil),
+            Soil::MohrCoulomb { .. } => None,
+        }
+    }
+    /// Nodal forces of the surcharge beside the footing.
+    fn surcharge_forces(&self) -> Vec<(u32, usize, f64)> {
+        let x = self.data.coords();
+        let mut top: Vec<usize> = (0..self.data.num_nodes())
+            .filter(|&i| x.get(i, 1).abs() < 1e-9 && x.get(i, 0) > 0.5 * WIDTH - 1e-9)
+            .collect();
+        top.sort_by(|&a, &b| x.get(a, 0).total_cmp(&x.get(b, 0)));
+        let weights: &[f64] = match self.element.num_nodes() {
+            4 => &[0.5, 0.5],
+            _ => &[1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0], // Simpson's rule
+        };
+        let mut forces = vec![0.0; top.len()];
+        let n = weights.len() - 1; // nodes per edge without the first
+        for i in (0..top.len() - 1).step_by(n) {
+            let length = x.get(top[i + n], 0) - x.get(top[i], 0);
+            (weights.iter().enumerate())
+                .for_each(|(k, w)| forces[i + k] -= self.surcharge * length * w);
+        }
+        (top.iter().zip(forces))
+            .map(|(&n, f)| (n as u32, 1, f))
+            .collect()
+    }
+
+    fn model(&self) -> Model {
+        let dim = self.data.dim;
+        let dofs = |d: &usize| ((d / dim) as u32, d % dim);
+        let mut constraints: Vec<(u32, usize, f64)> = Vec::new();
+        let mut node_sets = BTreeMap::new();
+        for c in 0..dim {
+            let nodes = self.fixed.iter().map(|b| dofs(&b.0)).filter(|d| d.1 == c);
+            let mut nodes: Vec<u32> = nodes.map(|d| d.0).collect();
+            nodes.sort_unstable();
+            constraints.extend(nodes.iter().map(|&n| (n, c, 0.0)));
+            node_sets.insert(format!("FIX{}", c + 1), nodes);
+        }
+        let mut footing: Vec<u32> = self.footing.iter().map(|d| dofs(d).0).collect();
+        footing.sort_unstable();
+        let geostatic = self.hardening().map(|_| Geostatic {
+            point_loads: match self.surcharge > 0.0 {
+                true => self.surcharge_forces(),
+                false => Vec::new(),
+            },
+            gravity: match self.weight > 0.0 {
+                true => vec![Gravity {
+                    elements: (0..self.data.num_elements() as u32).collect(),
+                    acceleration: [0.0, -GRAVITY, 0.0],
+                }],
+                false => Vec::new(),
+            },
+            fixed: (constraints.iter().map(|c| (c.0, c.1)))
+                .chain(footing.iter().map(|&n| (n, 1)))
+                .collect(),
+        });
+        constraints.extend(footing.iter().map(|&n| (n, 1, -self.settlement)));
+        node_sets.insert("FOOTING".into(), footing);
+
+        let count = self.data.num_elements();
+        let all: Vec<u32> = (0..count as u32).collect();
+        let x = self.data.coords();
+        let (name, option, note) = match self.soil {
+            Soil::MohrCoulomb { .. } => ("Mohr-Coulomb soil", "--mohr-coulomb", ""),
+            Soil::Hardening { .. } => (
+                "hardening soil",
+                "--hardening-soil",
+                "The material is an extension of Prisma, not a keyword of Abaqus.\n",
+            ),
+        };
+        let loads = geostatic.clone().unwrap_or_default();
+        Model {
+            title: format!(
+                "Rigid strip footing on {name} (kN, m, kPa)\n\
+                 One half in plane strain, {WIDTH} m wide footing.\n\
+                 Written by the example strip_footing with {option} --inp.\n{note}\
+                 Pressure below the footing: minus its vertical force, divided by {} m2.",
+                footing_area(dim, self.data)
+            ),
+            coords: (0..self.data.num_nodes())
+                .map(|i| [0, 1, 2].map(|c| if c < dim { x.get(i, c) } else { 0.0 }))
+                .collect(),
+            node_labels: (1..=self.data.num_nodes() as u32).collect(),
+            elements: (0..count)
+                .map(|e| self.data.element_nodes(e).to_vec())
+                .collect(),
+            elem_types: vec![self.element; count],
+            elem_labels: (1..=count as u32).collect(),
+            node_sets,
+            elem_sets: BTreeMap::from([("SOIL".into(), all.clone())]),
+            materials: BTreeMap::from([(
+                "SOIL".into(),
+                model::Material {
+                    density: (self.weight > 0.0).then_some(self.weight / GRAVITY),
+                    ..self.soil.material()
+                },
+            )]),
+            sections: vec![Section {
+                elem_set: "SOIL".into(),
+                material: "SOIL".into(),
+                thickness: 1.0,
+            }],
+            constraints,
+            initial_stress: (self.hardening().into_iter())
+                .map(|soil| InitialStress {
+                    elements: all.clone(),
+                    stress: StressField::Layered {
+                        vertical: [
+                            (-self.surcharge - self.weight * DEPTH, -DEPTH),
+                            (-self.surcharge, 0.0),
+                        ],
+                        lateral: [soil.k0_nc; 2],
+                    },
+                })
+                .collect(),
+            step: Some(Step {
+                name: "SETTLEMENT".into(),
+                nlgeom: !self.strain.is_small(),
+                increments: Increments {
+                    initial: 1.0 / self.steps,
+                    period: 1.0,
+                    min: 1e-6,
+                    max: 1.0 / self.steps,
+                },
+                point_loads: loads.point_loads,
+                gravity: loads.gravity,
+            }),
+            geostatic,
+            ..Default::default()
+        }
+    }
+}
+
+/// What the footing does.
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Load,
+    Unload,
+    Reload,
 }
 
 fn main() -> Result<()> {
-    let n = arguments()?;
-    let soil = MohrCoulombParameters {
-        cohesion: option("--cohesion", 10.0)?,
-        friction_angle: option("--friction", 20.0)?,
-        dilation_angle: option("--dilatancy", option("--dilation", 10.0)?)?,
+    let strain = Strain::from_args(&[Strain::Small, Strain::Updated, Strain::Total])?;
+    let (hardening, n) = arguments()?;
+    let soil = Soil::from_args(hardening)?;
+    let (settlement, steps, surcharge) = match hardening {
+        true => (200.0, 100.0, 20.0),
+        false => (60.0, 60.0, 0.0),
     };
-    let young = option("--young", 50e3)?;
-    let poisson = option("--poisson", 0.3)?;
-    if young == 0.0 || poisson >= 0.5 {
-        let e = "needs --young above 0 and --poisson below 0.5";
-        return Err(Error::Input(e.into()));
-    }
-    let settlement = option("--settlement", 60.0)? / 1000.0;
-    let steps = option("--steps", 60.0)?;
+    let settlement = option("--settlement", settlement)? / 1000.0;
+    let steps = option("--steps", steps)?;
+    let surcharge = option("--surcharge", surcharge)?;
+    let weight = option("--weight", 0.0)?;
+    let [cohesion, friction, dilatancy] = soil.strength();
     if steps < 1.0 || settlement == 0.0 {
         return Err(Error::Input("no steps or settlement".into()));
     }
+    if hardening && cohesion + surcharge == 0.0 {
+        let e = "soil without cohesion needs a --surcharge";
+        return Err(Error::Input(e.into()));
+    }
 
     // mesh: box with unit cells, then moved to the graded positions
-    let (element, shape) = element()?;
+    let (element, shape) = element(&soil, strain)?;
     let dim = shape.dim();
     let size = 0.5 * WIDTH / n as f64;
     let mut xs: Vec<f64> = (0..n).map(|i| i as f64 * size).collect();
@@ -322,15 +686,13 @@ fn main() -> Result<()> {
 
     // model
     let kernel = ElementKernel::name(&element).to_string();
-    let commit = format!("{kernel}_commit"); // accepts the plastic strain after each step
+    let commit = format!("{kernel}_commit"); // accepts the history after each step
     let mut data = GlobalData::new(dim, dim, coords)?;
     let elems = data.add_block("soil", shape.num_nodes(), &conn, &[&kernel, &commit])?;
     let mut plugins = PluginManager::new();
-    plugins.add(SolidPlugin::from(element))?;
+    plugins.add(SolidPlugin::from(element.clone()))?;
     plugins.setup(&mut data)?;
-    data.field_mut("youngs_modulus")?.fill(young);
-    data.field_mut("poisson_ratio")?.fill(poisson);
-    soil.apply(&mut data, elems)?;
+    soil.apply(&mut data, &element, elems, |y| weight * y - surcharge)?;
 
     // boundary conditions
     let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
@@ -354,29 +716,45 @@ fn main() -> Result<()> {
         }
     }
 
-    let area = footing_area(dim, &data);
-
     let mut args = std::env::args().skip_while(|a| a != "--inp");
     if args.next().is_some() {
         let file = args
             .next()
             .ok_or_else(|| Error::Input("--inp needs a file name".into()))?;
+        if flag("--unload") {
+            return Err(Error::Input("an input file has no --unload".into()));
+        }
         let deck = Deck {
             data: &data,
-            element: abaqus_type(&kernel)?,
+            element: element_type(&kernel, shape, &soil)?,
             soil,
-            young,
-            poisson,
+            strain,
+            surcharge,
+            weight,
             settlement,
             steps: steps.round(),
             fixed: &fixed,
             footing: &footing,
         };
-        std::fs::write(&file, deck.to_string())
-            .map_err(|e| Error::Input(format!("cannot write {file}: {e}")))?;
+        io::abaqus::write(&deck.model(), &file)?;
         println!("output  : {file}");
         return Ok(());
     }
+
+    // The forces that hold the initial stress are the surcharge, the weight and the reactions.
+    // So the residual without displacement is the load of all dofs that are free. Without initial stress it
+    // is zero.
+    let area = footing_area(dim, &data);
+    let initial = cpu::assemble(&mut data, &plugins)?.1;
+    let mut load = initial.clone();
+    for d in fixed.iter().map(|b| b.0).chain(footing.iter().copied()) {
+        load[d] = 0.0;
+    }
+    data.field_mut(names::EXTERNAL_FORCE)?.data = load;
+    // Pressure below the footing. The outermost node also carries surcharge beside the
+    // footing, so take the change of the reactions, from a pressure equal to the surcharge.
+    let mean_pressure =
+        |r: &[f64]| surcharge - footing.iter().map(|&d| r[d] - initial[d]).sum::<f64>() / area;
 
     // device
     let ctx = match flag("--cpu") {
@@ -403,12 +781,15 @@ fn main() -> Result<()> {
         criterion: Criterion::Residual, // there is no potential energy
     };
 
-    let (sin_phi, cos_phi) = soil.friction_angle.to_radians().sin_cos();
-    let (sin_psi, cos_psi) = soil.dilation_angle.to_radians().sin_cos();
+    let (sin_phi, cos_phi) = friction.to_radians().sin_cos();
+    let (sin_psi, cos_psi) = dilatancy.to_radians().sin_cos();
     let davis = cos_psi * cos_phi / (1.0 - sin_psi * sin_phi);
-    let exact = prandtl(soil.cohesion, sin_phi / cos_phi);
-    let estimate = prandtl(davis * soil.cohesion, davis * sin_phi / cos_phi);
-    let associated = soil.dilation_angle == soil.friction_angle;
+    let failure = |b: f64| {
+        let (nc, nq) = bearing_capacity(b * sin_phi / cos_phi);
+        (b * cohesion * nc + surcharge * nq, nc, nq)
+    };
+    let (exact, nc, nq) = failure(1.0);
+    let estimate = failure(davis).0;
     println!(
         "device    : {} [{precision:?}]",
         (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe())
@@ -418,25 +799,9 @@ fn main() -> Result<()> {
         data.num_elements(),
         data.num_dofs()
     );
-    println!(
-        "soil      : c = {} kPa, phi = {} deg, psi = {} deg ({}), E = {young} kPa, nu = {poisson}",
-        soil.cohesion,
-        soil.friction_angle,
-        soil.dilation_angle,
-        if associated {
-            "associated"
-        } else {
-            "nonassociated"
-        }
-    );
-    println!(
-        "strain    : {}",
-        if flag("--finite-strain") {
-            "finite (updated Lagrangian)"
-        } else {
-            "small"
-        }
-    );
+    soil.print()?;
+    println!("ground    : surcharge {surcharge} kPa, weight {weight} kN/m3");
+    println!("strain    : {}", strain.describe());
     println!(
         "footing   : {WIDTH} m wide, rigid, {}",
         if flag("--rough") { "rough" } else { "smooth" }
@@ -449,40 +814,50 @@ fn main() -> Result<()> {
             "an incomplete LU (SA-AMG if that fails)"
         }
     );
+    let [plastic_strain, symbol, description] = soil.plastic_strain();
     println!(
         "
   settlement  of the footing, prescribed
   pressure    mean pressure below the footing, from the reactions
-  q/Prandtl   the same relative to Prandtl's solution for associated flow and small strain, {exact:.2} kPa
-  max p       largest equivalent plastic strain (element average)
+  q/Prandtl   the same relative to Prandtl and Reissner's solution for weightless soil and
+              associated flow, {exact:.2} kPa
+  stiffness   change of the pressure over that of the settlement, in this increment
+  {symbol:<10}  {description}
   Newton      iterations of Newton's method in this increment
   short       those whose step the line search shortened; 0 if full steps converged
   GMRES       iterations of the linear solver, all Newton iterations together
   cuts        how often the increment was halved because there was no convergence
 
-step  settlement mm  pressure kPa  q/Prandtl    max p  Newton  short  GMRES  cuts"
+step  settlement mm  pressure kPa  q/Prandtl  stiffness MPa/m  {symbol:>9}  Newton  short  GMRES  cuts"
     );
 
     let mut solver = Solver::gmres(!flag("--amg"), fixed.len() + footing.len());
-    let mut csv = String::from("settlement_mm,pressure_kpa\n0,0\n");
+    let mut csv = format!("settlement_mm,pressure_kpa\n0,{surcharge}\n");
     let time = Instant::now();
     let full = settlement / steps.round();
     let (mut done, mut increment, mut step) = (0.0, full, 0);
     let mut last: Option<(f64, Vec<f64>)> = None; // increment and its displacement
-    let (mut newton, mut discarded, mut cuts, mut pressure) = (0, 0, 0, 0.0);
+    let (mut newton, mut discarded, mut cuts) = (0, 0, 0);
+    let (mut pressure, mut peak) = (surcharge, surcharge);
+    let mut phase = Phase::Load;
+    let mut stiffness = Vec::new(); // of the increments, with their phase
     while done < settlement * (1.0 - 1e-9) {
         let start = data.field(names::DISPLACEMENT)?.data.clone();
         let mut tries = 0;
         let solves = Cell::new(0);
+        let direction = if phase == Phase::Unload { -1.0 } else { 1.0 };
         let stats = loop {
-            increment = increment.min(settlement - done);
+            if phase != Phase::Unload {
+                increment = increment.min(settlement - done);
+            }
             // start with the last increment: the same soil goes on yielding
             if let Some((size, du)) = &last {
                 let u = &mut data.field_mut(names::DISPLACEMENT)?.data;
                 (u.iter_mut().zip(du)).for_each(|(u, d)| *u += d * increment / size);
             }
             let mut bc = fixed.clone();
-            bc.extend(footing.iter().map(|&d| (d, -(done + increment))));
+            let target = done + direction * increment;
+            bc.extend(footing.iter().map(|&d| (d, -target)));
             let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
                 solves.set(solves.get() + 1);
                 solver.solve(k, d, rhs, du)
@@ -504,7 +879,7 @@ step  settlement mm  pressure kPa  q/Prandtl    max p  Newton  short  GMRES  cut
             tries += 1;
             increment *= 0.5;
         };
-        done += increment;
+        done += direction * increment;
         step += 1;
         newton += stats.iterations;
         cuts += tries;
@@ -517,7 +892,11 @@ step  settlement mm  pressure kPa  q/Prandtl    max p  Newton  short  GMRES  cut
             Some(asm) => {
                 asm.assemble();
                 let r = asm.download_residual()?;
-                for field in ["stress", "equivalent_plastic_strain"] {
+                let mut results = vec!["stress", plastic_strain];
+                if hardening {
+                    results.push("preconsolidation_pressure");
+                }
+                for field in results {
                     asm.download_field(&mut data, field)?;
                 }
                 asm.run_stage(COMMIT_STATE);
@@ -529,10 +908,13 @@ step  settlement mm  pressure kPa  q/Prandtl    max p  Newton  short  GMRES  cut
                 r
             }
         };
-        pressure = -footing.iter().map(|&d| r[d]).sum::<f64>() / area;
-        let p = &data.field("equivalent_plastic_strain")?.data;
+        let before = std::mem::replace(&mut pressure, mean_pressure(&r));
+        peak = pressure.max(peak);
+        let k = (pressure - before) / (direction * increment) / 1000.0;
+        stiffness.push((phase, k));
+        let p = &data.field(plastic_strain)?.data;
         println!(
-            "{step:4}  {:13.3}  {pressure:12.2}  {:9.4}  {:7.4}  {:6}  {:5}  {:5}  {tries:4}",
+            "{step:4}  {:13.3}  {pressure:12.2}  {:9.4}  {k:15.2}  {:9.4}  {:6}  {:5}  {:5}  {tries:4}",
             1000.0 * done,
             pressure / exact,
             p.iter().copied().fold(0.0, f64::max),
@@ -541,22 +923,41 @@ step  settlement mm  pressure kPa  q/Prandtl    max p  Newton  short  GMRES  cut
             stats.linear_iterations,
         );
         csv += &format!("{},{pressure}\n", 1000.0 * done);
-        if tries == 0 {
+
+        let next = match phase {
+            Phase::Load if flag("--unload") && done >= 0.5 * settlement => Phase::Unload,
+            Phase::Unload if pressure <= UNLOAD_TO * peak => Phase::Reload,
+            _ => phase,
+        };
+        if next != phase {
+            phase = next;
+            last = None; // the soil turns round
+            increment = UNLOAD_STEP * full;
+        } else if tries == 0 && phase != Phase::Unload {
             increment = (2.0 * increment).min(full);
         }
     }
 
-    println!("\npressure at the end        : {pressure:8.2} kPa");
+    println!("\npressure at the end            : {pressure:8.2} kPa");
     println!(
-        "Prandtl, associated flow   : {exact:8.2} kPa  (Nc = {:.2}), ratio {:.4}",
-        exact / soil.cohesion,
+        "Prandtl-Reissner, associated   : {exact:8.2} kPa  (Nc = {nc:.2}, Nq = {nq:.2}), ratio {:.4}",
         pressure / exact
     );
-    if !associated {
+    if dilatancy != friction {
         println!(
-            "Davis' estimate for psi = {:<2}: {estimate:7.2} kPa, ratio {:.4}",
-            soil.dilation_angle,
+            "Davis' estimate for psi = {dilatancy:<5}: {estimate:8.2} kPa, ratio {:.4}",
             pressure / estimate
+        );
+    }
+    println!(
+        "stiffness, first increment     : {:8.2} MPa/m",
+        stiffness[0].1
+    );
+    if let Some(i) = stiffness.iter().position(|s| s.0 == Phase::Unload) {
+        let (loading, unloading) = (stiffness[i - 1].1, stiffness[i].1);
+        println!(
+            "stiffness, loading / unloading : {loading:8.2} / {unloading:.2} MPa/m, ratio {:.1}",
+            unloading / loading
         );
     }
     println!(

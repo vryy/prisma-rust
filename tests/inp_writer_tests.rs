@@ -43,6 +43,10 @@ fn round_trip(model: &Model) -> String {
             format!("{:?}", model.materials),
         ),
         (format!("{:?}", m.step), format!("{:?}", model.step)),
+        (
+            format!("{:?} {:?}", m.geostatic, m.initial_stress),
+            format!("{:?} {:?}", model.geostatic, model.initial_stress),
+        ),
     ] {
         let ((ta, na), (tb, nb)) = (values(a), values(b));
         assert_eq!(ta, tb);
@@ -68,6 +72,7 @@ fn decks_are_kept() {
     for deck in [
         "cantilever",
         "strip_footing",
+        "strip_footing_hardening_soil",
         "necking",
         "necking_gtn",
         "necking_johnson_cook",
@@ -174,4 +179,32 @@ fn what_input_files_cannot_hold_is_an_error() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("no/such/folder"), "{e}");
+}
+
+/// Hardening soil with its initial stress, and loads that stay, change or go.
+#[test]
+fn soil_with_a_geostatic_step() {
+    let head = "*NODE\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n5, 2., 0.\n6, 2., 1.\n\
+                *ELEMENT, TYPE=CPE4, ELSET=E\n1, 1, 2, 3, 4\n2, 2, 5, 6, 3\n\
+                *SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n\
+                *HARDENING SOIL, OCR=1.3\n5., 25., 3., 12e3, 11e3, 40e3, 0.25, 0.7\n100., 0.6, 0.85\n\
+                *DENSITY\n2.,\n";
+    let first = "*BOUNDARY\n1, 1, 2\n2, 2\n*STEP, NAME=INITIAL, NLGEOM\n*GEOSTATIC\n\
+                 *BOUNDARY\n4, 2\n*CLOAD\n3, 2, -5.\n*DLOAD\nE, GRAV, 10., 0., -1.\n*END STEP\n\
+                 *STEP, NAME=S\n*STATIC\n0.1, 1.\n";
+    for stress in [
+        "*INITIAL CONDITIONS, TYPE=STRESS, GEOSTATIC\nE, -30., 0., -10., 1., 0.6, 0.65\n",
+        "*INITIAL CONDITIONS, TYPE=STRESS\n1, -6., -10., -6., 1., 0., 0.\n",
+    ] {
+        for second in [
+            "",
+            "*BOUNDARY\n4, 2, 2, -0.1\n5, 2\n",
+            "*CLOAD\n3, 2, -7.\n6, 1, 1.\n*BOUNDARY\n4, 2, 2, -0.1\n",
+            "*CLOAD, OP=NEW\n*DLOAD, OP=NEW\n",
+            "*DLOAD\n1, GRAV, 5., 1., 0.\n",
+        ] {
+            let deck = format!("{head}{stress}{first}{second}*END STEP\n");
+            round_trip(&parse(&deck).unwrap());
+        }
+    }
 }

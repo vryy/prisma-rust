@@ -22,8 +22,9 @@
 //! gets 1 while the load still rises. The path itself stays symmetric, as nothing pushes
 //! the frame sideways.
 //!
-//! The mesh has 8-node elements in plane stress, with finite rotation (total Lagrangian,
-//! St. Venant-Kirchhoff). For comparison the program prints the limit points of a
+//! The mesh has 8-node elements in plane stress, with finite rotation (St.
+//! Venant-Kirchhoff; total Lagrangian, or with `--updated-lagrangian` updated Lagrangian,
+//! which gives the same path). For comparison the program prints the limit points of a
 //! geometrically exact beam. They come from integrating the beam's differential equations
 //! numerically, independent of this library.
 //!
@@ -31,7 +32,7 @@
 //!     jointed plane framework with finite deflections, (1964)
 //!
 //! Run: `cargo run --release --example snap_through [elements per bar] [--rise <in>]
-//! [--step <first load>] [--cpu] [--minres] [--vtk]`
+//! [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk]`
 //!
 //! Prints sideways and down as x (factor: 1) and y (factor: -1) displacement of the loading point
 //!
@@ -43,8 +44,7 @@ mod path;
 
 use path::{Args, follow};
 use prisma::arc_length::ArcLengthOptions;
-use prisma::elements::{Shape, Solid, SolidPlugin};
-use prisma::materials::StVenantKirchhoff;
+use prisma::elements::{Shape, SolidPlugin};
 use prisma::*;
 
 /// Horizontal length of one bar.
@@ -90,8 +90,7 @@ fn main() -> Result<()> {
     }
     let crown = crown.expect("node at the crown");
 
-    let solid = Solid::with_kinematics(Shape::Q8, TotalLagrangian, StVenantKirchhoff::Material)?;
-    let plugin = SolidPlugin::from(solid.plane_stress()?);
+    let plugin = SolidPlugin::from(args.solid(Shape::Q8)?.plane_stress()?);
     let kernel = plugin.name().to_string();
     let mut plugins = PluginManager::new();
     plugins.add(plugin)?;

@@ -833,3 +833,155 @@ fn porous_metal_plasticity() {
     );
     fails(&after("*POROUS FAILURE CRITERIA\n0.9, 0.7"), &["0.6667"]);
 }
+
+#[test]
+fn hardening_soil() {
+    use prisma::materials::HardeningSoilParameters;
+    let mat = |s: &str| format!("*MATERIAL, NAME=M\n*HARDENING SOIL{s}\n");
+    // blank fields take the usual values, which are not zero
+    let m = parse(&mat("\n10., 20., 5., 15e3\n100.")).unwrap();
+    let usual = HardeningSoilParameters::new(10., 20., 5., 15e3);
+    let law = |soil, ocr| Some(Law::HardeningSoil { soil, ocr });
+    assert_eq!(m.materials["M"].law, law(usual, 1.));
+    assert!(m.warnings[0].contains("extension"));
+    // and a zero is a zero
+    let m = parse(&mat(
+        ", OCR=1.5\n1., 30., 0., 20e3, 18e3, 70e3, 0., 0.\n150., 0.55, 0.8",
+    ))
+    .unwrap();
+    let soil = HardeningSoilParameters {
+        cohesion: 1.,
+        friction_angle: 30.,
+        dilation_angle: 0.,
+        e50: 20e3,
+        eoed: 18e3,
+        eur: 70e3,
+        poisson_ur: 0.,
+        power: 0.,
+        reference_pressure: 150.,
+        k0_nc: 0.55,
+        failure_ratio: 0.8,
+    };
+    assert_eq!(m.materials["M"].law, law(soil, 1.5));
+
+    fails(&mat("\n10., 20., 5., 15e3"), &["two data lines"]);
+    fails(
+        &mat("\n10., 20., 5., 15e3\n,"),
+        &["<input>:4:", "reference pressure"],
+    );
+    fails(
+        &mat("\n10., 20., 25., 15e3\n100."),
+        &["<input>:3:", "dilation_angle"],
+    );
+    fails(
+        &mat("\n10., 20., 5., 15e3, , 15e3\n100."),
+        &["eur must be larger"],
+    );
+    fails(&mat(", OCR=0.5\n10., 20., 5., 15e3\n100."), &["OCR=0.5"]);
+    fails(&mat(", POP=5.\n10., 20., 5., 15e3\n100."), &["POP"]);
+    fails(
+        &mat("\n10., 20., 5., 15e3\n100.\n*ELASTIC\n1., 0.3"),
+        &["already has an elastic"],
+    );
+    fails(
+        "*HARDENING SOIL\n10., 20., 5., 15e3\n100.\n",
+        &["must follow a *MATERIAL"],
+    );
+}
+
+/// The step that may follow a geostatic one.
+const STATIC: &str = "*STEP\n*STATIC\n*END STEP\n";
+
+#[test]
+fn initial_conditions() {
+    use prisma::model::StressField::{Layered, Uniform};
+    let read = |s: &str| {
+        let deck = format!("*INITIAL CONDITIONS, TYPE=STRESS{s}\n*STEP\n*GEOSTATIC\n*END STEP\n");
+        cube(&(deck + STATIC)).initial_stress
+    };
+    let s = read(", GEOSTATIC\nALL, -180., -10., 0., 0., 0.5\n1, -1., 0., -1., 0., 0.4, 0.6");
+    let layered = |vertical, lateral| Layered { vertical, lateral };
+    assert_eq!(s[0].elements, [0]);
+    assert_eq!(s[0].stress, layered([(-180., -10.), (0., 0.)], [0.5; 2]));
+    assert_eq!(s[1].stress, layered([(-1., 0.); 2], [0.4, 0.6]));
+    // the height is z in 3-D and y in 2-D, where the second ratio is for z
+    let field = layered([(-180., -10.), (0., 0.)], [0.5, 0.4]);
+    assert_eq!(field.at([1., 2., -5.], 3), [-45., -36., -90., 0., 0., 0.]);
+    assert_eq!(field.at([1., -5., 0.], 2), [-45., -90., -36., 0., 0., 0.]);
+    // Abaqus has 13 before 23
+    let s = read("\nALL, 1., 2., 3., 4., 5., 6.");
+    assert_eq!(s[0].stress, Uniform([1., 2., 3., 4., 6., 5.]));
+
+    cube_fails(
+        "*INITIAL CONDITIONS, TYPE=VELOCITY\nALL, 1.\n",
+        &["TYPE=VELOCITY"],
+    );
+    cube_fails(
+        "*INITIAL CONDITIONS, TYPE=STRESS\n",
+        &["data line is missing"],
+    );
+    let geostatic = |s: &str| format!("*INITIAL CONDITIONS, TYPE=STRESS, GEOSTATIC\n{s}\n");
+    cube_fails(
+        &geostatic("ALL, 1., 0., 2., 1."),
+        &["<input>:13:", "lateral"],
+    );
+    cube_fails(&geostatic("ALL, 1., 0., 2., 0., 0.5"), &["same height"]);
+    cube_fails(&geostatic("X, 1., 0., 2., 1., 0.5"), &["element set 'X'"]);
+}
+
+#[test]
+fn geostatic_step() {
+    let two = |first: &str, second: &str| {
+        format!(
+            "{CUBE}*BOUNDARY\n1, 1, 3\n*STEP\n*GEOSTATIC\n{first}\n*END STEP\n\
+             *STEP\n*STATIC\n0.5, 1.\n{second}\n*END STEP\n"
+        )
+    };
+    let read = |first: &str, second: &str| {
+        let m = parse(&two(first, second)).unwrap();
+        (m.geostatic.unwrap(), m.step.unwrap(), m.constraints)
+    };
+    // loads stay, are replaced, or removed
+    let first =
+        "*CLOAD\n5, 3, -1.\n6, 3, -1.\n*DLOAD\nALL, GRAV, 10., 0., 0., -1.\n*BOUNDARY\n2, 3";
+    let (g, s, constraints) = read(
+        first,
+        "*CLOAD\n6, 3, -5.\n7, 1, 2.\n*BOUNDARY\n2, 3, 3, -0.1",
+    );
+    assert_eq!(g.point_loads, [(4, 2, -1.), (5, 2, -1.)]);
+    assert_eq!(g.fixed, [(0, 0), (0, 1), (0, 2), (1, 2)]);
+    assert_eq!(s.point_loads, [(4, 2, -1.), (5, 2, -5.), (6, 0, 2.)]);
+    assert_eq!((g.gravity.len(), &s.gravity), (1, &g.gravity));
+    assert_eq!(constraints[3], (1, 2, -0.1));
+    assert_eq!(s.increments.count(), 2);
+
+    let (_, s, _) = read(
+        first,
+        "*CLOAD, OP=NEW\n7, 1, 2.\n*DLOAD\n1, GRAV, 20., 0., 0., -1.",
+    );
+    assert_eq!(s.point_loads, [(6, 0, 2.)]);
+    assert_eq!(s.gravity.len(), 1);
+    assert_eq!(s.gravity[0].acceleration, [0., 0., -20.]);
+    let (g, s, _) = read(first, "*DLOAD, OP=NEW");
+    assert_eq!((g.gravity.len(), s.gravity.len()), (1, 0));
+
+    fails(
+        &two("*BOUNDARY\n2, 3, 3, 0.1", ""),
+        &["only zero displacements"],
+    );
+    fails(
+        &two("", "*BOUNDARY, OP=NEW\n1, 1, 3"),
+        &["OP=NEW is not supported"],
+    );
+    fails(&two("*STATIC", ""), &["already has a procedure"]);
+    fails(&two("", "*GEOSTATIC"), &["already has a procedure"]);
+    let geostatic = "*STEP\n*GEOSTATIC\n*END STEP\n";
+    fails(geostatic, &["*STATIC must follow"]);
+    fails(&format!("{geostatic}{geostatic}"), &["only the first step"]);
+    fails(&format!("{STATIC}{geostatic}"), &["only one step"]);
+    fails(&format!("{geostatic}*NODE\n"), &["after *END STEP"]);
+    fails("*STEP\n*GEOSTATIC, UTOL=1.\n", &["UTOL"]);
+    // geometric nonlinearity stays on
+    let m = parse(&format!("*STEP, NLGEOM\n*GEOSTATIC\n*END STEP\n{STATIC}")).unwrap();
+    assert!(m.step.unwrap().nlgeom);
+}

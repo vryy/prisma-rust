@@ -16,7 +16,9 @@
 //! no longer converges where the strain concentrates.
 //!
 //! `--small-strain` uses small strain: the strain is `1 - h / h0` and the growing area
-//! does not count, so `uniform` is `sigma_y(1 - h / h0) A`.
+//! does not count, so `uniform` is `sigma_y(1 - h / h0) A`. The default is finite strain,
+//! as `--updated-lagrangian`. `--total-lagrangian` gives the same results, but the output
+//! `stress` is then the second Piola-Kirchhoff stress, so von Mises is left out.
 //!
 //! There is no contact: in reality the bulging side rolls onto the plate and makes
 //! the face larger. Here it does not, which is noticeable from a reduction of about
@@ -26,7 +28,7 @@
 //! The simulation is quasi-static. The speed enters through the yield stress
 //! only, there is no inertia. The heat stays where it is produced (adiabatic).
 //!
-//! Run: `cargo run --release --example upsetting [cells] [--shape <name>] [--small-strain] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu]`
+//! Run: `cargo run --release --example upsetting [cells] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu]`
 //!
 //! `cells` along the radius, default 8, in 3-D 3, and twice that for linear elements.
 //! `--rate` is the nominal strain rate, plate speed over height; default 1000.
@@ -45,11 +47,14 @@
 mod amg_pcg;
 #[path = "common/cylinder.rs"]
 mod cylinder;
+#[path = "common/lagrangian.rs"]
+mod lagrangian;
 #[path = "common/newton_log.rs"]
 mod newton_log;
 
 use amg_pcg::Solver;
 use cylinder::Element;
+use lagrangian::Strain;
 use newton_log::NewtonLog;
 use prisma::elements::SolidPlugin;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
@@ -125,16 +130,17 @@ fn main() -> Result<()> {
     let (coords, conn) = shape.mesh(n, rows, height, |_| RADIUS);
     let mut data = GlobalData::new(dim, dim, coords)?;
     let commit = format!("{kernel}_commit"); // accepts the plastic strain after each step
-    let elems = data.add_block(
-        "cylinder",
-        shape.num_nodes(),
-        &conn,
-        &[&kernel, &commit, "von_mises"],
-    )?;
+    let mut kernels = vec![kernel.as_str(), &commit];
+    // of the Cauchy stress, which only the others have
+    if shape.strain != Strain::Total {
+        kernels.push("von_mises");
+    }
+    let elems = data.add_block("cylinder", shape.num_nodes(), &conn, &kernels)?;
     let mut plugins = PluginManager::new();
-    plugins
-        .add(SolidPlugin::from(element))?
-        .add(plugins::VonMisesPlugin)?;
+    plugins.add(SolidPlugin::from(element))?;
+    if shape.strain != Strain::Total {
+        plugins.add(plugins::VonMisesPlugin)?;
+    }
     plugins.setup(&mut data)?;
     data.field_mut("youngs_modulus")?.fill(YOUNG);
     data.field_mut("poisson_ratio")?.fill(POISSON);
@@ -178,6 +184,7 @@ fn main() -> Result<()> {
         data.num_elements(),
         data.num_dofs()
     );
+    println!("strain  : {}", shape.strain.describe());
     if let Some(note) = shape.note() {
         println!("note    : {note}");
     }
@@ -271,7 +278,7 @@ fn main() -> Result<()> {
         }
 
         // the same integration in time for a cylinder that stays one
-        let (strain, area) = match shape.small_strain {
+        let (strain, area) = match shape.strain.is_small() {
             true => (1.0 - height, 1.0),
             false => (-height.ln(), 1.0 / height),
         };

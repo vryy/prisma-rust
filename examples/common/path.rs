@@ -1,17 +1,24 @@
 //! What the arc-length examples share: command line, assembly on the GPU or the CPU,
 //! and the output of a path.
 
+#[path = "lagrangian.rs"]
+mod lagrangian;
+
+use lagrangian::Strain;
 use prisma::arc_length::{ArcLengthOptions, PathStep};
+use prisma::elements::{Shape, Solid};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::materials::StVenantKirchhoff;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::statics::{self, LoadPath, PathSolver};
 use prisma::*;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// `[--cpu] [--minres] [--vtk] [--name <value>]... [cells]`
+/// `[--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--name <value>]... [cells]`
 pub struct Args {
     pub cells: usize,
+    strain: Strain,
     /// Assemble on the CPU even if there is a GPU.
     cpu: bool,
     /// Solve with MINRES and SA-AMG instead of the direct solver, on the GPU if it
@@ -25,8 +32,13 @@ impl Args {
     /// `extra` takes the value of an argument that is not one of the common ones, and
     /// returns false if it does not know it. Ends the program for wrong arguments.
     pub fn parse(cells: usize, mut extra: impl FnMut(&str, f64) -> bool) -> Self {
+        let strain = Strain::from_args(&[Strain::Total, Strain::Updated]);
         let mut s = Self {
             cells,
+            strain: strain.unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }),
             cpu: false,
             minres: false,
             vtk: false,
@@ -46,6 +58,7 @@ impl Args {
                     s.vtk = true;
                     true
                 }
+                _ if Strain::FLAGS.contains(&a.as_str()) => true,
                 _ if a.starts_with("--") => {
                     let value = args.next().and_then(|v| v.parse().ok());
                     value.is_some_and(|v: f64| v > 0.0 && v.is_finite() && extra(&a, v))
@@ -61,6 +74,15 @@ impl Args {
             }
         }
         s
+    }
+    /// Element for finite rotation, with the St. Venant-Kirchhoff material.
+    pub fn solid(&self, shape: Shape) -> Result<Solid> {
+        match self.strain {
+            Strain::Updated => {
+                Solid::with_kinematics(shape, UpdatedLagrangian, StVenantKirchhoff::Spatial)
+            }
+            _ => Solid::with_kinematics(shape, TotalLagrangian, StVenantKirchhoff::Material),
+        }
     }
 }
 
@@ -117,6 +139,7 @@ pub fn follow(
         data.num_elements(),
         data.num_dofs()
     );
+    println!("strain    : {}", args.strain.describe());
     println!("assembly  : {device}");
     println!(
         "solver    : {}",

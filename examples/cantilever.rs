@@ -1,34 +1,259 @@
-//! Steel cantilever under self-weight, assembled on the GPU.
+//! A clamped beam that bends under its own weight or under a load at its tip, in small or
+//! finite strain, assembled on the GPU.
 //!
-//! Shows a *user-defined plugin* (`BodyForcePlugin`) that
-//!   * adds a global field `gravity` and an elemental field `density`,
-//!   * contributes a second assembly kernel on the same element block, and
-//!   * fills tables with the shape functions, so that one kernel serves all shapes,
+//! # Load
 //!
-//! without touching the core library.
+//! * `--load weight` (default): steel under its own weight. It deflects by only 1/2000 of
+//!   its length, so all strain measures agree. A *user-defined plugin* (`BodyForcePlugin`)
+//!   applies the weight. Without touching the core library, it
+//!     * adds a global field `gravity` and an elemental field `density`,
+//!     * contributes a second assembly kernel on the same element block, and
+//!     * fills tables with the shape functions, so that one kernel serves all shapes.
+//! * `--load tip`: a soft beam under a dead load at the tip of `P L^2 / (E I) = 10`, spread
+//!   evenly over the end face. It bends by 0.8 of its length. In small strain, which knows
+//!   no large rotation, it would be 3.3.
 //!
-//! The linear system is solved with SA-AMG-preconditioned CG (`--jacobi` for
-//! the point-Jacobi preconditioner instead), on the CPU or, with `--gpu-solve`,
-//! on the GPU (AMG setup stays on the CPU; the iteration runs on the device in
-//! the assembly precision, with f64 iterative refinement in f32 mode).
+//! # Kinematics
 //!
-//! Run: `cargo run --release --example cantilever [nx ny nz] [--shape <name>] [--f64] [--jacobi] [--gpu-solve]`
+//! * `--small-strain` (default): linear elasticity, so a single linear solve is exact.
+//! * `--updated-lagrangian`: finite strain with the neo-Hookean material.
+//! * `--total-lagrangian`: the same model with the same results, but the output `stress` is
+//!   the second Piola-Kirchhoff stress, so `von_mises` is left out.
+//!
+//! The result is compared with beam theory: Euler-Bernoulli, which is linear, and in finite
+//! strain the elastica, the exact solution for an inextensible beam without shear. This beam
+//! also stretches and shears, so under the full tip load it deflects 1 to 2 % further.
+//!
+//! # Load steps in finite strain
+//!
+//! `prisma::statics` solves the nonlinear problem: load steps that grow while Newton's
+//! method converges fast, and a line search in steps where full Newton steps fail (inverted
+//! element, indefinite `K`, no convergence). If that fails too, the load step is halved.
+//! `--no-line-search` always halves it.
+//!
+//! Every run ends at the full load. With `--load tip` it is reached in about ten load steps,
+//! starting at 0.25. `--one-step` tries the full load in the first step, from the straight
+//! beam, which succeeds thanks to the line search. Should that step fail, as it does with
+//! `--no-line-search`, it is halved like any other. The weight is always a single step.
+//!
+//! Load steps with line search also list their Newton iterations: the length of the step
+//! taken (1 is a full Newton step), the CG iterations, the norm of the residual and the tip
+//! displacement afterwards. Only the last of these states is in equilibrium with the load.
+//!
+//! # Linear solver
+//!
+//! CG with SA-AMG, or with `--jacobi` the point-Jacobi preconditioner. `--cpu-solve` runs it
+//! on the CPU, the default in small strain, and `--gpu-solve` on the GPU, the default in
+//! finite strain. The AMG setup is always on the CPU; the iteration runs on the device in
+//! the assembly precision, with f64 iterative refinement in f32 mode.
+//!
+//! # Running
+//!
+//! `cargo run --release --example cantilever -- [nx ny nz] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step]`
 //!
 //! `--shape` is `hex8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
 //! `q4`, `q8`, `q9`; `hex8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
 //! integration. `nx ny nz` are cells along the length, width and height; a cell
-//! has six tetrahedra, and 2-D ignores `ny`.
+//! has six tetrahedra, and 2-D ignores `ny`. Writes `cantilever.vtk`.
 
-mod common;
+#[path = "common/amg_pcg.rs"]
+mod amg_pcg;
+#[path = "common/lagrangian.rs"]
+mod lagrangian;
 
-use common::Element;
-use prisma::amg::{Amg, AmgOptions};
-use prisma::elements::{Hex8, Shape, Solid};
-use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
-use prisma::materials::LinearElastic;
+use amg_pcg::Solver;
+use lagrangian::Strain;
+use prisma::elements::{Shape, Solid, SolidPlugin};
+use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::materials::{LinearElastic, NeoHookean};
+use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::sync::Arc;
 use std::time::Instant;
+
+const LEN: f64 = 10.0;
+const WIDTH: f64 = 1.0;
+const HEIGHT: f64 = 1.0;
+const POISSON: f64 = 0.3;
+const DENSITY: f64 = 7850.0;
+const GRAVITY: f64 = 9.81;
+/// First load step in finite strain, as `P L^2 / (E I)`; later ones adapt.
+const FIRST_STEP: f64 = 0.25;
+/// Iterations without line search.
+const MAX_NEWTON: usize = 12;
+
+// ----------------------------------------------------------- command line ---
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Load {
+    Weight,
+    Tip,
+}
+
+impl Load {
+    fn young(self) -> f64 {
+        match self {
+            Self::Weight => 210e9,
+            Self::Tip => 1e6,
+        }
+    }
+    /// The whole load for a beam with this `E I / L^2`.
+    fn force(self, bending: f64) -> f64 {
+        match self {
+            Self::Weight => DENSITY * GRAVITY * LEN * WIDTH * HEIGHT,
+            Self::Tip => 10.0 * bending,
+        }
+    }
+    /// The load `P` at the distance `s L` from the clamp and beyond.
+    fn beyond(self, s: f64) -> f64 {
+        match self {
+            Self::Weight => 1.0 - s,
+            Self::Tip => 1.0,
+        }
+    }
+    /// Euler-Bernoulli: deflection of the tip over `L` for `P L^2 / (E I) = 1`.
+    fn deflection(self) -> f64 {
+        match self {
+            Self::Weight => 1.0 / 8.0,
+            Self::Tip => 1.0 / 3.0,
+        }
+    }
+    fn cells(self) -> [usize; 3] {
+        match self {
+            Self::Weight => [80, 6, 6],
+            Self::Tip => [80, 4, 4],
+        }
+    }
+}
+
+struct Args {
+    load: Load,
+    strain: Strain,
+    element: Element,
+    cells: [usize; 3],
+    precision: Precision,
+    gpu_solve: bool,
+    jacobi: bool,
+    line_search: bool,
+    one_step: bool,
+}
+
+impl Args {
+    fn parse() -> Result<Self> {
+        let bad = |m: String| Err(Error::Input(m));
+        let strain = Strain::from_args(&[Strain::Small, Strain::Updated, Strain::Total])?;
+        let mut a = Self {
+            load: Load::Weight,
+            strain,
+            element: Element::parse("hex8")?,
+            cells: [0; 3],
+            precision: Precision::F32,
+            gpu_solve: !strain.is_small(),
+            jacobi: false,
+            line_search: true,
+            one_step: false,
+        };
+        let (mut cells, mut device) = (Vec::new(), None);
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--load" => {
+                    a.load = match args.next().as_deref() {
+                        Some("weight") => Load::Weight,
+                        Some("tip") => Load::Tip,
+                        _ => return bad("--load needs weight or tip".into()),
+                    }
+                }
+                "--shape" => a.element = Element::parse(&args.next().unwrap_or_default())?,
+                "--f64" => a.precision = Precision::F64,
+                "--jacobi" => a.jacobi = true,
+                "--cpu-solve" | "--gpu-solve" => {
+                    a.gpu_solve = arg == "--gpu-solve";
+                    if device.replace(a.gpu_solve) == Some(!a.gpu_solve) {
+                        return bad("choose one of --cpu-solve and --gpu-solve".into());
+                    }
+                }
+                "--no-line-search" | "--one-step" if strain.is_small() => {
+                    return bad(format!(
+                        "{arg} is for finite strain: add --updated-lagrangian or --total-lagrangian"
+                    ));
+                }
+                "--no-line-search" => a.line_search = false,
+                "--one-step" => a.one_step = true,
+                flag if Strain::FLAGS.contains(&flag) => {} // read above
+                _ => match arg.parse() {
+                    Ok(n) if n > 0 => cells.push(n),
+                    _ => return bad(format!("unknown argument '{arg}'")),
+                },
+            }
+        }
+        a.cells = match cells[..] {
+            [nx, ny, nz] => [nx, ny, nz],
+            // as many nodes with quadratic elements
+            [] if a.element.shape.is_quadratic() => a.load.cells().map(|n| n / 2),
+            [] => a.load.cells(),
+            _ => return bad("the cells are three numbers, nx ny nz".into()),
+        };
+        Ok(a)
+    }
+}
+
+// ---------------------------------------------------------------- element ---
+#[derive(Clone, Copy, Debug)]
+struct Element {
+    shape: Shape,
+    reduced: bool,
+}
+
+impl Element {
+    /// `hex8`, `h20`, `h20r`, ...
+    fn parse(name: &str) -> Result<Self> {
+        use Shape::*;
+        let full = [H8, H20, H27, T4, T10, Q4, Q8, Q9].map(|s| (s, false));
+        let reduced = [H8, H20, H27, T10, Q8, Q9].map(|s| (s, true));
+        let mut all =
+            (full.into_iter().chain(reduced)).map(|(shape, reduced)| Self { shape, reduced });
+        let names = || all.clone().map(Self::name).collect::<Vec<_>>().join(", ");
+        let message = format!("--shape needs one of {}; got '{name}'", names());
+        (all.find(|e| e.name() == name.to_lowercase())).ok_or(Error::Input(message))
+    }
+    /// The start of the kernel name.
+    fn name(self) -> String {
+        let name = match self.shape {
+            Shape::H8 => "hex8",
+            s => s.name(),
+        };
+        format!("{name}{}", if self.reduced { "r" } else { "" })
+    }
+    fn build(self, strain: Strain) -> Result<Solid> {
+        let s = self.shape;
+        let solid = match strain {
+            Strain::Small => Solid::new(s, LinearElastic),
+            Strain::Updated => Solid::with_kinematics(s, UpdatedLagrangian, NeoHookean::Spatial)?,
+            Strain::Total => Solid::with_kinematics(s, TotalLagrangian, NeoHookean::Material)?,
+        };
+        if self.reduced {
+            solid.reduced()
+        } else {
+            Ok(solid)
+        }
+    }
+    /// Beam along x; the last coordinate is the height. In 2-D the width is the thickness,
+    /// not part of the mesh.
+    fn mesh(self, n: [usize; 3]) -> (Vec<f64>, Vec<u32>) {
+        match self.shape.dim() {
+            2 => mesh_gen::box_mesh(self.shape, [n[0], n[2], 0], [LEN, HEIGHT, 0.0]),
+            _ => mesh_gen::box_mesh(self.shape, n, [LEN, WIDTH, HEIGHT]),
+        }
+    }
+    /// `E I / L^2`; a 2-D model is in plane strain.
+    fn bending(self, young: f64) -> f64 {
+        let young = match self.shape.dim() {
+            2 => young / (1.0 - POISSON * POISSON),
+            _ => young,
+        };
+        young * WIDTH * HEIGHT.powi(3) / 12.0 / (LEN * LEN)
+    }
+}
 
 // ------------------------------------------------------------ user plugin ---
 /// Self-weight for any element: `f_a = integral(N_a rho g) dV`.
@@ -43,44 +268,20 @@ struct BodyForce {
 
 impl BodyForce {
     fn new(element: Element) -> Self {
-        let points = match element.shape {
-            Some(s) => (s.quadrature().into_iter())
-                .map(|(x, w)| {
-                    let (n, d) = s.eval(x);
-                    let rows = n.iter().zip(&d).map(|(n, d)| [*n, d[0], d[1], d[2]]);
-                    (w, rows.collect())
-                })
-                .collect(),
-            None => hex8_points(),
-        };
+        let points = (element.shape.quadrature().into_iter())
+            .map(|(x, w)| {
+                let (n, d) = element.shape.eval(x);
+                let rows = n.iter().zip(&d).map(|(n, d)| [*n, d[0], d[1], d[2]]);
+                (w, rows.collect())
+            })
+            .collect();
         Self {
             name: format!("{}_body_force", element.name()),
-            dim: element.dim(),
-            nen: element.num_nodes(),
+            dim: element.shape.dim(),
+            nen: element.shape.num_nodes(),
             points,
         }
     }
-}
-
-/// Trilinear shape functions at 2x2x2 points. The corners of the H20 are those
-/// of the Hex8.
-fn hex8_points() -> Vec<(f64, Vec<[f64; 4]>)> {
-    let corners = Shape::H20.node_coords()[..8].to_vec();
-    let at = |q: &[f64; 3]| {
-        let x = q.map(|v| v / 3f64.sqrt());
-        let row = |s: &[f64; 3]| {
-            let f = [0, 1, 2].map(|i| 0.5 * (1.0 + s[i] * x[i]));
-            let d = s.map(|s| 0.5 * s);
-            [
-                f[0] * f[1] * f[2],
-                d[0] * f[1] * f[2],
-                f[0] * d[1] * f[2],
-                f[0] * f[1] * d[2],
-            ]
-        };
-        (1.0, corners.iter().map(row).collect())
-    };
-    corners.iter().map(at).collect()
 }
 
 impl ElementKernel for BodyForce {
@@ -163,46 +364,300 @@ impl Plugin for BodyForcePlugin {
     }
 }
 
+// ------------------------------------------------------------- beam theory ---
+/// Tip `(deflection, shortening) / L` of the elastica for `k = P L^2 / (E I)`:
+/// `theta'' = -k p(s) cos(theta)`, `theta(0) = 0`, `theta'(1) = 0`, by shooting, where
+/// `p` is [`Load::beyond`].
+fn elastica(load: Load, k: f64) -> (f64, f64) {
+    let shoot = |curvature: f64| {
+        let n = 1000;
+        let h = 1.0 / n as f64;
+        let f = |s: f64, y: [f64; 4]| {
+            let bend = -k * load.beyond(s) * y[0].cos();
+            [y[1], bend, y[0].sin(), 1.0 - y[0].cos()]
+        };
+        let step = |y: [f64; 4], d: [f64; 4], s: f64| [0, 1, 2, 3].map(|i| y[i] + s * d[i]);
+        let mut y = [0.0, curvature, 0.0, 0.0];
+        for i in 0..n {
+            let s = i as f64 * h;
+            let a = f(s, y);
+            let b = f(s + h / 2.0, step(y, a, h / 2.0));
+            let c = f(s + h / 2.0, step(y, b, h / 2.0));
+            let d = f(s + h, step(y, c, h));
+            y = [0, 1, 2, 3].map(|i| y[i] + h / 6.0 * (a[i] + 2.0 * b[i] + 2.0 * c[i] + d[i]));
+        }
+        y
+    };
+    // theta' <= sqrt(2 k) at the clamp, since p <= 1 and sin(theta) <= 1 at the tip
+    let (mut lo, mut hi) = (0.0, (2.0 * k).sqrt());
+    for _ in 0..50 {
+        let mid = 0.5 * (lo + hi);
+        if shoot(mid)[1] > 0.0 {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let y = shoot(lo);
+    (y[2], y[3])
+}
+
+// ---------------------------------------------------------- load and tip ---
+/// Shares of a load spread evenly over the end face, as `(node, share)`. They
+/// follow from integrating the shape functions, so with midside nodes they
+/// are not equal, and can be zero or negative at the corners.
+fn end_face(data: &GlobalData, element: Element, cells: [usize; 3]) -> Vec<(usize, f64)> {
+    // shares of the corners, midside nodes and centre of one element's face
+    let (count, corners, [corner, mid, centre]) = match element.shape {
+        Shape::Q4 => (2, 2, [0.5, 0.0, 0.0]),
+        Shape::Q8 | Shape::Q9 => (3, 2, [1.0 / 6.0, 4.0 / 6.0, 0.0]),
+        Shape::T4 => (3, 3, [1.0 / 3.0, 0.0, 0.0]),
+        Shape::T10 => (6, 3, [0.0, 1.0 / 3.0, 0.0]),
+        Shape::H20 => (8, 4, [-1.0 / 12.0, 1.0 / 3.0, 0.0]),
+        Shape::H27 => (9, 4, [1.0 / 36.0, 1.0 / 9.0, 4.0 / 9.0]),
+        Shape::H8 => (4, 4, [0.25, 0.0, 0.0]),
+    };
+    let faces = match element.shape {
+        Shape::T4 | Shape::T10 => 2 * cells[1] * cells[2],
+        _ if data.dim == 2 => cells[2],
+        _ => cells[1] * cells[2],
+    };
+    let mut share = std::collections::BTreeMap::new();
+    for e in 0..data.num_elements() {
+        // in the element's order: corners, midside nodes, centre of the face
+        let nodes: Vec<usize> = (data.element_nodes(e).iter().map(|&n| n as usize))
+            .filter(|&n| data.coords().get(n, 0) > LEN - 1e-9)
+            .collect();
+        if nodes.len() != count {
+            continue; // not at the end, or touches it only with an edge
+        }
+        for (i, n) in nodes.into_iter().enumerate() {
+            let s = match i {
+                _ if i < corners => corner,
+                8 => centre,
+                _ => mid,
+            };
+            *share.entry(n).or_insert(0.0) += s / faces as f64;
+        }
+    }
+    share.into_iter().collect()
+}
+
+/// What the solution needs besides the model.
+struct Beam<'a> {
+    load: Load,
+    asm: &'a GpuAssembler<'a>,
+    /// Clamped dofs.
+    bc: Vec<(usize, f64)>,
+    /// Nodes of the end face with their share of a load that is spread evenly.
+    tip: Vec<(usize, f64)>,
+    /// `E I / L^2`
+    bending: f64,
+}
+
+impl Beam<'_> {
+    /// The full load as `P L^2 / (E I)`.
+    fn full(&self) -> f64 {
+        self.load.force(self.bending) / self.bending
+    }
+    /// Apply the load `k = P L^2 / (E I)`.
+    fn set_load(&self, data: &mut GlobalData, k: f64) -> Result<()> {
+        let up = data.dim - 1;
+        let field = match self.load {
+            Load::Weight => {
+                data.field_mut("gravity")?.data[up] = -GRAVITY * k / self.full();
+                "gravity"
+            }
+            Load::Tip => {
+                for &(n, share) in &self.tip {
+                    let dof = data.dof(n, up);
+                    data.field_mut(names::EXTERNAL_FORCE)?.data[dof] = -share * k * self.bending;
+                }
+                names::EXTERNAL_FORCE
+            }
+        };
+        self.asm.upload_field(data, field)
+    }
+    /// Mean `(deflection, shortening) / L` of the end face.
+    fn tip_of(&self, data: &GlobalData) -> (f64, f64) {
+        let u = data.field(names::DISPLACEMENT).unwrap();
+        let mean = |c| 0.0 - self.tip.iter().map(|&(n, w)| w * u.get(n, c)).sum::<f64>() / LEN;
+        (mean(data.dim - 1), mean(0))
+    }
+
+    /// Small strain: one linear solve, `K du = -R`.
+    fn solve_linear(&self, data: &mut GlobalData, solver: &mut Solver) -> Result<()> {
+        self.set_load(data, self.full())?;
+        self.asm.assemble();
+        let mut k = self.asm.download_stiffness()?;
+        let mut rhs: Vec<f64> = self.asm.download_residual()?.iter().map(|r| -r).collect();
+        solver::apply_dirichlet(&mut k, &mut rhs, &self.bc);
+        let mut du = vec![0.0; rhs.len()];
+        let t = Instant::now();
+        let its = solver.solve(&k, data, &rhs, &mut du)?;
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let mut error = vec![0.0; rhs.len()];
+        k.spmv(&du, &mut error);
+        error.iter_mut().zip(&rhs).for_each(|(e, b)| *e -= b);
+        let norm = |v: &[f64]| v.iter().map(|v| v * v).sum::<f64>().sqrt();
+        println!(
+            "\nsolve   : {its} CG iterations in {ms:.0} ms (incl. setup), true |r|/|b| = {:.1e}",
+            norm(&error) / norm(&rhs)
+        );
+        data.field_mut(names::DISPLACEMENT)?.data = du;
+        Ok(())
+    }
+
+    /// Finite strain: load steps with Newton's method.
+    fn solve_nonlinear(
+        &self,
+        data: &mut GlobalData,
+        plugins: &PluginManager,
+        solver: &mut Solver,
+        options: &StaticsOptions,
+        one_step: bool,
+    ) -> Result<()> {
+        let full = self.full();
+        // small numbers need another format
+        let num = |v: f64| match full < 0.1 {
+            true => format!("{v:9.2e}"),
+            false => format!("{v:9.4}"),
+        };
+        let k = |v: f64| match full < 0.1 {
+            true => format!("{v:7.4}"),
+            false => format!("{v:7.3}"),
+        };
+        println!("\n                                      deflection / L        shortening / L");
+        println!("PL^2/EI  Newton    CG  shortest         FE   elastica         FE   elastica");
+        let t = Instant::now();
+        let (mut load, mut step) = (0.0, FIRST_STEP);
+        if one_step {
+            // the full load at once; halved below if that fails
+            step = full;
+        }
+        while load < full * (1.0 - 1e-9) {
+            let next = (load + step).min(full);
+            self.set_load(data, next)?;
+            // every linear solve: tip before it, CG iterations
+            let mut solves = Vec::new();
+            let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
+                let its = solver.solve(k, d, rhs, du)?;
+                solves.push((self.tip_of(d), its));
+                Ok(its)
+            };
+            let result = Statics::new(data, plugins, &self.bc)
+                .gpu(Some(self.asm))
+                .linear_solver(&mut linear)
+                .solve(options);
+            match result {
+                Ok(stats) => {
+                    let newton = &stats.newton;
+                    if stats.line_search {
+                        println!(
+                            "{}  full steps failed after {} iterations: line search",
+                            k(next),
+                            stats.discarded
+                        );
+                        println!(
+                            "         iteration  step length    CG       |R|  deflection  shortening"
+                        );
+                        // without those of the failed attempt
+                        let solves = &solves[solves.len() - newton.iterations..];
+                        let start = solves[0].0;
+                        println!(
+                            "         {:9}  {:11}  {:4}  {:8.1e}  {:10.4}  {:10.4}",
+                            "start", "", "", newton.residuals[0], start.0, start.1
+                        );
+                        for (i, &(_, cg)) in solves.iter().enumerate() {
+                            let (w, s) =
+                                (solves.get(i + 1)).map_or_else(|| self.tip_of(data), |s| s.0);
+                            println!(
+                                "         {:9}  {:11.4}  {cg:4}  {:8.1e}  {w:10.4}  {s:10.4}",
+                                i + 1,
+                                newton.steps[i],
+                                newton.residuals[i + 1]
+                            );
+                        }
+                        println!(
+                            "         steps shortened {} times in total",
+                            newton.backtracks
+                        );
+                    }
+                    load = next;
+                    if newton.iterations <= 6 {
+                        step *= 1.5;
+                    }
+                    let (fe_w, fe_s) = self.tip_of(data);
+                    let (w, s) = elastica(self.load, load);
+                    println!(
+                        "{}  {:6}  {:4}  {:8.3}  {}  {}  {}  {}",
+                        k(load),
+                        newton.iterations,
+                        newton.linear_iterations,
+                        newton.steps.iter().copied().fold(1.0, f64::min),
+                        num(fe_w),
+                        num(w),
+                        num(fe_s),
+                        num(s)
+                    );
+                }
+                Err(why) => {
+                    step = 0.5 * (next - load);
+                    println!("{}  {why}: retry with half the step", k(next));
+                    if step < 1e-3 * FIRST_STEP.min(full) {
+                        return Err(Error::Solver("load step too small".into()));
+                    }
+                }
+            }
+        }
+        println!("\nsolve   : {:.1} s", t.elapsed().as_secs_f64());
+        Ok(())
+    }
+}
+
 // ------------------------------------------------------------------- main ---
 fn main() -> Result<()> {
-    let f64_mode = std::env::args().any(|a| a == "--f64");
-    let jacobi = std::env::args().any(|a| a == "--jacobi");
-    let gpu_solve = std::env::args().any(|a| a == "--gpu-solve");
-    let element = Element::from_args()?;
-    let cells = element.cells([80, 6, 6]);
-    let (len, b, h) = (10.0, 1.0, 1.0);
-    let (young, nu, rho, grav) = (210e9, 0.3, 7850.0, 9.81);
+    let args = Args::parse()?;
+    let (load, strain, element, precision) = (args.load, args.strain, args.element, args.precision);
+    // of the Cauchy stress, which the total Lagrangian formulation does not have
+    let von_mises = strain != Strain::Total;
 
-    // global data; the height is the last coordinate
-    let dim = element.dim();
+    // model; the height is the last coordinate
+    let dim = element.shape.dim();
     let up = dim - 1;
-    let mut plugins = PluginManager::new();
-    let kernel = element.add_to(
-        &mut plugins,
-        || Ok(Hex8::new(LinearElastic)),
-        |s| Ok(Solid::new(s, LinearElastic)),
-    )?;
-    plugins
-        .add(plugins::VonMisesPlugin)?
-        .add(BodyForcePlugin(element))?;
-
-    let (coords, conn) = element.mesh(cells, [len, b, h]);
-    let mut data = GlobalData::new(dim, dim, coords)?;
+    let solid = element.build(strain)?;
+    let kernel = ElementKernel::name(&solid).to_string();
     let body_force = format!("{}_body_force", element.name());
-    let kernels = [&kernel, &body_force, "von_mises"];
-    data.add_block("beam", element.num_nodes(), &conn, &kernels)?;
-    plugins.setup(&mut data)?;
-    data.field_mut("youngs_modulus")?.fill(young);
-    data.field_mut("poisson_ratio")?.fill(nu);
-    data.field_mut("density")?.fill(rho);
-    if dim == 2 {
-        data.field_mut("thickness")?.fill(b);
+    let mut kernels = vec![kernel.as_str()];
+    let mut plugins = PluginManager::new();
+    plugins.add(SolidPlugin::from(solid))?;
+    if load == Load::Weight {
+        kernels.push(&body_force);
+        plugins.add(BodyForcePlugin(element))?;
     }
-    data.field_mut("gravity")?.data[up] = -grav;
-
-    let names: Vec<_> = data
-        .fields
-        .iter()
+    if von_mises {
+        kernels.push("von_mises");
+        plugins.add(plugins::VonMisesPlugin)?;
+    }
+    let (coords, conn) = element.mesh(args.cells);
+    let mut data = GlobalData::new(dim, dim, coords)?;
+    data.add_block("beam", element.shape.num_nodes(), &conn, &kernels)?;
+    plugins.setup(&mut data)?;
+    data.field_mut("youngs_modulus")?.fill(load.young());
+    data.field_mut("poisson_ratio")?.fill(POISSON);
+    if load == Load::Weight {
+        data.field_mut("density")?.fill(DENSITY);
+    }
+    if dim == 2 {
+        data.field_mut("thickness")?.fill(WIDTH);
+    }
+    let mut bc = Vec::new();
+    for n in 0..data.num_nodes() {
+        if data.coords().get(n, 0) < 1e-9 {
+            bc.extend((0..dim).map(|c| (data.dof(n, c), 0.0)));
+        }
+    }
+    let names: Vec<_> = (data.fields.iter())
         .map(|(_, f)| format!("{}({:?}x{})", f.spec.name, f.spec.location, f.ncomp()))
         .collect();
     println!("plugins : {:?}", plugins.plugin_names());
@@ -210,11 +665,6 @@ fn main() -> Result<()> {
 
     // GPU setup
     let ctx = GpuContext::new()?;
-    let precision = if f64_mode {
-        Precision::F64
-    } else {
-        Precision::F32
-    };
     println!(
         "device  : {}  [{precision:?}, f64 supported: {}]",
         ctx.describe(),
@@ -230,8 +680,45 @@ fn main() -> Result<()> {
         asm.colors_per_block[0],
         t.elapsed().as_secs_f64() * 1e3
     );
-
-    // assemble on GPU
+    println!("strain  : {}", strain.describe());
+    println!(
+        "material: {}, E = {:.1e} Pa, nu = {POISSON}",
+        match strain.is_small() {
+            true => "linear elastic",
+            false => "compressible neo-Hookean",
+        },
+        load.young()
+    );
+    let beam = Beam {
+        load,
+        tip: end_face(&data, element, args.cells),
+        bending: element.bending(load.young()),
+        asm: &asm,
+        bc,
+    };
+    let force = load.force(beam.bending);
+    println!(
+        "load    : {} of {force:.4e} N, P L^2 / (E I) = {:.3e}",
+        match load {
+            Load::Weight => "weight",
+            Load::Tip => "dead load at the tip",
+        },
+        beam.full()
+    );
+    println!(
+        "solver  : {}{}-PCG on the {}",
+        match (strain.is_small(), args.line_search) {
+            (true, _) => "",
+            (_, true) => "Newton, line search when needed, ",
+            (_, false) => "Newton, line search off, ",
+        },
+        if args.jacobi { "Jacobi" } else { "SA-AMG" },
+        match (args.gpu_solve, args.jacobi) {
+            (true, false) => "GPU (AMG setup on the CPU)",
+            (true, true) => "GPU",
+            _ => "CPU",
+        }
+    );
     asm.assemble();
     asm.sync()?;
     let t = Instant::now();
@@ -245,212 +732,66 @@ fn main() -> Result<()> {
         t.elapsed().as_secs_f64() * 1e3 / REPS as f64
     );
 
-    // one Newton step (exact for linear elasticity): K du = -R, du = 0 on x = 0
-    let mut k = asm.download_stiffness()?;
-    let mut rhs: Vec<f64> = asm.download_residual()?.iter().map(|r| -r).collect();
-    let mut bc = Vec::new();
-    for n in 0..data.num_nodes() {
-        if data.coords().get(n, 0) < 1e-12 {
-            bc.extend((0..dim).map(|c| (data.dof(n, c), 0.0)));
-        }
-    }
-    solver::apply_dirichlet(&mut k, &mut rhs, &bc);
-    let mut du = vec![0.0; data.num_dofs()];
-    let t = Instant::now();
-    let mut amg = if jacobi {
-        None
+    let device = args.gpu_solve.then_some((&ctx, precision));
+    let mut solver = Solver::new(device, beam.bc.capacity());
+    solver.jacobi = args.jacobi;
+    if strain.is_small() {
+        solver.rtol = 1e-10; // no Newton iteration corrects what is left
+        beam.solve_linear(&mut data, &mut solver)?;
     } else {
-        Some(Amg::for_model(&k, &data, &AmgOptions::default())?)
-    };
-    let mut gpu_solver_mem = None;
-    let (where_, its, note) = if gpu_solve {
-        let pre = match &amg {
-            Some(m) => GpuPreconditioner::Amg(m),
-            None => GpuPreconditioner::Jacobi,
+        let options = StaticsOptions {
+            tol: match precision {
+                Precision::F32 => 1e-4,
+                Precision::F64 => 1e-8,
+            },
+            max_iter: MAX_NEWTON,
+            line_search: match args.line_search {
+                true => LineSearch::WhenNeeded,
+                false => LineSearch::Never,
+            },
+            ..Default::default()
         };
-        let g = GpuPcg::new(&ctx, &k, pre, precision)?;
-        let st = g.solve(&k, &rhs, &mut du, 1e-10, 20_000)?;
-        gpu_solver_mem = Some(g.memory_report());
-        let note = format!(
-            ", {} device solve(s), true ‖r‖/‖b‖ = {:.1e}{}",
-            st.refinements,
-            st.rel_residual,
-            if st.converged {
-                ""
-            } else {
-                " (f64 round-off floor)"
-            }
-        );
-        ("GPU", st.iterations, note)
-    } else {
-        let st = match &mut amg {
-            Some(m) => solver::pcg_with(&k, &rhs, &mut du, m, 1e-10, 1_000)?,
-            None => solver::pcg(&k, &rhs, &mut du, 1e-10, 20_000)?,
-        };
-        ("CPU", st.iterations, String::new())
-    };
-    println!(
-        "solve   : {where_} {}-PCG {its} its in {:.0} ms (incl. setup){note}",
-        if jacobi { "Jacobi" } else { "SA-AMG" },
-        t.elapsed().as_secs_f64() * 1e3
-    );
-    if let Some(m) = &amg {
-        for line in m.report().lines() {
-            println!("          {line}");
-        }
+        beam.solve_nonlinear(&mut data, &plugins, &mut solver, &options, args.one_step)?;
     }
-    for (u, d) in data
-        .field_mut(names::DISPLACEMENT)?
-        .data
-        .iter_mut()
-        .zip(&du)
-    {
-        *u += d;
-    }
+    solver.print_summary();
 
-    // re-assemble at the new state (residual check + stresses), post-process
+    // equilibrium and stresses at the solution
     asm.upload_field(&data, names::DISPLACEMENT)?;
     asm.assemble();
     asm.run_stage(Stage::PostProcess);
     let r = asm.download_residual()?;
-    for f in ["stress", "von_mises"] {
-        asm.download_field(&mut data, f)?;
-    }
-    let free_res = (0..data.num_dofs())
-        .filter(|d| !bc.iter().any(|(b, _)| b == d))
-        .map(|d| r[d].abs())
-        .fold(0.0, f64::max);
-    let reaction_z: f64 = bc
-        .iter()
-        .filter(|(d, _)| d % dim == up)
-        .map(|(d, _)| r[*d])
-        .sum();
-
-    let end: Vec<usize> = (0..data.num_nodes())
-        .filter(|&n| (data.coords().get(n, 0) - len).abs() < 1e-9)
-        .collect();
-    let u = data.field(names::DISPLACEMENT)?;
-    let tip = end.iter().map(|&n| u.get(n, up)).sum::<f64>() / end.len() as f64;
-    let q = rho * grav * b * h;
-    let inertia = b * h.powi(3) / 12.0;
-    let tip_beam = -q * len.powi(4) / (8.0 * element.beam_modulus(young, nu) * inertia);
-    let vm_max = data
-        .field("von_mises")?
-        .data
-        .iter()
-        .cloned()
-        .fold(0.0, f64::max);
-
+    asm.download_field(&mut data, "stress")?;
+    let mut clamped = vec![false; r.len()];
+    beam.bc.iter().for_each(|b| clamped[b.0] = true);
+    let free = r.iter().zip(&clamped).filter(|r| !r.1);
+    let free = free.fold(0.0, |m: f64, r| m.max(r.0.abs()));
+    let reaction: f64 = (beam.bc.iter().filter(|b| b.0 % dim == up).map(|b| r[b.0])).sum();
     println!(
-        "check   : max |R| at free dofs = {free_res:.2e} N, reaction Fz = {reaction_z:.4e} N (weight {:.4e} N)",
-        q * len
+        "check   : max |R| at free dofs = {free:.2e} N, reaction Fz = {reaction:.4e} N (load {force:.4e} N)"
     );
-    println!(
-        "result  : tip deflection {tip:.4e} m (Euler-Bernoulli {tip_beam:.4e} m, ratio {:.3})",
-        tip / tip_beam
-    );
-    println!(
-        "          max von Mises (element average) {:.3e} Pa",
-        vm_max
-    );
-
-    io::write_vtk(&data, "cantilever.vtk").map_err(|e| Error::Mesh(e.to_string()))?;
-    println!("wrote cantilever.vtk");
-
-    // ------------------------------------------------------ memory report ---
-    use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
-    println!("\n================ memory footprint ================\n");
-    let host_data = data.memory_report();
-    let gpu_mem = asm.memory_report();
-    let mut sys = k.memory_report("Global stiffness K + solver");
-    let n = data.num_dofs();
-    sys.add(
-        "rhs, du",
-        MemSpace::Host,
-        2 * n * 8,
-        format!("f64: 2 x {n}"),
-    );
-    if let Some(m) = &amg {
-        sys.add(
-            "PCG work vectors",
-            MemSpace::Host,
-            4 * n * 8,
-            format!("f64: r, z, p, Ap (4 x {n})"),
-        );
-        sys.extend(m.memory_report());
-    } else {
-        sys.add(
-            "PCG work vectors",
-            MemSpace::Host,
-            5 * n * 8,
-            format!("f64: r, z, p, Ap, diag^-1 (5 x {n})"),
-        );
-    }
-    sys.add(
-        "Dirichlet list",
-        MemSpace::Host,
-        bc.capacity() * std::mem::size_of::<(usize, f64)>(),
-        format!("{} dofs", bc.len()),
-    );
-    println!("{host_data}\n{gpu_mem}\n{sys}");
-    let solver_dev = gpu_solver_mem
-        .as_ref()
-        .map_or(0, |r| r.total(MemSpace::Device));
-    if let Some(r) = &gpu_solver_mem {
-        println!("{r}");
-    }
-
-    let mut all = MemoryReport::new("Summary");
-    all.add(
-        "global data",
-        MemSpace::Host,
-        host_data.total(MemSpace::Host),
-        "",
-    );
-    all.add(
-        "assembler (host side)",
-        MemSpace::Host,
-        gpu_mem.total(MemSpace::Host),
-        "",
-    );
-    all.add(
-        "linear system + solver",
-        MemSpace::Host,
-        sys.total(MemSpace::Host),
-        "",
-    );
-    all.add(
-        "persistent GPU buffers",
-        MemSpace::Device,
-        asm.device_bytes(),
-        "",
-    );
-    if solver_dev > 0 {
-        all.add("GPU solver buffers", MemSpace::Device, solver_dev, "");
-    }
-    let gpu_peak = gpu_mem.total(MemSpace::Device) + solver_dev;
-    all.add(
-        "transient staging (peak)",
-        MemSpace::Device,
-        gpu_peak - asm.device_bytes() - solver_dev,
-        "",
-    );
-    print!("{all}");
-    let ne = data.num_elements();
-    println!(
-        "  per element: host {} | GPU {}    per dof: host {} | GPU {}",
-        fmt_bytes(all.total(MemSpace::Host) / ne),
-        fmt_bytes(gpu_peak / ne),
-        fmt_bytes(all.total(MemSpace::Host) / n),
-        fmt_bytes(gpu_peak / n)
-    );
-    if let Some((rss, peak)) = process_rss() {
+    let tip = beam.tip_of(&data).0;
+    let compare = |name: &str, theory: f64| {
+        let ratio = tip / theory;
         println!(
-            "  process RSS: current {}, peak {}  (includes GPU driver; a software",
-            fmt_bytes(rss),
-            fmt_bytes(peak)
+            "          {name:<15} {:.4e} m, ratio {ratio:.3}",
+            theory * LEN
         );
-        println!("               driver such as lavapipe keeps \"GPU\" buffers in host RAM)");
+    };
+    println!("result  : tip deflection  {:.4e} m", tip * LEN);
+    compare("Euler-Bernoulli", load.deflection() * beam.full());
+    if !strain.is_small() {
+        compare("elastica", elastica(load, beam.full()).0);
     }
+    if von_mises {
+        asm.download_field(&mut data, "von_mises")?;
+        let vm = data.field("von_mises")?.data.iter().copied();
+        let vm = vm.fold(0.0, f64::max);
+        println!("          max von Mises (element average) {vm:.3e} Pa");
+    }
+
+    let file = "cantilever.vtk";
+    io::write_vtk(&data, file).map_err(|e| Error::Mesh(e.to_string()))?;
+    println!("wrote {file} (undeformed mesh; warp by `displacement` to see the shape)");
+    solver.print_memory(&data, Some(&asm));
     Ok(())
 }
