@@ -5,8 +5,9 @@
 //! the last coordinate. Linear 3-D elements have flat sides, so their section is a
 //! little too small (1.1 % with six cells along the radius).
 
-use prisma::elements::{Shape, Solid};
+use prisma::elements::{Integration, Shape, Solid, StressState};
 use prisma::materials::{FlowStress, MetalPlasticity};
+use prisma::model::ElementType;
 use prisma::*;
 use std::collections::HashMap;
 
@@ -78,6 +79,22 @@ impl Element {
             _ => None,
         }
     }
+    /// The element for a [`Model`].
+    #[allow(dead_code)] // not every example needs it
+    pub fn element_type(self) -> ElementType {
+        let integration = match self.rule {
+            Rule::Full if self.shape == Shape::H8 => return ElementType::Hex8,
+            Rule::Reduced if self.shape == Shape::H8 => return ElementType::Hex8Reduced,
+            Rule::Full => Integration::Full,
+            Rule::Reduced => Integration::Reduced,
+            Rule::Incompatible => Integration::Incompatible,
+        };
+        let e = ElementType::solid(self.shape).with_integration(integration);
+        match self.dim() {
+            2 => e.with_stress_state(StressState::Axisymmetric),
+            _ => e,
+        }
+    }
     pub fn dim(self) -> usize {
         self.shape.dim()
     }
@@ -95,13 +112,19 @@ impl Element {
         if self.shape.is_quadratic() { n } else { 2 * n }
     }
 
-    /// The element with this material.
+    /// The element with metal plasticity.
     pub fn build(self, flow: impl FlowStress + 'static) -> Result<Solid> {
-        let e = if self.small_strain {
-            Solid::new(self.shape, MetalPlasticity::small_strain(flow))
-        } else {
-            let law = MetalPlasticity::finite_strain(flow);
-            Solid::with_kinematics(self.shape, UpdatedLagrangian, law)?
+        self.build_with(match self.small_strain {
+            true => MetalPlasticity::small_strain(flow),
+            false => MetalPlasticity::finite_strain(flow),
+        })
+    }
+    /// The element with any material, which must be written for small or finite strain
+    /// to match.
+    pub fn build_with(self, law: impl ConstitutiveLaw + 'static) -> Result<Solid> {
+        let e = match self.small_strain {
+            true => Solid::new(self.shape, law),
+            false => Solid::with_kinematics(self.shape, UpdatedLagrangian, law)?,
         };
         let e = match self.rule {
             Rule::Full => e,

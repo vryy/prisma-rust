@@ -41,12 +41,13 @@ src/
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
                   plasticity    (von Mises with isotropic hardening, Johnson-Cook; small and finite strain)
+                  gurson        (metals with voids, GTN: ductile fracture; small and finite strain)
                   mohr_coulomb  (soils: friction, cohesion, dilation; associated or not; small and finite strain)
                   viscosity     (Newtonian, Sutherland, Carreau-Yasuda, Herschel-Bulkley)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
   io.rs           legacy VTK export of every field, and of lines such as cracks
-  io/abaqus/      Abaqus .inp reader                 – input deck → Model
+  io/abaqus/      Abaqus .inp reader and writer      – input deck ↔ Model
   main.rs         the prisma program                 – input deck → VTK
 benches/
   cpu_vs_gpu.rs   run time on the CPU and the GPU    – cargo bench
@@ -237,7 +238,7 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 
 * **Output of history.** `averages()` names history variables whose element average is written to an element field, such as `equivalent_plastic_strain`.
 
-`tests/constitutive_tests.rs` has two complete laws: general anisotropy, and J2 plasticity with a consistent tangent. For metals, use the built-in [plasticity](#metal-plasticity), for soils [Mohr–Coulomb](#soils-mohrcoulomb).
+`tests/constitutive_tests.rs` has two complete laws: general anisotropy, and J2 plasticity with a consistent tangent. For metals, use the built-in [plasticity](#metal-plasticity), also [with voids](#ductile-fracture-gursontvergaardneedleman), for soils [Mohr–Coulomb](#soils-mohrcoulomb).
 
 ## Metal plasticity
 
@@ -283,7 +284,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 * **Softening** by heat, or a falling hardening curve, can make `K` indefinite; PCG then stops with an error. The same happens at a plastic limit load in small strain without hardening. Prescribe displacements instead of forces there.
 * **Output:** `equivalent_plastic_strain` and, for Johnson–Cook, `temperature_rise`, both element averages. `<kernel>_state` has the history at every integration point.
 * **Other hardening laws** need only a `FlowStress`: the yield stress and its derivative, in WGSL and Rust.
-* **Not included:** kinematic hardening, anisotropic yield, damage (such as the Johnson–Cook failure model), and inertia: the time only enters the yield stress.
+* **Not included:** kinematic hardening, anisotropic yield, damage (such as the Johnson–Cook failure model; for voids see [below](#ductile-fracture-gursontvergaardneedleman)), and inertia: the time only enters the yield stress.
 
 `examples/upsetting.rs` squeezes a steel cylinder between two plates, with Johnson–Cook and adiabatic heating. With `--slide` there is no friction and the force follows the closed form to within 0.2 %.
 
@@ -299,8 +300,56 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 * **Shapes:** `--shape` takes `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `q4`, `hex8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
 * **Small strain:** `--small-strain`, also in `upsetting`. The bar then does not neck, because the equilibrium ignores that it becomes thinner. The force agrees with a 1-D bar to 0.03 %.
 * **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
+* **Other materials:** `--mises` is the default. `--johnson-cook` takes the 4340 steel of `upsetting`, with `--rate` (default 1000 1/s) and `--isothermal`: the largest force is 133.4 kN at 2.66 mm (Considère 132.4 kN), and at 14 mm the neck is 597 K warmer. `--gtn` adds voids, see [below](#ductile-fracture-gursontvergaardneedleman).
 * **Increments and mesh:** with 1600 increments the force at 14 mm is 0.7 to 0.8 kN larger in both codes (23.3 and 23.5 kN); with four times as many elements Prisma gets 21.3 kN instead of 22.5 kN. Up to the largest force neither matters.
 * **Extrapolate the last increment** as the start of the next one, as the example does. Once the neck forms, only part of the bar goes on yielding. Without that information `K` is not positive definite, and PCG stops.
+
+## Ductile fracture: Gurson–Tvergaard–Needleman
+
+`Gtn` is plasticity of metals with voids. Voids open around particles, grow under tension and join, which softens the material until it breaks. With the von Mises stress `q`, the mean stress `m`, the yield stress `s` of the matrix and the porosity `f`:
+
+```
+yield function  (q/s)² + 2 q₁ f* cosh(3/2 q₂ m/s) − 1 − q₃ f*² = 0,   associated flow
+porosity        df = (1 − f) tr(dε_p) + A(p) dp
+matrix          (1 − f) s dp = σ : dε_p
+```
+
+`A` is a normal distribution (nucleation, only under tension), and `f*` rises faster than `f` from a critical porosity on (coalescence).
+
+```rust
+use prisma::materials::{Gtn, GtnParameters, IsotropicHardening};
+
+let matrix = IsotropicHardening::table(60);                                   // as for von Mises plasticity
+let steel = Solid::with_kinematics(Shape::Q8, UpdatedLagrangian, Gtn::finite_strain(matrix))?;
+plugins.add(SolidPlugin::from(steel.reduced()?))?;                            // "q8r_ul_gtn"
+// or, in small strain: Solid::new(Shape::Q8, Gtn::small_strain(matrix)),     // "q8r_gtn"
+// after setup, besides youngs_modulus, poisson_ratio and matrix.set_curve(...):
+GtnParameters { initial_porosity: 0.001, ..Default::default() }.apply(&mut data, elems)?;
+```
+
+* **Parameters:** `q1`, `q2`, `q3`, the initial porosity, the nucleated porosity with mean strain and standard deviation, critical and failure porosity, and the strength that failed material keeps (2 %; elements are not removed). The default are the constants of Tvergaard and Needleman for the fracture of round bars, quoted from memory. They have to be fitted to a material.
+* **Stress update:** backward Euler with exact integrals for growth and nucleation, and the exact tangent.
+* **Finite strain** as for [metal plasticity](#metal-plasticity), but yield is checked for the Cauchy stress, because the volume changes.
+* **Solver:** `K` is unsymmetric and loses definiteness when the material softens. Use `statics::solve_ilu_gmres` and `Criterion::Residual`, as for [Mohr–Coulomb](#soils-mohrcoulomb), and prescribe displacements.
+* **The mesh matters** once the strain localises, because there is no nonlocal regularisation. The element size in the fracture zone acts as a parameter of the material.
+* **Output:** element averages `porosity` and `equivalent_plastic_strain` (of the matrix).
+* **Elements:** reduced integration. Incompatible modes and plane stress work only up to small strains.
+* **Not included:** the rate and temperature of `JohnsonCook`, void shape and shear modifications, nucleation by stress, and removal of elements.
+
+`necking --gtn` pulls the bar of [`necking`](#metal-plasticity) until it breaks. In finite strain, the default, it necks, fails on the axis and then breaks outwards (100 axisymmetric `q8r`, 100 increments up to 14 mm):
+
+| elongation | force | without voids | largest porosity |
+|---|---|---|---|
+| 5.60 mm | 77.14 kN | 77.34 kN | 0.002 |
+| 8.40 mm | 62.98 kN | 69.17 kN | 0.076 |
+| 9.24 mm | 35.49 kN | | 0.257, first element beyond 0.25 |
+| 9.80 mm | 0.91 kN | 60.8 kN (CalculiX) | 0.367, broken |
+
+* **Check without voids:** `--no-voids` gives 77.34, 69.17 and 22.77 kN at 5.6, 8.4 and 14 mm; CalculiX, whose yield stress is the Cauchy stress as well, 77.38, 69.18 and 22.80 kN with the same mesh.
+* **Mesh:** with 5, 8 and 10 cells along the radius the force at 8.4 mm is the same to 0.001 kN. The first element fails at 9.24, 9.06 and 9.03 mm, and the bar is broken at 9.80, 9.52 and 9.45 mm.
+* **Increments:** with 400 instead of 100, 63.33 kN at 8.4 mm, and broken at 9.96 mm.
+* **Small strain** (`--small-strain`): the bar also necks, but only because of the voids, with the largest force of 91.2 kN at 10.6 mm, and it fails at 21.1 mm. During that fracture also tiny increments fail and the run stops. How far it gets, between a half and a fiftieth of the largest force in our runs, already changes with round-off.
+* **Input files:** `*POROUS METAL PLASTICITY`, `*VOID NUCLEATION` and `*POROUS FAILURE CRITERIA`, see [below](#abaqus-input-files). `necking --gtn --inp <file>` writes the bar as such a file. With `examples/decks/necking_gtn.inp`, up to 9.8 mm, the program `prisma` gives the forces of the table. `--mises` and `--johnson-cook --isothermal` work too.
 
 ## Soils: Mohr–Coulomb
 
@@ -831,7 +880,9 @@ cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
-cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --shape, --small-strain, --steps, --elongation, --no-line-search, --f32, --cpu)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --finite-strain or --small-strain, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
+cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
+cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--porosity, --nucleation, --no-coalescence, --no-voids, --amg)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--shape, --small-strain, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
 cargo run --release --example strip_footing        # bearing capacity of soil, Mohr-Coulomb, against Prandtl (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --finite-strain, --rough, --amg, --inp, --f32, --cpu)
 cargo run --release --example snap_through         # slender frame, arc-length method (elements per bar, --rise, --step, --cpu, --minres, --vtk)
@@ -865,16 +916,19 @@ Tip deflection of `cantilever` with these default meshes, relative to Euler–Be
 let model = io::abaqus::read("job.inp")?;            // mesh, sets, materials, sections, one step
 let Analysis { data, plugins, prescribed, warnings, .. } = model.build()?;
 // data.external_force holds the load, prescribed goes to solver::apply_dirichlet
+io::abaqus::write(&model, "copy.inp")?;              // the same model as an input file
 ```
 
 ```
 cargo run --release -- -i examples/decks/cantilever.inp -o cantilever
 cargo run --release -- -i examples/decks/strip_footing.inp -o strip_footing
+cargo run --release -- -i examples/decks/necking_gtn.inp -o necking_gtn      # also necking.inp, necking_johnson_cook.inp
 ```
 
+* **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --inp`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
 * **Increments** have the initial size given on `*STATIC`. One that does not converge is halved, up to eight times in a row and down to the minimum size given there.
 * **Forces.** With prescribed displacements other than zero, every increment prints the sum of the reaction forces there. The result has them as the field `reaction_force`.
-* **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB`, whose stiffness is unsymmetric. Its summary and the memory footprint are printed at the end.
+* **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB` and `*POROUS METAL PLASTICITY`, whose stiffness is unsymmetric. Its summary and the memory footprint are printed at the end.
 
 A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comments, continuation lines and defaults. Anything else that could change the solution is an error naming the file and line; only output requests are ignored.
 
@@ -888,6 +942,9 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*HYPERELASTIC, NEO HOOKE` | `D1 > 0` | `NeoHookean` with the same initial shear and bulk modulus |
 | `*PLASTIC` | `HARDENING=ISOTROPIC`: table of yield stress and plastic strain, constant beyond the last point; `HARDENING=JOHNSON COOK` | [`MetalPlasticity`](#metal-plasticity) on top of `*ELASTIC`, in finite strain with `NLGEOM` |
 | `*RATE DEPENDENT` | `TYPE=JOHNSON COOK` | `C` and the reference rate; the time is that of `*STATIC` |
+| `*POROUS METAL PLASTICITY` | `RELATIVE DENSITY`; `q1`, `q2`, `q3` | [`Gtn`](#ductile-fracture-gursontvergaardneedleman), with an isotropic `*PLASTIC` for the matrix |
+| `*VOID NUCLEATION` | mean strain, standard deviation, volume fraction | |
+| `*POROUS FAILURE CRITERIA` | porosity at failure, critical porosity; in Abaqus only in Explicit | |
 | `*MOHR COULOMB` | friction and dilation angle | [`MohrCoulomb`](#soils-mohrcoulomb) on top of `*ELASTIC`, or [`FiniteMohrCoulomb`](#mohrcoulomb-in-finite-strain) with `NLGEOM` |
 | `*MOHR COULOMB HARDENING` | one line: the cohesion | |
 | `*DENSITY` | | field `density` |
@@ -897,7 +954,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*HEADING`, `*INCLUDE` | | |
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
-* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does not; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; and the two neo-Hookean energies differ at large volume change.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does not; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; and the two neo-Hookean energies differ at large volume change.
 * **Temperature** is not read. It is zero everywhere and stays so, also with `HARDENING=JOHNSON COOK`.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **2-D decks** must lie in the plane z = 0 and cannot be mixed with 3-D elements.
@@ -1141,6 +1198,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
 | Metal plasticity (`tests/plasticity_tests.rs`, `tests/inp_model_tests.rs`) | uniaxial tension, unloading and reversal along the hardening curve (1e-9), in finite strain up to twice the length; Johnson–Cook with rate, temperature and heating against the closed form; K matches finite differences of R for five kinds of elements, both laws, small and finite strain, from an existing history; finite strain is objective, keeps the plastic volume (1e-12) and reduces to small strain; GPU matches CPU including history (1e-12 in f64; in f32 1e-6, in plane stress 2e-4). `C3D20R` beam beyond yield: displacements within 2e-6 of CalculiX 2.21 in small strain, and within 2e-3 with `NLGEOM`, where its elastic law differs. Johnson–Cook has no counterpart in CalculiX 2.21; without rate and temperature it matches a `*PLASTIC` table there |
+| Metals with voids, GTN (`tests/gurson_tests.rs`) | 3,000 strains for each of five sets of parameters: yield condition, flow rule, plastic work, growth and nucleation checked independently of the solution; tangent against finite differences (2e-5); hydrostatic tension against the closed form (1e-10); equal to von Mises plasticity without voids; residual strength; finite strain: small strain limit, rotation, Cauchy stress on the yield surface, plastic volume `(1 − f₀)/(1 − f)`; K matches finite differences of R for five kinds of elements; GPU matches CPU including history (1e-3 required, about 1e-6 found in f32; 1e-9 in f64) |
 | Mohr–Coulomb (`tests/mohr_coulomb_tests.rs`) | 4,000 strains for each of four soils, in all parts of the yield surface: yield condition and flow rule; tangent against finite differences (1e-8), symmetric for associated flow only; stress continuous and isotropic; strength and dilation in triaxial compression and extension against the closed form; K matches finite differences of R for six kinds of elements; GPU matches CPU including history (1e-4 in f32, 1e-13 in f64). Force on the strip footing within 1e-5 of CalculiX 2.21 for a load in one increment (`tests/inp_model_tests.rs`); with several, CalculiX does not carry the plastic strain along. Finite strain: small strain limit; Cauchy stress on the yield surface and rotation from a history at large deformation; triaxial compression to 60 % of the height against the closed form; K for six kinds of elements and GPU against CPU as above |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
@@ -1192,4 +1250,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity) and [Mohr–Coulomb](#soils-mohrcoulomb). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman) and [Mohr–Coulomb](#soils-mohrcoulomb). The Cahn–Hilliard and Navier–Stokes elements are not coupled to them. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.

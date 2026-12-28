@@ -19,7 +19,8 @@
 //! * **CPU assembly** ([`cpu`]): the same on the host in f64, multithreaded
 //!   with [`cpu::CpuAssembler`].
 //! * **Input** ([`io::abaqus`]): Abaqus `.inp` decks are read into a
-//!   format-neutral [`Model`], which builds the global data and plugins.
+//!   format-neutral [`Model`], which builds the global data and plugins, and
+//!   written from it.
 //! * **Linear solver** ([`solver`]): preconditioned CG on the host, with
 //!   point Jacobi or smoothed-aggregation AMG ([`amg::Amg`]), and GMRES. Direct
 //!   for symmetric indefinite systems ([`ldl::SparseLdl`]), or MINRES with AMG.
@@ -99,6 +100,7 @@ pub mod elements {
 }
 
 pub mod materials {
+    pub mod gurson;
     pub mod linear_elastic;
     mod log_strain;
     pub mod mohr_coulomb;
@@ -106,6 +108,7 @@ pub mod materials {
     pub mod plasticity;
     pub mod st_venant_kirchhoff;
     pub mod viscosity;
+    pub use gurson::{Gtn, GtnParameters};
     pub use linear_elastic::LinearElastic;
     pub use mohr_coulomb::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
     pub use neo_hookean::NeoHookean;
