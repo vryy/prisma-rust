@@ -505,6 +505,7 @@ fn model(
             gravity: Vec::new(),
         }),
         warnings: Vec::new(),
+        ..Default::default()
     })
 }
 

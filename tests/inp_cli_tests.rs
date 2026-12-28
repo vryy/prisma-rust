@@ -384,3 +384,75 @@ fn necking() {
         "needs isotropic hardening",
     );
 }
+
+/// Vertical force on the footing after the last increment, kN.
+fn footing_force(out: &str) -> f64 {
+    let line = out.lines().rfind(|l| l.starts_with("solve ")).expect(out);
+    line.split_whitespace().last().unwrap().parse().unwrap()
+}
+
+/// The deck written by the example `strip_footing --hardening-soil 4 --inp`, up to a tenth of
+/// the settlement, with the result of the example.
+#[test]
+fn strip_footing_on_hardening_soil() {
+    let deck = include_str!("../examples/decks/strip_footing_hardening_soil.inp");
+    let short = deck
+        .replace("FOOTING, 2, 2, -0.2\n", "FOOTING, 2, 2, -0.02\n")
+        .replace("\n0.01, 1.0", "\n0.1, 1.0")
+        .replace(", 0.01\n", ", 0.1\n");
+    let dir = folder("strip_footing_hardening_soil");
+    std::fs::write(dir.join("a.inp"), &short).unwrap();
+    for args in [&["-i", "a.inp", "--cpu"][..], &["-i", "a.inp"]] {
+        let out = succeeds(&dir, args);
+        assert!(out.contains("increment 10/10"), "{out}");
+        assert!(!out.contains("balanced in"), "{out}");
+        assert!((footing_force(&out) / -72.4115 - 1.0).abs() < 1e-3, "{out}");
+        let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();
+        for field in ["plastic_shear_strain", "preconsolidation_pressure"] {
+            assert!(vtk.contains(field), "{field}");
+        }
+    }
+
+    // the example with --updated-lagrangian, half the settlement in ten increments
+    let large = short.replace("NLGEOM=NO", "NLGEOM=YES");
+    let large = large.replace("FOOTING, 2, 2, -0.02\n", "FOOTING, 2, 2, -0.1\n");
+    std::fs::write(dir.join("c.inp"), large).unwrap();
+    for args in [&["-i", "c.inp", "--cpu"][..], &["-i", "c.inp"]] {
+        let out = succeeds(&dir, args);
+        assert!(
+            (footing_force(&out) / -177.1751 - 1.0).abs() < 1e-3,
+            "{out}"
+        );
+    }
+
+    // A tenth more stress than the loads hold: the ground moves until they balance, and the
+    // footing starts from there
+    let loose = short.replace("SOIL, -20.0, -8.0, -20.0,", "SOIL, -22.0, -8.0, -22.0,");
+    std::fs::write(dir.join("b.inp"), loose).unwrap();
+    for args in [&["-i", "b.inp", "--cpu"][..], &["-i", "b.inp"]] {
+        let out = succeeds(&dir, args);
+        assert!(out.contains("balanced in"), "{out}");
+        // more pressure in the past makes it a little stiffer
+        let ratio = footing_force(&out) / -72.4115;
+        assert!(ratio > 1.0 && ratio < 1.1, "{out}");
+    }
+}
+
+/// Loads of a geostatic step act first and stay, so in linear elasticity the end is that of
+/// one step with all of them.
+#[test]
+fn geostatic_loads_stay() {
+    let mesh = "*NODE\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n\
+                *ELEMENT, TYPE=CPE4, ELSET=E\n1, 1, 2, 3, 4\n\
+                *SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n*ELASTIC\n100., 0.3\n\
+                *BOUNDARY\n1, 1, 2\n2, 2\n";
+    let one = "*STEP\n*STATIC\n*CLOAD\n3, 2, -1.\n4, 2, -1.\n3, 1, 0.5\n*END STEP\n";
+    let two = "*STEP\n*GEOSTATIC\n*CLOAD\n3, 2, -1.\n4, 2, -1.\n*END STEP\n\
+               *STEP\n*STATIC\n0.25, 1.\n*CLOAD\n3, 1, 0.5\n*END STEP\n";
+    let dir = folder("geostatic");
+    let [a, b] = [("a.inp", one), ("b.inp", two)].map(|(name, steps)| {
+        std::fs::write(dir.join(name), format!("{mesh}{steps}")).unwrap();
+        max_u(&succeeds(&dir, &["-i", name, "--cpu"]))
+    });
+    assert!((a / b - 1.0).abs() < 1e-6, "{a} {b}");
+}

@@ -1,5 +1,5 @@
 //! Format-neutral description of an analysis: mesh, sets, materials, sections,
-//! constraints and one load step.
+//! constraints, initial stress and one load step.
 //!
 //! Input readers such as [`crate::io::abaqus`] fill a [`Model`];
 //! [`Model::build`] turns it into [`GlobalData`] and the plugins that run it.
@@ -12,13 +12,13 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
 use crate::materials::{
-    FiniteMohrCoulomb, FlowStress, Gtn, GtnParameters, IsotropicHardening, JohnsonCook,
-    JohnsonCookParameters, LinearElastic, MetalPlasticity, MohrCoulomb, MohrCoulombParameters,
-    NeoHookean, StVenantKirchhoff,
+    FiniteHardeningSoil, FiniteMohrCoulomb, FlowStress, Gtn, GtnParameters, HardeningSoil,
+    HardeningSoilParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic,
+    MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean, StVenantKirchhoff,
 };
 use crate::plugin::{Plugin, PluginManager};
 use crate::plugins::VonMisesPlugin;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Element formulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,13 +96,19 @@ impl ElementType {
     }
 }
 
-/// Isotropic material model, by its small-strain constants.
+/// Isotropic material model, by its small-strain constants or parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Law {
     /// [`LinearElastic`], or [`StVenantKirchhoff`] in finite strain.
     Elastic { young: f64, poisson: f64 },
     /// [`NeoHookean`], finite strain only.
     NeoHooke { young: f64, poisson: f64 },
+    /// [`HardeningSoil`], or [`FiniteHardeningSoil`] with `nlgeom`. `ocr` is the largest pressure so far over the
+    /// initial one; it needs an [`InitialStress`].
+    HardeningSoil {
+        soil: HardeningSoilParameters,
+        ocr: f64,
+    },
 }
 
 /// Plasticity on top of [`Law::Elastic`]: von Mises ([`MetalPlasticity`]) or Mohr-Coulomb.
@@ -170,6 +176,60 @@ pub struct Step {
     pub gravity: Vec<Gravity>,
 }
 
+/// What holds the [`InitialStress`]: loads and constraints that act in full before the
+/// [`Step`] begins. During the step they change linearly to those of the step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Geostatic {
+    /// As in [`Step`].
+    pub point_loads: Vec<(u32, usize, f64)>,
+    pub gravity: Vec<Gravity>,
+    /// `(node, component)` held in place.
+    pub fixed: Vec<(u32, usize)>,
+}
+
+/// A stress, tension positive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StressField {
+    /// In the order xx, yy, zz, xy, yz, xz.
+    Uniform([f64; 6]),
+    /// The vertical stress varies linearly with the height, which is the last coordinate of
+    /// the model (y in 2-D, z in 3-D).
+    Layered {
+        /// `(vertical stress, height)` at two heights.
+        vertical: [(f64, f64); 2],
+        /// Horizontal over vertical stress: along x, and along y in 3-D or z in 2-D.
+        lateral: [f64; 2],
+    },
+}
+
+impl StressField {
+    /// Stress at a position, in the order xx, yy, zz, xy, yz, xz.
+    pub fn at(&self, x: [f64; 3], dim: usize) -> [f64; 6] {
+        match *self {
+            Self::Uniform(s) => s,
+            Self::Layered { vertical, lateral } => {
+                let [(s1, h1), (s2, h2)] = vertical;
+                let v = match h1 == h2 {
+                    true => s1,
+                    false => s1 + (s2 - s1) * (x[dim - 1] - h1) / (h2 - h1),
+                };
+                let [k1, k2] = lateral.map(|k| k * v);
+                match dim {
+                    3 => [k1, k2, v, 0.0, 0.0, 0.0],
+                    _ => [k1, v, k2, 0.0, 0.0, 0.0],
+                }
+            }
+        }
+    }
+}
+
+/// Stress of some elements at the start. Only [`Law::HardeningSoil`] supports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InitialStress {
+    pub elements: Vec<u32>,
+    pub stress: StressField,
+}
+
 /// An analysis as described by an input file.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
@@ -190,6 +250,9 @@ pub struct Model {
     pub sections: Vec<Section>,
     /// `(node, component, value)`, at most one entry per node and component.
     pub constraints: Vec<(u32, usize, f64)>,
+    /// A later entry replaces an earlier one for the same element.
+    pub initial_stress: Vec<InitialStress>,
+    pub geostatic: Option<Geostatic>,
     pub step: Option<Step>,
     /// Things the reader accepted but that behave differently from the
     /// program the file was written for. Show them to the user.
@@ -205,11 +268,23 @@ pub struct Analysis {
     /// Prescribed `(dof, displacement)`, for
     /// [`solver::apply_dirichlet`](crate::solver::apply_dirichlet).
     pub prescribed: Vec<(usize, f64)>,
+    /// What acts before the step, from [`Model::geostatic`].
+    pub geostatic: Option<Preload>,
     /// Node in `data` of each model node; `None` if no element uses it.
     pub node_map: Vec<Option<u32>>,
     /// Element in `data` of each model element.
     pub elem_map: Vec<u32>,
     pub warnings: Vec<String>,
+}
+
+/// Loads and constraints before the step, in terms of [`Analysis::data`]. They should be in
+/// equilibrium with the initial stress; the step then starts from there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preload {
+    /// In place of the field `external_force`.
+    pub external_force: Vec<f64>,
+    /// Dofs held in place.
+    pub fixed: Vec<usize>,
 }
 
 fn err<T>(m: String) -> Result<T> {
@@ -255,25 +330,29 @@ fn solid(
         (Law::Elastic { .. }, None, true) => {
             Solid::with_kinematics(shape, UpdatedLagrangian, StVenantKirchhoff::Spatial)
         }
+        (Law::HardeningSoil { .. }, None, _) => match nlgeom {
+            false => Ok(Solid::new(shape, HardeningSoil)),
+            true => Solid::with_kinematics(shape, UpdatedLagrangian, FiniteHardeningSoil),
+        },
         (Law::NeoHooke { .. }, None, _) => {
             Solid::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)
         }
     }
 }
 
-/// Add an element, unless it is there already, and return the kernels it needs.
-fn add_element(
-    plugins: &mut PluginManager,
-    element: Solid,
-    ty: ElementType,
-) -> Result<Vec<String>> {
-    let element = match ty {
-        ElementType::Hex8 => element,
-        ElementType::Hex8Reduced => element.reduced()?,
+/// The element with the integration and stress state of its type.
+fn finish_element(element: Solid, ty: ElementType) -> Result<Solid> {
+    match ty {
+        ElementType::Hex8 => Ok(element),
+        ElementType::Hex8Reduced => element.reduced(),
         ElementType::Solid {
             integration, state, ..
-        } => (element.with_integration(integration)?).with_stress_state(state)?,
-    };
+        } => (element.with_integration(integration)?).with_stress_state(state),
+    }
+}
+
+/// Add an element, unless it is there already, and return the kernels it needs.
+fn add_element(plugins: &mut PluginManager, element: Solid) -> Result<Vec<String>> {
     let plugin = SolidPlugin::from(element);
     let name = plugin.name().to_string();
     if plugins.kernel(&name).is_err() {
@@ -290,7 +369,11 @@ impl Model {
     pub fn is_unsymmetric(&self) -> bool {
         (self.sections.iter())
             .filter_map(|s| self.materials.get(&s.material))
-            .any(|m| m.voids.is_some() || matches!(m.plasticity, Some(Plasticity::MohrCoulomb(_))))
+            .any(|m| {
+                m.voids.is_some()
+                    || matches!(m.law, Some(Law::HardeningSoil { .. }))
+                    || matches!(m.plasticity, Some(Plasticity::MohrCoulomb(_)))
+            })
     }
 
     /// Create the global data, plugins and boundary conditions.
@@ -303,12 +386,15 @@ impl Model {
     ///   `hex8_ul_neo_hooke` with `nlgeom`, and `hex8r_...` for reduced
     ///   integration; `h20_...`, `h20r_...`, `q4i_ps_...` etc. for the other
     ///   elements, see [`solid`](crate::elements::solid). With plasticity they end
-    ///   in `_mises`, `_gtn`, `_johnson_cook` or `_mohr_coulomb` and come with their `_commit` kernel; the
+    ///   in `_mises`, `_gtn`, `_johnson_cook` or `_mohr_coulomb`, on hardening soil in
+    ///   `_hardening_soil`, and come with their `_commit` kernel; the
     ///   caller must run [`COMMIT_STATE`](crate::COMMIT_STATE) between increments.
     ///   `time_increment` is that of [`Increments::count`] increments. `stress` is the Cauchy stress in all of them, and
     ///   `von_mises` runs in the post-processing stage.
     /// * Gravity becomes consistent nodal forces in `external_force`. It is a
     ///   dead load on the reference mass, so this is exact for finite strain.
+    /// * The initial stress is in the history of the elements. The loads that hold it are in
+    ///   [`Analysis::geostatic`]; apply them first.
     pub fn build(&self) -> Result<Analysis> {
         let nlgeom = self.step.as_ref().is_some_and(|s| s.nlgeom);
         let dim = self.elem_types.first().map_or(3, |t| t.dim());
@@ -383,6 +469,7 @@ impl Model {
         let mut props = Vec::with_capacity(self.elements.len()); // E, nu, density, thickness
         let mut plastic = Vec::new(); // elements and their plasticity
         let mut porous = Vec::new(); // elements and their voids
+        let mut soils = Vec::new(); // elements, their formulation and parameters
         let points = (self.sections.iter())
             .filter_map(|s| match &self.materials.get(&s.material)?.plasticity {
                 Some(Plasticity::Mises(curve)) => Some(curve.len()),
@@ -399,7 +486,12 @@ impl Model {
             let Some(law) = mat.law else {
                 return err(format!("material '{name}' has no elastic behaviour"));
             };
-            let (Law::Elastic { young, poisson } | Law::NeoHooke { young, poisson }) = law;
+            let (young, poisson) = match law {
+                Law::Elastic { young, poisson } | Law::NeoHooke { young, poisson } => {
+                    (young, poisson)
+                }
+                Law::HardeningSoil { soil, .. } => (soil.eur, soil.poisson_ur),
+            };
             if matches!(law, Law::NeoHooke { .. }) && !nlgeom {
                 return err(format!(
                     "material '{name}': the neo-Hookean material needs finite strain (NLGEOM)"
@@ -463,6 +555,30 @@ impl Model {
                          incompatible modes fails beyond a few percent of strain"
                     ));
                 }
+                if let (
+                    Law::HardeningSoil { ocr, .. },
+                    ElementType::Solid {
+                        shape,
+                        integration,
+                        state,
+                    },
+                ) = (law, ty)
+                {
+                    if integration == Integration::Incompatible || state == StressState::PlaneStress
+                    {
+                        return err(format!(
+                            "material '{name}': hardening soil is not supported in plane stress or \
+                             with incompatible modes"
+                        ));
+                    }
+                    if (shape, integration) == (Shape::H20, Integration::Reduced) && ocr == 1.0 {
+                        warnings.push(format!(
+                            "material '{name}': C3D20R has modes without strain that normally \
+                             consolidated hardening soil (OCR = 1) does not hold. If the linear \
+                             solver fails, use C3D20 or C3D27R"
+                        ));
+                    }
+                }
                 let mut conn = Vec::new();
                 for &e in set {
                     let e = e as usize;
@@ -488,11 +604,15 @@ impl Model {
                     nlgeom,
                     points,
                 )?;
-                let kernels = add_element(&mut plugins, element, ty)?;
+                let element = finish_element(element, ty)?;
+                let kernels = add_element(&mut plugins, element.clone())?;
                 let mut kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
                 kernels.push("von_mises");
                 let elems = data.add_block(&s.elem_set, ty.num_nodes(), &conn, &kernels)?;
                 porous.extend(mat.voids.map(|v| (elems.clone(), v)));
+                if let Law::HardeningSoil { soil, ocr } = law {
+                    soils.push((elems.clone(), element, soil, ocr, name));
+                }
                 plastic.extend(plasticity.map(|p| (elems, p)));
             }
         }
@@ -503,6 +623,8 @@ impl Model {
         // material fields
         plugins.setup(&mut data)?;
         data.register_field(FieldSpec::element("density", 1))?;
+        data.register_field(FieldSpec::element("youngs_modulus", 1))?;
+        data.register_field(FieldSpec::element("poisson_ratio", 1))?;
         data.field_mut("youngs_modulus")?.data = props.iter().map(|p| p.0).collect();
         data.field_mut("poisson_ratio")?.data = props.iter().map(|p| p.1).collect();
         data.field_mut("density")?.data = props.iter().map(|p| p.2.unwrap_or(0.0)).collect();
@@ -530,6 +652,45 @@ impl Model {
             }
         }
 
+        // initial stress, by element of `data`
+        let mut initial: BTreeMap<usize, StressField> = BTreeMap::new();
+        for s in &self.initial_stress {
+            let to_data = s.elements.iter().map(|&e| elem_map[e as usize] as usize);
+            initial.extend(to_data.map(|e| (e, s.stress)));
+        }
+        for (elems, element, soil, ocr, name) in soils {
+            let in_material = |e: Error| Error::Mesh(format!("material '{name}': {e}"));
+            soil.apply(&mut data, elems.clone()).map_err(in_material)?;
+            for e in elems {
+                match initial.remove(&e) {
+                    Some(s) => soil
+                        .set_initial_stress(&mut data, &element, e..e + 1, ocr, |x| s.at(x, dim))
+                        .map_err(in_material)?,
+                    None if soil.cohesion == 0.0 || ocr != 1.0 => {
+                        return err(format!(
+                            "material '{name}': hardening soil without cohesion or with OCR needs \
+                             an initial stress (*INITIAL CONDITIONS, TYPE=STRESS)"
+                        ));
+                    }
+                    None => {}
+                }
+            }
+        }
+        if let Some((&e, _)) = initial.first_key_value() {
+            let label = elem_map.iter().position(|&m| m as usize == e);
+            return err(format!(
+                "element {} has an initial stress, which only hardening soil supports",
+                self.elem_labels[label.expect("every element is mapped")]
+            ));
+        }
+        if !self.initial_stress.is_empty() && self.geostatic.is_none() {
+            return err(
+                "an initial stress needs the loads that hold it, in a step with \
+                 *GEOSTATIC before the one with *STATIC"
+                    .into(),
+            );
+        }
+
         // loads
         let mut volumes = Vec::with_capacity(self.elements.len());
         for (e, nodes) in self.elements.iter().enumerate() {
@@ -544,9 +705,10 @@ impl Model {
                 }
             }
         }
-        let force = data.field_mut(names::EXTERNAL_FORCE)?;
-        if let Some(step) = &self.step {
-            for &(n, c, f) in &step.point_loads {
+        let num_dofs = data.num_dofs();
+        let forces = |point_loads: &[(u32, usize, f64)], gravity: &[Gravity]| {
+            let mut force = vec![0.0; num_dofs];
+            for &(n, c, f) in point_loads {
                 if c >= dim {
                     return err(format!(
                         "node {} carries a load in z, but the model is 2-D",
@@ -559,9 +721,9 @@ impl Model {
                         self.node_labels[n as usize]
                     ));
                 };
-                force.data[dim * m as usize + c] += f;
+                force[dim * m as usize + c] += f;
             }
-            for g in &step.gravity {
+            for g in gravity {
                 if g.acceleration[dim..].iter().any(|&a| a != 0.0) {
                     return err("gravity has a z component, but the model is 2-D".into());
                 }
@@ -586,12 +748,30 @@ impl Model {
                             _ => *v,
                         };
                         for c in 0..dim {
-                            force.data[dim * m + c] += rho * v * g.acceleration[c];
+                            force[dim * m + c] += rho * v * g.acceleration[c];
                         }
                     }
                 }
             }
+            Ok(force)
+        };
+        if let Some(step) = &self.step {
+            let force = forces(&step.point_loads, &step.gravity)?;
+            data.field_mut(names::EXTERNAL_FORCE)?.data = force;
         }
+        let geostatic = match &self.geostatic {
+            None => None,
+            Some(g) => {
+                let fixed: BTreeSet<usize> = (g.fixed.iter())
+                    .filter(|&&(_, c)| c < dim)
+                    .filter_map(|&(n, c)| Some(data.dof(node_map[n as usize]? as usize, c)))
+                    .collect();
+                Some(Preload {
+                    external_force: forces(&g.point_loads, &g.gravity)?,
+                    fixed: fixed.into_iter().collect(),
+                })
+            }
+        };
 
         let mut dropped = false;
         let prescribed = (self.constraints.iter())
@@ -608,6 +788,7 @@ impl Model {
             data,
             plugins,
             prescribed,
+            geostatic,
             node_map,
             elem_map,
             warnings,

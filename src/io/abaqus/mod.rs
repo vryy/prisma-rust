@@ -32,8 +32,11 @@
 //! | `*POROUS METAL PLASTICITY` | `RELATIVE DENSITY`; `q1`, `q2`, `q3`, one temperature; with an isotropic `*PLASTIC` for the matrix |
 //! | `*VOID NUCLEATION` | mean strain, standard deviation and volume fraction, after `*POROUS METAL PLASTICITY` |
 //! | `*POROUS FAILURE CRITERIA` | porosity at failure, critical porosity, after `*POROUS METAL PLASTICITY` |
+//! | `*HARDENING SOIL` | an extension, see [below](#hardening-soil) |
 //! | `*DENSITY` | one temperature |
 //! | `*BOUNDARY` | displacements and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
+//! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil only |
+//! | `*GEOSTATIC` | the procedure of a first step, before that with `*STATIC`: its loads act in full from the start and hold the initial stress |
 //! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM` |
 //! | `*CLOAD` | forces, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
@@ -60,6 +63,45 @@
 //! of revolution as second coordinate, `*CLOAD` is the total force on the
 //! ring, and `stress_zz` is the hoop stress.
 //!
+//! # Hardening soil
+//!
+//! Abaqus has no such material, so this keyword is an extension:
+//!
+//! ```text
+//! *HARDENING SOIL, OCR=1.
+//! c, phi, psi, E50, Eoed, Eur, nu_ur, m
+//! pref, K0, Rf
+//! ```
+//!
+//! These are the [`HardeningSoilParameters`], in this order, angles in degrees. It takes the
+//! place of `*ELASTIC`. `pref` is required, as it depends on the units. The defaults of
+//! blank fields are `Eoed = E50`, `Eur = 3 E50`, `nu_ur = 0.2`, `m = 0.5`,
+//! `K0 = 1 - sin(phi)` and `Rf = 0.9`; `OCR` is 1.
+//!
+//! The initial stress is given as in Abaqus, with tension positive, and needs a first step
+//! with the loads that hold it:
+//!
+//! ```text
+//! *INITIAL CONDITIONS, TYPE=STRESS, GEOSTATIC
+//! SOIL, -164., -8., -20., 0., 0.66
+//! *STEP
+//! *GEOSTATIC
+//! *DLOAD
+//! SOIL, GRAV, 9.81, 0., -1.
+//! *END STEP
+//! *STEP
+//! *STATIC
+//! ```
+//!
+//! The data line has the elements, vertical stress and height at two points, and the ratios
+//! of the horizontal stresses, the second by default like the first. The height is the
+//! second coordinate in 2-D and the third in 3-D. Without `GEOSTATIC` it has the elements and
+//! the stresses 11, 22, 33, 12, 13, 23.
+//!
+//! Loads and constraints of the first step stay in the second. There, a `*CLOAD` on the same
+//! degree of freedom and `GRAV` on the same element replace them, `OP=NEW` removes all, and
+//! the change is linear in time.
+//!
 //! # Conventions
 //!
 //! * Keywords, parameters and names are case-insensitive; names are stored in
@@ -76,13 +118,16 @@ mod writer;
 pub use writer::{to_text, write};
 
 use crate::elements::{Integration, Shape, StressState};
-use crate::error::Result;
-use crate::materials::{GtnParameters, JohnsonCookParameters, MohrCoulombParameters};
+use crate::error::{Error, Result};
+use crate::materials::{
+    GtnParameters, HardeningSoilParameters, JohnsonCookParameters, MohrCoulombParameters,
+};
 use crate::model::{
-    ElementType, Gravity, Increments, Law, Material, Model, Plasticity, Section, Step,
+    ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Material, Model, Plasticity,
+    Section, Step, StressField,
 };
 use reader::{Block, Line, Loc, Reader, name};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// Read a deck from a file.
@@ -190,9 +235,23 @@ struct Constraint {
     target: Target,
     comps: Vec<usize>,
     value: f64,
-    in_step: bool,
+    /// 0 for the initial conditions, then the number of the step.
+    step: usize,
     loc: Loc,
 }
+
+/// Loads as written in one step.
+#[derive(Default)]
+struct Loads {
+    points: Vec<(Target, usize, f64, Loc)>,
+    gravity: Vec<(Target, [f64; 3], Loc)>,
+    /// `OP=NEW` on `*CLOAD` and `*DLOAD`.
+    new_points: bool,
+    new_gravity: bool,
+}
+
+/// `(node, component)` to force, and acceleration of elements, of one step.
+type PointLoads = BTreeMap<(u32, usize), f64>;
 
 /// Sets, constraints and loads may refer to entities defined later in the
 /// deck, so labels are resolved once everything has been read.
@@ -210,11 +269,16 @@ struct Parser {
     /// Material that `*ELASTIC` etc. belong to.
     material: Option<String>,
     constraints: Vec<Constraint>,
-    point_loads: Vec<(Target, usize, f64, Loc)>,
-    gravity: Vec<(Target, [f64; 3], Loc)>,
+    /// Of the steps, the first of which may be geostatic.
+    loads: [Loads; 2],
+    initial_stress: Vec<(Target, StressField, Loc)>,
     /// `*STEP` that has not ended yet.
     open_step: Option<Loc>,
     has_static: bool,
+    /// The open step has `*GEOSTATIC`.
+    in_geostatic: bool,
+    /// A step with `*GEOSTATIC` has ended; whether it had `NLGEOM`.
+    geostatic: Option<bool>,
 }
 
 impl Parser {
@@ -247,6 +311,7 @@ impl Parser {
                 | "POROUS METAL PLASTICITY"
                 | "VOID NUCLEATION"
                 | "POROUS FAILURE CRITERIA"
+                | "HARDENING SOIL"
                 | "DENSITY"
         ) {
             self.material = None;
@@ -267,8 +332,10 @@ impl Parser {
             | "POROUS METAL PLASTICITY"
             | "VOID NUCLEATION"
             | "POROUS FAILURE CRITERIA"
+            | "HARDENING SOIL"
+            | "INITIAL CONDITIONS"
             | "DENSITY" => Some(false),
-            "STATIC" | "CLOAD" | "DLOAD" | "END STEP" => Some(true),
+            "STATIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "END STEP" => Some(true),
             _ => None,
         };
         match (step_option, self.open_step.is_some()) {
@@ -276,7 +343,8 @@ impl Parser {
             (Some(false), true) => return b.err("not allowed inside a *STEP"),
             _ => {}
         }
-        if self.model.step.is_some() && self.open_step.is_none() && kw != "STEP" {
+        let ended = self.model.step.is_some() || self.geostatic.is_some();
+        if ended && self.open_step.is_none() && kw != "STEP" {
             return b.err("not allowed after *END STEP");
         }
         match kw {
@@ -304,16 +372,23 @@ impl Parser {
             "POROUS METAL PLASTICITY" => self.porous_metal(b),
             "VOID NUCLEATION" => self.void_nucleation(b),
             "POROUS FAILURE CRITERIA" => self.porous_failure(b),
+            "HARDENING SOIL" => self.hardening_soil(b),
             "DENSITY" => self.density(b),
+            "INITIAL CONDITIONS" => self.initial_conditions(b),
             "BOUNDARY" => self.boundary(b),
             "STEP" => self.step(b),
             "STATIC" => self.static_(b),
+            "GEOSTATIC" => self.geostatic(b),
             "CLOAD" => self.cload(b),
             "DLOAD" => self.dload(b),
             "END STEP" => {
                 b.allow(&[])?;
                 b.no_data()?;
                 self.open_step = None;
+                if std::mem::take(&mut self.in_geostatic) {
+                    self.geostatic = self.model.step.take().map(|s| s.nlgeom);
+                    return Ok(());
+                }
                 match self.has_static {
                     true => Ok(()),
                     false => b.err("the step has no *STATIC procedure"),
@@ -791,6 +866,81 @@ impl Parser {
         Ok(())
     }
 
+    fn hardening_soil(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["OCR"])?;
+        let [l, l2] = b.data.as_slice() else {
+            return b.err(
+                "needs two data lines: c, phi, psi, E50, Eoed, Eur, nu_ur, m, and pref, K0, Rf",
+            );
+        };
+        let (f, f2) = (l.fields(8)?, l2.fields(3)?);
+        let [c, phi, psi, e50] = [0, 1, 2, 3].map(|i| l.real(&f, i, 0.0));
+        let usual = HardeningSoilParameters::new(c?, phi?, psi?, e50?);
+        let soil = HardeningSoilParameters {
+            eoed: l.real(&f, 4, usual.eoed)?,
+            eur: l.real(&f, 5, usual.eur)?,
+            poisson_ur: l.real(&f, 6, usual.poisson_ur)?,
+            power: l.real(&f, 7, usual.power)?,
+            reference_pressure: l2.real(&f2, 0, 0.0)?,
+            k0_nc: l2.real(&f2, 1, usual.k0_nc)?,
+            failure_ratio: l2.real(&f2, 2, usual.failure_ratio)?,
+            ..usual
+        };
+        if soil.reference_pressure <= 0.0 {
+            return l2.loc.err("the reference pressure must be positive");
+        }
+        if let Err(e) = soil.cap() {
+            return l.loc.err(e);
+        }
+        let ocr = match b.raw("OCR")? {
+            None => 1.0,
+            Some(s) => match s.parse::<f64>() {
+                Ok(v) if v >= 1.0 && v.is_finite() => v,
+                _ => return b.err(format!("OCR={s} must be a number, at least 1")),
+            },
+        };
+        self.warn(
+            "*HARDENING SOIL is an extension of Prisma. Abaqus and CalculiX do not read this file",
+        );
+        self.set_law(b, Law::HardeningSoil { soil, ocr })
+    }
+
+    fn initial_conditions(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["TYPE", "GEOSTATIC"])?;
+        let ty = b.require("TYPE")?;
+        if ty != "STRESS" {
+            return b.err(format!("TYPE={ty} is not supported, only STRESS"));
+        }
+        if b.data.is_empty() {
+            return b.err("the data line is missing");
+        }
+        for l in &b.data {
+            let f = l.fields(7)?;
+            let v = (1..7)
+                .map(|i| l.real(&f, i, 0.0))
+                .collect::<Result<Vec<_>>>()?;
+            let stress = match b.has("GEOSTATIC") {
+                false => StressField::Uniform([v[0], v[1], v[2], v[3], v[5], v[4]]),
+                true => {
+                    if f.get(5).is_none_or(|s| s.is_empty()) {
+                        return l
+                            .loc
+                            .err("needs a set, stress, height, stress, height and lateral ratio");
+                    }
+                    if v[1] == v[3] && v[0] != v[2] {
+                        return l.loc.err("two different stresses at the same height");
+                    }
+                    StressField::Layered {
+                        vertical: [(v[0], v[1]), (v[2], v[3])],
+                        lateral: [v[4], l.real(&f, 6, v[4])?],
+                    }
+                }
+            };
+            (self.initial_stress).push((target(l, f[0])?, stress, l.loc.clone()));
+        }
+        Ok(())
+    }
+
     fn density(&mut self, b: &Block) -> Result<()> {
         b.allow(&[])?;
         let l = b.one_line()?;
@@ -815,11 +965,15 @@ impl Parser {
             return b.err(format!("TYPE={t} is not supported"));
         }
         let in_step = self.open_step.is_some();
+        let step = if in_step { 1 + self.step_index() } else { 0 };
         if op_is_new(b)? {
+            if step == 2 {
+                return b.err("OP=NEW is not supported after a step with *GEOSTATIC");
+            }
             if !in_step {
                 return b.err("OP is only allowed inside a *STEP");
             }
-            self.constraints.retain(|c| c.in_step); // drop the initial conditions
+            self.constraints.retain(|c| c.step > 0); // drop the initial conditions
         }
         for l in &b.data {
             let f = l.fields(4)?;
@@ -870,7 +1024,7 @@ impl Parser {
                 target,
                 comps,
                 value,
-                in_step,
+                step,
                 loc: l.loc.clone(),
             });
         }
@@ -889,10 +1043,10 @@ impl Parser {
             return b.err("the previous step has no *END STEP");
         }
         if self.model.step.is_some() {
-            return b.err("only one step is supported");
+            return b.err("only one step is supported, and one with *GEOSTATIC before it");
         }
         let nlgeom = match b.has("NLGEOM") {
-            false => false,
+            false => self.geostatic.unwrap_or(false), // stays as it is
             true => match b.raw("NLGEOM").ok().flatten().map(name).as_deref() {
                 None | Some("YES") => true, // the bare parameter means YES
                 Some("NO") => false,
@@ -918,8 +1072,8 @@ impl Parser {
 
     fn static_(&mut self, b: &Block) -> Result<()> {
         b.allow(&[])?;
-        if std::mem::replace(&mut self.has_static, true) {
-            return b.err("given twice in the same step");
+        if std::mem::replace(&mut self.has_static, true) || self.in_geostatic {
+            return b.err("the step already has a procedure");
         }
         if b.data.is_empty() {
             return Ok(());
@@ -947,9 +1101,31 @@ impl Parser {
         Ok(())
     }
 
+    /// Loads that hold the initial stress. Times and tolerances have no meaning here: there
+    /// is one increment.
+    fn geostatic(&mut self, b: &Block) -> Result<()> {
+        b.allow(&[])?;
+        if self.has_static || std::mem::replace(&mut self.in_geostatic, true) {
+            return b.err("the step already has a procedure");
+        }
+        if self.geostatic.is_some() {
+            return b.err("only the first step can be geostatic");
+        }
+        match b.data.is_empty() {
+            true => Ok(()),
+            false => b.one_line()?.fields(4).map(|_| ()),
+        }
+    }
+
+    /// Of the open step.
+    fn step_index(&self) -> usize {
+        usize::from(self.geostatic.is_some())
+    }
+
     fn cload(&mut self, b: &Block) -> Result<()> {
         b.allow(&["OP"])?;
-        op_is_new(b)?; // no loads from earlier steps to remove
+        let step = self.step_index();
+        self.loads[step].new_points |= op_is_new(b)?;
         for l in &b.data {
             let f = l.fields(3)?;
             let target = target(l, f[0])?;
@@ -958,7 +1134,8 @@ impl Parser {
                 return l.loc.err(format!("solids have no degree of freedom {dof}"));
             }
             let value = l.real(&f, 2, 0.0)?;
-            self.point_loads
+            self.loads[step]
+                .points
                 .push((target, dof - 1, value, l.loc.clone()));
         }
         Ok(())
@@ -966,7 +1143,8 @@ impl Parser {
 
     fn dload(&mut self, b: &Block) -> Result<()> {
         b.allow(&["OP"])?;
-        op_is_new(b)?;
+        let step = self.step_index();
+        self.loads[step].new_gravity |= op_is_new(b)?;
         for l in &b.data {
             let f = l.fields(6)?;
             let target = match f[0] {
@@ -989,7 +1167,8 @@ impl Parser {
             if norm == 0.0 {
                 return l.loc.err("GRAV needs a direction");
             }
-            self.gravity
+            self.loads[step]
+                .gravity
                 .push((target, d.map(|c| g * c / norm), l.loc.clone()));
         }
         Ok(())
@@ -1000,6 +1179,11 @@ impl Parser {
     fn finish(mut self) -> Result<Model> {
         if let Some(loc) = &self.open_step {
             return loc.err("*STEP has no *END STEP");
+        }
+        if self.geostatic.is_some() && self.model.step.is_none() {
+            return Err(Error::Input(
+                "a step with *STATIC must follow the one with *GEOSTATIC".into(),
+            ));
         }
         for (nodes, loc) in self.elem_nodes.iter().zip(&self.elem_locs) {
             let mut idx = Vec::with_capacity(nodes.len());
@@ -1055,13 +1239,21 @@ impl Parser {
         let nodes = |t: &Target, loc: &Loc| resolve("node", t, &self.node_index, &node_sets, loc);
 
         // a step overrides the initial conditions; otherwise values must agree
-        let mut fixed: BTreeMap<(u32, usize), (f64, bool)> = BTreeMap::new();
-        self.constraints.sort_by_key(|c| c.in_step);
+        let mut fixed: BTreeMap<(u32, usize), (f64, usize)> = BTreeMap::new();
+        self.constraints.sort_by_key(|c| c.step);
+        let mut held = Vec::new(); // while the initial stress acts alone
         for c in &self.constraints {
+            if self.geostatic.is_some() && c.step == 1 && c.value != 0.0 {
+                return (c.loc)
+                    .err("only zero displacements are allowed in a step with *GEOSTATIC");
+            }
             for n in nodes(&c.target, &c.loc)? {
                 for &comp in &c.comps {
-                    let old = fixed.insert((n, comp), (c.value, c.in_step));
-                    if old.is_some_and(|(v, s)| s == c.in_step && v != c.value) {
+                    let old = fixed.insert((n, comp), (c.value, c.step));
+                    if c.step < 2 {
+                        held.push((n, comp));
+                    }
+                    if old.is_some_and(|(v, s)| s == c.step && v != c.value) {
                         return c.loc.err(format!(
                             "node {}, degree of freedom {} is prescribed twice with different values",
                             self.model.node_labels[n as usize],
@@ -1073,25 +1265,61 @@ impl Parser {
         }
         self.model.constraints = fixed.iter().map(|(&(n, c), &(v, _))| (n, c, v)).collect();
 
-        let mut loads: BTreeMap<(u32, usize), f64> = BTreeMap::new();
+        // The loads of an earlier step stay, unless they are replaced
         let mut repeated = false;
-        for (t, comp, value, loc) in &self.point_loads {
-            for n in nodes(t, loc)? {
-                let f = loads.entry((n, *comp));
-                repeated |= matches!(f, std::collections::btree_map::Entry::Occupied(_));
-                *f.or_default() += value;
+        let mut points = PointLoads::new();
+        let mut gravity: Vec<Gravity> = Vec::new();
+        let steps = 1 + usize::from(self.geostatic.is_some());
+        for (i, loads) in self.loads[..steps].iter().enumerate() {
+            let mut own = PointLoads::new();
+            for (t, comp, value, loc) in &loads.points {
+                for n in nodes(t, loc)? {
+                    let f = own.entry((n, *comp));
+                    repeated |= matches!(f, std::collections::btree_map::Entry::Occupied(_));
+                    *f.or_default() += value;
+                }
+            }
+            if loads.new_points {
+                points.clear();
+            }
+            points.extend(own);
+
+            let mut own = Vec::new();
+            for (t, acceleration, loc) in &loads.gravity {
+                own.push(Gravity {
+                    elements: resolve("element", t, &self.elem_index, &elem_sets, loc)?,
+                    acceleration: *acceleration,
+                });
+            }
+            if loads.new_gravity {
+                gravity.clear();
+            }
+            let replaced: HashSet<u32> = own.iter().flat_map(|g| g.elements.clone()).collect();
+            for g in &mut gravity {
+                g.elements.retain(|e| !replaced.contains(e));
+            }
+            gravity.retain(|g| !g.elements.is_empty());
+            gravity.extend(own);
+
+            let point_loads = points.iter().map(|(&(n, c), &f)| (n, c, f)).collect();
+            if i + 1 < steps {
+                held.sort_unstable();
+                held.dedup();
+                self.model.geostatic = Some(Geostatic {
+                    point_loads,
+                    gravity: gravity.clone(),
+                    fixed: std::mem::take(&mut held),
+                });
+            } else if let Some(step) = &mut self.model.step {
+                step.point_loads = point_loads;
+                step.gravity = gravity.clone();
             }
         }
-        let mut gravity = Vec::new();
-        for (t, acceleration, loc) in &self.gravity {
-            gravity.push(Gravity {
+        for (t, stress, loc) in &self.initial_stress {
+            self.model.initial_stress.push(InitialStress {
                 elements: resolve("element", t, &self.elem_index, &elem_sets, loc)?,
-                acceleration: *acceleration,
+                stress: *stress,
             });
-        }
-        if let Some(step) = &mut self.model.step {
-            step.point_loads = loads.iter().map(|(&(n, c), &f)| (n, c, f)).collect();
-            step.gravity = gravity;
         }
         if repeated {
             self.warn("*CLOAD: some nodes are loaded more than once; the forces are added");

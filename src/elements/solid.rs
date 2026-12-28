@@ -584,6 +584,7 @@ fn max_abs(v: &[f64]) -> f64 {
 const VOIGT: [[usize; 3]; 3] = [[0, 3, 5], [3, 1, 4], [5, 4, 2]];
 
 /// Kinematics and law of an element, known to be compatible.
+#[derive(Clone)]
 struct Formulation {
     pub kin: Arc<dyn Kinematics>,
     pub law: Arc<dyn ConstitutiveLaw>,
@@ -951,6 +952,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
 }
 
 /// An integration point and the shape functions there.
+#[derive(Clone)]
 struct Point {
     xi: [f64; 3],
     weight: f64,
@@ -1040,6 +1042,7 @@ fn add_gamma_stabilization(
 }
 
 /// Hourglass control of a reduced element.
+#[derive(Clone)]
 struct Hourglass {
     coefficient: f64,
     /// Points of full integration.
@@ -1089,6 +1092,7 @@ impl Hourglass {
 
 /// Solid element of a given shape, kinematics and constitutive law; see the
 /// [module docs](self).
+#[derive(Clone)]
 pub struct Solid {
     name: String,
     /// End of the name: `<law>` or `<kinematics>_<law>`.
@@ -1297,6 +1301,19 @@ impl Solid {
     }
     pub fn shape(&self) -> Shape {
         self.shape
+    }
+    /// Undeformed positions of the points of element `e` at which the law is evaluated, in
+    /// the order of its history. Coordinates that the model does not have are zero.
+    pub fn integration_points(&self, data: &GlobalData, e: usize) -> Vec<[f64; 3]> {
+        let nodes = data.element_nodes(e);
+        let at = |p: &Point, c: usize| -> f64 {
+            let x = nodes.iter().map(|&n| data.coords().get(n as usize, c));
+            x.zip(&p.n).map(|(x, n)| x * n).sum()
+        };
+        let dim = self.shape.dim();
+        (self.points.iter())
+            .map(|p| [0, 1, 2].map(|c| if c < dim { at(p, c) } else { 0.0 }))
+            .collect()
     }
     /// The kernel that commits the history, if there is any.
     fn commit_kernel(&self) -> Option<CommitState> {
