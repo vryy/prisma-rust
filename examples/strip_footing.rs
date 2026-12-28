@@ -23,7 +23,7 @@
 //! prescribed, not its load, because `K` is singular at failure. An increment that does
 //! not converge is halved.
 //!
-//! **Finite strain** (`--finite-strain`). The solutions above are for small strain: failure
+//! **Finite strain** (`--updated-lagrangian` or `--total-lagrangian`). The solutions above are for small strain: failure
 //! means that the pressure stays constant. With large deformation it does not, because
 //! the footing sinks into the soil and pushes up the ground beside it. Use a larger
 //! `--settlement` to see the difference. The pressure refers to the undeformed area.
@@ -47,7 +47,7 @@
 //! | `--young <kPa>` | Young's modulus | 50000 |
 //! | `--shape <name>` | shape functions, see below | `q8r` |
 //! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60 |
-//! | `--finite-strain` | large deformation: updated Lagrangian, `NLGEOM` in Abaqus | small strain |
+//! | `--small-strain`, `--updated-lagrangian`, `--total-lagrangian` | the last two are for large deformation, `NLGEOM` in Abaqus, and give the same pressure; `stress` is the Cauchy or the second Piola-Kirchhoff stress | small strain |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
 //! | `--inp <file>` | only write the model as an Abaqus input file | |
@@ -65,8 +65,11 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/lagrangian.rs"]
+mod lagrangian;
 
 use amg_pcg::Solver;
+use lagrangian::Strain;
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
@@ -93,7 +96,7 @@ const OPTIONS: [&str; 10] = [
     "--settlement",
     "--steps",
 ];
-const FLAGS: [&str; 5] = ["--finite-strain", "--rough", "--amg", "--f32", "--cpu"];
+const FLAGS: [&str; 4] = ["--rough", "--amg", "--f32", "--cpu"];
 /// Every cell is larger than its neighbour by this factor, away from the footing.
 const GROWTH: f64 = 1.12;
 /// An increment is halved at most this often.
@@ -106,7 +109,7 @@ fn arguments() -> Result<usize> {
     while let Some(a) = args.next() {
         if OPTIONS.contains(&a.as_str()) {
             args.next();
-        } else if !FLAGS.contains(&a.as_str()) {
+        } else if !FLAGS.contains(&a.as_str()) && !Strain::FLAGS.contains(&a.as_str()) {
             cells = (a.parse().ok().filter(|&n| n > 0))
                 .ok_or_else(|| Error::Input(format!("unknown argument '{a}'")))?;
         }
@@ -125,7 +128,7 @@ fn option(name: &str, default: f64) -> Result<f64> {
     (value.filter(|v| *v >= 0.0))
         .ok_or_else(|| Error::Input(format!("{name} needs a number that is not negative")))
 }
-fn element() -> Result<(Solid, Shape)> {
+fn element(strain: Strain) -> Result<(Solid, Shape)> {
     let mut args = std::env::args().skip_while(|a| a != "--shape");
     let name = match args.next() {
         None => "q8r".to_string(),
@@ -143,9 +146,9 @@ fn element() -> Result<(Solid, Shape)> {
         "t10" => Shape::T10,
         _ => return Err(Error::Input(format!("--shape: unknown element '{name}'"))),
     };
-    let e = match flag("--finite-strain") {
-        false => Solid::new(shape, MohrCoulomb),
-        true => Solid::with_kinematics(shape, UpdatedLagrangian, FiniteMohrCoulomb)?,
+    let e = match strain.is_small() {
+        true => strain.solid(shape, MohrCoulomb)?,
+        false => strain.solid(shape, FiniteMohrCoulomb)?,
     };
     let e = match &name[base.len()..] {
         "" => e,
@@ -158,7 +161,8 @@ fn element() -> Result<(Solid, Shape)> {
 /// Abaqus' name of the element.
 fn abaqus_type(kernel: &str) -> Result<&'static str> {
     let name = kernel.trim_end_matches("_mohr_coulomb");
-    Ok(match name.trim_end_matches("_ul") {
+    let name = name.trim_end_matches("_ul").trim_end_matches("_tl");
+    Ok(match name {
         "q4" => "CPE4",
         "q8" => "CPE8",
         "q8r" => "CPE8R",
@@ -175,6 +179,7 @@ fn abaqus_type(kernel: &str) -> Result<&'static str> {
 struct Deck<'a> {
     data: &'a GlobalData,
     element: &'a str,
+    strain: Strain,
     soil: MohrCoulombParameters,
     young: f64,
     poisson: f64,
@@ -243,7 +248,7 @@ impl std::fmt::Display for Deck<'_> {
             writeln!(f, "FIX{c}, {c}, {c}")?;
         }
         // the stiffness is unsymmetric
-        let nlgeom = if flag("--finite-strain") { "YES" } else { "NO" };
+        let nlgeom = if self.strain.is_small() { "NO" } else { "YES" };
         writeln!(f, "*STEP, NLGEOM={nlgeom}, INC=10000, UNSYMM=YES")?;
         let size = 1.0 / self.steps;
         // CalculiX reads at most 20 characters
@@ -281,6 +286,7 @@ fn prandtl(c: f64, tan_phi: f64) -> f64 {
 }
 
 fn main() -> Result<()> {
+    let strain = Strain::from_args(&[Strain::Small, Strain::Updated, Strain::Total])?;
     let n = arguments()?;
     let soil = MohrCoulombParameters {
         cohesion: option("--cohesion", 10.0)?,
@@ -300,7 +306,7 @@ fn main() -> Result<()> {
     }
 
     // mesh: box with unit cells, then moved to the graded positions
-    let (element, shape) = element()?;
+    let (element, shape) = element(strain)?;
     let dim = shape.dim();
     let size = 0.5 * WIDTH / n as f64;
     let mut xs: Vec<f64> = (0..n).map(|i| i as f64 * size).collect();
@@ -364,6 +370,7 @@ fn main() -> Result<()> {
         let deck = Deck {
             data: &data,
             element: abaqus_type(&kernel)?,
+            strain,
             soil,
             young,
             poisson,
@@ -429,14 +436,7 @@ fn main() -> Result<()> {
             "nonassociated"
         }
     );
-    println!(
-        "strain    : {}",
-        if flag("--finite-strain") {
-            "finite (updated Lagrangian)"
-        } else {
-            "small"
-        }
-    );
+    println!("strain    : {}", strain.describe());
     println!(
         "footing   : {WIDTH} m wide, rigid, {}",
         if flag("--rough") { "rough" } else { "smooth" }

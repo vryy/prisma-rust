@@ -1,6 +1,7 @@
 //! Finite strain for isotropic plasticity that is formulated in principal
 //! logarithmic strains, shared by the laws that support it. For
-//! [`UpdatedLagrangian`](crate::UpdatedLagrangian).
+//! [`UpdatedLagrangian`](crate::UpdatedLagrangian), and with
+//! [`PullBack`](crate::materials::PullBack) for [`TotalLagrangian`](crate::TotalLagrangian).
 //!
 //! The deformation gradient splits as `F = F_e F_p` (Simo, CMAME 99, 1992). The
 //! elastic law relates the Kirchhoff stress `tau = J sigma` to the logarithmic

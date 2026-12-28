@@ -347,7 +347,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 ```
 
 * **Commit** after every converged increment, otherwise the next one starts without the plastic strain. Read stresses before that: with a rate-dependent material an assembly after the commit is already the start of the next increment.
-* **Finite strain** is multiplicative plasticity, `F = F_e F_p`, with logarithmic elastic strain, for `UpdatedLagrangian`. Any rotation and plastic strain are allowed, and the hardening curve is that of true stress (Kirchhoff, equal to Cauchy up to the elastic volume change) over logarithmic plastic strain. `TotalLagrangian` is not supported.
+* **Finite strain** is multiplicative plasticity, `F = F_e F_p`, with logarithmic elastic strain, for `UpdatedLagrangian`, or with [`PullBack`](#plasticity-in-the-total-lagrangian-formulation) for `TotalLagrangian`. Any rotation and plastic strain are allowed, and the hardening curve is that of true stress (Kirchhoff, equal to Cauchy up to the elastic volume change) over logarithmic plastic strain.
 * **Locking.** Plastic flow keeps the volume, so `Hex8`, `Q4` and `T4` with full integration are much too stiff. Use `Hex8::reduced`, reduced Q8 or H20, or incompatible modes. The last can fail where the strain concentrates, as in a neck, also with small increments: they solve for their modes from zero every time, which then no longer converges.
 * **Rate** (`C`) needs the time increment in the global field `time_increment`. At zero, the default, or below the reference rate, the rate has no effect.
 * **Temperature** is the element field `temperature` plus the rise by plastic work, `ρ c dT = β σ dp`, with the element fields `density`, `specific_heat` and `inelastic_heat_fraction` (β, default 0: no heating). There is no heat conduction. The rise acts from the next increment on.
@@ -368,6 +368,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 | 14.0 mm | 22.50 kN | 22.80 kN | 0.3490 | 0.3508 |
 
 * **Shapes:** `--shape` takes `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `q4`, `hex8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
+* **Finite strain** is the default, as `--updated-lagrangian`; `--total-lagrangian` gives the same results. Also in `upsetting`.
 * **Small strain:** `--small-strain`, also in `upsetting`. The bar then does not neck, because the equilibrium ignores that it becomes thinner. The force agrees with a 1-D bar to 0.03 %.
 * **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
 * **Other materials:** `--mises` is the default. `--johnson-cook` takes the 4340 steel of `upsetting`, with `--rate` (default 1000 1/s) and `--isothermal`: the largest force is 133.4 kN at 2.66 mm (Considère 132.4 kN), and at 14 mm the neck is 597 K warmer. `--gtn` adds voids, see [below](#ductile-fracture-gursontvergaardneedleman).
@@ -488,7 +489,7 @@ Parameters, solver and limits are those above. Input files with `*MOHR COULOMB` 
 * **Yield** is checked for the Cauchy stress, so `c` is a true stress also when the soil has dilated. (Metals keep their volume; their law uses the Kirchhoff stress.) `K` is therefore slightly unsymmetric even for `ψ = φ`.
 * **Dilation never ends**, as there is no critical state. At large strain use a small `ψ`.
 
-`strip_footing --finite-strain` runs the example with it. The pressure then has no limit: the footing sinks in and pushes up the ground beside it, which has to be moved as well. Pressure / Prandtl for `φ = 20°`, `q8r`:
+`strip_footing --updated-lagrangian` runs the example with it, and `--total-lagrangian` gives the same pressure. The pressure then has no limit: the footing sinks in and pushes up the ground beside it, which has to be moved as well. Pressure / Prandtl for `φ = 20°`, `q8r`:
 
 | cells | `ψ` | settlement | small strain | finite strain |
 |---|---|---|---|---|
@@ -569,6 +570,21 @@ plugins.add(Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?
 ```
 
 The two are the same model and give the same `K` and `R`; pick by the stress you want. `StVenantKirchhoff::{Material, Spatial}` is linear elasticity for large rotations and works the same way (`hex8_tl_svk`, `hex8_ul_svk`); it is meant for small strains and gives no resistance to an element being inverted. `NeoHookean` reads `youngs_modulus` and `poisson_ratio` like `LinearElastic`, and reduces to it at small strain.
+
+#### Plasticity in the total Lagrangian formulation
+
+[Metal plasticity](#metal-plasticity), [`Gtn`](#ductile-fracture-gursontvergaardneedleman) and [`FiniteMohrCoulomb`](#mohrcoulomb-in-finite-strain) are written for `UpdatedLagrangian`. `PullBack` makes them, or any other law for it, work with `TotalLagrangian`:
+
+```rust
+let law = PullBack(MetalPlasticity::finite_strain(JohnsonCook));
+plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;                    // "hex8_tl_johnson_cook"
+```
+
+`K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
+
+The examples with finite strain (`cantilever_finite_strain`, `necking`, `upsetting`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`.
+
+#### Notes
 
 * **Solving.** The problem is nonlinear; see [Nonlinear statics](#nonlinear-statics). `examples/cantilever_finite_strain.rs` adds adaptive load steps. `coords` stays the undeformed mesh throughout.
 * **`stress` output** is the second Piola–Kirchhoff stress with `TotalLagrangian` and the Cauchy stress with `UpdatedLagrangian`. Use `UpdatedLagrangian` if you want a meaningful `von_mises`.
@@ -949,15 +965,15 @@ cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
-cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--shape, --f64, --tl, --cpu-solve, --no-line-search, --one-step)
-cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --finite-strain or --small-strain, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
+cargo run --release --example cantilever_finite_strain  # large bending, Newton with adaptive load steps and AMG-PCG on the GPU (--updated-lagrangian or --total-lagrangian, --shape, --f64, --cpu-solve, --no-line-search, --one-step)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--porosity, --nucleation, --no-coalescence, --no-voids, --amg)
-cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--shape, --small-strain, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
-cargo run --release --example strip_footing        # bearing capacity of soil, Mohr-Coulomb, against Prandtl (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --finite-strain, --rough, --amg, --inp, --f32, --cpu)
-cargo run --release --example snap_through         # slender frame, arc-length method (elements per bar, --rise, --step, --cpu, --minres, --vtk)
-cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; elements per edge, --step, --cpu, --minres, --vtk)
-cargo run --release --example snap_back            # Lee's frame, arc-length method (elements per bar, --step, --cpu, --minres, --vtk)
+cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--updated-lagrangian, --total-lagrangian or --small-strain, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
+cargo run --release --example strip_footing        # bearing capacity of soil, Mohr-Coulomb, against Prandtl (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --small-strain, --updated-lagrangian or --total-lagrangian, --rough, --amg, --inp, --f32, --cpu)
+cargo run --release --example snap_through         # slender frame, arc-length method (elements per bar, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
+cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; elements per edge, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
+cargo run --release --example snap_back            # Lee's frame, arc-length method (elements per bar, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock
@@ -1272,6 +1288,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Metal plasticity (`tests/plasticity_tests.rs`, `tests/inp_model_tests.rs`) | uniaxial tension, unloading and reversal along the hardening curve (1e-9), in finite strain up to twice the length; Johnson–Cook with rate, temperature and heating against the closed form; K matches finite differences of R for five kinds of elements, both laws, small and finite strain, from an existing history; finite strain is objective, keeps the plastic volume (1e-12) and reduces to small strain; GPU matches CPU including history (1e-12 in f64; in f32 1e-6, in plane stress 2e-4). `C3D20R` beam beyond yield: displacements within 2e-6 of CalculiX 2.21 in small strain, and within 2e-3 with `NLGEOM`, where its elastic law differs. Johnson–Cook has no counterpart in CalculiX 2.21; without rate and temperature it matches a `*PLASTIC` table there |
 | Metals with voids, GTN (`tests/gurson_tests.rs`) | 3,000 strains for each of five sets of parameters: yield condition, flow rule, plastic work, growth and nucleation checked independently of the solution; tangent against finite differences (2e-5); hydrostatic tension against the closed form (1e-10); equal to von Mises plasticity without voids; residual strength; finite strain: small strain limit, rotation, Cauchy stress on the yield surface, plastic volume `(1 − f₀)/(1 − f)`; K matches finite differences of R for five kinds of elements; GPU matches CPU including history (1e-3 required, about 1e-6 found in f32; 1e-9 in f64) |
 | Mohr–Coulomb (`tests/mohr_coulomb_tests.rs`) | 4,000 strains for each of four soils, in all parts of the yield surface: yield condition and flow rule; tangent against finite differences (1e-8), symmetric for associated flow only; stress continuous and isotropic; strength and dilation in triaxial compression and extension against the closed form; K matches finite differences of R for six kinds of elements; GPU matches CPU including history (1e-4 in f32, 1e-13 in f64). Force on the strip footing within 1e-5 of CalculiX 2.21 for a load in one increment (`tests/inp_model_tests.rs`); with several, CalculiX does not carry the plastic strain along. Finite strain: small strain limit; Cauchy stress on the yield surface and rotation from a history at large deformation; triaxial compression to 60 % of the height against the closed form; K for six kinds of elements and GPU against CPU as above |
+| Plasticity, total Lagrangian (`tests/pull_back_tests.rs`) | same K, R and history as updated Lagrangian (1e-9 required, about 1e-15 found) for von Mises, Johnson–Cook, GTN and Mohr–Coulomb in six kinds of elements, from an existing history; stress is the second Piola–Kirchhoff stress; GPU matches CPU (1e-3 required, about 1e-6 found in f32; 1e-9 in f64) |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
 | Reduced integration, St. Venant-Kirchhoff (`tests/hex8r_tests.rs`) | exactly 6 zero-energy modes with hourglass control, 18 without; homogeneous deformation of a distorted mesh exact; invariant under rigid rotation; K matches finite differences of R; GPU matches CPU. Both elements within 2e-6 of CalculiX 2.21 for a cantilever that bends by up to 0.8 L (with CalculiX's hourglass coefficient) |

@@ -306,7 +306,7 @@ fn strip_footing() {
     let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();
     assert!(vtk.contains("reaction_force"));
 
-    // the example with --finite-strain
+    // the example with --updated-lagrangian
     let finite = deck.replace("NLGEOM=NO", "NLGEOM=YES");
     std::fs::write(dir.join("d.inp"), finite).unwrap();
     for args in [&["-i", "d.inp", "--cpu"][..], &["-i", "d.inp"]] {

@@ -21,7 +21,8 @@
 //! centre moves up again while the load falls, even below zero.
 //!
 //! A quarter of the roof is modelled with one layer of 27-node hexahedra, with finite
-//! rotation (total Lagrangian, St. Venant-Kirchhoff). The hinges are at mid-surface.
+//! rotation (St. Venant-Kirchhoff; total Lagrangian, or with `--updated-lagrangian`
+//! updated Lagrangian, which gives the same path). The hinges are at mid-surface.
 //!
 //! [1] Sabir and Lock, The application of finite elements to the large deflection
 //!     geometrically nonlinear behaviour of cylindrical shells, (1972)
@@ -29,7 +30,7 @@
 //!     shells, (2004)
 //!
 //! Run: `cargo run --release --example cylindrical_roof [elements per edge]
-//! [--thickness <mm>] [--step <first load>] [--cpu] [--minres] [--vtk]`
+//! [--thickness <mm>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk]`
 //!
 //! Writes `target/cylindrical_roof/path.csv`, with the load and the deflection of the centre,
 //! and `path.vtk`, or with `--vtk` a file for every step.
@@ -40,7 +41,6 @@ mod path;
 use path::{Args, follow};
 use prisma::arc_length::ArcLengthOptions;
 use prisma::elements::{Shape, SolidPlugin};
-use prisma::materials::StVenantKirchhoff;
 use prisma::*;
 
 const RADIUS: f64 = 2540.0;
@@ -87,8 +87,7 @@ fn main() -> Result<()> {
     }
     let centre = centre.expect("node at the centre");
 
-    let plugin =
-        SolidPlugin::with_kinematics(Shape::H27, TotalLagrangian, StVenantKirchhoff::Material)?;
+    let plugin = SolidPlugin::from(args.solid(Shape::H27)?);
     let kernel = plugin.name().to_string();
     let mut plugins = PluginManager::new();
     plugins.add(plugin)?;

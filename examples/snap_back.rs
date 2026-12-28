@@ -18,8 +18,9 @@
 //! under the force goes *back up* while the force falls. Neither load control nor
 //! displacement control gets past that, but the arc-length method does.
 //!
-//! The mesh has 8-node elements in plane stress, with finite rotation (total Lagrangian,
-//! St. Venant-Kirchhoff). For comparison the program prints the limit points of a
+//! The mesh has 8-node elements in plane stress, with finite rotation (St.
+//! Venant-Kirchhoff; total Lagrangian, or with `--updated-lagrangian` updated Lagrangian,
+//! which gives the same path). For comparison the program prints the limit points of a
 //! geometrically exact beam. They come from integrating the beam's differential equations
 //! numerically, independent of this library.
 //!
@@ -28,7 +29,7 @@
 //!     nonlinear FE analysis, (1986)
 //!
 //! Run: `cargo run --release --example snap_back [elements per bar, a multiple of 5]
-//! [--step <first load>] [--cpu] [--minres] [--vtk]`
+//! [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk]`
 //!
 //! Prints down as y (factor: -1) displacement of the loading point, and right as x (factor: 1)
 //! displacement of the point at x = LEN + LOAD_AT and HEIGHT / 2.0
@@ -41,8 +42,7 @@ mod path;
 
 use path::{Args, follow};
 use prisma::arc_length::ArcLengthOptions;
-use prisma::elements::{Shape, Solid, SolidPlugin};
-use prisma::materials::StVenantKirchhoff;
+use prisma::elements::{Shape, SolidPlugin};
 use prisma::*;
 
 const LEN: f64 = 120.0;
@@ -89,8 +89,7 @@ fn main() -> Result<()> {
             false => ((s - LEN) * scale - d, LEN + d),
         };
     }
-    let solid = Solid::with_kinematics(Shape::Q8, TotalLagrangian, StVenantKirchhoff::Material)?;
-    let plugin = SolidPlugin::from(solid.plane_stress()?);
+    let plugin = SolidPlugin::from(args.solid(Shape::Q8)?.plane_stress()?);
     let kernel = plugin.name().to_string();
     let mut plugins = PluginManager::new();
     plugins.add(plugin)?;

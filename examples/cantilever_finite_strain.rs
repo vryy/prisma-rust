@@ -26,23 +26,26 @@
 //! inextensible beam without shear. This beam also stretches and shears, so at
 //! full load it deflects 1 to 2 % further.
 //!
-//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--shape <name>] [--f64] [--tl] [--cpu-solve] [--no-line-search] [--one-step]`
+//! Run: `cargo run --release --example cantilever_finite_strain [nx ny nz] [--shape <name>] [--f64] [--updated-lagrangian | --total-lagrangian] [--cpu-solve] [--no-line-search] [--one-step]`
 //!
 //! `--shape` is `hex8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
 //! `q4`, `q8`, `q9`; `hex8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
 //! integration. `nx ny nz` are cells along the length, width and height; a cell
 //! has six tetrahedra, and 2-D ignores `ny`.
 //!
-//! `--tl` uses the total instead of the updated Lagrangian formulation. The
-//! results are the same, but `stress` is then the second Piola-Kirchhoff
+//! `--total-lagrangian` uses the total instead of the updated Lagrangian formulation,
+//! which is the default (`--updated-lagrangian`). The results are the same, but `stress` is then the second Piola-Kirchhoff
 //! stress, so von Mises is left out.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
 mod common;
+#[path = "common/lagrangian.rs"]
+mod lagrangian;
 
 use amg_pcg::Solver;
 use common::Element;
+use lagrangian::Strain;
 use prisma::elements::{Hex8, Shape, Solid};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::NeoHookean;
@@ -136,7 +139,7 @@ fn end_face(data: &GlobalData, element: Element, cells: [usize; 3]) -> Vec<(usiz
 
 fn main() -> Result<()> {
     let flag = |name: &str| std::env::args().any(|a| a == name);
-    let total = flag("--tl");
+    let total = Strain::from_args(&[Strain::Updated, Strain::Total])? == Strain::Total;
     let gpu_solve = !flag("--cpu-solve");
     let line_search = match flag("--no-line-search") {
         true => LineSearch::Never,
@@ -174,7 +177,9 @@ fn main() -> Result<()> {
     let (coords, conn) = element.mesh(cells, [LEN, WIDTH, HEIGHT]);
     let mut data = GlobalData::new(dim, dim, coords)?;
     data.add_block("beam", element.num_nodes(), &conn, &kernels)?;
-    plugins.add(plugins::VonMisesPlugin)?;
+    if !total {
+        plugins.add(plugins::VonMisesPlugin)?;
+    }
     plugins.setup(&mut data)?;
     data.field_mut("youngs_modulus")?.fill(YOUNG);
     data.field_mut("poisson_ratio")?.fill(POISSON);
