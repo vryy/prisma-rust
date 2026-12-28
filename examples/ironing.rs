@@ -12,56 +12,96 @@
 //!    ////////////////
 //! ```
 //!
-//! This is the ironing problem of Puso and Laursen (2004). The materials, the distances and
-//! how the die is held **are written from memory and have not been compared with the paper**.
-//! They are constants at the top of the code. There are no units; where the output says mm,
+//! This is the ironing problem of Puso and Laursen (2004). The elastic
+//! constants, the distances and how the die is held **are written from memory and have not
+//! been compared with the paper**. They are constants at the top of the code. There are no units; where the output says mm,
 //! it means the unit of length.
 //!
 //! The die is centred on the width of the slab all the way, and its way is centred on the
 //! length. It is wider than the slab and thin enough to bend: its lowest line sinks less
 //! than its edges.
 //!
-//! Both bodies are neo-Hookean in the updated Lagrangian formulation. The bottom of the slab
-//! is clamped, and the two upper edges of the die move as given. The plane `y = 0` is a symmetry
-//! plane, so one half of both bodies is meshed. The meshes do not match. Forces are those of
-//! the whole die.
+//! Both bodies are meshed in full, with meshes that do not match. The bottom of the slab is
+//! clamped, and the two upper edges of the die move as given.
 //!
-//! Run: `cargo run --release --example ironing [refinement] [--friction <mu>]
+//! The nodes in the middle plane `y = 0` do not move along y, which keeps the die and the slab
+//! centred. In the centred solution this takes no force, but that solution is not stable: pressed
+//! by more than about 1.2 without friction, the slab would escape to one side and tilt the
+//! die, and `K` would not be positive definite.
+//!
+//! Run: `cargo run --release --example ironing [refinement] [--die <material>]
+//! [--block <material>] [--finite-strain | --small-strain] [--friction <mu>]
 //! [--press <distance>] [--slide <distance>] [--steps <pressing> <sliding>]
-//! [--shape h8|t4] [--out <folder>] [--cpu]`
+//! [--speed <speed>] [--shape <element>] [--out <folder>] [--cpu]`
 //!
 //! * `refinement` (default 1) multiplies the number of elements in each direction.
 //! * `--friction <mu>` turns friction on. Without it, or with 0, there is none.
-//! * `--steps <pressing> <sliding>`: number of load steps of each part (default 7 20). A step
+//! * `--steps <pressing> <sliding>`: number of load steps of each part (default 7 10). A step
 //!   that does not converge is cut into halves.
-//! * `--shape`: hexahedra (default) or tetrahedra for the slab. The die always has hexahedra
-//!   with incompatible modes, because others are much too stiff in bending when so thin.
+//! * `--shape`: element of the slab. `h8` (hexahedra, default if it is linear), `h8r`
+//!   (one integration point and hourglass control, default if it is plastic, because the
+//!   others are too stiff in plastic flow), `h8i` (incompatible modes) or `t4`
+//!   (tetrahedra). The die has two layers of `h8i` if it is linear, because `h8` is much too
+//!   stiff in bending when so thin. If it is plastic, `h8i` can fail, and it has four layers
+//!   of `h8r`; PCG then needs about three times as many iterations.
 //!
-//! The slab is the slave surface, as the softer body. Assembly and
-//! linear solver run on the GPU in f64. Without a GPU that has f64, or with `--cpu`, the CPU
-//! does both.
+//! The slab is the slave surface, as the softer body. Assembly and linear solver run on the
+//! GPU in f64. Without a GPU that has f64, or with `--cpu`, the CPU does both.
+//!
+//! # Materials
+//!
+//! `--die` and `--block` (or `--slab`) take the name of a law, and after a colon those
+//! constants that are not the default:
+//!
+//! ```text
+//! --die linear:E=2000 --block mises:E=1,nu=0.3,yield=0.2,H=0.05
+//! --block johnson-cook:A=0.1,B=0.2,n=0.4,C=0.05,rate0=0.1 --speed 1
+//! ```
+//!
+//! | law | constants and defaults |
+//! |---|---|
+//! | all | `E` = 1000 (die) or 1 (slab), `nu` = 0.3 |
+//! | `linear` | the default for both bodies |
+//! | `mises` | `yield` stress and linear hardening `H`, each `E / 10` |
+//! | `johnson-cook` | `(A + B p^n) (1 + C ln(p' / rate0)) (1 - T*^m)`, `T* = (T - Tref) / (Tmelt - Tref)`: `A`, `B` each `E / 10`, `n` = 0.3, `C` = 0, `rate0` = 1, `m` = 1, `T` (at the start), `Tref`, `Tmelt` = 0; heating by plastic work with the density `rho` = 1, specific heat `cp` = 1 and the share `beta` = 0 |
+//!
+//! * The defaults of the plastic constants only show plastic flow; they are not those of any
+//!   metal.
+//! * **Rate:** `C` needs `--speed`, the distance the edges move per unit of time. Without it
+//!   the rate has no effect.
+//! * **Temperature** has none without `Tmelt` above `Tref`.
+//!
+//! # Strain
+//!
+//! `--finite-strain`, the default, uses the updated Lagrangian formulation. `linear` is then
+//! neo-Hookean, which is linear elasticity as long as the strain is small, and the plastic
+//! laws use the logarithmic strain. `--small-strain` uses small strain and linear elasticity.
+//! That is only right for a small `--press`: with the default one the die turns and the slab
+//! is squeezed much too far for it.
 //!
 //! # What to expect
 //!
-//! * **Without friction** the way there and back is the same, and the slab is symmetric. So
-//!   `P` is symmetric about the middle of the way and `Q` antisymmetric: the die is pushed
-//!   out towards the nearer end of the slab. The example prints how well this holds.
+//! * **Without friction and plastic flow** the way there and back is the same, and the slab
+//!   is symmetric. So `P` is symmetric about the middle of the way and `Q` antisymmetric: the
+//!   die is pushed out towards the nearer end of the slab. The example prints how well this
+//!   holds.
 //! * **With friction** `Q` rises until the whole contact slips. `Q / P` then is not exactly
 //!   `mu`, because the surface is far from level.
+//! * **With plastic flow in the slab** the die leaves a groove, and `Q` does not vanish
+//!   without friction.
 //!
 //! # Output
 //!
 //! Every step prints its Newton iterations. In `target/ironing`:
 //!
 //! * `ironing_*.vtk`: both bodies after every step with all fields, among them
-//!   `contact_pressure`, `contact_friction`, `contact_status` (1 stick, 2 slip) and
-//!   `von_mises`, a series for ParaView;
+//!   `contact_pressure`, `contact_friction`, `contact_status` (1 stick, 2 slip),
+//!   `von_mises` and `equivalent_plastic_strain`, a series for ParaView;
 //! * `forces.csv`: the table at the end, with the forces over the way of the die.
 
 use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
-use prisma::elements::{Shape, Solid, SolidPlugin};
+use prisma::elements::{Shape, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::NeoHookean;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
@@ -72,11 +112,14 @@ use std::time::Instant;
 #[path = "common/hertz.rs"]
 mod hertz;
 use hertz::{explain_newton, print_newton};
+#[path = "common/material.rs"]
+mod material;
+use material::Material;
 
-// The problem. E, nu, PRESS and SLIDE are from memory; see above.
-/// `[E, nu]`
-const DIE: [f64; 2] = [1000.0, 0.3];
-const SLAB: [f64; 2] = [1.0, 0.3];
+// The problem. E, PRESS and SLIDE are from memory; see above.
+/// Young's modulus, if not given.
+const DIE_E: f64 = 1000.0;
+const SLAB_E: f64 = 1.0;
 /// Of the outer face, which touches the slab.
 const RADIUS: f64 = 3.0;
 const THICKNESS: f64 = 0.2;
@@ -87,9 +130,24 @@ const SLAB_SIZE: [f64; 3] = [9.0, 4.0, 3.0];
 const PRESS: f64 = 1.4;
 const SLIDE: f64 = 4.0;
 
+/// Element of the slab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Element {
+    H8,
+    H8Reduced,
+    H8Incompatible,
+    T4,
+}
+
 struct Args {
     refinement: f64,
-    shape: Shape,
+    /// `None`: depends on the material
+    shape: Option<Element>,
+    die: Material,
+    slab: Material,
+    finite: bool,
+    /// Distance per time, 0 if the time has no effect.
+    speed: f64,
     friction: f64,
     press: f64,
     slide: f64,
@@ -102,14 +160,19 @@ struct Args {
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         refinement: 1.0,
-        shape: Shape::H8,
+        shape: None,
+        die: Material::linear(DIE_E),
+        slab: Material::linear(SLAB_E),
+        finite: true,
+        speed: 0.0,
         friction: 0.0,
         press: PRESS,
         slide: SLIDE,
-        steps: [7, 20],
+        steps: [7, 10],
         out: "target/ironing".into(),
         cpu: false,
     };
+    let mut strain = [false; 2]; // options given: finite, small
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -132,22 +195,34 @@ fn parse_args() -> std::result::Result<Args, String> {
                     let count = args.next().and_then(|v| v.parse().ok());
                     *n = count.filter(|n| *n > 0).ok_or(
                         "--steps needs two whole numbers above 0: steps for pressing and for \
-                         sliding, such as --steps 7 20",
+                         sliding, such as --steps 7 10",
                     )?;
                 }
             }
             "--shape" => {
                 a.shape = match value()?.to_lowercase().as_str() {
-                    "h8" => Shape::H8,
-                    "t4" => Shape::T4,
-                    v => return Err(format!("--shape {v}: must be h8 or t4")),
+                    "h8" => Some(Element::H8),
+                    "h8r" => Some(Element::H8Reduced),
+                    "h8i" => Some(Element::H8Incompatible),
+                    "t4" => Some(Element::T4),
+                    v => return Err(format!("--shape {v}: must be h8, h8r, h8i or t4")),
                 }
             }
+            "--die" => a.die = Material::parse(&value()?, DIE_E)?,
+            "--block" | "--slab" => a.slab = Material::parse(&value()?, SLAB_E)?,
+            "--finite-strain" => strain[0] = true,
+            "--small-strain" => strain[1] = true,
+            "--speed" => a.speed = number(value()?)?,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
+            _ if arg.starts_with("--") => return Err(format!("{arg}: no such option")),
             _ => a.refinement = number(arg)?,
         }
     }
+    if strain == [true; 2] {
+        return Err("choose one of --finite-strain and --small-strain".into());
+    }
+    a.finite = !strain[1];
     if a.press > 0.6 * SLAB_SIZE[2] {
         return Err(format!("--press: at most {}", 0.6 * SLAB_SIZE[2]));
     }
@@ -157,8 +232,8 @@ fn parse_args() -> std::result::Result<Args, String> {
     Ok(a)
 }
 
-/// The die, touching the plane `z = 0` at `x = 0`, for `y >= 0`. `n` are the cells along the
-/// arc, through the wall and along y.
+/// The die, touching the plane `z = 0` at `x = 0`. `n` are the cells along the arc, through
+/// the wall and along y, first and last even so that there are nodes in the middle.
 fn die(n: [usize; 3]) -> (Vec<f64>, Vec<u32>) {
     let (mut coords, conn) = mesh_gen::box_mesh(Shape::H8, n, [1.0; 3]);
     for p in coords.chunks_mut(3) {
@@ -168,30 +243,32 @@ fn die(n: [usize; 3]) -> (Vec<f64>, Vec<u32>) {
             std::f64::consts::PI * (p[0] - 0.5),
             RADIUS - THICKNESS * p[1],
         );
-        let y = 0.5 * DIE_LENGTH * p[2];
+        let y = DIE_LENGTH * (p[2] - 0.5);
         (p[0], p[1], p[2]) = (-r * angle.sin(), y, RADIUS - r * angle.cos());
     }
     (coords, conn)
 }
 
-/// The slab below the plane `z = 0`, for `y >= 0`, with the way of the die from `x = 0` to
+/// The slab below the plane `z = 0`, with the way of the die from `x = 0` to
 /// `slide` in its middle.
 fn slab(shape: Shape, slide: f64, refinement: f64) -> (Vec<f64>, Vec<u32>) {
-    let n = [27.0, 6.0, 9.0].map(|n: f64| (n * refinement).round().max(2.0) as usize);
+    let cells = |n: f64| (n * refinement).round().max(2.0) as usize;
+    let n = [cells(27.0), 2 * cells(6.0), cells(9.0)]; // with nodes at y = 0
     let [length, width, height] = SLAB_SIZE;
-    let (mut coords, conn) = mesh_gen::box_mesh(shape, n, [length, 0.5 * width, height]);
+    let (mut coords, conn) = mesh_gen::box_mesh(shape, n, [length, width, height]);
     for p in coords.chunks_mut(3) {
         p[0] += 0.5 * (slide - length);
+        p[1] -= 0.5 * width;
         p[2] -= height;
     }
     (coords, conn)
 }
 
-/// State after a step. Forces are those of the whole die.
+/// State after a step.
 struct Row {
     /// How far the edges of the die moved down and along x.
     top: [f64; 2],
-    /// How far its lowest line sank, in the plane `y = 0`.
+    /// How far its lowest line sank, in its middle.
     bottom: f64,
     normal: f64,
     /// Force along x that moves the die.
@@ -201,11 +278,13 @@ struct Row {
     /// Of the contact, in the deformed state.
     area: f64,
     peak: f64,
+    /// Largest equivalent plastic strain of the slab and of the die.
+    plastic: [f64; 2],
     stats: ContactStats,
 }
 
 fn evaluate(contact: &Contact, top: [f64; 2], bottom: f64, mu: f64, stats: ContactStats) -> Row {
-    let [x, _, z] = contact.force().map(|f| 2.0 * f);
+    let [x, _, z] = contact.force();
     let (mut friction, mut bound, mut area, mut peak) = (0.0, 0.0, 0.0, 0.0f64);
     for (a, s) in contact.nodes().iter().enumerate() {
         let (t, p) = (contact.traction()[a], contact.pressure()[a]);
@@ -213,7 +292,7 @@ fn evaluate(contact: &Contact, top: [f64; 2], bottom: f64, mu: f64, stats: Conta
         bound += s.area * mu * p;
         peak = peak.max(p);
         if contact.status()[a].closed() {
-            area += 2.0 * s.area;
+            area += s.area;
         }
     }
     Row {
@@ -224,9 +303,13 @@ fn evaluate(contact: &Contact, top: [f64; 2], bottom: f64, mu: f64, stats: Conta
         used: if bound > 0.0 { friction / bound } else { 0.0 },
         area,
         peak,
+        plastic: [0.0; 2],
         stats,
     }
 }
+
+/// Of the plastic laws, averages over the element.
+const PLASTIC_FIELDS: [&str; 2] = ["equivalent_plastic_strain", "temperature_rise"];
 
 /// Compute the stress and write all fields.
 fn write_step(
@@ -241,6 +324,11 @@ fn write_step(
             asm.run_stage(Stage::PostProcess);
             asm.download_field(data, "stress")?;
             asm.download_field(data, "von_mises")?;
+            for field in PLASTIC_FIELDS {
+                if data.fields.contains(field) {
+                    asm.download_field(data, field)?;
+                }
+            }
         }
         None => {
             cpu::run_stage(data, plugins, Stage::PostProcess)?;
@@ -257,38 +345,65 @@ fn main() -> Result<()> {
     });
     let io_error = |e: std::io::Error| Error::Input(e.to_string());
     let timer = Instant::now();
-    let (shape, mu) = (args.shape, args.friction);
+    let mu = args.friction;
+    let element = args.shape.unwrap_or(match args.slab.plastic() {
+        true => Element::H8Reduced,
+        false => Element::H8,
+    });
+    let shape = match element {
+        Element::T4 => Shape::T4,
+        _ => Shape::H8,
+    };
 
     // Two meshes that do not match
     let cells = |n: f64| (n * args.refinement).round().max(2.0) as usize;
     let (mut coords, lower) = slab(shape, args.slide, args.refinement);
-    let (above, upper) = die([2 * cells(16.0), 2, cells(7.0)]);
+    // a reduced element has the same strain through its thickness, so bending needs more
+    let layers = if args.die.plastic() { 4 } else { 2 };
+    let (above, upper) = die([2 * cells(16.0), layers, 2 * cells(7.0)]);
     let first = (coords.len() / 3) as u32;
     coords.extend(above);
     let upper: Vec<u32> = upper.iter().map(|n| n + first).collect();
 
     let mut data = GlobalData::new(3, 3, coords)?;
-    let solid = Solid::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)?;
-    let shell = Solid::with_kinematics(Shape::H8, UpdatedLagrangian, NeoHookean::Spatial)?;
-    let (solid, shell) = (
-        SolidPlugin::from(solid),
-        SolidPlugin::from(shell.incompatible()?),
-    );
-    let names = [&solid, &shell].map(|p| p.name().to_string());
-    let slab = data.add_block("slab", shape.num_nodes(), &lower, &[&names[0], "von_mises"])?;
-    let die = data.add_block("die", 8, &upper, &[&names[1], "von_mises"])?;
+    let solid = args.slab.element(shape, args.finite)?;
+    let solid = match element {
+        Element::H8 | Element::T4 => solid,
+        Element::H8Reduced => solid.reduced()?,
+        Element::H8Incompatible => solid.incompatible()?,
+    };
+    let shell = args.die.element(Shape::H8, args.finite)?;
+    let shell = match args.die.plastic() {
+        true => shell.reduced()?,
+        false => shell.incompatible()?,
+    };
     let mut plugins = PluginManager::new();
-    plugins.add(solid)?.add(shell)?.add(VonMisesPlugin)?;
-    plugins.setup(&mut data)?;
-    for (elements, material) in [(&slab, SLAB), (&die, DIE)] {
-        for (name, value) in ["youngs_modulus", "poisson_ratio"]
-            .into_iter()
-            .zip(material)
-        {
-            let field = data.field_mut(name)?;
-            elements.clone().for_each(|e| field.set(e, 0, value));
+    let mut kernels = Vec::new(); // of the slab and of the die
+    let mut names = Vec::new();
+    for (solid, material) in [(solid, &args.slab), (shell, &args.die)] {
+        let name = ElementKernel::name(&solid).to_string();
+        // both bodies may have the same one
+        if !names.contains(&name) {
+            plugins.add(SolidPlugin::from(solid))?;
         }
+        let mut list = vec![name.clone(), "von_mises".to_string()];
+        if material.plastic() {
+            list.push(format!("{name}_commit")); // accepts the plastic strain after a step
+        }
+        kernels.push(list);
+        names.push(name);
     }
+    plugins.add(VonMisesPlugin)?;
+    let kernels: Vec<Vec<&str>> = (kernels.iter())
+        .map(|list| list.iter().map(String::as_str).collect())
+        .collect();
+    let slab = data.add_block("slab", shape.num_nodes(), &lower, &kernels[0])?;
+    let die = data.add_block("die", 8, &upper, &kernels[1])?;
+    plugins.setup(&mut data)?;
+    args.slab.apply(&mut data, slab.clone())?;
+    args.die.apply(&mut data, die.clone())?;
+    let bodies = [slab.clone(), die.clone()];
+    let plastic = args.slab.plastic() || args.die.plastic();
 
     // Only the lower part of the die can touch the slab.
     let flat = Surface::boundary(&data, slab, |x| x[2].abs() < 1e-9)?;
@@ -296,6 +411,7 @@ fn main() -> Result<()> {
         (x[0].hypot(x[2] - RADIUS) - RADIUS).abs() < 1e-6 && x[2] < 0.8 * RADIUS
     })?;
     let top = Surface::boundary(&data, die, |x| x[2] > RADIUS * (1.0 - 1e-9))?;
+    // The slab is clamped at the bottom. The middle plane keeps both bodies centred.
     let mut fixed = Vec::new();
     for node in 0..data.num_nodes() {
         let x = data.coords().entity(node);
@@ -357,12 +473,27 @@ fn main() -> Result<()> {
         ),
     }
     println!(
-        "mesh      : {}, {} elements, {} nodes, {} dofs",
-        shape.name(),
-        data.num_elements(),
+        "mesh      : {} nodes, {} dofs",
         data.num_nodes(),
         data.num_dofs()
     );
+    for (i, (body, material)) in [("slab", &args.slab), ("die ", &args.die)]
+        .iter()
+        .enumerate()
+    {
+        println!("{body}      : {} {} elements", bodies[i].len(), names[i]);
+        println!("            {material}");
+    }
+    println!(
+        "strain    : {}",
+        match args.finite {
+            true => "finite, updated Lagrangian; linear is neo-Hookean",
+            false => "small; only right for a small --press",
+        }
+    );
+    if args.speed == 0.0 && (args.slab.rate_dependent() || args.die.rate_dependent()) {
+        println!("warning   : C has no effect without --speed");
+    }
     println!(
         "contact   : {} facets of the slab on {} of the die, {}",
         flat.num_facets(),
@@ -403,6 +534,13 @@ fn main() -> Result<()> {
             let next = [0, 1].map(|i| start[i] + (done + part) * (goal[i] - start[i]));
             (fixed[supports..sideways].iter_mut()).for_each(|f| f.1 = -next[0]);
             (fixed[sideways..].iter_mut()).for_each(|f| f.1 = next[1]);
+            if args.speed > 0.0 && data.fields.contains("time_increment") {
+                let distance = (next[0] - at[0]).hypot(next[1] - at[1]);
+                (data.field_mut("time_increment")?).fill(distance / args.speed);
+                if let Some(asm) = &asm {
+                    asm.upload_field(&data, "time_increment")?;
+                }
+            }
             let result = contact.solve(&mut data, &plugins, &fixed, &opts);
             let title = format!(
                 "Step {step} of {all}: down {:.4}, along {:.4}",
@@ -421,6 +559,18 @@ fn main() -> Result<()> {
                     total.dissipated += stats.dissipated;
                     (total.active, total.stick) = (stats.active, stats.stick);
                     total.residual = stats.residual;
+                    // the fields of the step, before the history moves on
+                    if done >= 1.0 {
+                        write_step(&mut data, &plugins, asm.as_ref(), dir, step)?;
+                    }
+                    if plastic {
+                        match &asm {
+                            Some(asm) => asm.run_stage(COMMIT_STATE),
+                            None => {
+                                cpu::run_stage(&mut data, &plugins, COMMIT_STATE).map(|_| ())?
+                            }
+                        }
+                    }
                 }
                 Err(e) if part < 0.1 => return Err(e),
                 Err(_) => {
@@ -431,14 +581,21 @@ fn main() -> Result<()> {
             }
         }
         let bottom = -data.field(names::DISPLACEMENT)?.get(lowest, 2);
-        let row = evaluate(&contact, goal, bottom, mu, total);
+        let mut row = evaluate(&contact, goal, bottom, mu, total);
         println!(
             "   P = {:.4}, Q = {:.4}",
             row.normal,
             clean(row.drag, row.normal)
         );
+        if plastic {
+            let p = data.field("equivalent_plastic_strain")?;
+            row.plastic = [0, 1].map(|i| (bodies[i].clone()).fold(0.0, |m, e| p.get(e, 0).max(m)));
+            println!(
+                "   largest plastic strain: slab {:.4}, die {:.4}",
+                row.plastic[0], row.plastic[1]
+            );
+        }
         rows.push(row);
-        write_step(&mut data, &plugins, asm.as_ref(), dir, step)?;
     }
 
     println!(
@@ -448,7 +605,8 @@ fn main() -> Result<()> {
     let mut table = std::fs::File::create(dir.join("forces.csv")).map_err(io_error)?;
     writeln!(
         table,
-        "step,down,bottom,slide,P,Q,slip_limit,area,largest_pressure,stick,slip,dissipated"
+        "step,down,bottom,slide,P,Q,slip_limit,area,largest_pressure,stick,slip,dissipated,\
+         plastic_strain_slab,plastic_strain_die"
     )
     .map_err(io_error)?;
     for (i, r) in rows.iter().enumerate() {
@@ -471,7 +629,7 @@ fn main() -> Result<()> {
         );
         writeln!(
             table,
-            "{step},{},{},{},{},{},{},{},{},{},{slipping},{}",
+            "{step},{},{},{},{},{},{},{},{},{},{slipping},{},{},{}",
             r.top[0],
             r.bottom,
             r.top[1],
@@ -481,7 +639,9 @@ fn main() -> Result<()> {
             r.area,
             r.peak,
             r.stats.stick,
-            2.0 * r.stats.dissipated
+            r.stats.dissipated,
+            r.plastic[0],
+            r.plastic[1]
         )
         .map_err(io_error)?;
     }
@@ -504,7 +664,7 @@ fn main() -> Result<()> {
     line("force P", format!("{low:10.4} to {high:.4}"));
     let [low, high] = range(&|r| r.drag);
     line("force Q", format!("{low:10.4} to {high:.4}"));
-    if mu == 0.0 {
+    if mu == 0.0 && !plastic {
         let largest = |f: &dyn Fn(&Row, &Row) -> f64| {
             (way.iter().zip(way.iter().rev())).fold(0.0f64, |m, (a, b)| m.max(f(a, b).abs()))
         };
@@ -516,10 +676,19 @@ fn main() -> Result<()> {
             "Q(s) + Q(end - s), at most",
             format!("{:10.1e}", largest(&|a, b| a.drag + b.drag)),
         );
+    } else if mu == 0.0 {
+        // nothing to compare with
     } else if let Some(r) = way.iter().find(|r| r.stats.stick == 0) {
         line("all nodes slip first at", format!("{:10.3}", r.top[1]));
     } else {
         println!("  some nodes stick in every step");
+    }
+    if plastic {
+        let [slab, die] = rows[rows.len() - 1].plastic;
+        line(
+            "largest plastic strain",
+            format!("{slab:10.4} slab, {die:.4} die"),
+        );
     }
     let last = &rows[rows.len() - 1].stats;
     line("forces out of balance", format!("{:10.1e}", last.residual));
