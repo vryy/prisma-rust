@@ -50,6 +50,7 @@ pub fn box_hex8(
 /// tetrahedra each. For 2-D shapes the third entries are ignored, and `coords`
 /// has two components per node. Returns `(coords, connectivity)`.
 pub fn box_mesh(shape: Shape, n: [usize; 3], l: [f64; 3]) -> (Vec<f64>, Vec<u32>) {
+    assert!(shape != Shape::T3, "there is no mesh generator for t3");
     let dim = shape.dim();
     let n = if dim == 2 { [n[0], n[1], 0] } else { n };
     let size = n.map(|n| 2 * n + 1); // lattice with midside nodes
@@ -404,6 +405,7 @@ pub fn convert(
     (mut coords, conn): (Vec<f64>, Vec<u32>),
     place: impl Fn(&[&[f64]]) -> Vec<f64>,
 ) -> (Vec<f64>, Vec<u32>) {
+    assert!(shape != Shape::T3, "there is no mesh generator for t3");
     let dim = shape.dim();
     let (corners, conn) = match shape {
         Shape::T4 | Shape::T10 => (Shape::T4, tetrahedra(&coords, &conn)),

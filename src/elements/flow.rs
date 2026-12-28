@@ -796,6 +796,11 @@ impl Flow {
     }
     /// [`new`](Self::new) for a law that is chosen at run time.
     pub fn from_box(shape: Shape, law: Box<dyn ViscosityLaw>) -> Self {
+        assert!(
+            Shape::ALL.contains(&shape),
+            "there is no flow element with the shape {}",
+            shape.name()
+        );
         let name = format!("{}_flow_{}", shape.name(), law.name());
         Self { name, shape, law }
     }

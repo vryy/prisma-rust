@@ -85,9 +85,8 @@
 mod crack;
 
 use crack::{Problem, device, largest_opening, print_memory, print_search, print_solver};
-use prisma::elements::cracked_solid::{alignment, insert, orient, principal};
-use prisma::elements::embedded_crack::commit;
-use prisma::elements::{CrackedSolidPlugin, Shape};
+use prisma::elements::embedded_crack::{alignment, commit, insert, orient, principal};
+use prisma::elements::{EmbeddedCrackPlugin, Shape};
 use prisma::gpu::GpuContext;
 use prisma::newton::NewtonStats;
 use prisma::*;
@@ -467,7 +466,7 @@ fn main() -> Result<()> {
     let kernel = format!("{}_embedded_crack", args.shape.name());
     data.add_block("beam", args.shape.num_nodes(), &conn, &[&kernel])?;
     let mut plugins = PluginManager::new();
-    plugins.add(CrackedSolidPlugin::new(args.shape)?)?;
+    plugins.add(EmbeddedCrackPlugin::new(args.shape)?)?;
     plugins.setup(&mut data)?;
     for (name, v) in [
         ("youngs_modulus", YOUNG),

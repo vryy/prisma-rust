@@ -1132,6 +1132,12 @@ impl Solid {
         kin: Arc<dyn Kinematics>,
         law: Arc<dyn ConstitutiveLaw>,
     ) -> Result<Self> {
+        if !Shape::ALL.contains(&shape) {
+            return Err(Error::Input(format!(
+                "there is no solid element with the shape {}",
+                shape.name()
+            )));
+        }
         let mut e = Self {
             name: String::new(),
             suffix,
