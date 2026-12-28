@@ -39,6 +39,75 @@ pub fn apply_dirichlet(k: &mut CsrMatrix, rhs: &mut [f64], prescribed: &[(usize,
     }
 }
 
+/// Make dof `slave` equal to dof `master` for each `(slave, master)`: adds the
+/// equations and columns of the slave to those of the master, which keeps `k`
+/// symmetric positive definite. The slave's own row becomes `x = 0`; call
+/// [`copy_tied`] after the solution. A master can be tied to another dof.
+///
+/// Call it before [`apply_dirichlet`]. If either dof is prescribed, both must be, to
+/// the same value.
+///
+/// Fails if `k` has no entry where the sum belongs. That does not happen if every
+/// element at the slave is also at the master, as for the rows of control points next
+/// to the edge of a [`NurbsMesh`](crate::nurbs::NurbsMesh), tied inwards.
+pub fn tie_dofs(k: &mut CsrMatrix, rhs: &mut [f64], ties: &[(usize, usize)]) -> Result<()> {
+    let n = k.nrows();
+    let masters = resolve_ties(n, ties)?;
+    let p = k.pattern.clone();
+    for i in 0..n {
+        for s in p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize {
+            let j = p.col_idx[s] as usize;
+            if masters[i] == i && masters[j] == j {
+                continue;
+            }
+            let v = std::mem::take(&mut k.values[s]);
+            if v != 0.0 {
+                let slot = p.find(masters[i], masters[j]).ok_or_else(|| {
+                    Error::Solver(format!(
+                        "cannot tie dofs {i} and {j} to {} and {}: not coupled in K",
+                        masters[i], masters[j]
+                    ))
+                })?;
+                k.values[slot] += v;
+            }
+        }
+    }
+    for i in (0..n).filter(|&i| masters[i] != i) {
+        rhs[masters[i]] += std::mem::take(&mut rhs[i]);
+        if let Some(s) = p.find(i, i) {
+            k.values[s] = 1.0;
+        }
+    }
+    Ok(())
+}
+
+/// Set every slave of [`tie_dofs`] to the value of its master.
+pub fn copy_tied(x: &mut [f64], ties: &[(usize, usize)]) -> Result<()> {
+    let masters = resolve_ties(x.len(), ties)?;
+    for i in 0..x.len() {
+        x[i] = x[masters[i]];
+    }
+    Ok(())
+}
+
+/// The dof that decides over each dof, itself if it is not tied.
+fn resolve_ties(n: usize, ties: &[(usize, usize)]) -> Result<Vec<usize>> {
+    let mut masters: Vec<usize> = (0..n).collect();
+    for &(slave, master) in ties {
+        if masters[slave] != slave && masters[slave] != master {
+            return Err(Error::Solver(format!("dof {slave} is tied twice")));
+        }
+        masters[slave] = master;
+    }
+    for i in 0..n {
+        // follow chains of ties; those in a circle end at one of its dofs
+        while masters[masters[i]] != masters[i] {
+            masters[i] = masters[masters[i]];
+        }
+    }
+    Ok(masters)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct CgStats {
     pub iterations: usize,

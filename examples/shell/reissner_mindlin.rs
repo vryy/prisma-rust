@@ -1,0 +1,92 @@
+//! The shells with the four-node Reissner-Mindlin element.
+
+use crate::solve::{Model, Problem, Surface};
+use prisma::elements::ShellPlugin;
+use prisma::elements::shell::{SHELL_KERNEL, add_area_load};
+use prisma::*;
+use std::f64::consts::FRAC_PI_2;
+
+/// Mesh of `n x n` elements with its supports and loads.
+pub fn model(problem: Problem, n: usize) -> Result<Model> {
+    let (radius, length, angle) = problem.geometry();
+    let sphere = problem == Problem::Hemisphere;
+    let (coords, conn) = mesh_gen::surface_q4([n, n], |u, v| {
+        let (sin, cos) = (v * angle).sin_cos();
+        if sphere {
+            let (sin_az, cos_az) = (u * FRAC_PI_2).sin_cos();
+            [cos * cos_az, cos * sin_az, sin].map(|x| radius * x)
+        } else {
+            [u * length, radius * sin, radius * cos]
+        }
+    });
+    // the exact normals instead of the averages from `setup`
+    let directors = (conn.iter())
+        .flat_map(|&a| {
+            let x = &coords[3 * a as usize..];
+            [if sphere { x[0] } else { 0.0 }, x[1], x[2]].map(|x| x / radius)
+        })
+        .collect();
+
+    let mut plugins = PluginManager::new();
+    plugins.add(ShellPlugin)?;
+    let mut data = GlobalData::new(3, 6, coords)?;
+    let elems = data.add_block("shell", 4, &conn, &[SHELL_KERNEL])?;
+    plugins.setup(&mut data)?;
+    let names = ["youngs_modulus", "poisson_ratio", "thickness"];
+    for (name, value) in names.into_iter().zip(problem.section()) {
+        data.field_mut(name)?.fill(value);
+    }
+    data.field_mut("director")?.data = directors;
+    add_area_load(&mut data, elems, problem.area_load())?;
+    let node = |i: usize, j: usize| i + j * (n + 1);
+    let corner = |[i, j]: [usize; 2]| node(i * n, j * n);
+    for (at, c, force) in problem.point_loads() {
+        data.field_mut(names::EXTERNAL_FORCE)?.data[6 * corner(at) + c] += force;
+    }
+
+    let mut bc = Vec::new();
+    for (dir, side, normal) in problem.symmetry() {
+        // no displacement along the normal, no rotation about the other axes
+        for i in 0..=n {
+            let a = match dir {
+                0 => node(side * n, i),
+                _ => node(i, side * n),
+            };
+            let fixed = |c: &usize| {
+                if *c < 3 {
+                    *c == normal
+                } else {
+                    *c != 3 + normal
+                }
+            };
+            bc.extend((0..6).filter(fixed).map(|c| (6 * a + c, 0.0)));
+        }
+    }
+    if problem.diaphragm() {
+        bc.extend((0..=n).flat_map(|j| [1, 2].map(|c| (6 * node(0, j) + c, 0.0))));
+    } else {
+        bc.push((6 * node(0, 0) + 2, 0.0));
+    }
+    // supports that share a corner
+    bc.sort_by_key(|b| b.0);
+    bc.dedup_by_key(|b| b.0);
+
+    let (at, c, _) = problem.deflection();
+    Ok(Model {
+        data,
+        plugins,
+        element: format!("{SHELL_KERNEL}, Reissner-Mindlin, 4 nodes, 6 dofs per node"),
+        bc,
+        ties: vec![],
+        monitor: 6 * corner(at) + c,
+    })
+}
+
+pub fn write(data: &GlobalData, path: &str) -> std::io::Result<Surface> {
+    io::write_vtk(data, path)?;
+    let u = &data.field(names::DISPLACEMENT).unwrap().data;
+    Ok(Surface {
+        points: data.coords().data.clone(),
+        displacement: u.chunks(6).flat_map(|u| u[..3].to_vec()).collect(),
+    })
+}

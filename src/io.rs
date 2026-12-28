@@ -107,8 +107,9 @@ fn write_header(
     writeln!(w, "FIELD {name} 1\n{name} {ncomp} {count} double")
 }
 
-/// Values of one field of a line: name, components, and data for all points or
-/// segments.
+/// Values of one field of a line or surface: name, components, and data for all
+/// points, segments or quadrilaterals. A `displacement` of the points with three
+/// components is the active vector, as in [`write_vtk`].
 pub type LineField<'a> = (&'a str, usize, Vec<f64>);
 
 /// Legacy-VTK export of a line through `points`, with a cell for each segment. No
@@ -124,14 +125,7 @@ pub fn write_vtk_line(
         ("POINT_DATA", points.len(), point_fields),
         ("CELL_DATA", segments, segment_fields),
     ];
-    for (_, count, fields) in parts {
-        if let Some((name, n, v)) = fields.iter().find(|(_, n, v)| v.len() != n * count) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("field '{name}' has {} values, not {n} x {count}", v.len()),
-            ));
-        }
-    }
+    check_fields(&parts)?;
     let mut w = BufWriter::new(std::fs::File::create(path)?);
     writeln!(
         w,
@@ -145,16 +139,70 @@ pub fn write_vtk_line(
     for i in 0..segments {
         writeln!(w, "2 {i} {}", i + 1)?;
     }
-    for (header, count, fields) in parts {
+    write_fields(&mut w, &parts)?;
+    w.flush()
+}
+
+/// Legacy-VTK export of a surface of quadrilaterals, such as points on a NURBS
+/// surface, whose control points [`write_vtk`] would show instead.
+pub fn write_vtk_surface(
+    points: &[f64],
+    quads: &[u32],
+    point_fields: &[LineField],
+    cell_fields: &[LineField],
+    path: impl AsRef<std::path::Path>,
+) -> std::io::Result<()> {
+    let (np, nq) = (points.len() / 3, quads.len() / 4);
+    let parts = [
+        ("POINT_DATA", np, point_fields),
+        ("CELL_DATA", nq, cell_fields),
+    ];
+    check_fields(&parts)?;
+    let mut w = BufWriter::new(std::fs::File::create(path)?);
+    writeln!(
+        w,
+        "# vtk DataFile Version 3.0\nprisma\nASCII\nDATASET POLYDATA"
+    )?;
+    writeln!(w, "POINTS {np} double")?;
+    for x in points.chunks(3) {
+        writeln!(w, "{} {} {}", x[0], x[1], x[2])?;
+    }
+    writeln!(w, "POLYGONS {nq} {}", 5 * nq)?;
+    for q in quads.chunks(4) {
+        writeln!(w, "4 {} {} {} {}", q[0], q[1], q[2], q[3])?;
+    }
+    write_fields(&mut w, &parts)?;
+    w.flush()
+}
+
+type Part<'a> = (&'a str, usize, &'a [LineField<'a>]);
+
+fn check_fields(parts: &[Part]) -> std::io::Result<()> {
+    for &(_, count, fields) in parts {
+        if let Some((name, n, v)) = fields.iter().find(|(_, n, v)| v.len() != n * count) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("field '{name}' has {} values, not {n} x {count}", v.len()),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_fields(w: &mut impl Write, parts: &[Part]) -> std::io::Result<()> {
+    for &(header, count, fields) in parts {
         writeln!(w, "{header} {count}")?;
-        writeln!(w, "FIELD fields {}", fields.len())?;
+        let loc = match header {
+            "POINT_DATA" => Location::Node,
+            _ => Location::Element,
+        };
         for (name, ncomp, values) in fields {
-            writeln!(w, "{name} {ncomp} {count} double")?;
+            write_header(w, loc, name, *ncomp, count)?;
             for v in values.chunks(*ncomp) {
                 let v: Vec<String> = v.iter().map(|v| format!("{v:e}")).collect();
                 writeln!(w, "{}", v.join(" "))?;
             }
         }
     }
-    w.flush()
+    Ok(())
 }
