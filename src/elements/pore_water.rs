@@ -184,7 +184,8 @@ pub struct PoreWaterParameters {
     pub permeability: [f64; 3],
     /// `gamma_w`, 9.81 kN/m3.
     pub unit_weight: f64,
-    /// `S`, porosity over the bulk modulus of water (2.2e6 kPa). Zero for incompressible water.
+    /// `S`, porosity over the bulk modulus of water. Zero for incompressible water; see
+    /// [`compressible`](Self::compressible).
     pub storage: f64,
     /// Direction of gravity, a unit vector, if the pressure is the whole one. Zero if it is the one
     /// in excess of the hydrostatic pressure.
@@ -200,6 +201,19 @@ impl PoreWaterParameters {
             storage: 0.0,
             gravity: [0.0; 3],
         }
+    }
+    /// The same with compressible water, `S = porosity / bulk_modulus`. Water has a bulk modulus of
+    /// about 2.2e6 kPa; a little air in it makes that much lower. Fails unless the bulk modulus is
+    /// positive and the porosity between 0 and 1.
+    pub fn compressible(self, bulk_modulus: f64, porosity: f64) -> Result<Self> {
+        if !(bulk_modulus > 0.0 && porosity > 0.0 && porosity < 1.0) {
+            return Err(Error::Input(format!(
+                "water needs a positive bulk modulus and a porosity between 0 and 1, not \
+                 {bulk_modulus} and {porosity}"
+            )));
+        }
+        let storage = porosity / bulk_modulus; // zero for an infinite bulk modulus
+        Ok(Self { storage, ..self })
     }
     /// Set the parameters of some elements, after
     /// [`PluginManager::setup`](crate::PluginManager::setup). The field

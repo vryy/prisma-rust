@@ -435,8 +435,10 @@ fn time_integration_is_of_first_order() {
 fn storage_shares_the_load() {
     let (mut s, mut bc) = column(elastic(Shape::Q8).reduced().unwrap(), 4);
     bc.retain(|b| b.0 % 3 != 2); // no drainage
-    let storage = 0.25 / EOED;
-    s.water(PoreWaterParameters { storage, ..WATER });
+    // S = n / Kw = 1 / (4 Eoed)
+    let water = WATER.compressible(1.6 * EOED, 0.4).unwrap();
+    close(water.storage, 0.25 / EOED, 1e-14);
+    s.water(water);
     s.step(0.0, &bc);
     for i in s.nodes(1, 0.0) {
         if !idle_dofs(&s.data)
@@ -770,6 +772,17 @@ fn wrong_use_is_an_error() {
         assert!(bad.apply(&mut s.data, 0..1).is_err());
     }
     assert!(begin_step(&mut s.data, None, -1.0).is_err());
+    for (bulk_modulus, porosity) in [
+        (0.0, 0.4),
+        (-1.0, 0.4),
+        (f64::NAN, 0.4),
+        (2e6, 0.0),
+        (2e6, 1.0),
+    ] {
+        assert!(WATER.compressible(bulk_modulus, porosity).is_err());
+    }
+    let stiff = WATER.compressible(f64::INFINITY, 0.4).unwrap();
+    assert_eq!(stiff.storage, 0.0);
     // four corners of eight nodes
     assert_eq!(idle_dofs(&s.data).len(), 4);
 }

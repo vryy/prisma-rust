@@ -56,6 +56,8 @@
 //! |---|---|---|
 //! | `--permeability <m/s>` | hydraulic conductivity `k`; clay below about 1e-9, sand above 1e-5 | dry soil |
 //! | `--duration <days>` | time until the settlement at the end is reached, at a constant rate | 1 |
+//! | `--bulk-modulus <kPa>` | of the water; about 2.2e6, much less with air in it | incompressible |
+//! | `--porosity <n>` | part of the volume that is water, between 0 and 1, for `--bulk-modulus` | 0.4 |
 //!
 //! `k` times the duration decides. If it is large the water leaves and the pressure at
 //! failure is that of dry soil (**drained**). If it is small the soil keeps its volume
@@ -148,6 +150,7 @@
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
 //! | `--inp <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; hardening soil: for `prisma` only, 2-D shapes | |
+//! | `--out <folder>` | for the VTK file of each increment | `target/strip_footing` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
 //! `--shape` is `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
@@ -159,8 +162,11 @@
 //! is unsymmetric, so the linear systems are solved with GMRES on the CPU, preconditioned
 //! by an incomplete LU, which needs far fewer iterations here than SA-AMG (`--amg`), and with pore
 //! water by a complete one. Assembly
-//! runs on the GPU, or with `--cpu` on the CPU. Writes `strip_footing.vtk` and the curve
-//! `strip_footing.csv`.
+//! runs on the GPU, or with `--cpu` on the CPU. Writes `strip_footing.vtk`, the state at the
+//! end, and the curve `strip_footing.csv`, and the state after each increment as `step_*.vtk` in the
+//! folder of `--out`. Open `steps.vtk.series` there in ParaView; its time is the
+//! settlement in mm (with `--unload` the path, down and up), with pore water the days since the start. Step 0 is the ground before the
+//! footing moves.
 //!
 //! [`MohrCoulomb`]: prisma::materials::MohrCoulomb
 //! [`HardeningSoil`]: prisma::materials::HardeningSoil
@@ -169,6 +175,8 @@
 mod amg_pcg;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
+#[path = "common/series.rs"]
+mod series;
 
 use amg_pcg::Solver;
 use lagrangian::Strain;
@@ -188,6 +196,7 @@ use prisma::model::{
 use prisma::newton::Criterion;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
+use series::Series;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -398,6 +407,9 @@ fn arguments() -> Result<(bool, usize)> {
         "--shape",
         "--permeability",
         "--duration",
+        "--bulk-modulus",
+        "--porosity",
+        "--out",
     ];
     let mohr_coulomb = ["--young"];
     let hardening_soil = [
@@ -718,8 +730,18 @@ fn main() -> Result<()> {
             let e = format!("--permeability does not work with {f}");
             return Err(Error::Input(e));
         }
-    } else if flag("--duration") {
-        return Err(Error::Input("--duration needs --permeability".into()));
+    } else if let Some(o) =
+        (["--duration", "--bulk-modulus", "--porosity"].into_iter()).find(|o| flag(o))
+    {
+        return Err(Error::Input(format!("{o} needs --permeability")));
+    }
+    let mut water_parameters = PoreWaterParameters::new(permeability, WATER);
+    let porosity = option("--porosity", 0.4)?;
+    let bulk_modulus = option("--bulk-modulus", f64::INFINITY)?;
+    if flag("--bulk-modulus") {
+        water_parameters = water_parameters.compressible(bulk_modulus, porosity)?;
+    } else if flag("--porosity") {
+        return Err(Error::Input("--porosity needs --bulk-modulus".into()));
     }
 
     // mesh: box with unit cells, then moved to the graded positions
@@ -759,7 +781,7 @@ fn main() -> Result<()> {
     let elems = data.add_block("soil", shape.num_nodes(), &conn, &kernels)?;
     plugins.setup(&mut data)?;
     if wet {
-        PoreWaterParameters::new(permeability, WATER).apply(&mut data, elems.clone())?;
+        water_parameters.apply(&mut data, elems.clone())?;
     }
     soil.apply(&mut data, &element, elems, |y| weight * y - surcharge)?;
 
@@ -884,6 +906,10 @@ fn main() -> Result<()> {
             "water     : permeability {permeability:.2e} m/s, {} days until the end",
             duration / DAY
         );
+        match water_parameters.storage {
+            0.0 => println!("            incompressible"),
+            _ => println!("            bulk modulus {bulk_modulus:.3e} kPa, porosity {porosity}"),
+        }
     }
     println!("strain    : {}", strain.describe());
     println!(
@@ -931,6 +957,9 @@ step  settlement mm  pressure kPa  q/Prandtl{water_head}  stiffness MPa/m  {symb
         solver = solver.complete();
     }
     let mut csv = format!("settlement_mm,pressure_kpa\n0,{surcharge}\n");
+    let mut series = Series::from_args("strip_footing")?;
+    series.write(&data, 0.0)?;
+    let mut path = 0.0; // of the footing, down and up
     let time = Instant::now();
     let full = settlement / steps.round();
     let (mut done, mut increment, mut step) = (0.0, full, 0);
@@ -1046,6 +1075,12 @@ step  settlement mm  pressure kPa  q/Prandtl{water_head}  stiffness MPa/m  {symb
             stats.linear_iterations,
         );
         csv += &format!("{},{pressure}\n", 1000.0 * done);
+        path += increment;
+        let time = match wet {
+            true => path / settlement * duration / DAY,
+            false => 1000.0 * path,
+        };
+        series.write(&data, time)?;
 
         let next = match phase {
             Phase::Load if flag("--unload") && done >= 0.5 * settlement => Phase::Unload,
@@ -1103,6 +1138,11 @@ step  settlement mm  pressure kPa  q/Prandtl{water_head}  stiffness MPa/m  {symb
     io::write_vtk(&data, "strip_footing.vtk").map_err(io_error)?;
     std::fs::write("strip_footing.csv", csv).map_err(io_error)?;
     println!("output  : strip_footing.vtk, strip_footing.csv");
+    series.print(match (wet, flag("--unload")) {
+        (true, _) => "in days",
+        (false, false) => "the settlement in mm",
+        (false, true) => "the path of the footing in mm, down and up",
+    });
     solver.print_memory(&data, asm.as_ref());
     Ok(())
 }

@@ -10,7 +10,7 @@
 //! # Exact solution
 //!
 //! Terzaghi (1923), with the time factor `T = cv t / H^2`, the coefficient of consolidation
-//! `cv = k / (gamma_w (1/Eoed + S))` and `M = pi (m + 1/2)`, `m = 0, 1, ...`:
+//! `cv = k / (gamma_w (1/Eoed + S))`, the storage `S = n / Kw` of compressible water and `M = pi (m + 1/2)`, `m = 0, 1, ...`:
 //!
 //! ```text
 //! p(z, t) = p0 sum 2/M sin(M z/H) exp(-M^2 T)      excess pressure at the depth z
@@ -29,20 +29,28 @@
 //! | `--load <kPa>` | load `q` | 100 |
 //! | `--young <kPa>`, `--poisson <nu>` | of the skeleton | 5000, 0.3 |
 //! | `--permeability <m/s>` | `k` | 1e-9 |
-//! | `--storage <1/kPa>` | `S`, porosity over the bulk modulus of water | 0 |
+//! | `--bulk-modulus <kPa>` | of the water, `Kw`; about 2.2e6, much less with air in it | incompressible |
+//! | `--porosity <n>` | part of the volume that is water, between 0 and 1, for `--bulk-modulus` | 0.4 |
 //! | `--time-factor <T>` | when to stop | 2 |
 //! | `--steps <n>` | time steps, each longer than the last by the same factor | 60 |
 //! | `--shape <name>` | `q8`, `q9`, `h20`, `h27`, `t10`; append `r` for reduced integration | `q8r` |
+//! | `--out <folder>` | for the VTK file of each step | `target/consolidation` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
 //! The first step is `h^2 / (6 cv)` with the cell height `h`: shorter ones make the pressure
 //! overshoot below the surface, because the mesh cannot resolve the thin layer that has drained.
 //!
 //! `K` is indefinite, so the linear systems are solved with GMRES on the CPU, preconditioned by
-//! an incomplete LU. Writes `consolidation.vtk`, the state at the end, and `consolidation.csv`.
+//! an incomplete LU.
+//!
+//! Writes `consolidation.csv`, `consolidation.vtk`, the state at the end, and the state after each
+//! step as `step_*.vtk` in the folder of `--out`. Open `steps.vtk.series` there in ParaView; its
+//! time is in days. Step 0 is that before the load, without pressure.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/series.rs"]
+mod series;
 
 use amg_pcg::Solver;
 use prisma::elements::pore_water::{begin_step, idle_dofs, interpolate_pressure, pressure_dof};
@@ -54,6 +62,7 @@ use prisma::materials::LinearElastic;
 use prisma::newton::Criterion;
 use prisma::statics::{Statics, StaticsOptions};
 use prisma::*;
+use series::Series;
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -61,13 +70,15 @@ use std::time::Instant;
 const WATER: f64 = 9.81;
 const DAY: f64 = 86400.0;
 
-const OPTIONS: [&str; 9] = [
+const OPTIONS: [&str; 11] = [
     "--height",
     "--load",
     "--young",
     "--poisson",
     "--permeability",
-    "--storage",
+    "--bulk-modulus",
+    "--porosity",
+    "--out",
     "--time-factor",
     "--steps",
     "--shape",
@@ -148,7 +159,14 @@ fn main() -> Result<()> {
     let (height, load) = (option("--height", 5.0)?, option("--load", 100.0)?);
     let (young, poisson) = (option("--young", 5000.0)?, option("--poisson", 0.3)?);
     let permeability = option("--permeability", 1e-9)?;
-    let storage = option("--storage", 0.0)?;
+    let mut parameters = PoreWaterParameters::new(permeability, WATER);
+    let bulk_modulus = text("--bulk-modulus").map(|_| option("--bulk-modulus", 0.0));
+    if let Some(bulk_modulus) = bulk_modulus.transpose()? {
+        parameters = parameters.compressible(bulk_modulus, option("--porosity", 0.4)?)?;
+    } else if flag("--porosity") {
+        return Err(Error::Input("--porosity needs --bulk-modulus".into()));
+    }
+    let storage = parameters.storage;
     let end = option("--time-factor", 2.0)?;
     let steps = option("--steps", 60.0)?.round().max(1.0) as i32;
     if poisson >= 0.5 {
@@ -174,11 +192,7 @@ fn main() -> Result<()> {
     plugins.setup(&mut data)?;
     data.field_mut("youngs_modulus")?.fill(young);
     data.field_mut("poisson_ratio")?.fill(poisson);
-    PoreWaterParameters {
-        storage,
-        ..PoreWaterParameters::new(permeability, WATER)
-    }
-    .apply(&mut data, elems)?;
+    parameters.apply(&mut data, elems)?;
 
     // boundary conditions: rollers at the sides, fixed base, drained surface
     let near = |a: f64, b: f64| (a - b).abs() < 1e-9 * height;
@@ -207,6 +221,7 @@ fn main() -> Result<()> {
         .for_each(|p| *p = load);
     let forces = cpu::assemble(&mut data, &plugins)?.1;
     data.field_mut(names::DISPLACEMENT)?.fill(0.0);
+    cpu::assemble(&mut data, &plugins)?; // the results of the state without load
     for &i in &top {
         let d = data.dof(i, up);
         data.field_mut(names::EXTERNAL_FORCE)?.data[d] = forces[d];
@@ -279,6 +294,8 @@ step   time days          T  settlement mm        U    exact  p base kPa    exac
     let mut csv = String::from(
         "days,time_factor,settlement_mm,degree,degree_exact,p_base_kpa,p_base_exact\n",
     );
+    let mut series = Series::from_args("consolidation")?;
+    series.write(&data, 0.0)?;
     let clock = Instant::now();
     let (mut t, mut dt) = (0.0, first);
     let (mut newton, mut worst) = (0, [0.0f64; 2]);
@@ -295,6 +312,12 @@ step   time days          T  settlement mm        U    exact  p base kPa    exac
         t += dt;
         dt *= factor;
         newton += stats.iterations;
+        if let Some(asm) = &asm {
+            for field in ["stress", "pore_pressure", "water_velocity"] {
+                asm.download_field(&mut data, field)?;
+            }
+        }
+        series.write(&data, t / DAY)?;
 
         let u = &data.field(names::DISPLACEMENT)?.data;
         let settlement = -u[data.dof(top[0], up)];
@@ -337,16 +360,12 @@ step   time days          T  settlement mm        U    exact  p base kPa    exac
         clock.elapsed().as_secs_f64()
     );
     solver.print_summary();
-    if let Some(asm) = &asm {
-        for field in ["stress", "pore_pressure", "water_velocity"] {
-            asm.download_field(&mut data, field)?;
-        }
-    }
     interpolate_pressure(&mut data)?;
     let io_error = |e: std::io::Error| Error::Input(format!("cannot write the result: {e}"));
     io::write_vtk(&data, "consolidation.vtk").map_err(io_error)?;
     std::fs::write("consolidation.csv", csv).map_err(io_error)?;
     println!("output  : consolidation.vtk, consolidation.csv");
+    series.print("in days");
     solver.print_memory(&data, asm.as_ref());
     Ok(())
 }
