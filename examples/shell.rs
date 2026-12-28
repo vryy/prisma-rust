@@ -14,7 +14,8 @@
 //! An element that locks fails at least one. The reference values are those usually
 //! quoted; those of the roof and the hemisphere are known to about 1 %.
 //!
-//! At the end it prints a summary of the result, the solver and the memory.
+//! It first prints the problem, the element, the mesh and the devices, and at the end a
+//! summary of the result, the solver and the memory.
 //!
 //! Run: `cargo run --release --example shell [n] [--reissner-mindlin] [--problem <name>] [--cpu] [--f32] [--jacobi] [--gpu-solve]`
 //!
@@ -330,6 +331,51 @@ fn main() -> Result<()> {
         _ => Precision::F32,
     };
     let on_gpu = !opts.cpu && (opts.f32 || precision == Precision::F64);
+    println!("problem   : {}", case.title);
+    println!(
+        "element   : {SHELL_KERNEL}, 4 nodes, 6 dofs per node, thickness {}",
+        case.section[2]
+    );
+    println!(
+        "mesh      : {0} x {0} = {1} elements, {2} nodes, {3} dofs",
+        opts.n,
+        data.num_elements(),
+        data.num_nodes(),
+        data.num_dofs()
+    );
+    match &ctx {
+        Some(c) => println!(
+            "device    : {}, {} f64",
+            c.describe(),
+            if c.supports_f64() { "with" } else { "without" }
+        ),
+        None if opts.cpu => println!("device    : CPU (--cpu)"),
+        None => println!("device    : CPU, no GPU found"),
+    }
+    let why = match &ctx {
+        _ if on_gpu && precision == Precision::F32 => " (--f32: wrong for thin shells)",
+        Some(c) if !opts.cpu && !c.supports_f64() => ", because the GPU has none",
+        _ => "",
+    };
+    println!(
+        "assembly  : on the {} in {}{why}",
+        if on_gpu { "GPU" } else { "CPU" },
+        if on_gpu && precision == Precision::F32 {
+            "f32"
+        } else {
+            "f64"
+        },
+    );
+    println!(
+        "solver    : PCG on the {}, preconditioner {}\n",
+        match (opts.gpu_solve, precision) {
+            (false, _) => "CPU in f64",
+            (true, Precision::F64) => "GPU in f64",
+            (true, Precision::F32) => "GPU in f32, refined on the CPU to f64 accuracy",
+        },
+        if opts.jacobi { "Jacobi" } else { "SA-AMG" }
+    );
+
     let mut asm = match &ctx {
         Some(c) if on_gpu => {
             let asm = GpuAssembler::with_precision(c, &data, &plugins, precision)?;
@@ -424,18 +470,6 @@ fn main() -> Result<()> {
     // ------------------------------------------------------------ summary ---
     let value = data.field(names::DISPLACEMENT)?.data[case.monitor];
     println!("================ summary ================\n");
-    println!("problem   : {}", case.title);
-    println!(
-        "element   : {SHELL_KERNEL}, 4 nodes, 6 dofs per node, thickness {}",
-        case.section[2]
-    );
-    println!(
-        "mesh      : {0} x {0} = {1} elements, {2} nodes, {n} dofs, nnz(K) = {3}",
-        opts.n,
-        data.num_elements(),
-        data.num_nodes(),
-        k.values.len()
-    );
     match (&asm, &ctx) {
         (Assembler::Gpu(_), Some(c)) => {
             println!(
