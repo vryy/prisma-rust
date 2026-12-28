@@ -5,7 +5,8 @@ use super::{TYPES, element_type};
 use crate::error::{Error, Result};
 use crate::materials::{GtnParameters, JohnsonCookParameters};
 use crate::model::{
-    ElementType, Geostatic, Gravity, Law, Material, Model, Plasticity, Step, StressField,
+    ElementType, Geostatic, Gravity, Law, Material, Model, Plasticity, Step, StepProcedure,
+    StressField,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -476,10 +477,15 @@ impl Writer<'_> {
         let (step, more) = (name(&s.name)?, self.nlgeom(s.nlgeom));
         self.line(format!("*STEP, NAME={step}{more}"));
         let i = s.increments;
-        self.line(format!(
-            "*STATIC\n{}",
-            numbers([i.initial, i.period, i.min, i.max])
-        ));
+        let times = numbers([i.initial, i.period, i.min, i.max]);
+        self.line(match s.procedure {
+            StepProcedure::Static => format!("*STATIC\n{times}"),
+            StepProcedure::DynamicImplicit => format!("*DYNAMIC\n{times}"),
+            // the reader takes the period only
+            StepProcedure::DynamicExplicit => {
+                format!("*DYNAMIC, EXPLICIT\n{}", number(i.period))
+            }
+        });
         self.boundary(later)?;
         let mut moved = self.boundary(moved)?;
         // the loads of the geostatic step stay, unless they are removed

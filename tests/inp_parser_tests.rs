@@ -109,6 +109,10 @@ fn dynamic_procedures_and_increments() {
         &["between the minimum and maximum"],
     );
     cube_fails(
+        "*STEP\n*GEOSTATIC\n*END STEP\n*STEP\n*DYNAMIC\n*END STEP\n",
+        &["after a step with *GEOSTATIC"],
+    );
+    cube_fails(
         "*STEP\n*STATIC\n*DYNAMIC\n*END STEP\n",
         &["already has a procedure"],
     );

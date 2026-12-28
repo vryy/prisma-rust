@@ -1198,6 +1198,9 @@ impl Parser {
         if std::mem::replace(&mut self.has_procedure, true) || self.in_geostatic {
             return b.err("the step already has a procedure");
         }
+        if self.geostatic.is_some() {
+            return b.err("not supported after a step with *GEOSTATIC");
+        }
         let explicit = b.has("EXPLICIT");
         let step = self.model.step.as_mut().expect("inside a step");
         step.procedure = if explicit {

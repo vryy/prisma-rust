@@ -120,3 +120,54 @@ fn failed_implicit_attempts_cut_back_to_minimum_and_restore_state() {
     assert_eq!(data.field(names::DISPLACEMENT).unwrap().data, displacement);
     assert_eq!(data.field(names::EXTERNAL_FORCE).unwrap().data, force);
 }
+
+#[test]
+fn deck_writer_keeps_the_dynamic_procedure() {
+    let explicit = DECK
+        .replace("*DYNAMIC\n", "*DYNAMIC, EXPLICIT\n")
+        .replace("0.0001, 0.001, 0.000001, 0.0002", "0.001");
+    for deck in [DECK, &explicit] {
+        let model = io::abaqus::parse(deck).unwrap();
+        let again = io::abaqus::parse(&io::abaqus::to_text(&model).unwrap()).unwrap();
+        assert_eq!(again.step, model.step);
+    }
+}
+
+/// Johnson-Cook gets the size of each step, not that of the first.
+#[test]
+fn rate_dependent_material_sees_the_step_size() {
+    let deck = DECK.replace(
+        "*DENSITY",
+        "*PLASTIC, HARDENING=JOHNSON COOK\n1e3, 1e3, 0.5, 0., 0., 0.\n\
+         *RATE DEPENDENT, TYPE=JOHNSON COOK\n0.1, 1.\n*DENSITY",
+    );
+    for method in [DynamicsMethod::Implicit, DynamicsMethod::Explicit] {
+        let model = io::abaqus::parse(&deck).unwrap();
+        let increments = model.step.as_ref().unwrap().increments;
+        let mut analysis = model.build().unwrap();
+        let options = DynamicsOptions {
+            method,
+            increments,
+            newton: NewtonOptions {
+                tol: 1e-7,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut last = 0.0;
+        Dynamics::new(
+            &mut analysis.data,
+            &analysis.plugins,
+            &analysis.mass,
+            &analysis.prescribed,
+        )
+        .unwrap()
+        .solve_with_step_stats(&options, |step, _, _| {
+            last = step.increment;
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(last, increments.initial);
+        assert_eq!(analysis.data.field("time_increment").unwrap().data, [last]);
+    }
+}

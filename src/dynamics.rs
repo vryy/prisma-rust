@@ -308,6 +308,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
             .collect();
         let fixed: Vec<_> = end_bc.iter().map(|&(d, _)| (d, 0.0)).collect();
         self.set_load(force, end_time, period)?;
+        self.set_time_increment(dt)?;
         let mut x = predictor.clone();
         for &(d, value) in &end_bc {
             x[d] = value;
@@ -423,6 +424,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
             }
             self.data.field_mut(names::DISPLACEMENT)?.data = displacement;
             self.set_load(force, end, inc.period)?;
+            self.set_time_increment(dt)?;
             let (_, next_residual) = match self.assemble() {
                 Ok(v) => v,
                 Err(e) => {
@@ -496,6 +498,17 @@ impl<'a, 'g> Dynamics<'a, 'g> {
             .iter_mut()
             .zip(force)
             .for_each(|(f, &base)| *f = scale * base);
+        Ok(())
+    }
+
+    /// For materials that depend on the strain rate, such as Johnson-Cook.
+    fn set_time_increment(&mut self, dt: f64) -> Result<()> {
+        if let Ok(field) = self.data.field_mut("time_increment") {
+            field.fill(dt);
+            if let Some(assembler) = self.gpu {
+                assembler.upload_field(self.data, "time_increment")?;
+            }
+        }
         Ok(())
     }
 
