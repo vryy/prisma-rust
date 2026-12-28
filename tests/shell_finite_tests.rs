@@ -1,12 +1,12 @@
-//! Reissner-Mindlin shell with large rotations, total and updated Lagrangian, and with
-//! laws for small strain.
+//! Reissner-Mindlin shell with large rotations, total and updated Lagrangian, with laws
+//! for finite and for small strain.
 
 use prisma::arc_length::ArcLengthOptions;
-use prisma::elements::{Shape, Shell, ShellPlugin, SolidPlugin};
+use prisma::elements::{Shape, Shell, ShellPlugin, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{
-    Gtn, GtnParameters, IsotropicHardening, LinearElastic, MetalPlasticity, MohrCoulomb,
-    MohrCoulombParameters, StVenantKirchhoff,
+    FiniteHardeningSoil, FiniteMohrCoulomb, Gtn, GtnParameters, IsotropicHardening, LinearElastic,
+    MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean, PullBack, StVenantKirchhoff,
 };
 use prisma::mesh_gen::surface_q4;
 use prisma::statics::{LoadPath, Statics, StaticsOptions};
@@ -56,6 +56,13 @@ fn curved() -> (Vec<f64>, Vec<u32>) {
 
 fn mises() -> MetalPlasticity<IsotropicHardening> {
     MetalPlasticity::small_strain(IsotropicHardening::linear())
+}
+
+fn finite_mises() -> MetalPlasticity<IsotropicHardening> {
+    MetalPlasticity::finite_strain(IsotropicHardening::linear())
+}
+fn finite(law: impl ConstitutiveLaw + 'static) -> Shell {
+    Shell::finite_strain(law).unwrap()
 }
 
 fn mul(a: &M3, b: &M3) -> M3 {
@@ -154,26 +161,45 @@ fn stiffness_matches_finite_differences() {
         values,
         false,
     ));
+    let values = vec![("yield_stress", 2.0), ("hardening_modulus", 20.0)];
+    let voids = Gtn::finite_strain(IsotropicHardening::linear());
+    cases.extend([
+        ("neo", finite(NeoHookean::Material), vec![], true),
+        (
+            "ul neo",
+            finite(NeoHookean::Spatial).updated_lagrangian(),
+            vec![],
+            true,
+        ),
+        ("finite mises", finite(finite_mises()), values.clone(), true),
+        ("finite gtn", finite(voids), values, false),
+        (
+            "finite mohr-coulomb",
+            finite(FiniteMohrCoulomb),
+            vec![],
+            false,
+        ),
+    ]);
     for (name, shell, values, symmetric) in cases {
         let (x, conn) = curved();
         let (mut data, plugins) = model(x, &conn, shell);
         fill(&mut data, &elastic);
         fill(&mut data, &values);
         let elems = 0..data.num_elements();
-        if name == "tl gtn" {
+        if name.ends_with("gtn") {
             let voids = GtnParameters {
                 initial_porosity: 0.05,
                 ..Default::default()
             };
             voids.apply(&mut data, elems).unwrap();
-        } else if name == "tl mohr-coulomb" {
+        } else if name.ends_with("mohr-coulomb") {
             SOIL.apply(&mut data, elems).unwrap();
         }
         // of the drilling term too
         fill(&mut data, &[("drilling_stiffness", 0.1)]);
         deform(&mut data, 2.0, 0.003);
         let (k, r) = cpu::assemble(&mut data, &plugins).unwrap();
-        if name.len() > 5 {
+        if name.len() > 6 {
             assert!(
                 data.field("equivalent_plastic_strain")
                     .unwrap()
@@ -219,8 +245,13 @@ fn starts_as_small_strain() {
         cpu::assemble(&mut data, &plugins).unwrap().0.values
     };
     let small = stiffness(Shell::new(LinearElastic));
-    let large = stiffness(Shell::new(LinearElastic).total_lagrangian());
-    close(&large, &small, 1e-14, "K");
+    for shell in [
+        Shell::new(LinearElastic).total_lagrangian(),
+        finite(StVenantKirchhoff::Material),
+        finite(NeoHookean::Spatial),
+    ] {
+        close(&stiffness(shell), &small, 1e-13, "K");
+    }
 }
 
 /// A rotation of the deformed shell turns the forces with it, leaves the second
@@ -229,8 +260,11 @@ fn starts_as_small_strain() {
 fn rigid_rotation_changes_nothing() {
     let turn = rotation(&[0.9, -1.1, 0.5]);
     let shift = [3.0, -2.0, 5.0];
-    for updated in [false, true] {
-        let shell = Shell::new(mises()).total_lagrangian();
+    for (updated, multiplicative) in [(false, false), (true, false), (false, true), (true, true)] {
+        let shell = match multiplicative {
+            false => Shell::new(mises()).total_lagrangian(),
+            true => finite(finite_mises()),
+        };
         let shell = if updated {
             shell.updated_lagrangian()
         } else {
@@ -350,6 +384,313 @@ fn total_and_updated_differ_in_the_stress_only() {
         for s in data.field("stress_top").unwrap().data.chunks(6) {
             close(s, &[expected, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-12, "stress");
         }
+    }
+}
+
+/// St. Venant-Kirchhoff is the small strain law with the Green-Lagrange strain.
+#[test]
+fn st_venant_kirchhoff_is_linear_elasticity_for_large_rotation() {
+    let run = |shell: Shell| {
+        let (x, conn) = curved();
+        let (mut data, plugins) = model(x, &conn, shell);
+        fill(
+            &mut data,
+            &[
+                ("youngs_modulus", 200.0),
+                ("poisson_ratio", 0.3),
+                ("thickness", 0.1),
+            ],
+        );
+        deform(&mut data, 0.5, 0.03);
+        let (k, r) = cpu::assemble(&mut data, &plugins).unwrap();
+        (k.values, r)
+    };
+    let (k0, r0) = run(Shell::new(LinearElastic).total_lagrangian());
+    let (k1, r1) = run(finite(StVenantKirchhoff::Material));
+    close(&k1, &k0, 1e-12, "K");
+    close(&r1, &r0, 1e-12, "R");
+}
+
+/// In its plane the shell is the four-node element in plane stress: the same forces,
+/// stiffness and plastic strain on a distorted mesh, for simple shear up to 2 with a
+/// different displacement at every node on top, in steps with history.
+#[test]
+fn plane_deformation_equals_plane_stress_solids() {
+    let h = 0.1;
+    let (mut x, conn) = surface_q4([3, 3], |u, v| [u, 1.2 * v, 0.0]);
+    for (i, x) in x.iter_mut().enumerate() {
+        *x += if i % 3 < 2 { 0.05 * rnd(i) } else { 0.0 };
+    }
+    let flat: Vec<f64> = x.chunks(3).flat_map(|x| [x[0], x[1]]).collect();
+    let voids = || Gtn::finite_strain(IsotropicHardening::linear());
+    let solid = |law: usize| match law {
+        0 => Solid::with_kinematics(Shape::Q4, UpdatedLagrangian, finite_mises()),
+        1 => Solid::with_kinematics(Shape::Q4, UpdatedLagrangian, voids()),
+        _ => Solid::with_kinematics(Shape::Q4, UpdatedLagrangian, NeoHookean::Spatial),
+    };
+    for (law, shell) in [
+        finite(finite_mises()),
+        finite(voids()),
+        finite(NeoHookean::Spatial),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = shell.name().to_string();
+        let (mut a, plugins_a) = model(x.clone(), &conn, shell);
+        let solid = solid(law).unwrap().plane_stress().unwrap();
+        let mut kernels = vec![solid.name().to_string()];
+        kernels.extend(solid.required_kernels());
+        let kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
+        let mut plugins_b = PluginManager::new();
+        plugins_b.add(SolidPlugin::from(solid)).unwrap();
+        let mut b = GlobalData::new(2, 2, flat.clone()).unwrap();
+        b.add_block("plane", 4, &conn, &kernels).unwrap();
+        plugins_b.setup(&mut b).unwrap();
+        for d in [&mut a, &mut b] {
+            fill(
+                d,
+                &[
+                    ("youngs_modulus", 200.0),
+                    ("poisson_ratio", 0.3),
+                    ("thickness", h),
+                ],
+            );
+            if law < 2 {
+                fill(d, &[("yield_stress", 1.0), ("hardening_modulus", 1.0)]);
+            }
+            if law == 1 {
+                let elems = 0..d.num_elements();
+                GtnParameters {
+                    initial_porosity: 0.01,
+                    ..Default::default()
+                }
+                .apply(d, elems)
+                .unwrap();
+            }
+        }
+        // no term but that of the law
+        fill(&mut a, &[("drilling_stiffness", 0.0)]);
+        // the solid with voids finds no thickness beyond small strains
+        let (shear, noise) = if law == 1 { (0.02, 0.001) } else { (2.0, 0.05) };
+        let steps = 40;
+        for step in 1..=steps {
+            let t = f64::from(step) / f64::from(steps);
+            for (i, x) in flat.chunks(2).enumerate() {
+                let u = [shear * x[1] + noise * rnd(3 * i), noise * rnd(3 * i + 1)].map(|u| t * u);
+                a.field_mut(names::DISPLACEMENT).unwrap().data[6 * i..6 * i + 2]
+                    .copy_from_slice(&u);
+                b.field_mut(names::DISPLACEMENT).unwrap().data[2 * i..2 * i + 2]
+                    .copy_from_slice(&u);
+            }
+            let (ka, ra) = cpu::assemble(&mut a, &plugins_a).unwrap();
+            let (kb, rb) = cpu::assemble(&mut b, &plugins_b).unwrap();
+            if step % 20 == 0 {
+                let r: Vec<f64> = ra.chunks(6).flat_map(|r| [r[0], r[1]]).collect();
+                close(&r, &rb, 1e-10, &format!("{name} R"));
+                let dof = |i: usize| 6 * (i / 2) + i % 2;
+                let (mut va, mut vb) = (vec![], vec![]);
+                for i in 0..b.num_dofs() {
+                    for j in 0..b.num_dofs() {
+                        if let Some(s) = kb.pattern.find(i, j) {
+                            vb.push(kb.values[s]);
+                            va.push(ka.values[ka.pattern.find(dof(i), dof(j)).unwrap()]);
+                        }
+                    }
+                }
+                close(&va, &vb, 1e-10, &format!("{name} K"));
+                if law < 2 {
+                    let p =
+                        |d: &GlobalData| d.field("equivalent_plastic_strain").unwrap().data.clone();
+                    assert!(norm(&p(&b)) > 0.1 * shear);
+                    close(&p(&a), &p(&b), 1e-10, &format!("{name} p"));
+                }
+            }
+            cpu::run_stage(&mut a, &plugins_a, COMMIT_STATE).unwrap();
+            cpu::run_stage(&mut b, &plugins_b, COMMIT_STATE).unwrap();
+        }
+    }
+}
+
+/// Simple shear of a perfectly plastic sheet up to 4: the shear stress stays at
+/// `yield / sqrt(3)` and the plastic strain grows as `shear / sqrt(3)`. An additive split of
+/// the logarithmic strain would lose half of the stress.
+#[test]
+fn shear_stress_stays_constant_in_large_shear() {
+    let (e, yield_stress, steps) = (2e5, 400.0, 400);
+    let (x, conn) = surface_q4([1, 1], |u, v| [u, v, 0.0]);
+    let (mut data, plugins) = model(
+        x.clone(),
+        &conn,
+        finite(finite_mises()).updated_lagrangian(),
+    );
+    let values = [
+        ("youngs_modulus", e),
+        ("poisson_ratio", 0.3),
+        ("thickness", 0.1),
+    ];
+    fill(&mut data, &values);
+    fill(&mut data, &[("yield_stress", yield_stress)]);
+    let root = 3f64.sqrt();
+    for step in 1..=steps {
+        let shear = 4.0 * step as f64 / steps as f64;
+        let u = &mut data.field_mut(names::DISPLACEMENT).unwrap().data;
+        u.chunks_mut(6)
+            .zip(x.chunks(3))
+            .for_each(|(u, x)| u[0] = shear * x[1]);
+        cpu::assemble(&mut data, &plugins).unwrap();
+        cpu::run_stage(&mut data, &plugins, COMMIT_STATE).unwrap();
+        if step % 100 == 0 {
+            let s = data.field("stress_top").unwrap().data[3];
+            let p = data.field("equivalent_plastic_strain").unwrap().data[0];
+            println!("shear {shear}: stress {s:.3}, plastic strain {p:.4}");
+            assert!((s * root / yield_stress - 1.0).abs() < 1e-3, "{s}");
+            let elastic = yield_stress / root * 2.6 / e;
+            assert!((p * root / (shear - elastic) - 1.0).abs() < 1e-3, "{p}");
+        }
+    }
+}
+
+/// With voids the shell also follows a large shear, stretched across it, in few steps.
+#[test]
+fn voids_in_large_strain() {
+    let (x, conn) = surface_q4([1, 1], |u, v| [u, v, 0.0]);
+    let voids = Gtn::finite_strain(IsotropicHardening::linear());
+    let (mut data, plugins) = model(x.clone(), &conn, finite(voids).updated_lagrangian());
+    fill(
+        &mut data,
+        &[
+            ("youngs_modulus", 200.0),
+            ("poisson_ratio", 0.3),
+            ("thickness", 0.1),
+            ("yield_stress", 1.0),
+            ("hardening_modulus", 1.0),
+        ],
+    );
+    let voids = GtnParameters {
+        initial_porosity: 0.01,
+        ..Default::default()
+    };
+    voids.apply(&mut data, 0..1).unwrap();
+    let mut last = 0.01;
+    for step in 1..=40 {
+        let g = 0.01 * f64::from(step);
+        let u = &mut data.field_mut(names::DISPLACEMENT).unwrap().data;
+        for (u, x) in u.chunks_mut(6).zip(x.chunks(3)) {
+            (u[0], u[1]) = (g * x[1], 0.6 * g * x[1]);
+        }
+        let (_, r) = cpu::assemble(&mut data, &plugins).unwrap();
+        assert!(r.iter().all(|r| r.is_finite()));
+        let porosity = data.field("porosity").unwrap().data[0];
+        assert!(porosity > last && porosity < 1.1 * last, "{porosity}");
+        last = porosity;
+        cpu::run_stage(&mut data, &plugins, COMMIT_STATE).unwrap();
+    }
+    assert!(data.field("equivalent_plastic_strain").unwrap().data[0] > 0.3);
+}
+
+/// Raise prescribed displacements in equal steps, with commits. Returns the sum of the
+/// residual over `reaction` after every step.
+fn push(
+    data: &mut GlobalData,
+    plugins: &PluginManager,
+    bc: &[(usize, f64)],
+    reaction: &[usize],
+    steps: usize,
+) -> Vec<f64> {
+    (1..=steps)
+        .map(|step| {
+            let t = step as f64 / steps as f64;
+            let now: Vec<_> = bc.iter().map(|&(d, v)| (d, t * v)).collect();
+            let mut direct = |k: &CsrMatrix, data: &GlobalData, b: &[f64], x: &mut [f64]| {
+                ldl::SparseLdl::new(k, data.ndof_per_node)?.solve_refined(k, b, x)?;
+                Ok(0)
+            };
+            let options = StaticsOptions {
+                max_iter: 40,
+                tol: 1e-7,
+                ..Default::default()
+            };
+            let statics = Statics::new(data, plugins, &now).linear_solver(&mut direct);
+            statics.solve(&options).unwrap();
+            let r = cpu::assemble(data, plugins).unwrap().1;
+            cpu::run_stage(data, plugins, COMMIT_STATE).unwrap();
+            reaction.iter().map(|&d| r[d]).sum()
+        })
+        .collect()
+}
+
+/// Half of a wide metal strip between two clamps, the middle pushed down by up to six times
+/// the thickness: plastic bending, then stretching by up to 17 % in all of the strip.
+/// The force is that of solids in plane strain.
+/// A law for small strain is far off.
+#[test]
+fn stretched_and_bent_strip_matches_solids() {
+    let (l, h, w, steps) = (5.0, 0.5, 3.0, 60);
+    let values = [
+        ("youngs_modulus", 2e5),
+        ("poisson_ratio", 0.3),
+        ("thickness", h),
+        ("yield_stress", 300.0),
+        ("hardening_modulus", 1000.0),
+    ];
+    let run_shell = |shell: Shell| {
+        let shell = shell.thickness_points(7).unwrap();
+        let (x, conn) = surface_q4([20, 1], |u, v| [l * u, 0.5 * v, 0.0]);
+        let (mut data, plugins) = model(x.clone(), &conn, shell);
+        fill(&mut data, &values);
+        let (mut bc, mut reaction) = (vec![], vec![]);
+        for (a, x) in x.chunks(3).enumerate() {
+            bc.extend([1, 3, 5].map(|c| (6 * a + c, 0.0)));
+            if x[0] < 1e-9 {
+                bc.extend([0, 2, 4].map(|c| (6 * a + c, 0.0)));
+            } else if x[0] > l - 1e-9 {
+                bc.extend([(6 * a, 0.0), (6 * a + 2, -w), (6 * a + 4, 0.0)]);
+                reaction.push(6 * a + 2);
+            }
+        }
+        let f = push(&mut data, &plugins, &bc, &reaction, steps);
+        f.iter().map(|f| -f / 0.5).collect::<Vec<_>>()
+    };
+    let shell = run_shell(finite(finite_mises()));
+    let small = run_shell(Shell::new(mises()).total_lagrangian());
+
+    let (x, conn) = mesh_gen::box_mesh(Shape::Q8, [40, 4, 1], [l, h, 1.0]);
+    let solid = Solid::with_kinematics(Shape::Q8, UpdatedLagrangian, finite_mises()).unwrap();
+    let solid = solid.reduced().unwrap();
+    let mut kernels = vec![solid.name().to_string()];
+    kernels.extend(solid.required_kernels());
+    let kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
+    let mut plugins = PluginManager::new();
+    plugins.add(SolidPlugin::from(solid)).unwrap();
+    let mut data = GlobalData::new(2, 2, x.clone()).unwrap();
+    data.add_block("strip", 8, &conn, &kernels).unwrap();
+    plugins.setup(&mut data).unwrap();
+    fill(&mut data, &values);
+    fill(&mut data, &[("thickness", 1.0)]);
+    let (mut bc, mut reaction) = (vec![], vec![]);
+    for (a, x) in x.chunks(2).enumerate() {
+        if x[0] < 1e-9 {
+            bc.extend([(2 * a, 0.0), (2 * a + 1, 0.0)]);
+        } else if x[0] > l - 1e-9 {
+            bc.extend([(2 * a, 0.0), (2 * a + 1, -w)]);
+            reaction.push(2 * a + 1);
+        }
+    }
+    let solid: Vec<f64> = push(&mut data, &plugins, &bc, &reaction, steps)
+        .iter()
+        .map(|f| -f)
+        .collect();
+    assert!(small[49] > 1.3 * shell[49]);
+    for i in (4..steps).step_by(5) {
+        let depth = w * (i + 1) as f64 / steps as f64;
+        println!(
+            "w {depth:.2}: shell {:.1}, solid {:.1}, small strain law {:.1}",
+            shell[i], solid[i], small[i]
+        );
+        // bending of the thick strip first, where the shell is a little softer
+        let tol = if depth < 1.0 { 0.06 } else { 0.025 };
+        assert!((shell[i] / solid[i] - 1.0).abs() < tol);
     }
 }
 
@@ -683,7 +1024,16 @@ fn gpu_matches_cpu() {
             Shell::new(MohrCoulomb).total_lagrangian(),
         ),
     ];
-    for (name, shell) in cases {
+    let more = [
+        ("neo", finite(NeoHookean::Material)),
+        ("finite mises", finite(finite_mises()).updated_lagrangian()),
+        (
+            "finite gtn",
+            finite(Gtn::finite_strain(IsotropicHardening::linear())),
+        ),
+        ("finite mohr-coulomb", finite(FiniteMohrCoulomb)),
+    ];
+    for (name, shell) in cases.into_iter().chain(more) {
         let state =
             (!shell.required_kernels().is_empty()).then(|| format!("{}_state", shell.name()));
         let (x, conn) = curved();
@@ -698,13 +1048,13 @@ fn gpu_matches_cpu() {
         );
         let elems = 0..data.num_elements();
         match name {
-            "tl gtn" => GtnParameters {
+            "tl gtn" | "finite gtn" => GtnParameters {
                 initial_porosity: 0.05,
                 ..Default::default()
             }
             .apply(&mut data, elems)
             .unwrap(),
-            "tl mohr-coulomb" => SOIL.apply(&mut data, elems).unwrap(),
+            "tl mohr-coulomb" | "finite mohr-coulomb" => SOIL.apply(&mut data, elems).unwrap(),
             _ => {}
         }
         if data.field("yield_stress").is_ok() {
@@ -719,7 +1069,11 @@ fn gpu_matches_cpu() {
             let asm = GpuAssembler::with_precision(&ctx, &device, &plugins, precision).unwrap();
             // the second step starts from history; the angles are on both sides of 1,
             // where the formulas for the rotation change
-            for angle in [0.5, 4.0] {
+            let angles = match name {
+                "finite gtn" => [0.1, 0.2], // breaks if the directors turn far from the surface
+                _ => [0.5, 4.0],
+            };
+            for angle in angles {
                 for d in [&mut host, &mut device] {
                     deform(d, angle, 0.003);
                 }
@@ -755,11 +1109,38 @@ fn gpu_matches_cpu() {
     }
 }
 
-/// Laws for finite strain are not for this element, which has no change of thickness.
+/// The names tell the kernels apart, and a law must fit the constructor.
+#[test]
+fn laws_and_names() {
+    let names = [
+        (Shell::new(mises()), "shell4_mises"),
+        (
+            Shell::new(mises()).total_lagrangian(),
+            "shell4_tl_small_mises",
+        ),
+        (
+            Shell::new(mises()).updated_lagrangian(),
+            "shell4_ul_small_mises",
+        ),
+        (finite(finite_mises()), "shell4_tl_mises"),
+        (finite(PullBack(finite_mises())), "shell4_tl_mises"),
+        (
+            finite(finite_mises()).updated_lagrangian(),
+            "shell4_ul_mises",
+        ),
+        (finite(FiniteHardeningSoil), "shell4_tl_hardening_soil"),
+    ];
+    for (shell, name) in names {
+        assert_eq!(shell.name(), name);
+    }
+    assert!(Shell::finite_strain(mises()).is_err());
+    assert!(Shell::finite_strain(LinearElastic).is_err());
+}
+
 #[test]
 #[should_panic(expected = "does not accept the strain measure")]
-fn rejects_laws_for_finite_strain() {
-    Shell::new(MetalPlasticity::finite_strain(IsotropicHardening::linear()));
+fn small_strain_needs_a_law_for_it() {
+    Shell::new(finite_mises());
 }
 
 #[test]

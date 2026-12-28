@@ -1,7 +1,8 @@
-//! Large rotation or plasticity: the load is raised in steps with the arc-length method,
+//! Finite strain or plasticity: the load is raised in steps with the arc-length method,
 //! which also follows the shell where it snaps through.
 
-use crate::solve::{Model, Options, Strain, max_von_mises};
+use crate::lagrangian::Strain;
+use crate::solve::{Model, Options, max_von_mises};
 use prisma::arc_length::{ArcLengthOptions, PathStep};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
@@ -46,7 +47,8 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
     println!("strain    : {}", opts.strain.describe());
     match opts.plasticity {
         Some([y, h]) => println!("material  : von Mises, yield stress {y}, hardening modulus {h}"),
-        None => println!("material  : linear elastic"),
+        None if opts.strain.is_small() => println!("material  : linear elastic"),
+        None => println!("material  : St. Venant-Kirchhoff"),
     }
     println!(
         "mesh      : {0} x {0} = {1} elements, {2} nodes, {3} dofs",

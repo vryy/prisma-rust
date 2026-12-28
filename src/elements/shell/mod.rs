@@ -2,7 +2,7 @@
 //!
 //! | | | dofs per node | for |
 //! |---|---|---|---|
-//! | [`reissner_mindlin`] | [`Shell`], four nodes | 6, with rotations | thin and moderately thick shells, folds, any mesh; large rotation and other materials |
+//! | [`reissner_mindlin`] | [`Shell`], four nodes | 6, with rotations | thin and moderately thick shells, folds, any mesh; finite strain and other materials |
 //! | [`kirchhoff_love`] | [`KirchhoffLove`], NURBS of degree 2 to 4 | 3 | thin, smooth shells |
 
 pub mod kirchhoff_love;

@@ -25,8 +25,8 @@
 //! | | kernel | `stress_top`, `stress_bottom` |
 //! |---|---|---|
 //! | [`Shell::new`] | `shell4_<law>` | stress of the linear theory |
-//! | [`Shell::total_lagrangian`] | `shell4_tl_<law>` | second Piola-Kirchhoff |
-//! | [`Shell::updated_lagrangian`] | `shell4_ul_<law>` | Cauchy |
+//! | [`Shell::finite_strain`] | `shell4_tl_<law>` | second Piola-Kirchhoff |
+//! | [`Shell::updated_lagrangian`] of that | `shell4_ul_<law>` | Cauchy |
 //!
 //! The last two are the same element: displacements, forces, `K` and history are
 //! identical and only the stress in the output differs. The strain is Green-Lagrange,
@@ -34,9 +34,9 @@
 //! the updated formulation, the integral over the current shell is transformed back,
 //! which changes nothing: `J sigma : e = S : E`.
 //!
-//! * **Any displacement and rotation, but small strain.** The thickness of the
-//!   element does not change with the strain of the surface, and the law is one for
-//!   small strain. Its error is of the order of the strain.
+//! * **Any displacement and rotation.** Whether the strain may be large too depends on
+//!   the law, see below. The surface gets thinner as the law says, which the forces in it
+//!   follow. The directors keep their length, so the lever arm in bending does not.
 //! * **`theta` is the total rotation** from the undeformed shell, so it is added up
 //!   like the displacement: [`Statics`](crate::statics::Statics) and
 //!   [`LoadPath`](crate::statics::LoadPath) work unchanged, and nothing but
@@ -50,19 +50,31 @@
 //!
 //! # Material
 //!
-//! Any [`ConstitutiveLaw`] for small strain
-//! ([`StrainMeasure::Small`](crate::StrainMeasure::Small)), such as
-//! [`LinearElastic`](crate::materials::LinearElastic) or
-//! [`MetalPlasticity::small_strain`](crate::materials::MetalPlasticity::small_strain).
-//! With large rotations the law receives `E` and returns `S`, both in axes fixed to the
-//! undeformed shell: 1 and 2 in the surface, 3 along its normal. A rigid rotation
-//! changes neither, so the law needs to know nothing of it, and tensors in its history
-//! are in these axes too. The normal strain 33 is found at every point so that the
-//! stress 33 vanishes, and the tangent is condensed. The transverse shear stiffness has
-//! the factor 5/6. The law must be isotropic, because the direction of axis 1 follows
-//! the mesh. Where no strain 33 makes the stress vanish, `R` is not finite, and the
-//! solvers try a shorter step; [`MohrCoulomb`](crate::materials::MohrCoulomb) can do that
-//! under strong tension in both directions.
+//! Any isotropic [`ConstitutiveLaw`], in plane stress. It works in axes fixed to the
+//! undeformed shell: 1 and 2 in the surface, 3 along its normal. A rigid rotation does not
+//! change the strain in them, nor tensors in the history. The normal strain 33 is found at
+//! every point so that the stress 33 vanishes, and the tangent is condensed. The
+//! transverse shear stiffness has the factor 5/6.
+//!
+//! | | laws | strain |
+//! |---|---|---|
+//! | [`Shell::new`] | for small strain: [`LinearElastic`](crate::materials::LinearElastic), [`MetalPlasticity::small_strain`](crate::materials::MetalPlasticity::small_strain), ... | small |
+//! | [`Shell::finite_strain`] | for [`TotalLagrangian`] or [`UpdatedLagrangian`](crate::UpdatedLagrangian): [`StVenantKirchhoff`](crate::materials::StVenantKirchhoff), [`NeoHookean`](crate::materials::NeoHookean), [`MetalPlasticity::finite_strain`](crate::materials::MetalPlasticity::finite_strain), ... | large |
+//! | [`Shell::new`] with [`Shell::total_lagrangian`] or [`Shell::updated_lagrangian`] | those for small strain | about 1 %, but any rotation |
+//!
+//! **Laws for finite strain** need a deformation gradient, but the shell has only its strain
+//! `E`. It gives them the upper triangular `F` with `F^T F = I + 2 E`. This differs from
+//! the true one by a rotation, which changes nothing in the second Piola-Kirchhoff stress
+//! of an isotropic law. Plasticity is thus multiplicative, `F = F_e F_p`, as in solids,
+//! and holds for large shear too. Laws for the updated formulation are wrapped in
+//! [`PullBack`].
+//!
+//! **Laws for small strain** with large rotation take `E` for the strain and return `S`. In
+//! tension with the stretch `l`, the yield stress is then wrong by the factor `l^2`: 2 %
+//! at a strain of 1 %, 22 % at 10 %.
+//!
+//! Where no strain 33 makes the stress vanish, `R` is not finite, and the solvers try a
+//! shorter step; the laws for soils can do that under strong tension in both directions.
 //!
 //! There are 2x2 points in the surface. Through the thickness there are two, exact for
 //! a linear material, or five for a law with history, see [`Shell::thickness_points`].
@@ -101,7 +113,8 @@ use crate::elements::solid::{CommitState, Formulation};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
-use crate::kinematics::SmallStrain;
+use crate::kinematics::{SmallStrain, StrainMeasure, TotalLagrangian};
+use crate::materials::PullBack;
 use crate::plugin::Plugin;
 use crate::tensor::Mat3;
 use std::ops::Range;
@@ -254,9 +267,21 @@ fn in_plane(g: Frame) {
     ecov[1] = 0.5 * strain2(g.gs, g.us, g.gs, g.us);
     ecov[2] = strain2(g.gr, g.ur, g.gs, g.us);
 }
+// sqrt(1 + x) - 1
+fn root_change(x: real) -> real { return x / (1.0 + sqrt(1.0 + x)); }
 fn displacement_gradient(m: ptr<function, array<array<real, 5>, 5>>) -> mat3x3<real> {
     var e: array<real, 5>;
     for (var i = 0u; i < 5u; i++) { for (var j = 0u; j < 5u; j++) { e[i] += (*m)[i][j] * ecov[j]; } }
+    if (FINITE_LAW) {   // F - I for the upper triangular F with F^T F = I + 2 E
+        let h11 = root_change(2.0 * e[0]);
+        let f12 = e[2] / (1.0 + h11);
+        let f13 = e[3] / (1.0 + h11);
+        let h22 = root_change(2.0 * e[1] - f12 * f12);
+        let f23 = (e[4] - f12 * f13) / (1.0 + h22);
+        let area = h11 + h22 + h11 * h22;
+        // the first guess for the thickness keeps the volume
+        return mat3x3<real>(Vec3(h11, 0.0, 0.0), Vec3(f12, h22, 0.0), Vec3(f13, f23, -area / (1.0 + area)));
+    }
     // upper triangle, so that its symmetric part has the strains
     return mat3x3<real>(Vec3(e[0], 0.0, 0.0), Vec3(e[2], e[1], 0.0), Vec3(e[3], e[4], 0.0));
 }
@@ -899,9 +924,24 @@ fn in_surface(q: usize) -> [f64; 2] {
     [1, 2].map(|bit| if q & bit != 0 { 1.0 } else { -1.0 } / 3f64.sqrt())
 }
 
-/// Displacement gradient whose symmetric part has the local strains.
-fn gradient(m: &[[f64; 5]; 5], cov: &[f64; 5]) -> Mat3 {
+/// Displacement gradient for the law, upper triangular. Its symmetric part has the local
+/// strains, or for a law for finite strain its `F^T F` is `I + 2 E`.
+fn gradient(m: &[[f64; 5]; 5], cov: &[f64; 5], finite: bool) -> Mat3 {
     let e = m.map(|m| m.iter().zip(cov).map(|(m, e)| m * e).sum::<f64>());
+    if finite {
+        let root_change = |x: f64| x / (1.0 + (1.0 + x).sqrt()); // sqrt(1 + x) - 1
+        let h11 = root_change(2.0 * e[0]);
+        let (f12, f13) = (e[2] / (1.0 + h11), e[3] / (1.0 + h11));
+        let h22 = root_change(2.0 * e[1] - f12 * f12);
+        let f23 = (e[4] - f12 * f13) / (1.0 + h22);
+        let area = h11 + h22 + h11 * h22;
+        // the first guess for the thickness keeps the volume
+        return [
+            [h11, f12, f13],
+            [0.0, h22, f23],
+            [0.0, 0.0, -area / (1.0 + area)],
+        ];
+    }
     [[e[0], e[2], e[3]], [0.0, e[1], e[4]], [0.0; 3]]
 }
 
@@ -923,20 +963,40 @@ pub struct Shell {
 
 impl Shell {
     /// Element `shell4_<law>` for small displacements and rotations. Panics if the law
-    /// does not accept [`StrainMeasure::Small`](crate::StrainMeasure::Small).
+    /// does not accept [`StrainMeasure::Small`].
     pub fn new(law: impl ConstitutiveLaw + 'static) -> Self {
-        let points = if law.num_state() > 0 { 5 } else { 2 };
-        let mut form = Formulation::new(Arc::new(SmallStrain), Arc::new(law))
-            .unwrap_or_else(|e| panic!("{e}"));
+        let form = Formulation::new(Arc::new(SmallStrain), Arc::new(law));
+        Self::with_formulation(form.unwrap_or_else(|e| panic!("{e}")), None)
+    }
+    /// Element `shell4_tl_<law>` for large displacements, rotations and strains, with the
+    /// second Piola-Kirchhoff stress in the output;
+    /// [`updated_lagrangian`](Self::updated_lagrangian) changes that to the Cauchy stress.
+    /// The law may be one for the total or for the updated Lagrangian formulation, and must
+    /// be isotropic. Fails for a law for small strain.
+    pub fn finite_strain(law: impl ConstitutiveLaw + 'static) -> Result<Self> {
+        let spatial = law.accepts(StrainMeasure::Almansi);
+        let law: Arc<dyn ConstitutiveLaw> = match law.accepts(StrainMeasure::GreenLagrange) {
+            false if spatial => Arc::new(PullBack(law)),
+            _ => Arc::new(law),
+        };
+        let form = Formulation::new(Arc::new(TotalLagrangian), law)?;
+        Ok(Self::with_formulation(form, Some(Lagrangian::Total)))
+    }
+    fn with_formulation(mut form: Formulation, finite: Option<Lagrangian>) -> Self {
         form.plane_stress = true;
+        let points = if form.num_state() > 0 { 5 } else { 2 };
         let mut shell = Self {
             name: String::new(),
             form,
-            finite: None,
+            finite,
             thickness: gauss(points),
         };
         shell.rename();
         shell
+    }
+    /// Whether the law is one for finite strain.
+    fn finite_law(&self) -> bool {
+        self.form.kin.strain_measure() == StrainMeasure::GreenLagrange
     }
     fn rename(&mut self) {
         let kinematics = match self.finite {
@@ -944,18 +1004,23 @@ impl Shell {
             Some(Lagrangian::Total) => "tl_",
             Some(Lagrangian::Updated) => "ul_",
         };
-        self.name = format!("shell4_{kinematics}{}", self.form.law.name());
+        // the same material has the same name for small and for finite strain
+        let law = match self.finite.is_some() && !self.finite_law() {
+            true => "small_",
+            false => "",
+        };
+        self.name = format!("shell4_{kinematics}{law}{}", self.form.law.name());
     }
-    /// The same element for large displacements and rotations, `shell4_tl_<law>`, with
-    /// the second Piola-Kirchhoff stress in the output. The law stays one for small
-    /// strain.
+    /// The same element for large displacements and rotations, with the second
+    /// Piola-Kirchhoff stress in the output. The law does not change: with one for small
+    /// strain, the element is `shell4_tl_small_<law>`, for strains of about 1 %.
     pub fn total_lagrangian(mut self) -> Self {
         self.finite = Some(Lagrangian::Total);
         self.rename();
         self
     }
-    /// The same element for large displacements and rotations, `shell4_ul_<law>`, with
-    /// the Cauchy stress in the output. The law stays one for small strain.
+    /// Like [`total_lagrangian`](Self::total_lagrangian), with the Cauchy stress in the
+    /// output: `shell4_ul_<law>`, or `shell4_ul_small_<law>`.
     pub fn updated_lagrangian(mut self) -> Self {
         self.finite = Some(Lagrangian::Updated);
         self.rename();
@@ -1069,8 +1134,9 @@ impl ElementKernel for Shell {
             values.collect::<Vec<_>>().join(", ")
         };
         format!(
-            "const FINITE: bool = {};\nconst CAUCHY: bool = {};\nconst NT: u32 = {}u;\n\
+            "const FINITE_LAW: bool = {};\nconst FINITE: bool = {};\nconst CAUCHY: bool = {};\nconst NT: u32 = {}u;\n\
              const NAVG1: u32 = {}u;\nconst SHEAR: real = {SHEAR:?};\n{}\n{}{}",
+            self.finite_law(),
             self.finite.is_some(),
             self.finite == Some(Lagrangian::Updated),
             self.thickness.len(),
@@ -1122,7 +1188,7 @@ impl CpuElementKernel for Shell {
             let w = axes.det * weight;
             let m = axes.transformation();
             let strain = geometry.strain(&f, &frame, [r, s, t]);
-            let (mp, _) = evaluate(q, gradient(&m, &strain.e));
+            let (mp, _) = evaluate(q, gradient(&m, &strain.e, self.finite_law()));
             let b: [Row; 5] = m.map(|m| {
                 std::array::from_fn(|j| (0..5).map(|k| m[k] * strain.b[k][j]).sum::<f64>())
             });
@@ -1171,7 +1237,7 @@ impl CpuElementKernel for Shell {
             let mut m = axes.transformation();
             (m[3], m[4]) = ([0.0; 5], [0.0; 5]);
             let [rr, ss, rs] = geometry.in_plane(&frame);
-            let h = gradient(&m, &[rr, ss, rs, 0.0, 0.0]);
+            let h = gradient(&m, &[rr, ss, rs, 0.0, 0.0], self.finite_law());
             let (mp, normal_strain) = evaluate(4 * self.thickness.len() + face, h);
             let [mut f1, mut f2, _] = axes.e;
             let mut j = 1.0;
@@ -1237,8 +1303,8 @@ pub fn add_area_load(data: &mut GlobalData, elems: Range<usize>, load: [f64; 3])
 /// # use prisma::{*, elements::*, materials::*};
 /// # fn f(plugins: &mut PluginManager) -> Result<()> {
 /// plugins.add(ShellPlugin::new(LinearElastic))?;                                  // "shell4_elastic"
-/// let law = MetalPlasticity::small_strain(IsotropicHardening::linear());
-/// plugins.add(ShellPlugin::from(Shell::new(law).total_lagrangian()))?;            // "shell4_tl_mises"
+/// let law = MetalPlasticity::finite_strain(IsotropicHardening::linear());
+/// plugins.add(ShellPlugin::from(Shell::finite_strain(law)?))?;                    // "shell4_tl_mises"
 /// # Ok(()) }
 /// ```
 pub struct ShellPlugin(Arc<Shell>);

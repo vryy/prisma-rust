@@ -1,24 +1,26 @@
 //! The shells with the four-node Reissner-Mindlin element.
 
-use crate::solve::{Model, Options, Problem, Strain, Surface};
+use crate::lagrangian::Strain;
+use crate::solve::{Model, Options, Problem, Surface};
 use prisma::elements::shell::reissner_mindlin::add_area_load;
 use prisma::elements::{Shell, ShellPlugin};
-use prisma::materials::{IsotropicHardening, LinearElastic, MetalPlasticity};
+use prisma::materials::{IsotropicHardening, LinearElastic, MetalPlasticity, StVenantKirchhoff};
 use prisma::*;
 use std::f64::consts::FRAC_PI_2;
 
 /// Element for the strain and the material of the options.
-fn element(opts: &Options) -> Shell {
-    let shell = match opts.plasticity {
-        None => Shell::new(LinearElastic),
-        // a law for small strain, also with large rotation
-        Some(_) => Shell::new(MetalPlasticity::small_strain(IsotropicHardening::linear())),
+fn element(opts: &Options) -> Result<Shell> {
+    let hardening = IsotropicHardening::linear();
+    let shell = match (opts.strain.is_small(), opts.plasticity.is_some()) {
+        (true, false) => Shell::new(LinearElastic),
+        (true, true) => Shell::new(MetalPlasticity::small_strain(hardening)),
+        (false, false) => Shell::finite_strain(StVenantKirchhoff::Material)?,
+        (false, true) => Shell::finite_strain(MetalPlasticity::finite_strain(hardening))?,
     };
-    match opts.strain {
-        Strain::Small => shell,
-        Strain::Total => shell.total_lagrangian(),
+    Ok(match opts.strain {
         Strain::Updated => shell.updated_lagrangian(),
-    }
+        _ => shell,
+    })
 }
 
 /// Mesh of `n x n` elements with its supports and loads.
@@ -44,7 +46,7 @@ pub fn model(opts: &Options) -> Result<Model> {
         .collect();
 
     let mut plugins = PluginManager::new();
-    let shell = element(opts);
+    let shell = element(opts)?;
     let name = shell.name().to_string();
     // the second one commits the history of the material
     let kernels = [vec![name.clone()], shell.required_kernels()].concat();

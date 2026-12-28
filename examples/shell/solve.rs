@@ -1,6 +1,7 @@
 //! What both theories share: the three problems, the options, the solution
 //! and the summary.
 
+use crate::lagrangian::Strain;
 use prisma::amg::{Amg, AmgOptions};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
@@ -108,27 +109,6 @@ impl Theory {
     }
 }
 
-/// Size of the strain and the rotation; the same options as in other examples.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Strain {
-    Small,
-    /// Large rotation. The two differ in the stress of the output only.
-    Total,
-    Updated,
-}
-
-impl Strain {
-    pub fn describe(self) -> &'static str {
-        match self {
-            Self::Small => "small, and small rotation",
-            Self::Total => {
-                "small, with large rotation (total Lagrangian; stress: 2nd Piola-Kirchhoff)"
-            }
-            Self::Updated => "small, with large rotation (updated Lagrangian; stress: Cauchy)",
-        }
-    }
-}
-
 pub struct Options {
     pub theory: Theory,
     pub problem: Problem,
@@ -152,7 +132,7 @@ impl Options {
             theory: Theory::ReissnerMindlin,
             problem: Roof,
             n: 0,
-            strain: Strain::Small,
+            strain: Strain::from_args(&[Strain::Small, Strain::Total, Strain::Updated])?,
             plasticity: None,
             load: None,
             first_load: 0.02,
@@ -164,7 +144,6 @@ impl Options {
         };
         let (mut reissner_mindlin, mut kirchhoff_love) = (false, false);
         let mut degree = None;
-        let mut strains = Vec::new();
         let (mut yield_stress, mut hardening) = (None, None);
         let mut args = std::env::args().skip(1);
         let error = |m: &str| Err(Error::Input(m.into()));
@@ -176,9 +155,7 @@ impl Options {
             match arg.as_str() {
                 "--reissner-mindlin" => reissner_mindlin = true,
                 "--kirchhoff-love" => kirchhoff_love = true,
-                "--small-strain" => strains.push(Strain::Small),
-                "--total-lagrangian" => strains.push(Strain::Total),
-                "--updated-lagrangian" => strains.push(Strain::Updated),
+                a if Strain::FLAGS.contains(&a) => {}
                 "--yield" => yield_stress = Some(positive()?),
                 "--hardening" => hardening = Some(positive()?),
                 "--load" => o.load = Some(positive()?),
@@ -215,22 +192,13 @@ impl Options {
         } else if degree.is_some() {
             return error("--degree needs --kirchhoff-love");
         }
-        match strains[..] {
-            [] => {}
-            [s] => o.strain = s,
-            _ => {
-                return error(
-                    "choose one of --small-strain, --total-lagrangian, --updated-lagrangian",
-                );
-            }
-        }
         if yield_stress.is_none() && hardening.is_some() {
             return error("--hardening needs --yield");
         }
         o.plasticity = yield_stress.map(|y| [y, hardening.unwrap_or(0.0)]);
         if o.nonlinear() {
             if kirchhoff_love {
-                return error("large rotation and plasticity need --reissner-mindlin");
+                return error("finite strain and plasticity need --reissner-mindlin");
             }
             if o.f32 || o.jacobi || o.gpu_solve {
                 return error("--f32, --jacobi and --gpu-solve are for the linear problem");
@@ -253,7 +221,7 @@ impl Options {
         Ok(o)
     }
     pub fn nonlinear(&self) -> bool {
-        self.strain != Strain::Small || self.plasticity.is_some()
+        !self.strain.is_small() || self.plasticity.is_some()
     }
 }
 
