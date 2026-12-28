@@ -285,3 +285,46 @@ fn plastic_deck_keeps_its_history() {
         }
     }
 }
+
+/// The deck written by the example `strip_footing 4 --inp`, with the result of the
+/// example. An increment that is too large must be halved without changing much.
+#[test]
+fn strip_footing() {
+    let deck = include_str!("../examples/decks/strip_footing.inp");
+    let dir = folder("strip_footing");
+    std::fs::write(dir.join("a.inp"), deck).unwrap();
+    // vertical force on the footing after the last increment, kN
+    let force = |out: &str| -> f64 {
+        let line = out.lines().rfind(|l| l.starts_with("solve ")).expect(out);
+        line.split_whitespace().last().unwrap().parse().unwrap()
+    };
+    for args in [&["-i", "a.inp", "--cpu"][..], &["-i", "a.inp"]] {
+        let out = succeeds(&dir, args);
+        assert!(out.contains("increment 60/60"), "{out}");
+        assert!((force(&out) / -153.11 - 1.0).abs() < 1e-3, "{out}");
+    }
+    let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();
+    assert!(vtk.contains("reaction_force"));
+
+    // the example with --finite-strain
+    let finite = deck.replace("NLGEOM=NO", "NLGEOM=YES");
+    std::fs::write(dir.join("d.inp"), finite).unwrap();
+    for args in [&["-i", "d.inp", "--cpu"][..], &["-i", "d.inp"]] {
+        let out = succeeds(&dir, args);
+        assert!((force(&out) / -158.69 - 1.0).abs() < 1e-3, "{out}");
+    }
+
+    let i = deck.find("*STATIC").unwrap();
+    let j = i + deck[i..].find("*BOUNDARY").unwrap();
+    let coarse = format!("{}*STATIC\n0.1, 1.\n{}", &deck[..i], &deck[j..]);
+    let coarse = coarse.replace("\n20.0, 10.0\n", "\n20.0, 20.0\n");
+    std::fs::write(dir.join("b.inp"), &coarse).unwrap();
+    let out = succeeds(&dir, &["-i", "b.inp", "--cpu"]);
+    assert!(out.contains("halved"), "{out}");
+    assert!((force(&out) / -154.0 - 1.0).abs() < 2e-3, "{out}");
+
+    // no smaller increment allowed
+    let coarse = coarse.replace("\n0.1, 1.\n", "\n0.1, 1., 0.1\n");
+    std::fs::write(dir.join("c.inp"), coarse).unwrap();
+    fails(&dir, &["-i", "c.inp", "--cpu"], 1, "minimum increment");
+}

@@ -723,3 +723,50 @@ fn dload_gravity() {
     fails(&step("*DLOAD\nALL, GRAV, 10."), &["direction"]);
     fails(&step("*DLOAD\nALL, P1, 10."), &["'P1' is not supported"]);
 }
+
+#[test]
+fn mohr_coulomb() {
+    use prisma::materials::MohrCoulombParameters;
+    use prisma::model::Plasticity;
+    let mat = |s: &str| format!("*MATERIAL, NAME=M\n*ELASTIC\n1., 0.3\n{s}\n");
+    let soil = MohrCoulombParameters {
+        cohesion: 10.,
+        friction_angle: 30.,
+        dilation_angle: 5.,
+    };
+    let m = parse(&mat(
+        "*MOHR COULOMB\n30., 5.\n*Mohr Coulomb Hardening\n10., 0.",
+    ))
+    .unwrap();
+    let expected = Some(Plasticity::MohrCoulomb(soil));
+    assert_eq!(m.materials["M"].plasticity, expected);
+    assert!(m.warnings[0].contains("potential"));
+
+    let mc = |s: &str| mat(&format!("*MOHR COULOMB\n{s}"));
+    fails(&mc("90., 5."), &["<input>:5:", "friction angle"]);
+    fails(&mc("30., 31."), &["dilation angle"]);
+    fails(&mc("30., -1."), &["dilation angle"]);
+    fails(&mc("30., 5., 20."), &["at most 2"]); // temperature
+    fails(&mc("30.\n*PLASTIC\n1."), &["already has a plastic"]);
+    fails(
+        &mat("*MOHR COULOMB, ECCENTRICITY=0.2\n30."),
+        &["ECCENTRICITY"],
+    );
+    let c = |s: &str| mc(&format!("0.\n*MOHR COULOMB HARDENING\n{s}"));
+    fails(&c("-1."), &["<input>:7:", "must not be negative"]);
+    fails(&c("0."), &["must be positive"]);
+    fails(&c("1., 0.1"), &["must be zero"]);
+    fails(&c("1., 0.\n2., 0.1"), &["hardening is not supported"]);
+    fails(
+        &c("1.\n*MOHR COULOMB HARDENING\n1."),
+        &["already has a cohesion"],
+    );
+    fails(
+        &mat("*MOHR COULOMB HARDENING\n1."),
+        &["must follow *MOHR COULOMB"],
+    );
+
+    // the solver is chosen by the material
+    cube("*STEP, UNSYMM=YES\n*STATIC\n*END STEP\n");
+    cube_fails("*STEP, UNSYMM=MAYBE\n*STATIC\n*END STEP\n", &["UNSYMM"]);
+}

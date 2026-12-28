@@ -12,8 +12,9 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
 use crate::materials::{
-    FlowStress, IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic,
-    MetalPlasticity, NeoHookean, StVenantKirchhoff,
+    FiniteMohrCoulomb, FlowStress, IsotropicHardening, JohnsonCook, JohnsonCookParameters,
+    LinearElastic, MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean,
+    StVenantKirchhoff,
 };
 use crate::plugin::{Plugin, PluginManager};
 use crate::plugins::VonMisesPlugin;
@@ -104,13 +105,15 @@ pub enum Law {
     NeoHooke { young: f64, poisson: f64 },
 }
 
-/// Von Mises plasticity ([`MetalPlasticity`]) on top of [`Law::Elastic`].
+/// Plasticity on top of [`Law::Elastic`]: von Mises ([`MetalPlasticity`]) or Mohr-Coulomb.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Plasticity {
     /// `(yield stress, plastic strain)`, as for
     /// [`IsotropicHardening::set_curve`]; constant beyond the last point.
     Mises(Vec<(f64, f64)>),
     JohnsonCook(JohnsonCookParameters),
+    /// [`MohrCoulomb`], or [`FiniteMohrCoulomb`] in finite strain.
+    MohrCoulomb(MohrCoulombParameters),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -234,6 +237,10 @@ fn solid(
             plastic(shape, IsotropicHardening::table(points), nlgeom)
         }
         (_, Some(Plasticity::JohnsonCook(_)), _) => plastic(shape, JohnsonCook, nlgeom),
+        (_, Some(Plasticity::MohrCoulomb(_)), false) => Ok(Solid::new(shape, MohrCoulomb)),
+        (_, Some(Plasticity::MohrCoulomb(_)), true) => {
+            Solid::with_kinematics(shape, UpdatedLagrangian, FiniteMohrCoulomb)
+        }
         (Law::Elastic { .. }, None, false) => Ok(Solid::new(shape, LinearElastic)),
         (Law::Elastic { .. }, None, true) => {
             Solid::with_kinematics(shape, UpdatedLagrangian, StVenantKirchhoff::Spatial)
@@ -268,6 +275,14 @@ fn add_element(
 }
 
 impl Model {
+    /// Whether `K` is unsymmetric, so that conjugate gradients cannot be used. See
+    /// [`solve_ilu_gmres`](crate::statics::solve_ilu_gmres).
+    pub fn is_unsymmetric(&self) -> bool {
+        (self.sections.iter())
+            .filter_map(|s| self.materials.get(&s.material)?.plasticity.as_ref())
+            .any(|p| matches!(p, Plasticity::MohrCoulomb(_)))
+    }
+
     /// Create the global data, plugins and boundary conditions.
     ///
     /// * Elements are grouped by section and element type, so their order may change
@@ -278,7 +293,7 @@ impl Model {
     ///   `hex8_ul_neo_hooke` with `nlgeom`, and `hex8r_...` for reduced
     ///   integration; `h20_...`, `h20r_...`, `q4i_ps_...` etc. for the other
     ///   elements, see [`solid`](crate::elements::solid). With plasticity they end
-    ///   in `_mises` or `_johnson_cook` and come with their `_commit` kernel; the
+    ///   in `_mises`, `_johnson_cook` or `_mohr_coulomb` and come with their `_commit` kernel; the
     ///   caller must run [`COMMIT_STATE`](crate::COMMIT_STATE) between increments.
     ///   `time_increment` is that of [`Increments::count`] increments. `stress` is the Cauchy stress in all of them, and
     ///   `von_mises` runs in the post-processing stage.
@@ -385,6 +400,13 @@ impl Model {
                     "material '{name}': plasticity needs linear elasticity"
                 ));
             }
+            if let Some(Plasticity::MohrCoulomb(p)) = plasticity
+                && p.cohesion.is_nan()
+            {
+                return err(format!(
+                    "material '{name}': the cohesion is missing (*MOHR COULOMB HARDENING)"
+                ));
+            }
             let Some(set) = self.elem_sets.get(&s.elem_set) else {
                 return err(format!("element set '{}' is not defined", s.elem_set));
             };
@@ -397,6 +419,20 @@ impl Model {
                 }
             }
             for ty in types {
+                if let (
+                    Some(Plasticity::MohrCoulomb(_)),
+                    ElementType::Solid {
+                        integration, state, ..
+                    },
+                ) = (plasticity, ty)
+                    && (integration == Integration::Incompatible
+                        || state == StressState::PlaneStress)
+                {
+                    warnings.push(format!(
+                        "material '{name}': Mohr-Coulomb plasticity in plane stress or with \
+                         incompatible modes fails where the soil reaches its limit in tension"
+                    ));
+                }
                 let mut conn = Vec::new();
                 for &e in set {
                     let e = e as usize;
@@ -442,6 +478,7 @@ impl Model {
                 Plasticity::Mises(curve) => {
                     IsotropicHardening::table(points).set_curve(&mut data, elems, curve)?
                 }
+                Plasticity::MohrCoulomb(p) => p.apply(&mut data, elems)?,
                 Plasticity::JohnsonCook(p) => {
                     p.apply(&mut data, elems)?;
                     if let Some(s) = &self.step {

@@ -1081,3 +1081,68 @@ fn vtk_cell_types() {
         assert_eq!(line, Some(cell.to_string().as_str()), "{s:?}");
     }
 }
+
+// ------------------------------------------------------------- Mohr-Coulomb ---
+
+/// The deck of the strip footing with another dilation angle and settlement.
+fn footing(dilation: &str, settlement: &str) -> String {
+    let deck = include_str!("../examples/decks/strip_footing.inp");
+    let new = deck
+        .replace("\n20.0, 10.0\n", &format!("\n20.0, {dilation}\n"))
+        .replace("2, 2, -0.06", &format!("2, 2, -{settlement}"));
+    assert_ne!(new, deck);
+    new
+}
+
+/// Dilation angle, settlement in m, and the force on the footing from CalculiX 2.21.
+const FOOTING_FORCES: [(&str, &str, f64); 5] = [
+    ("20.0", "0.004", -67.44293),
+    ("20.0", "0.008", -103.6877),
+    ("20.0", "0.016", -150.4550),
+    ("10.0", "0.003", -54.73715),
+    ("5.0", "0.002", -38.32920),
+];
+
+/// Prisma takes one increment, because CalculiX 2.21 does not carry the plastic strain of
+/// `*MOHR COULOMB` from one to the next: its result is the same for any number of them.
+#[test]
+fn strip_footing_matches_calculix() {
+    use prisma::newton::Criterion;
+    use prisma::statics::{Statics, StaticsOptions, solve_ilu_gmres};
+    for (dilation, settlement, force) in FOOTING_FORCES {
+        let model = io::abaqus::parse(&footing(dilation, settlement)).unwrap();
+        assert!(model.is_unsymmetric());
+        let mut a = model.build().unwrap();
+        let options = StaticsOptions {
+            max_iter_line_search: 100,
+            criterion: Criterion::Residual,
+            ..Default::default()
+        };
+        Statics::new(&mut a.data, &a.plugins, &a.prescribed)
+            .linear_solver(&mut solve_ilu_gmres)
+            .solve(&options)
+            .unwrap();
+        let (_, r) = cpu::assemble(&mut a.data, &a.plugins).unwrap();
+        let moved = a.prescribed.iter().filter(|(_, v)| *v != 0.0);
+        let sum: f64 = moved.map(|&(d, _)| r[d]).sum();
+        assert!((sum / force - 1.0).abs() < 1e-5, "{sum} != {force}");
+    }
+}
+
+#[test]
+fn mohr_coulomb_kinematics_and_cohesion() {
+    let deck = footing("5.0", "0.06");
+    for (nlgeom, kernel) in [("NO", "q8r_mohr_coulomb"), ("YES", "q8r_ul_mohr_coulomb")] {
+        let a = build(&deck.replace("NLGEOM=NO", &format!("NLGEOM={nlgeom}")));
+        assert!(a.plugins.kernel(kernel).is_ok(), "{nlgeom}");
+    }
+    let c = "*MOHR COULOMB HARDENING\n10.0, 0.\n";
+    assert!(deck.contains(c));
+    build_fails(&deck.replace(c, ""), "cohesion is missing");
+    let warned = |d: &str| {
+        let a = build(d);
+        a.warnings.iter().any(|w| w.contains("limit in tension"))
+    };
+    assert!(!warned(&deck));
+    assert!(warned(&deck.replace("CPE8R", "CPS8R")));
+}
