@@ -16,7 +16,7 @@
 //! The dimensions are those of the beams of Petersson (1981).
 //!
 //! Run: `cargo run --release --example beam_crack [element size in mm]
-//! [--crack rotating|fixed|plane] [--shape t4|q4|h8] [--limit <l>] [--distort <d>]
+//! [--crack rotating|fixed|plane] [--shape t4|t3|q4|h8] [--limit <l>] [--distort <d>]
 //! [--width <w>] [--end <u>] [--step <du>] [--shear <b>] [--out <folder>] [--f32] [--cpu]
 //! [--no-line-search] [--verbose]`
 //!
@@ -29,7 +29,8 @@
 //!
 //! `--crack plane` puts a crack into all elements on the vertical plane above the notch,
 //! before the load. It is closed until the stress reaches the strength. This is the
-//! reference: here the path is known. It works for all shapes.
+//! reference: here the path is known. It works for all shapes; `t3` and `q4`, which are in
+//! plane stress, and `h8` need it.
 //!
 //! With `--crack rotating` nothing is known in advance, and nothing follows a crack path.
 //! Every T4 decides from the state around it whether it cracks and in which direction.
@@ -172,9 +173,10 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--shape" => {
                 a.shape = match value()?.to_lowercase().as_str() {
                     "t4" => Shape::T4,
+                    "t3" => Shape::T3,
                     "q4" => Shape::Q4,
                     "h8" => Shape::H8,
-                    v => return Err(format!("--shape needs t4, q4 or h8, not {v}")),
+                    v => return Err(format!("--shape needs t4, t3, q4 or h8, not {v}")),
                 }
             }
             "--limit" => a.limit = number(value()?)?,
@@ -195,7 +197,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         return Err("size, --end, --step and --shear must be positive".into());
     }
     let fits = |l: f64| l >= a.h && (l / a.h - (l / a.h).round()).abs() < 1e-9;
-    if a.h > 20.0 || !fits(NOTCH) || !(fits(a.width) || a.shape == Shape::Q4) {
+    if a.h > 20.0 || !fits(NOTCH) || !(fits(a.width) || a.shape.dim() == 2) {
         return Err("the size must divide the notch, 100 mm, and the width".into());
     }
     if a.shape != Shape::T4 && a.rule != Rule::Plane {

@@ -6,9 +6,7 @@
 use prisma::elements::embedded_crack::{
     alignment, commit, faces, insert, onset, orient, principal,
 };
-use prisma::elements::{
-    CahnHilliardPlugin, EmbeddedCrackPlugin, FlowPlugin, Shape, Solid, SolidPlugin,
-};
+use prisma::elements::{EmbeddedCrackPlugin, Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::LinearElastic;
 use prisma::*;
@@ -651,15 +649,6 @@ fn traction_balances_the_stress_of_t3_and_t4() {
 }
 
 /// T3 is there for cracks only.
-#[test]
-fn other_elements_reject_t3() {
-    let elastic = Solid::with_kinematics(Shape::T3, SmallStrain, LinearElastic);
-    assert!(elastic.is_err());
-    assert!(CahnHilliardPlugin::new(Shape::T3).is_err());
-    let flow = || FlowPlugin::new(Shape::T3, prisma::materials::Newtonian);
-    assert!(std::panic::catch_unwind(flow).is_err());
-}
-
 #[test]
 fn vtk_line_has_a_cell_for_each_segment() {
     let file = std::env::temp_dir().join(format!("prisma_line_{}.vtk", std::process::id()));

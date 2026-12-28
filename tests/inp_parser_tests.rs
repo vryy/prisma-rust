@@ -250,7 +250,7 @@ fn element() {
     assert!(m.warnings.iter().any(|w| w.contains("hourglass")));
 
     for ty in [
-        "C3D8H", "C3D8RH", "C3D6", "C3D10R", "C3D9", "CPE3", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
+        "C3D8H", "C3D8RH", "C3D6", "C3D10R", "C3D9", "CPE6", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
         "CPE9I", "SC8R", "S4",
     ] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
@@ -286,6 +286,7 @@ fn other_element_types() {
         assert_eq!(m.warnings.len(), usize::from(ty == "C3D27R"));
     }
     for (ty, shape) in [
+        ("CPE3", Shape::T3),
         ("CPE4", Shape::Q4),
         ("CPE8", Shape::Q8),
         ("C3D4", Shape::T4),
@@ -333,6 +334,7 @@ fn two_dimensional_and_incompatible_element_types() {
         ("CAX", StressState::Axisymmetric),
     ] {
         for (end, shape, integration) in [
+            ("3", Shape::T3, Full),
             ("4", Shape::Q4, Full),
             ("4I", Shape::Q4, Incompatible),
             ("8", Shape::Q8, Full),

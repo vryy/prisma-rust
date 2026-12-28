@@ -15,10 +15,11 @@
 //! ```
 //!
 //! Run: `cargo run --release --example frictional_contact [refinement] [--dim 3]
-//! [--shape q4|h8|t4] [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
+//! [--shape t3|q4|h8|t4] [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
 //! [--steps <pressing> <sliding>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
 //!
-//! `refinement` (default 1) multiplies the number of elements in each direction. The
+//! `--shape` is `q4` (default) or `t3` in 2-D, `h8` (default) or `t4` in 3-D, and implies
+//! `--dim`. `refinement` (default 1) multiplies the number of elements in each direction. The
 //! defaults are `--friction 0.3 --ratio 0.8 --steps 2 4`.
 //!
 //! * `--press <mm>`: how far the top of the upper body is moved down (default 0.03, or
@@ -130,17 +131,19 @@ fn parse_args() -> std::result::Result<Args, String> {
         };
         match arg.as_str() {
             "--dim" => match value()?.as_str() {
-                "2" => a.shape = Shape::Q4,
+                "2" if a.shape.dim() == 3 => a.shape = Shape::Q4,
+                "2" => {}
                 "3" if a.shape.dim() == 2 => a.shape = Shape::H8,
                 "3" => {}
                 v => return Err(format!("--dim {v}: must be 2 or 3")),
             },
             "--shape" => {
                 a.shape = match value()?.to_lowercase().as_str() {
+                    "t3" => Shape::T3,
                     "q4" => Shape::Q4,
                     "h8" => Shape::H8,
                     "t4" => Shape::T4,
-                    v => return Err(format!("--shape {v}: must be q4, h8 or t4")),
+                    v => return Err(format!("--shape {v}: must be t3, q4, h8 or t4")),
                 }
             }
             "--friction" => a.friction = number(value()?)?,

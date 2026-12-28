@@ -3,7 +3,7 @@
 //!
 //! | | element | nodes | points | order integrated |
 //! |---|---|---|---|---|
-//! | [`T3`](Shape::T3) | linear triangle, only for [`EmbeddedCrack`](super::EmbeddedCrack) | 3 | 1 | 1 |
+//! | [`T3`](Shape::T3) | linear triangle | 3 | 1 | 1 |
 //! | [`Q4`](Shape::Q4) | bilinear quadrilateral | 4 | 2x2 | 3 |
 //! | [`Q8`](Shape::Q8) | serendipity quadrilateral | 8 | 3x3 | 5 |
 //! | [`Q9`](Shape::Q9) | biquadratic quadrilateral | 9 | 3x3 | 5 |
@@ -18,6 +18,7 @@
 //! That of the corresponding VTK cell, which is also the Abaqus order except
 //! for the last seven nodes of the H27:
 //!
+//! * **T3:** corners counter-clockwise.
 //! * **Q4, Q8, Q9:** corners counter-clockwise; midside nodes of the edges
 //!   1-2, 2-3, 3-4, 4-1; centre.
 //! * **T4, T10:** corners, 4 on the side that 1-2-3 circle counter-clockwise;
@@ -50,8 +51,6 @@ use std::f64::consts::TAU;
 /// Element shape and interpolation; see the [module docs](self).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
-    /// Linear triangle, so far only for [`EmbeddedCrack`](super::EmbeddedCrack). Not in
-    /// [`Shape::ALL`].
     T3,
     Q4,
     Q8,
@@ -118,8 +117,8 @@ const TET_GRAD: [[f64; 3]; 4] = [
 ];
 
 impl Shape {
-    /// The shapes of [`Solid`](super::Solid).
-    pub const ALL: [Shape; 8] = [
+    pub const ALL: [Shape; 9] = [
+        Shape::T3,
         Shape::Q4,
         Shape::Q8,
         Shape::Q9,
@@ -169,6 +168,7 @@ impl Shape {
     /// The linear shape with the same corners, which are its first nodes.
     pub fn corners(self) -> Shape {
         match self {
+            Shape::T3 => Shape::T3,
             Shape::Q4 | Shape::Q8 | Shape::Q9 => Shape::Q4,
             Shape::T4 | Shape::T10 => Shape::T4,
             Shape::H8 | Shape::H20 | Shape::H27 => Shape::H8,
@@ -214,6 +214,40 @@ impl Shape {
             _ => &[(-0.6, 5.0 / 9.0), (0.0, 8.0 / 9.0), (0.6, 5.0 / 9.0)],
         };
         self.tensor_rule(line)
+    }
+
+    /// Integration points for products of shape functions, such as a mass matrix:
+    /// [`quadrature`](Self::quadrature), but more points for triangles and tetrahedra.
+    /// Exact to order 2 for T3 and T4, and to order 5 for T10.
+    pub(crate) fn mass_quadrature(self) -> Vec<([f64; 3], f64)> {
+        match self {
+            Shape::T3 => [[1.0, 1.0], [4.0, 1.0], [1.0, 4.0]]
+                .map(|[r, s]| ([r / 6.0, s / 6.0, 0.0], 1.0 / 6.0))
+                .to_vec(),
+            Shape::T4 => Shape::T10.quadrature(),
+            Shape::T10 => {
+                // 14 points, Walkington (2000), in barycentric coordinates
+                let mut points = Vec::new();
+                for (a, w) in [
+                    (0.310_885_919_263_300_6, 0.112_687_925_718_015_85),
+                    (0.092_735_250_310_891_23, 0.073_493_043_116_361_95),
+                ] {
+                    points.extend((0..4).map(|q| {
+                        let x = |i: usize| if i + 1 == q { 1.0 - 3.0 * a } else { a };
+                        ([x(0), x(1), x(2)], w / 6.0)
+                    }));
+                }
+                let (a, w) = (0.045_503_704_125_649_65, 0.042_546_020_777_081_466);
+                for i in 0..4 {
+                    for j in 0..i {
+                        let x = |k: usize| if k + 1 == i + 1 || k == j { a } else { 0.5 - a };
+                        points.push(([x(1), x(2), x(3)], w / 6.0));
+                    }
+                }
+                points
+            }
+            _ => self.quadrature(),
+        }
     }
 
     /// Integration points of the reduced element, `None` for T3, Q4 and T4, and for
@@ -326,7 +360,12 @@ impl Shape {
     /// or badly distorted at an integration point.
     pub(crate) fn nodal_volumes(self, x: &[[f64; 3]], axisymmetric: bool) -> Option<Vec<f64>> {
         let mut v = vec![0.0; self.num_nodes()];
-        for (xi, w) in self.quadrature() {
+        // the radius is linear, so N_a times the radius is one order higher
+        let points = match axisymmetric {
+            true => self.mass_quadrature(),
+            false => self.quadrature(),
+        };
+        for (xi, w) in points {
             let (n, dn) = self.eval(xi);
             let mut g = vec![[0.0; 3]; n.len()];
             let det = gradients(self.dim(), x, &dn, &mut g);
@@ -370,13 +409,26 @@ pub(crate) fn gradients(dim: usize, x: &[[f64; 3]], dn: &[[f64; 3]], g: &mut [[f
     det
 }
 
+/// Six points on the triangle `r, s >= 0, r + s <= 1`, exact to order 4.
+pub(crate) fn triangle_points() -> Vec<([f64; 2], f64)> {
+    let mut points = Vec::new();
+    for (a, w) in [
+        (0.445_948_490_915_964_9, 0.223_381_589_678_011_47),
+        (0.091_576_213_509_770_74, 0.109_951_743_655_321_87),
+    ] {
+        let b = 1.0 - 2.0 * a;
+        points.extend([[a, a], [a, b], [b, a]].map(|x| (x, 0.5 * w)));
+    }
+    points
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn shape_functions_interpolate_the_nodes() {
-        for s in Shape::ALL.into_iter().chain([Shape::T3]) {
+        for s in Shape::ALL {
             let x = s.node_coords();
             assert_eq!(x.len(), s.num_nodes());
             for (b, &xb) in x.iter().enumerate() {
@@ -390,7 +442,7 @@ mod tests {
 
     #[test]
     fn shape_functions_are_complete_and_differentiated_correctly() {
-        for s in Shape::ALL.into_iter().chain([Shape::T3]) {
+        for s in Shape::ALL {
             let p = [0.13, 0.27, if s.dim() == 3 { 0.31 } else { 0.0 }];
             let (n, dn) = s.eval(p);
             let nodes = s.node_coords();
@@ -422,7 +474,7 @@ mod tests {
     #[test]
     fn quadrature_is_exact_to_its_order() {
         let factorial = |n: i32| (1..=n).map(f64::from).product::<f64>();
-        for s in Shape::ALL.into_iter().chain([Shape::T3]) {
+        for s in Shape::ALL {
             let order = match s {
                 Shape::Q4 | Shape::H8 => 3,
                 Shape::T3 | Shape::T4 => 1,

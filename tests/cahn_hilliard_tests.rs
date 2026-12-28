@@ -8,7 +8,8 @@ use prisma::solver::{Jacobi, gmres_with};
 use prisma::*;
 use std::f64::consts::PI;
 
-const SHAPES: [Shape; 6] = [
+const SHAPES: [Shape; 7] = [
+    Shape::T3,
     Shape::Q4,
     Shape::Q8,
     Shape::Q9,
@@ -190,15 +191,22 @@ fn converges_with_the_order_of_the_shape_functions() {
         for e in 0..data.num_elements() {
             let nodes = data.element_nodes(e);
             let at = |a: usize, i: usize| data.coords().get(nodes[a] as usize, i);
-            let area = (at(1, 0) - at(0, 0)) * (at(2, 1) - at(1, 1));
+            let edge = |a: usize, b: usize| [0, 1].map(|i| at(b, i) - at(a, i));
+            let (u, v) = (edge(0, 1), edge(1, 2));
+            // of the element over that of the reference element
+            let area = match shape {
+                Shape::T3 => u[0] * v[1] - u[1] * v[0],
+                _ => 0.25 * u[0] * v[1],
+            };
             for (xi, w) in shape.quadrature() {
                 let n = shape.eval(xi).0;
                 let x = [0, 1].map(|i| (0..n.len()).map(|a| n[a] * at(a, i)).sum());
-                f(&n, x, nodes, 0.25 * w * area);
+                f(&n, x, nodes, w * area);
             }
         }
     };
     for (shape, order, cells) in [
+        (Shape::T3, 2.0, [16, 32]),
         (Shape::Q4, 2.0, [16, 32]),
         (Shape::Q8, 3.0, [8, 16]),
         (Shape::Q9, 3.0, [8, 16]),
@@ -230,7 +238,8 @@ fn converges_with_the_order_of_the_shape_functions() {
             (observed - order).abs() < 0.25,
             "{shape:?}: order {observed}, {error:?}"
         );
-        assert!(error[1] < 1e-3, "{shape:?}: {error:?}");
+        let limit = if shape == Shape::T3 { 2e-3 } else { 1e-3 };
+        assert!(error[1] < limit, "{shape:?}: {error:?}");
     }
 }
 

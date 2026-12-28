@@ -44,12 +44,22 @@
 //! * `--shape`: element of the slab. `h8` (hexahedra, default if it is linear), `h8r`
 //!   (one integration point and hourglass control, default if it is plastic, because the
 //!   others are too stiff in plastic flow), `h8i` (incompatible modes) or `t4`
-//!   (tetrahedra). The die has two layers of `h8i` if it is linear, because `h8` is much too
+//!   (tetrahedra). `t3` (triangles), `q4` and `q4i` (incompatible modes) are the same problem
+//!   in 2-D, see [below](#two-dimensions). The die has two layers of
+//!   `h8i` if it is linear, because `h8` is much too
 //!   stiff in bending when so thin. If it is plastic, `h8i` can fail, and it has four layers
 //!   of `h8r`; PCG then needs about three times as many iterations.
 //!
 //! The slab is the slave surface, as the softer body. Assembly and linear solver run on the
 //! GPU in f64. Without a GPU that has f64, or with `--cpu`, the CPU does both.
+//!
+//! # Two dimensions
+//!
+//! With `--shape t3`, `q4` or `q4i` the problem is a section along x through a die and a slab
+//! that are infinitely wide, in plane strain. The die has `q4i`, or `q4` if it is
+//! plastic. The mesh is twice as fine in each direction, as it has far fewer elements. Forces
+//! are for a width of 1. The coordinates are x and then z. The die now cannot bend across the
+//! slab.
 //!
 //! # Materials
 //!
@@ -171,6 +181,9 @@ enum Element {
     H8Reduced,
     H8Incompatible,
     T4,
+    T3,
+    Q4,
+    Q4Incompatible,
 }
 
 struct Args {
@@ -240,7 +253,14 @@ fn parse_args() -> std::result::Result<Args, String> {
                     "h8r" => Some(Element::H8Reduced),
                     "h8i" => Some(Element::H8Incompatible),
                     "t4" => Some(Element::T4),
-                    v => return Err(format!("--shape {v}: must be h8, h8r, h8i or t4")),
+                    "t3" => Some(Element::T3),
+                    "q4" => Some(Element::Q4),
+                    "q4i" => Some(Element::Q4Incompatible),
+                    v => {
+                        return Err(format!(
+                            "--shape {v}: must be h8, h8r, h8i, t4 or in 2-D t3, q4, q4i"
+                        ));
+                    }
                 }
             }
             "--die" => a.die = Material::parse(&value()?, DIE_E)?,
@@ -264,17 +284,22 @@ fn parse_args() -> std::result::Result<Args, String> {
 
 /// The die, touching the plane `z = 0` at `x = 0`. `n` are the cells along the arc, through
 /// the wall and along y, first and last even so that there are nodes in the middle.
-fn die(n: [usize; 3]) -> (Vec<f64>, Vec<u32>) {
-    let (mut coords, conn) = mesh_gen::box_mesh(Shape::H8, n, [1.0; 3]);
-    for p in coords.chunks_mut(3) {
+/// In 2-D it has no width.
+fn die(shape: Shape, n: [usize; 3]) -> (Vec<f64>, Vec<u32>) {
+    let (mut coords, conn) = mesh_gen::box_mesh(shape, n, [1.0; 3]);
+    for p in coords.chunks_mut(shape.dim()) {
         // along the arc from -x to x, from the outer to the inner face, along y; turned so
         // that the elements keep their orientation
         let (angle, r) = (
             std::f64::consts::PI * (p[0] - 0.5),
             RADIUS - THICKNESS * p[1],
         );
-        let y = DIE_LENGTH * (p[2] - 0.5);
-        (p[0], p[1], p[2]) = (-r * angle.sin(), y, RADIUS - r * angle.cos());
+        let (x, z) = (r * angle.sin(), RADIUS - r * angle.cos());
+        match p {
+            [a, b] => (*a, *b) = (x, z),
+            [a, b, c] => (*a, *b, *c) = (-x, DIE_LENGTH * (*c - 0.5), z),
+            _ => unreachable!("two or three coordinates"),
+        }
     }
     (coords, conn)
 }
@@ -285,11 +310,17 @@ fn slab(shape: Shape, slide: f64, refinement: f64) -> (Vec<f64>, Vec<u32>) {
     let cells = |n: f64| (n * refinement).round().max(2.0) as usize;
     let n = [cells(27.0), 2 * cells(6.0), cells(9.0)]; // with nodes at y = 0
     let [length, width, height] = SLAB_SIZE;
-    let (mut coords, conn) = mesh_gen::box_mesh(shape, n, [length, width, height]);
-    for p in coords.chunks_mut(3) {
+    let (n, size) = match shape.dim() {
+        2 => ([n[0], n[2], 0], [length, height, 0.0]),
+        _ => (n, [length, width, height]),
+    };
+    let (mut coords, conn) = mesh_gen::box_mesh(shape, n, size);
+    for p in coords.chunks_mut(shape.dim()) {
         p[0] += 0.5 * (slide - length);
-        p[1] -= 0.5 * width;
-        p[2] -= height;
+        if p.len() == 3 {
+            p[1] -= 0.5 * width;
+        }
+        p[p.len() - 1] -= height;
     }
     (coords, conn)
 }
@@ -313,8 +344,16 @@ struct Row {
     stats: ContactStats,
 }
 
-fn evaluate(contact: &Contact, top: [f64; 2], bottom: f64, mu: f64, stats: ContactStats) -> Row {
-    let [x, _, z] = contact.force();
+/// `up` is the number of the vertical coordinate.
+fn evaluate(
+    contact: &Contact,
+    up: usize,
+    top: [f64; 2],
+    bottom: f64,
+    mu: f64,
+    stats: ContactStats,
+) -> Row {
+    let (x, z) = (contact.force()[0], contact.force()[up]);
     let (mut friction, mut bound, mut area, mut peak) = (0.0, 0.0, 0.0, 0.0f64);
     for (a, s) in contact.nodes().iter().enumerate() {
         let (t, p) = (contact.traction()[a], contact.pressure()[a]);
@@ -382,28 +421,36 @@ fn main() -> Result<()> {
     });
     let shape = match element {
         Element::T4 => Shape::T4,
+        Element::T3 => Shape::T3,
+        Element::Q4 | Element::Q4Incompatible => Shape::Q4,
         _ => Shape::H8,
     };
+    let dim = shape.dim();
+    let up = dim - 1; // the vertical coordinate
+    let die_shape = if dim == 2 { Shape::Q4 } else { Shape::H8 };
+    // far fewer elements in 2-D
+    let refinement = args.refinement * if dim == 2 { 2.0 } else { 1.0 };
 
     // Two meshes that do not match
-    let cells = |n: f64| (n * args.refinement).round().max(2.0) as usize;
-    let (mut coords, lower) = slab(shape, args.slide, args.refinement);
+    let cells = |n: f64| (n * refinement).round().max(2.0) as usize;
+    let (mut coords, lower) = slab(shape, args.slide, refinement);
     // a reduced element has the same strain through its thickness, so bending needs more
     let layers = if args.die.plastic() { 4 } else { 2 };
-    let (above, upper) = die([2 * cells(16.0), layers, 2 * cells(7.0)]);
-    let first = (coords.len() / 3) as u32;
+    let (above, upper) = die(die_shape, [2 * cells(16.0), layers, 2 * cells(7.0)]);
+    let first = (coords.len() / dim) as u32;
     coords.extend(above);
     let upper: Vec<u32> = upper.iter().map(|n| n + first).collect();
 
-    let mut data = GlobalData::new(3, 3, coords)?;
+    let mut data = GlobalData::new(dim, dim, coords)?;
     let solid = args.slab.element(shape, args.strain)?;
     let solid = match element {
-        Element::H8 | Element::T4 => solid,
+        Element::H8 | Element::T4 | Element::T3 | Element::Q4 => solid,
         Element::H8Reduced => solid.reduced()?,
-        Element::H8Incompatible => solid.incompatible()?,
+        Element::H8Incompatible | Element::Q4Incompatible => solid.incompatible()?,
     };
-    let shell = args.die.element(Shape::H8, args.strain)?;
+    let shell = args.die.element(die_shape, args.strain)?;
     let shell = match args.die.plastic() {
+        true if dim == 2 => shell, // there is no reduced Q4
         true => shell.reduced()?,
         false => shell.incompatible()?,
     };
@@ -435,7 +482,7 @@ fn main() -> Result<()> {
         .map(|list| list.iter().map(String::as_str).collect())
         .collect();
     let slab = data.add_block("slab", shape.num_nodes(), &lower, &kernels[0])?;
-    let die = data.add_block("die", 8, &upper, &kernels[1])?;
+    let die = data.add_block("die", die_shape.num_nodes(), &upper, &kernels[1])?;
     plugins.setup(&mut data)?;
     args.slab.apply(&mut data, slab.clone())?;
     args.die.apply(&mut data, die.clone())?;
@@ -443,17 +490,17 @@ fn main() -> Result<()> {
     let plastic = args.slab.plastic() || args.die.plastic();
 
     // Only the lower part of the die can touch the slab.
-    let flat = Surface::boundary(&data, slab, |x| x[2].abs() < 1e-9)?;
+    let flat = Surface::boundary(&data, slab, |x| x[up].abs() < 1e-9)?;
     let curved = Surface::boundary(&data, die.clone(), |x| {
-        (x[0].hypot(x[2] - RADIUS) - RADIUS).abs() < 1e-6 && x[2] < 0.8 * RADIUS
+        (x[0].hypot(x[up] - RADIUS) - RADIUS).abs() < 1e-6 && x[up] < 0.8 * RADIUS
     })?;
-    let top = Surface::boundary(&data, die, |x| x[2] > RADIUS * (1.0 - 1e-9))?;
+    let top = Surface::boundary(&data, die, |x| x[up] > RADIUS * (1.0 - 1e-9))?;
     // The slab is clamped at the bottom. The middle plane keeps both bodies centred.
     let mut fixed = Vec::new();
     for node in 0..data.num_nodes() {
         let x = data.coords().entity(node);
-        let bottom = x[2] < -SLAB_SIZE[2] * (1.0 - 1e-9);
-        let held = (0..3).filter(|&c| bottom || (c == 1 && x[1].abs() < 1e-9));
+        let bottom = x[up] < -SLAB_SIZE[2] * (1.0 - 1e-9);
+        let held = (0..dim).filter(|&c| bottom || (dim == 3 && c == 1 && x[1].abs() < 1e-9));
         fixed.extend(held.map(|c| (data.dof(node, c), 0.0)));
     }
     // The two upper edges move down and along x.
@@ -461,7 +508,7 @@ fn main() -> Result<()> {
         .map(|a| a.0 as usize)
         .collect();
     let supports = fixed.len();
-    fixed.extend(top.iter().map(|&n| (data.dof(n, 2), 0.0)));
+    fixed.extend(top.iter().map(|&n| (data.dof(n, up), 0.0)));
     let sideways = fixed.len();
     fixed.extend(top.iter().map(|&n| (data.dof(n, 0), 0.0)));
 
@@ -620,8 +667,8 @@ fn main() -> Result<()> {
                 }
             }
         }
-        let bottom = -data.field(names::DISPLACEMENT)?.get(lowest, 2);
-        let mut row = evaluate(&contact, goal, bottom, mu, total);
+        let bottom = -data.field(names::DISPLACEMENT)?.get(lowest, up);
+        let mut row = evaluate(&contact, up, goal, bottom, mu, total);
         println!(
             "   P = {:.4}, Q = {:.4}",
             row.normal,

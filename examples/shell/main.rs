@@ -3,7 +3,7 @@
 //!
 //! | | element | |
 //! |---|---|---|
-//! | `--reissner-mindlin` (default) | [`prisma::elements::Shell`], four nodes | transverse shear, six dofs per node |
+//! | `--reissner-mindlin` (default) | [`prisma::elements::Shell`], four nodes, or three with `--shape t3` | transverse shear, six dofs per node |
 //! | `--kirchhoff-love` | [`prisma::elements::KirchhoffLove`], NURBS | no transverse shear, no rotations, three dofs per node |
 //!
 //! | `--problem` | | model | deflection |
@@ -39,7 +39,10 @@
 //!
 //! The load is raised with the arc-length method. There are no reference values for these.
 //!
-//! Run: `cargo run --release --example shell [n] [--reissner-mindlin | --kirchhoff-love] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve]`
+//! Run: `cargo run --release --example shell [n] [--reissner-mindlin | --kirchhoff-love] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve]`
+//!
+//! `--shape` is `q4` (default) or `t3`, two triangles for each quadrilateral. On the same
+//! nodes they are a little stiffer.
 //!
 //! `n` is the number of elements along each side, by default 64, 32 with
 //! `--kirchhoff-love`, or 16 with finite strain or plasticity. `--degree` is that of the

@@ -15,9 +15,10 @@
 //! ```
 //!
 //! Run: `cargo run --release --example hertz_contact [refinement] [--dim 3]
-//! [--shape q4|h8|t4] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
+//! [--shape t3|q4|h8|t4] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
 //!
-//! `refinement` (default 1) multiplies the number of elements in each direction. The
+//! `--shape` is `q4` (default) or `t3` in 2-D, `h8` (default) or `t4` in 3-D, and implies
+//! `--dim`. `refinement` (default 1) multiplies the number of elements in each direction. The
 //! load is given as the contact radius (half the width in 2-D) `a` that it has
 //! according to Hertz, in mm: `--radius 1`, or 2 in 3-D. It is applied in `--steps 4` equal
 //! parts. With `--press <mm>` the top of the round body is moved down by this distance
@@ -105,17 +106,19 @@ fn parse_args() -> std::result::Result<Args, String> {
         };
         match arg.as_str() {
             "--dim" => match value()?.as_str() {
-                "2" => a.shape = Shape::Q4,
+                "2" if a.shape.dim() == 3 => a.shape = Shape::Q4,
+                "2" => {}
                 "3" if a.shape.dim() == 2 => a.shape = Shape::H8,
                 "3" => {}
                 v => return Err(format!("--dim {v}: must be 2 or 3")),
             },
             "--shape" => {
                 a.shape = match value()?.to_lowercase().as_str() {
+                    "t3" => Shape::T3,
                     "q4" => Shape::Q4,
                     "h8" => Shape::H8,
                     "t4" => Shape::T4,
-                    v => return Err(format!("--shape {v}: must be q4, h8 or t4")),
+                    v => return Err(format!("--shape {v}: must be t3, q4, h8 or t4")),
                 }
             }
             "--radius" => a.radius = Some(number(value()?)?),
