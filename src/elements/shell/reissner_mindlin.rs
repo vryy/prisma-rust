@@ -41,8 +41,8 @@
 //! with known normals, set the field after `setup`: at the edge of the mesh, such
 //! as a plane of symmetry, the average is only as good as the normal of a facet.
 
-use super::common::{cross, dot};
 use crate::data::{GlobalData, names};
+use crate::elements::common::{cross, dot};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};

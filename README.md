@@ -39,8 +39,8 @@ src/
                   cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
                   embedded_crack (3-node triangle, plane stress; cohesive crack inside the element, SKON)
                   cracked_solid (the same for Q4 in plane stress, T4 and H8)
-                  shell         (4-node Reissner-Mindlin shell, MITC4, six dofs per node)
-                  kirchhoff_love (thin shell on NURBS of degree 2 to 4, three dofs per node)
+                  shell/        reissner_mindlin (4-node shell, MITC4, six dofs per node),
+                                kirchhoff_love (thin shell on NURBS of degree 2 to 4, three dofs per node)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
                   plasticity    (von Mises with isotropic hardening, Johnson-Cook; small and finite strain)
@@ -216,7 +216,7 @@ plugins.add(SolidPlugin::from(Solid::new(Shape::Q4, LinearElastic).incompatible(
 `Shell` is a four-node Reissner–Mindlin shell for thin and moderately thick shells, plates and folded structures: the MITC4 of Dvorkin and Bathe, which does not lock in shear. Each node has six dofs, the displacement and then the rotation vector, both in global axes:
 
 ```rust
-use prisma::elements::{ShellPlugin, shell::add_area_load};
+use prisma::elements::{ShellPlugin, shell::reissner_mindlin::add_area_load};
 let (coords, conn) = mesh_gen::surface_q4([32, 32], |u, v| [u, v, 0.1 * u * u]);   // any surface
 let mut data = GlobalData::new(3, 6, coords)?;
 let elems = data.add_block("roof", 4, &conn, &["shell4_elastic"])?;

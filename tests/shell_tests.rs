@@ -3,7 +3,7 @@
 
 use prisma::amg::{Amg, AmgOptions, NearNullspace};
 use prisma::elements::ShellPlugin;
-use prisma::elements::shell::{SHELL_KERNEL, add_area_load};
+use prisma::elements::shell::reissner_mindlin::{SHELL_KERNEL, add_area_load};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::mesh_gen::surface_q4;
 use prisma::*;

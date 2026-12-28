@@ -89,7 +89,6 @@ pub mod elements {
     pub mod cracked_solid;
     pub mod embedded_crack;
     pub mod flow;
-    pub mod kirchhoff_love;
     pub mod shape;
     pub mod shell;
     pub mod solid;
@@ -97,9 +96,8 @@ pub mod elements {
     pub use cracked_solid::{CrackedSolid, CrackedSolidPlugin};
     pub use embedded_crack::{EmbeddedCrack, EmbeddedCrackPlugin};
     pub use flow::{Flow, FlowPlugin};
-    pub use kirchhoff_love::{KirchhoffLove, KirchhoffLovePlugin};
     pub use shape::Shape;
-    pub use shell::{Shell, ShellPlugin};
+    pub use shell::{KirchhoffLove, KirchhoffLovePlugin, Shell, ShellPlugin};
     pub use solid::{
         ElasticityPlugin, Hex8, Hex8Plugin, Integration, Solid, SolidPlugin, StressState,
     };

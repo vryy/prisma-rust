@@ -2,7 +2,7 @@
 
 use crate::solve::{Model, Problem, Surface};
 use prisma::elements::ShellPlugin;
-use prisma::elements::shell::{SHELL_KERNEL, add_area_load};
+use prisma::elements::shell::reissner_mindlin::{SHELL_KERNEL, add_area_load};
 use prisma::*;
 use std::f64::consts::FRAC_PI_2;
 

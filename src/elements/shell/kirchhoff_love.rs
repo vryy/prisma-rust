@@ -33,10 +33,10 @@
 //! [`KirchhoffLove::add_block`] and [`KirchhoffLove::init_block`] fill those of the
 //! mesh. The top face is on the side of `a_1 x a_2`.
 //!
-//! **Precision.** Assemble in f64, like all thin shells: see [`super::shell`].
+//! **Precision.** Assemble in f64, like all thin shells: see [`super::reissner_mindlin`].
 
-use super::common::{cross, dot};
 use crate::data::{GlobalData, names};
+use crate::elements::common::{cross, dot};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
