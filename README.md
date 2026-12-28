@@ -419,6 +419,7 @@ GtnParameters { initial_porosity: 0.001, ..Default::default() }.apply(&mut data,
 * **Check without voids:** `--no-voids` gives 77.34, 69.17 and 22.77 kN at 5.6, 8.4 and 14 mm; CalculiX, whose yield stress is the Cauchy stress as well, 77.38, 69.18 and 22.80 kN with the same mesh.
 * **Mesh:** with 5, 8 and 10 cells along the radius the force at 8.4 mm is the same to 0.001 kN. The first element fails at 9.24, 9.06 and 9.03 mm, and the bar is broken at 9.80, 9.52 and 9.45 mm.
 * **Increments:** with 400 instead of 100, 63.33 kN at 8.4 mm, and broken at 9.96 mm.
+* **In f32** the results are the same to 0.1 % until the first element fails. After that round-off changes how the bar breaks: at 9.80 mm it still carries between 0.9 and 4.5 kN.
 * **Small strain** (`--small-strain`): the bar also necks, but only because of the voids, with the largest force of 91.2 kN at 10.6 mm, and it fails at 21.1 mm. During that fracture also tiny increments fail and the run stops. How far it gets, between a half and a fiftieth of the largest force in our runs, already changes with round-off.
 * **Input files:** `*POROUS METAL PLASTICITY`, `*VOID NUCLEATION` and `*POROUS FAILURE CRITERIA`, see [below](#abaqus-input-files). `necking --gtn --inp <file>` writes the bar as such a file. With `examples/decks/necking_gtn.inp`, up to 9.8 mm, the program `prisma` gives the forces of the table. `--mises` and `--johnson-cook --isothermal` work too.
 

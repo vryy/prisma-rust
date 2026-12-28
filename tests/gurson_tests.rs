@@ -593,9 +593,12 @@ fn newton_converges_quadratically() {
                 .solve(&options)
                 .unwrap();
             commit(&mut data, &plugins);
+            // How many iterations it takes to find where the strain concentrates depends on
+            // round-off, because the block is symmetric. From there on the error is squared.
             let r = &stats.newton.residuals;
+            let last: Vec<_> = r[1..].windows(2).filter(|r| r[0] < 1.0).collect();
             assert!(
-                !stats.line_search && r.len() <= 10,
+                last.len() >= 2 && last.iter().all(|r| r[1] < 0.1 * r[0] * r[0] + 1e-11),
                 "{name}, step {step}: {r:?}"
             );
         }
