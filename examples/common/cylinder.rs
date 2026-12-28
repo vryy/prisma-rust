@@ -1,10 +1,11 @@
-//! Round bars for the plasticity examples: `--shape`, `--small-strain` and the mesh.
+//! Round bars for the plasticity examples: `--shape`, the strain measure and the mesh.
 //!
 //! 2-D elements are axisymmetric and mesh a quarter of the section along the axis.
 //! 3-D elements mesh the upper half of a quarter of the bar. The axis of the bar is
 //! the last coordinate. Linear 3-D elements have flat sides, so their section is a
 //! little too small (1.1 % with six cells along the radius).
 
+use crate::lagrangian::Strain;
 use prisma::elements::{Integration, Shape, Solid, StressState};
 use prisma::materials::{FlowStress, MetalPlasticity};
 use prisma::model::ElementType;
@@ -24,7 +25,7 @@ enum Rule {
 pub struct Element {
     shape: Shape,
     rule: Rule,
-    pub small_strain: bool,
+    pub strain: Strain,
 }
 
 impl Element {
@@ -47,7 +48,8 @@ impl Element {
         ("t10r", Shape::T10, Rule::Reduced),
     ];
 
-    /// The values of `--shape`, `q8r` if it is not given, and `--small-strain`.
+    /// The values of `--shape`, `q8r` if it is not given, and
+    /// `--updated-lagrangian` (default), `--total-lagrangian` or `--small-strain`.
     pub fn from_args() -> Result<Self> {
         let mut args = std::env::args().skip_while(|a| a != "--shape");
         let value = match args.next() {
@@ -63,7 +65,7 @@ impl Element {
         Ok(Self {
             shape,
             rule,
-            small_strain: std::env::args().any(|a| a == "--small-strain"),
+            strain: Strain::from_args(&[Strain::Updated, Strain::Total, Strain::Small])?,
         })
     }
     /// What to expect from an element that is not suited to plastic flow.
@@ -114,18 +116,15 @@ impl Element {
 
     /// The element with metal plasticity.
     pub fn build(self, flow: impl FlowStress + 'static) -> Result<Solid> {
-        self.build_with(match self.small_strain {
+        self.build_with(match self.strain.is_small() {
             true => MetalPlasticity::small_strain(flow),
             false => MetalPlasticity::finite_strain(flow),
         })
     }
-    /// The element with any material, which must be written for small or finite strain
-    /// to match.
+    /// The element with any material, which must be written for small strain or for the
+    /// updated Lagrangian formulation to match.
     pub fn build_with(self, law: impl ConstitutiveLaw + 'static) -> Result<Solid> {
-        let e = match self.small_strain {
-            true => Solid::new(self.shape, law),
-            false => Solid::with_kinematics(self.shape, UpdatedLagrangian, law)?,
-        };
+        let e = self.strain.solid(self.shape, law)?;
         let e = match self.rule {
             Rule::Full => e,
             Rule::Reduced => e.reduced()?,

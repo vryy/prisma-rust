@@ -30,7 +30,8 @@
 //! die, and `K` would not be positive definite.
 //!
 //! Run: `cargo run --release --example ironing [refinement] [--die <material>]
-//! [--block <material>] [--finite-strain | --small-strain] [--friction <mu>]
+//! [--block <material>] [--updated-lagrangian | --total-lagrangian | --small-strain]
+//! [--friction <mu>]
 //! [--press <distance>] [--slide <distance>] [--steps <pressing> <sliding>]
 //! [--speed <speed>] [--shape <element>] [--out <folder>] [--cpu]`
 //!
@@ -101,9 +102,11 @@
 //!
 //! # Strain
 //!
-//! `--finite-strain`, the default, uses the updated Lagrangian formulation. `linear` is then
-//! neo-Hookean, which is linear elasticity as long as the strain is small, and the plastic
-//! laws use the logarithmic strain. `--small-strain` uses small strain and linear elasticity.
+//! The default is finite strain, as `--updated-lagrangian`. `linear` is then neo-Hookean,
+//! which is linear elasticity as long as the strain is small, and the plastic laws use the
+//! logarithmic strain. `--total-lagrangian` gives the same results, but the output `stress`
+//! is then the second Piola-Kirchhoff stress instead of the Cauchy stress, so `von_mises` is
+//! left out. `--small-strain` uses small strain and linear elasticity.
 //! That is only right for a small `--press`: with the default one the die turns and the slab
 //! is squeezed much too far for it.
 //!
@@ -140,6 +143,9 @@ use std::time::Instant;
 #[path = "common/hertz.rs"]
 mod hertz;
 use hertz::{explain_newton, print_newton};
+#[path = "common/lagrangian.rs"]
+mod lagrangian;
+use lagrangian::Strain;
 #[path = "common/material.rs"]
 mod material;
 use material::Material;
@@ -173,7 +179,7 @@ struct Args {
     shape: Option<Element>,
     die: Material,
     slab: Material,
-    finite: bool,
+    strain: Strain,
     /// Of the edges of the die, distance per time. It turns the way of a step into its
     /// duration, for the strain rate. 0 if not given: the rate has no effect.
     speed: f64,
@@ -192,7 +198,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         shape: None,
         die: Material::linear(DIE_E),
         slab: Material::linear(SLAB_E),
-        finite: true,
+        strain: Strain::from_args(&[Strain::Updated, Strain::Total, Strain::Small])
+            .map_err(|e| e.to_string())?,
         speed: 0.0,
         friction: 0.0,
         press: PRESS,
@@ -201,7 +208,6 @@ fn parse_args() -> std::result::Result<Args, String> {
         out: "target/ironing".into(),
         cpu: false,
     };
-    let mut strain = [false; 2]; // options given: finite, small
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -239,8 +245,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             }
             "--die" => a.die = Material::parse(&value()?, DIE_E)?,
             "--block" | "--slab" => a.slab = Material::parse(&value()?, SLAB_E)?,
-            "--finite-strain" => strain[0] = true,
-            "--small-strain" => strain[1] = true,
+            flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--speed" => a.speed = number(value()?)?,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
@@ -248,10 +253,6 @@ fn parse_args() -> std::result::Result<Args, String> {
             _ => a.refinement = number(arg)?,
         }
     }
-    if strain == [true; 2] {
-        return Err("choose one of --finite-strain and --small-strain".into());
-    }
-    a.finite = !strain[1];
     if a.press > 0.6 * SLAB_SIZE[2] {
         return Err(format!("--press: at most {}", 0.6 * SLAB_SIZE[2]));
     }
@@ -337,8 +338,9 @@ fn evaluate(contact: &Contact, top: [f64; 2], bottom: f64, mu: f64, stats: Conta
     }
 }
 
-/// Of the plastic laws, averages over the element.
-const PLASTIC_FIELDS: [&str; 2] = ["equivalent_plastic_strain", "temperature_rise"];
+/// Fields to write if there are any: von Mises stress, and those of the plastic laws,
+/// averages over the element.
+const OPTIONAL_FIELDS: [&str; 3] = ["von_mises", "equivalent_plastic_strain", "temperature_rise"];
 
 /// Compute the stress and write all fields.
 fn write_step(
@@ -352,8 +354,7 @@ fn write_step(
         Some(asm) => {
             asm.run_stage(Stage::PostProcess);
             asm.download_field(data, "stress")?;
-            asm.download_field(data, "von_mises")?;
-            for field in PLASTIC_FIELDS {
+            for field in OPTIONAL_FIELDS {
                 if data.fields.contains(field) {
                     asm.download_field(data, field)?;
                 }
@@ -395,17 +396,19 @@ fn main() -> Result<()> {
     let upper: Vec<u32> = upper.iter().map(|n| n + first).collect();
 
     let mut data = GlobalData::new(3, 3, coords)?;
-    let solid = args.slab.element(shape, args.finite)?;
+    let solid = args.slab.element(shape, args.strain)?;
     let solid = match element {
         Element::H8 | Element::T4 => solid,
         Element::H8Reduced => solid.reduced()?,
         Element::H8Incompatible => solid.incompatible()?,
     };
-    let shell = args.die.element(Shape::H8, args.finite)?;
+    let shell = args.die.element(Shape::H8, args.strain)?;
     let shell = match args.die.plastic() {
         true => shell.reduced()?,
         false => shell.incompatible()?,
     };
+    // of the Cauchy stress, which the total Lagrangian formulation does not have
+    let von_mises = args.strain != Strain::Total;
     let mut plugins = PluginManager::new();
     let mut kernels = Vec::new(); // of the slab and of the die
     let mut names = Vec::new();
@@ -415,14 +418,19 @@ fn main() -> Result<()> {
         if !names.contains(&name) {
             plugins.add(SolidPlugin::from(solid))?;
         }
-        let mut list = vec![name.clone(), "von_mises".to_string()];
+        let mut list = vec![name.clone()];
+        if von_mises {
+            list.push("von_mises".to_string());
+        }
         if material.plastic() {
             list.push(format!("{name}_commit")); // accepts the plastic strain after a step
         }
         kernels.push(list);
         names.push(name);
     }
-    plugins.add(VonMisesPlugin)?;
+    if von_mises {
+        plugins.add(VonMisesPlugin)?;
+    }
     let kernels: Vec<Vec<&str>> = (kernels.iter())
         .map(|list| list.iter().map(String::as_str).collect())
         .collect();
@@ -514,10 +522,11 @@ fn main() -> Result<()> {
         println!("            {material}");
     }
     println!(
-        "strain    : {}",
-        match args.finite {
-            true => "finite, updated Lagrangian; linear is neo-Hookean",
-            false => "small; only right for a small --press",
+        "strain    : {}; {}",
+        args.strain.describe(),
+        match args.strain.is_small() {
+            true => "only right for a small --press",
+            false => "linear is neo-Hookean",
         }
     );
     if args.speed == 0.0 && (args.slab.rate_dependent() || args.die.rate_dependent()) {

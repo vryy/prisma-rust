@@ -110,6 +110,7 @@ pub mod materials {
     pub mod mohr_coulomb;
     pub mod neo_hookean;
     pub mod plasticity;
+    pub mod pull_back;
     pub mod st_venant_kirchhoff;
     pub mod viscosity;
     pub use gurson::{Gtn, GtnParameters};
@@ -119,6 +120,7 @@ pub mod materials {
     pub use plasticity::{
         FlowStress, IsotropicHardening, JohnsonCook, JohnsonCookParameters, MetalPlasticity,
     };
+    pub use pull_back::PullBack;
     pub use st_venant_kirchhoff::StVenantKirchhoff;
     pub use viscosity::{CarreauYasuda, HerschelBulkley, Newtonian, Sutherland, ViscosityLaw};
 }

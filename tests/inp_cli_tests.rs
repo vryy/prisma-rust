@@ -306,7 +306,7 @@ fn strip_footing() {
     let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();
     assert!(vtk.contains("reaction_force"));
 
-    // the example with --finite-strain
+    // the example with --updated-lagrangian
     let finite = deck.replace("NLGEOM=NO", "NLGEOM=YES");
     std::fs::write(dir.join("d.inp"), finite).unwrap();
     for args in [&["-i", "d.inp", "--cpu"][..], &["-i", "d.inp"]] {
@@ -357,10 +357,16 @@ fn necking() {
         for args in [&["-i", "a.inp", "--cpu"][..], &["-i", "a.inp"]] {
             let out = succeeds(&dir, args);
             for (increment, expected) in expected {
-                // the bar is broken: small rests of the force
-                let tol = if expected < 1e3 { 0.1 } else { 1e-3 };
                 let f = force(&out, increment);
-                assert!((f / expected - 1.0).abs() < tol, "{increment}: {f}\n{out}");
+                let passed = match expected < 1e3 {
+                    // The bar is broken: small rests of the force. On the way there it is
+                    // unstable, and the round-off in f32 changes them, between 1 and 6 %
+                    // of the largest force.
+                    true if out.contains("[F32]") => f > 0.0 && f < 0.1 * force(&out, "40"),
+                    true => (f / expected - 1.0).abs() < 0.1,
+                    false => (f / expected - 1.0).abs() < 1e-3,
+                };
+                assert!(passed, "{increment}: {f}\n{out}");
             }
             assert_eq!(out.contains("max porosity"), deck == gtn, "{out}");
         }

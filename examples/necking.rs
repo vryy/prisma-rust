@@ -31,9 +31,12 @@
 //! also with small increments: they solve for their modes from zero every time, which
 //! no longer converges where the strain concentrates.
 //!
-//! `--finite-strain` is the default. `--small-strain` uses small strain. The equilibrium
-//! then ignores that the bar becomes thinner, so there is no largest force and no neck, and the force goes on
-//! rising with the hardening. With `--mises` the result is compared with a 1-D bar. With
+//! Finite strain is the default, as `--updated-lagrangian`. `--total-lagrangian` gives the
+//! same results, but the output `stress` is then the second Piola-Kirchhoff stress, so
+//! `von_mises` is left out.
+//!
+//! `--small-strain` uses small strain. The equilibrium then ignores that the bar becomes
+//! thinner, so there is no largest force and no neck, and the force goes on rising with the hardening. With `--mises` the result is compared with a 1-D bar. With
 //! `--gtn` the bar necks also in small strain, because the voids soften it.
 //!
 //! # Solution
@@ -89,7 +92,7 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--finite-strain | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
+//! `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
 //! and the options of the materials.
 //!
 //! `cells` along the radius, four times as many along half the length. The default is 5,
@@ -109,11 +112,14 @@
 mod amg_pcg;
 #[path = "common/cylinder.rs"]
 mod cylinder;
+#[path = "common/lagrangian.rs"]
+mod lagrangian;
 #[path = "common/newton_log.rs"]
 mod newton_log;
 
 use amg_pcg::Solver;
 use cylinder::Element;
+use lagrangian::Strain;
 use newton_log::NewtonLog;
 use prisma::elements::SolidPlugin;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
@@ -206,13 +212,10 @@ fn arguments() -> Result<(Material, Option<usize>)> {
         [m] => m,
         _ => return bad("choose one of --mises, --johnson-cook and --gtn".into()),
     };
-    if flag("--small-strain") && flag("--finite-strain") {
-        return bad("choose one of --small-strain and --finite-strain".into());
-    }
     // options with a value, and those without
     let mut values = vec!["--shape", "--elongation", "--steps", "--inp"];
     let mut flags = vec!["--mises", "--johnson-cook", "--gtn", "--f32", "--cpu"];
-    flags.extend(["--small-strain", "--finite-strain"]);
+    flags.extend(Strain::FLAGS);
     match material {
         Material::Mises => flags.push("--no-line-search"),
         Material::JohnsonCook => {
@@ -491,7 +494,7 @@ fn model(
         constraints,
         step: Some(Step {
             name: "STEP-1".into(),
-            nlgeom: !shape.small_strain,
+            nlgeom: !shape.strain.is_small(),
             increments: Increments {
                 initial: size,
                 period,
@@ -506,10 +509,10 @@ fn model(
 }
 
 fn main() -> Result<()> {
-    let (material, cells) = arguments()?;
     let shape = Element::from_args()?;
+    let (material, cells) = arguments()?;
     let n = cells.unwrap_or(shape.default_cells());
-    let default = match material == Material::Gtn && shape.small_strain {
+    let default = match material == Material::Gtn && shape.strain.is_small() {
         true => 24.0,
         false => DEFAULT_ELONGATION,
     };
@@ -544,7 +547,7 @@ fn main() -> Result<()> {
     let element = match material {
         Material::Mises => shape.build(table)?,
         Material::JohnsonCook => shape.build(JohnsonCook)?,
-        Material::Gtn if shape.small_strain => shape.build_with(Gtn::small_strain(table))?,
+        Material::Gtn if shape.strain.is_small() => shape.build_with(Gtn::small_strain(table))?,
         Material::Gtn => shape.build_with(Gtn::finite_strain(table))?,
     };
     let kernel = ElementKernel::name(&element).to_string();
@@ -552,12 +555,18 @@ fn main() -> Result<()> {
     let (rows, dim) = (4 * n, shape.dim());
     let (coords, conn) = shape.mesh(n, rows, |row| height(row / rows as f64), initial_radius);
     let mut data = GlobalData::new(dim, dim, coords)?;
-    let kernels = [&kernel, &commit, "von_mises"];
+    let mut kernels = vec![kernel.as_str(), &commit];
+    // of the Cauchy stress, which the total Lagrangian formulation does not have
+    let von_mises = shape.strain != Strain::Total;
+    if von_mises {
+        kernels.push("von_mises");
+    }
     let elems = data.add_block("bar", shape.num_nodes(), &conn, &kernels)?;
     let mut plugins = PluginManager::new();
-    plugins
-        .add(SolidPlugin::from(element))?
-        .add(plugins::VonMisesPlugin)?;
+    plugins.add(SolidPlugin::from(element))?;
+    if von_mises {
+        plugins.add(plugins::VonMisesPlugin)?;
+    }
     plugins.setup(&mut data)?;
     if johnson_cook {
         JC_STEEL.apply(&mut data, elems)?;
@@ -641,6 +650,7 @@ fn main() -> Result<()> {
     println!("device    : {device} [{precision:?}]");
     let (elements, dofs) = (data.num_elements(), data.num_dofs());
     println!("mesh      : {elements} {kernel} elements, {dofs} dofs");
+    println!("strain    : {}", shape.strain.describe());
     if johnson_cook {
         let heat = if heat_fraction > 0.0 {
             "adiabatic"
@@ -680,7 +690,7 @@ fn main() -> Result<()> {
         }
     );
     if gtn {
-        print_gtn_header(shape.small_strain);
+        print_gtn_header(shape.strain.is_small());
     }
 
     let mut log = NewtonLog::default(); // not for GTN, which has a line for each increment
@@ -804,7 +814,7 @@ fn main() -> Result<()> {
             let failure = v.coalescence.map_or(1.0, |c| c.1);
             let porosity = &data.field(POROSITY)?.data;
             let failed = porosity.iter().filter(|&&f| f >= failure).count();
-            let reference = match shape.small_strain {
+            let reference = match shape.strain.is_small() {
                 true => format!("  {:8.3}", small_strain_force(done)),
                 false => calculix.map_or(String::new(), |c| format!("  {:8.3}", c[1])),
             };
@@ -827,7 +837,7 @@ fn main() -> Result<()> {
             if !gtn && (step.is_multiple_of(steps.div_ceil(10)) || step == steps) {
                 let reference = match calculix {
                     _ if johnson_cook => format!("{:8.1}", max(&data, HEATING)),
-                    _ if shape.small_strain => format!("{:8.3}", small_strain_force(done)),
+                    _ if shape.strain.is_small() => format!("{:8.3}", small_strain_force(done)),
                     Some(c) => format!("{:8.3}  {:8.4}", c[1], c[2]),
                     None => String::new(),
                 };
@@ -845,7 +855,7 @@ fn main() -> Result<()> {
     cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
 
     if !gtn {
-        let [title, columns] = match shape.small_strain {
+        let [title, columns] = match shape.strain.is_small() {
             _ if johnson_cook => ["heating", " max K"],
             true => ["1-D bar", "force kN"],
             false => ["CalculiX, CAX8R", "force kN  neck r/R"],
@@ -864,7 +874,7 @@ fn main() -> Result<()> {
             Some((u, f)) => println!("first failure       : at {u:.2} mm, {f:.2} kN"),
             None => println!("first failure       : none"),
         }
-    } else if !shape.small_strain {
+    } else if !shape.strain.is_small() {
         let (p, sigma) = match johnson_cook {
             true => considere(johnson_cook_curve(rate, heat_fraction)),
             false => considere(yield_stress),
