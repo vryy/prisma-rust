@@ -30,6 +30,7 @@
 //!   snap-back.
 //! * **Contact** ([`contact`]): contact of two bodies with non-matching meshes,
 //!   with or without friction, by the mortar method.
+//! * **NURBS** ([`nurbs`]): smooth surfaces for Kirchhoff-Love shells.
 //! * **Phase field** ([`cahn_hilliard`]): the Cahn-Hilliard equation.
 //! * **Fluid dynamics** ([`flow`]): the Navier-Stokes equations for liquids and
 //!   gases, Newtonian or not, from low to supersonic Mach numbers.
@@ -75,6 +76,7 @@ pub mod memory;
 pub mod mesh_gen;
 pub mod model;
 pub mod newton;
+pub mod nurbs;
 pub mod plugin;
 pub mod solver;
 pub mod sparsity;
@@ -95,7 +97,7 @@ pub mod elements {
     pub use embedded_crack::{EmbeddedCrack, EmbeddedCrackPlugin};
     pub use flow::{Flow, FlowPlugin};
     pub use shape::Shape;
-    pub use shell::{Shell, ShellPlugin};
+    pub use shell::{KirchhoffLove, KirchhoffLovePlugin, Shell, ShellPlugin};
     pub use solid::{
         ElasticityPlugin, Hex8, Hex8Plugin, Integration, Solid, SolidPlugin, StressState,
     };

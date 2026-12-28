@@ -31,7 +31,7 @@
 //!
 //! **Precision.** The bending stiffness of a thin shell is a small difference of large
 //! numbers, so assemble in f64. With `K` in f32 the thin hemisphere of
-//! `examples/shell.rs` (radius / thickness = 250, 32x32 elements) deflects 2.3 times
+//! the example `shell` (radius / thickness = 250, 32x32 elements) deflects 2.3 times
 //! too much, without any warning from the solver.
 //!
 //! **Directors.** [`PluginManager::setup`](crate::PluginManager::setup) computes
@@ -41,8 +41,8 @@
 //! with known normals, set the field after `setup`: at the edge of the mesh, such
 //! as a plane of symmetry, the average is only as good as the normal of a facet.
 
-use super::common::{cross, dot};
 use crate::data::{GlobalData, names};
+use crate::elements::common::{cross, dot};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};

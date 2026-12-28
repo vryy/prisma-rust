@@ -1,36 +1,7 @@
-//! The three shells of the "obstacle course" of Belytschko et al. (1985) with the
-//! four-node Reissner-Mindlin element, assembled in f64 on the GPU, or on the CPU
-//! if the GPU has no f64.
-//!
-//! | `--problem` | | model | deflection |
-//! |---|---|---|---|
-//! | `roof` (default) | Scordelis-Lo roof under self-weight, on diaphragms | 1/4 | 0.3024, middle of the free edge |
-//! | `cylinder` | pinched cylinder with diaphragms at the ends | 1/8 | 1.8248e-5, under the load |
-//! | `hemisphere` | hemisphere with a hole of 18 degrees, two pairs of opposite forces | 1/4 | 0.094, under the load |
-//!
-//! They test different things: the roof mostly the membrane strains, the cylinder
-//! bending together with localised membrane strains, and the hemisphere bending
-//! almost without strain of the surface while large parts of it rotate rigidly.
-//! An element that locks fails at least one. The reference values are those usually
-//! quoted; those of the roof and the hemisphere are known to about 1 %.
-//!
-//! It first prints the problem, the element, the mesh and the devices, and at the end a
-//! summary of the result, the solver and the memory.
-//!
-//! Run: `cargo run --release --example shell [n] [--reissner-mindlin] [--problem <name>] [--cpu] [--f32] [--jacobi] [--gpu-solve]`
-//!
-//! `n` is the number of elements along each side, 64 if not given. `--reissner-mindlin`
-//! names the theory of the element, the only one so far. `--cpu` assembles
-//! on the CPU, which also happens without a GPU or without f64 on it. `--f32` assembles
-//! on the GPU in f32 to show why: the bending stiffness of a thin shell is a small
-//! difference of large numbers, and the hemisphere becomes far too soft.
-//! `--jacobi` replaces the SA-AMG preconditioner, and `--gpu-solve` runs the PCG
-//! iteration on the GPU. Writes `shell_reissner_mindlin.vtk`
-//! and prints a scale for *Warp By Vector* in ParaView.
+//! What both theories share: the three problems, the options, the solution
+//! and the summary.
 
 use prisma::amg::{Amg, AmgOptions};
-use prisma::elements::ShellPlugin;
-use prisma::elements::shell::{SHELL_KERNEL, add_area_load};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::*;
@@ -40,164 +11,99 @@ use std::time::Instant;
 /// Tolerance of the linear solver, relative to the load.
 const RTOL: f64 = 1e-8;
 
+/// A shell on parameters `u`, `v` from 0 to 1. For the roof and the cylinder, `u`
+/// runs along the axis x from the diaphragm to the middle and `v` around it from the
+/// top; for the hemisphere they are longitude and latitude.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Problem {
+pub enum Problem {
     Roof,
     Cylinder,
     Hemisphere,
 }
 use Problem::*;
 
-/// Mesh, supports and loads of a problem on `n x n` elements.
-struct Case {
-    title: &'static str,
-    coords: Vec<f64>,
-    conn: Vec<u32>,
-    /// Unit normal at each node.
-    normals: Vec<[f64; 3]>,
-    /// Young's modulus, Poisson's ratio, thickness.
-    section: [f64; 3],
-    bc: Vec<(usize, f64)>,
-    area_load: [f64; 3],
-    point_loads: Vec<(usize, f64)>,
-    /// Dof whose value is compared with the reference.
-    monitor: usize,
-    reference: f64,
-}
-
-impl Case {
-    fn new(problem: Problem, n: usize) -> Self {
-        // parameters 0 to 1 -> point on a cylinder along x, or on a sphere
-        let (radius, length, angle) = match problem {
+impl Problem {
+    pub fn title(self) -> &'static str {
+        match self {
+            Roof => "Scordelis-Lo roof",
+            Cylinder => "pinched cylinder",
+            Hemisphere => "hemisphere with a hole",
+        }
+    }
+    /// Radius, length along the axis, and angle over `v`.
+    pub fn geometry(self) -> (f64, f64, f64) {
+        match self {
             Roof => (25.0, 25.0, 40f64.to_radians()),
             Cylinder => (300.0, 300.0, FRAC_PI_2),
             Hemisphere => (10.0, 0.0, 72f64.to_radians()),
-        };
-        let map = |u: f64, v: f64| {
-            let (sin, cos) = (v * angle).sin_cos();
-            match problem {
-                Hemisphere => {
-                    let (sin_az, cos_az) = (u * FRAC_PI_2).sin_cos();
-                    [radius * cos * cos_az, radius * cos * sin_az, radius * sin]
-                }
-                _ => [u * length, radius * sin, radius * cos],
-            }
-        };
-        let (coords, conn) = mesh_gen::surface_q4([n, n], map);
-        let axial = if problem == Hemisphere { 1.0 } else { 0.0 };
-        let normals = (coords.chunks(3))
-            .map(|x| [axial * x[0] / radius, x[1] / radius, x[2] / radius])
-            .collect();
-
-        let node = |i: usize, j: usize| i + j * (n + 1);
-        let u_edge = |i: usize| (0..=n).map(move |j| node(i, j));
-        let v_edge = |j: usize| (0..=n).map(move |i| node(i, j));
-        let mut bc = Vec::new();
-        // plane of symmetry with this normal: no displacement along the normal, no
-        // rotation about the other axes
-        let mut symmetry = |nodes: &mut dyn Iterator<Item = usize>, normal: usize| {
-            for n in nodes {
-                bc.extend((0..6).filter_map(|c| {
-                    let fixed = if c < 3 { c == normal } else { c != 3 + normal };
-                    fixed.then_some((6 * n + c, 0.0))
-                }));
-            }
-        };
-        match problem {
-            Roof => {
-                symmetry(&mut u_edge(n), 0);
-                symmetry(&mut v_edge(0), 1);
-            }
-            Cylinder => {
-                symmetry(&mut u_edge(n), 0);
-                symmetry(&mut v_edge(0), 1);
-                symmetry(&mut v_edge(n), 2);
-            }
-            Hemisphere => {
-                symmetry(&mut u_edge(0), 1);
-                symmetry(&mut u_edge(n), 0);
-                bc.push((6 * node(0, 0) + 2, 0.0)); // rigid body motion along z
-            }
-        }
-        if problem != Hemisphere {
-            // the diaphragm is rigid in its plane and free to warp
-            bc.extend(u_edge(0).flat_map(|n| [(6 * n + 1, 0.0), (6 * n + 2, 0.0)]));
-        }
-        // supports that share a corner
-        bc.sort_by_key(|b| b.0);
-        bc.dedup_by_key(|b| b.0);
-
-        let (title, section, area_load, point_loads, monitor, reference) = match problem {
-            Roof => (
-                "Scordelis-Lo roof",
-                [4.32e8, 0.0, 0.25],
-                [0.0, 0.0, -90.0],
-                vec![],
-                6 * node(n, n) + 2,
-                -0.3024,
-            ),
-            Cylinder => {
-                let dof = 6 * node(n, 0) + 2;
-                (
-                    "pinched cylinder",
-                    [3e6, 0.3, 3.0],
-                    [0.0; 3],
-                    vec![(dof, -0.25)],
-                    dof,
-                    -1.8248e-5,
-                )
-            }
-            Hemisphere => {
-                let (a, b) = (6 * node(0, 0), 6 * node(n, 0) + 1);
-                (
-                    "hemisphere with a hole",
-                    [6.825e7, 0.3, 0.04],
-                    [0.0; 3],
-                    vec![(a, 1.0), (b, -1.0)],
-                    a,
-                    0.094,
-                )
-            }
-        };
-        Self {
-            title,
-            coords,
-            conn,
-            normals,
-            section,
-            bc,
-            area_load,
-            point_loads,
-            monitor,
-            reference,
         }
     }
-
-    fn model(&self) -> Result<(GlobalData, PluginManager)> {
-        let mut plugins = PluginManager::new();
-        plugins.add(ShellPlugin)?;
-        let mut data = GlobalData::new(3, 6, self.coords.clone())?;
-        let elems = data.add_block("shell", 4, &self.conn, &[SHELL_KERNEL])?;
-        plugins.setup(&mut data)?;
-        let names = ["youngs_modulus", "poisson_ratio", "thickness"];
-        for (name, value) in names.into_iter().zip(self.section) {
-            data.field_mut(name)?.fill(value);
+    /// Young's modulus, Poisson's ratio, thickness.
+    pub fn section(self) -> [f64; 3] {
+        match self {
+            Roof => [4.32e8, 0.0, 0.25],
+            Cylinder => [3e6, 0.3, 3.0],
+            Hemisphere => [6.825e7, 0.3, 0.04],
         }
-        // the exact normals instead of the averages from `setup`
-        data.field_mut("director")?.data = (self.conn.iter())
-            .flat_map(|&n| self.normals[n as usize])
-            .collect();
-        add_area_load(&mut data, elems, self.area_load)?;
-        for &(dof, f) in &self.point_loads {
-            data.field_mut(names::EXTERNAL_FORCE)?.data[dof] += f;
+    }
+    pub fn area_load(self) -> [f64; 3] {
+        [0.0, 0.0, if self == Roof { -90.0 } else { 0.0 }]
+    }
+    /// Forces at corners, given by `u` and `v`: component and value.
+    pub fn point_loads(self) -> Vec<([usize; 2], usize, f64)> {
+        match self {
+            Roof => vec![],
+            Cylinder => vec![([1, 0], 2, -0.25)],
+            Hemisphere => vec![([0, 0], 0, 1.0), ([1, 0], 1, -1.0)],
         }
-        Ok((data, plugins))
+    }
+    /// Corner and component of the deflection, and its reference value.
+    pub fn deflection(self) -> ([usize; 2], usize, f64) {
+        match self {
+            Roof => ([1, 1], 2, -0.3024),
+            Cylinder => ([1, 0], 2, -1.8248e-5),
+            Hemisphere => ([0, 0], 0, 0.094),
+        }
+    }
+    /// Edges in planes of symmetry: direction of the parameter that is constant, its
+    /// value, and the axis normal to the plane.
+    pub fn symmetry(self) -> Vec<(usize, usize, usize)> {
+        match self {
+            Roof => vec![(0, 1, 0), (1, 0, 1)],
+            Cylinder => vec![(0, 1, 0), (1, 0, 1), (1, 1, 2)],
+            Hemisphere => vec![(0, 0, 1), (0, 1, 0)],
+        }
+    }
+    /// Whether the edge `u = 0` is on a diaphragm, rigid in its plane and free to
+    /// warp. The hemisphere needs a support against rigid motion along z instead.
+    pub fn diaphragm(self) -> bool {
+        self != Hemisphere
     }
 }
 
-struct Options {
-    problem: Problem,
-    n: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Theory {
+    ReissnerMindlin,
+    /// On NURBS of this degree.
+    KirchhoffLove {
+        degree: usize,
+    },
+}
+
+impl Theory {
+    /// File for the result.
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::ReissnerMindlin => "shell_reissner_mindlin.vtk",
+            Self::KirchhoffLove { .. } => "shell_kirchhoff_love.vtk",
+        }
+    }
+}
+
+pub struct Options {
+    pub theory: Theory,
+    pub problem: Problem,
+    pub n: usize,
     cpu: bool,
     f32: bool,
     jacobi: bool,
@@ -205,42 +111,97 @@ struct Options {
 }
 
 impl Options {
-    fn from_args() -> Result<Self> {
+    pub fn from_args() -> Result<Self> {
         let mut o = Self {
+            theory: Theory::ReissnerMindlin,
             problem: Roof,
-            n: 64,
+            n: 0,
             cpu: false,
             f32: false,
             jacobi: false,
             gpu_solve: false,
         };
+        let (mut reissner_mindlin, mut kirchhoff_love) = (false, false);
+        let mut degree = None;
         let mut args = std::env::args().skip(1);
+        let error = |m: &str| Err(Error::Input(m.into()));
         while let Some(arg) = args.next() {
             match arg.as_str() {
-                "--reissner-mindlin" => {}
+                "--reissner-mindlin" => reissner_mindlin = true,
+                "--kirchhoff-love" => kirchhoff_love = true,
                 "--cpu" => o.cpu = true,
                 "--f32" => o.f32 = true,
                 "--jacobi" => o.jacobi = true,
                 "--gpu-solve" => o.gpu_solve = true,
+                "--degree" => match args.next().and_then(|a| a.parse().ok()) {
+                    Some(p) => degree = Some(p),
+                    None => return error("--degree needs a number"),
+                },
                 "--problem" => {
                     o.problem = match args.next().as_deref() {
                         Some("roof") => Roof,
                         Some("cylinder") => Cylinder,
                         Some("hemisphere") => Hemisphere,
-                        _ => {
-                            let m = "--problem needs one of roof, cylinder, hemisphere";
-                            return Err(Error::Input(m.into()));
-                        }
+                        _ => return error("--problem needs one of roof, cylinder, hemisphere"),
                     }
                 }
                 _ => match arg.parse() {
                     Ok(n) if n > 0 => o.n = n,
-                    _ => return Err(Error::Input(format!("unknown argument '{arg}'"))),
+                    _ => return error(&format!("unknown argument '{arg}'")),
                 },
             }
         }
+        if reissner_mindlin && kirchhoff_love {
+            return error("choose either --reissner-mindlin or --kirchhoff-love");
+        }
+        if kirchhoff_love {
+            let degree = degree.unwrap_or(3);
+            o.theory = Theory::KirchhoffLove { degree };
+        } else if degree.is_some() {
+            return error("--degree needs --kirchhoff-love");
+        }
+        if o.n == 0 {
+            o.n = if kirchhoff_love { 32 } else { 64 };
+        }
         Ok(o)
     }
+}
+
+/// Points of the surface with their displacement, three values each.
+pub struct Surface {
+    pub points: Vec<f64>,
+    pub displacement: Vec<f64>,
+}
+
+impl Surface {
+    /// Factor, a power of ten times 1, 2 or 5, that makes the largest displacement
+    /// about a tenth of the size of the shell.
+    pub fn warp_scale(&self) -> f64 {
+        let size = (0..3)
+            .map(|c| {
+                let x = self.points.iter().skip(c).step_by(3);
+                x.clone().copied().fold(f64::MIN, f64::max) - x.copied().fold(f64::MAX, f64::min)
+            })
+            .fold(0.0, f64::max);
+        let max = (self.displacement.iter()).fold(0.0, |m: f64, u| m.max(u.abs()));
+        let scale = 0.1 * size / max;
+        let power = 10f64.powf(scale.log10().floor());
+        let digit = [5.0, 2.0].into_iter().find(|d| scale >= d * power);
+        (digit.unwrap_or(1.0) * power * 1e9).round() / 1e9
+    }
+}
+
+/// A problem on a mesh, with its loads in `data`.
+pub struct Model {
+    pub data: GlobalData,
+    pub plugins: PluginManager,
+    /// Description for the summary.
+    pub element: String,
+    pub bc: Vec<(usize, f64)>,
+    /// Dofs equal to others: `(slave, master)`.
+    pub ties: Vec<(usize, usize)>,
+    /// Dof whose value is compared with the reference.
+    pub monitor: usize,
 }
 
 enum Assembler<'a> {
@@ -285,22 +246,6 @@ impl Assembler<'_> {
     }
 }
 
-/// Factor, a power of ten times 1, 2 or 5, that makes the largest displacement about a
-/// tenth of the size of the shell. `u` has `ndof` values per point.
-fn warp_scale(points: &[f64], u: &[f64], ndof: usize) -> f64 {
-    let size = (0..3)
-        .map(|c| {
-            let x = points.iter().skip(c).step_by(3);
-            x.clone().copied().fold(f64::MIN, f64::max) - x.copied().fold(f64::MAX, f64::min)
-        })
-        .fold(0.0, f64::max);
-    let max = (u.chunks(ndof).flat_map(|u| &u[..3])).fold(0.0, |m: f64, u| m.max(u.abs()));
-    let scale = 0.1 * size / max;
-    let power = 10f64.powf(scale.log10().floor());
-    let digit = [5.0, 2.0].into_iter().find(|d| scale >= d * power);
-    (digit.unwrap_or(1.0) * power * 1e9).round() / 1e9
-}
-
 /// Largest von Mises stress on both faces. The normal stress of a face is zero.
 fn max_von_mises(data: &GlobalData) -> Result<f64> {
     let mut max: f64 = 0.0;
@@ -314,10 +259,17 @@ fn max_von_mises(data: &GlobalData) -> Result<f64> {
     Ok(max)
 }
 
-fn main() -> Result<()> {
-    let opts = Options::from_args()?;
-    let case = Case::new(opts.problem, opts.n);
-    let (mut data, plugins) = case.model()?;
+/// Solve the problem and print the memory, then a summary. Returns the data with the
+/// displacement and the stresses.
+pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
+    let Model {
+        mut data,
+        plugins,
+        element,
+        bc,
+        ties,
+        monitor,
+    } = model;
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
 
     // f64 on the GPU if possible, otherwise on the CPU
@@ -331,10 +283,10 @@ fn main() -> Result<()> {
         _ => Precision::F32,
     };
     let on_gpu = !opts.cpu && (opts.f32 || precision == Precision::F64);
-    println!("problem   : {}", case.title);
+    println!("problem   : {}", opts.problem.title());
     println!(
-        "element   : {SHELL_KERNEL}, 4 nodes, 6 dofs per node, thickness {}",
-        case.section[2]
+        "element   : {element}, thickness {}",
+        opts.problem.section()[2]
     );
     println!(
         "mesh      : {0} x {0} = {1} elements, {2} nodes, {3} dofs",
@@ -392,7 +344,8 @@ fn main() -> Result<()> {
     // linear: one solution of K u = -R(0)
     let (mut k, r) = asm.system()?;
     let mut rhs: Vec<f64> = r.iter().map(|r| -r).collect();
-    solver::apply_dirichlet(&mut k, &mut rhs, &case.bc);
+    solver::tie_dofs(&mut k, &mut rhs, &ties)?;
+    solver::apply_dirichlet(&mut k, &mut rhs, &bc);
     let n = data.num_dofs();
     let mut u = vec![0.0; n];
     let t = Instant::now();
@@ -425,11 +378,11 @@ fn main() -> Result<()> {
     let residual =
         norm(&mut ku.iter().zip(&rhs).map(|(a, b)| a - b)) / norm(&mut rhs.iter().copied());
 
+    solver::copy_tied(&mut u, &ties)?;
+
     // stresses
     data.field_mut(names::DISPLACEMENT)?.data = u;
     asm.stresses(&mut data, &plugins)?;
-    let path = "shell_reissner_mindlin.vtk";
-    io::write_vtk(&data, path).map_err(|e| Error::Mesh(e.to_string()))?;
 
     // ------------------------------------------------------------- memory ---
     let host_data = data.memory_report();
@@ -468,7 +421,8 @@ fn main() -> Result<()> {
     }
 
     // ------------------------------------------------------------ summary ---
-    let value = data.field(names::DISPLACEMENT)?.data[case.monitor];
+    let reference = opts.problem.deflection().2;
+    let value = data.field(names::DISPLACEMENT)?.data[monitor];
     println!("================ summary ================\n");
     match (&asm, &ctx) {
         (Assembler::Gpu(_), Some(c)) => {
@@ -481,8 +435,8 @@ fn main() -> Result<()> {
     }
     println!(
         "deflection: {value:.5e}, reference {:.5e}, ratio {:.4}",
-        case.reference,
-        value / case.reference
+        reference,
+        value / reference
     );
     println!("stress    : max von Mises {:.4e}\n", max_von_mises(&data)?);
     println!(
@@ -524,11 +478,5 @@ fn main() -> Result<()> {
         };
         println!("  process: peak {} resident{driver}", fmt_bytes(peak));
     }
-    let scale = warp_scale(
-        &data.coords().data,
-        &data.field(names::DISPLACEMENT)?.data,
-        6,
-    );
-    println!("\nwrote {path}; to see the deformation, use Warp By Vector with scale {scale}");
-    Ok(())
+    Ok(data)
 }
