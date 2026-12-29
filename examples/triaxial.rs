@@ -227,6 +227,10 @@
 //! |---|---|
 //! | `p_kpa`, `q_kpa` | mean effective pressure, and axial minus radial pressure; averages of the sample |
 //! | `ea_percent`, `ev_percent` | axial strain, and volume lost; positive in compression |
+//! | `pc_kpa` | preconsolidation pressure, the size of the yield surface or of the cap; empty for Mohr-Coulomb |
+//!
+//! `q` becomes negative in the oedometer test when it is unloaded: the ring keeps the horizontal pressure, so
+//! `K0` rises above 1. In the undrained triaxial test `q` stays positive.
 //!
 //! `python3 scripts/plot/triaxial_csv.py <files>` plots them against each other.
 //! `python3 scripts/plot/triaxial.py [--mcc | --mohr-coulomb | --hardening-soil]` runs both tests and plots them against the exact
@@ -674,26 +678,43 @@ impl Soil {
             );
         }
     }
+    /// `c cot(phi)`, by which the cap of hardening soil is shifted.
+    fn shift(&self) -> f64 {
+        match self {
+            Self::HardeningSoil(s) => s.cohesion / s.friction_angle.to_radians().tan(),
+            _ => 0.0,
+        }
+    }
+    /// The preconsolidation pressure at the start; NaN for Mohr-Coulomb, which has none.
+    fn preconsolidation(&self, start: [f64; 2], ocr: f64) -> f64 {
+        match self {
+            Self::MohrCoulomb { .. } => f64::NAN,
+            _ => self.law(start, ocr).1[0] - self.shift(),
+        }
+    }
     /// The integration of the triaxial test at a constant cell pressure.
     fn follow(
         &self,
         p0: f64,
         ocr: f64,
         storage: f64,
-    ) -> impl FnMut(f64) -> (f64, f64, f64) + 'static {
+    ) -> impl FnMut(f64) -> (f64, f64, f64, f64) + 'static {
         let (law, history) = self.law([p0, 0.0], ocr);
         let mut point = Reference::new(law, storage, [p0, 0.0], history);
-        let mut now = 0.0;
+        let (mut now, shift) = (0.0, self.shift());
         move |strain| {
             // steps of the order of 1e-6
             let parts = ((strain - now) / 1e-6).ceil().clamp(1.0, 1e5) as usize;
             point.advance(Control::Strain(strain - now, 1.0 / 3.0), parts);
             now = strain;
-            (point.state).map_or((f64::NAN, f64::NAN, f64::NAN), |x| (x.p, x.q, x.volume))
+            let nan = f64::NAN;
+            (point.state).map_or((nan, nan, nan, nan), |x| {
+                (x.p, x.q, x.volume, x.size - shift)
+            })
         }
     }
-    /// `p`, `q` and the volume lost in the drained triaxial test.
-    fn drained(&self, p0: f64, ocr: f64) -> Exact<(f64, f64, f64)> {
+    /// `p`, `q`, the volume lost and `pc` in the drained triaxial test.
+    fn drained(&self, p0: f64, ocr: f64) -> Exact<(f64, f64, f64, f64)> {
         match self {
             Self::CamClay(c) => {
                 let clay = Clay::new(c);
@@ -705,13 +726,16 @@ impl Soil {
                 poisson,
             } => {
                 let soil = Frictional::new(strength, *young, *poisson);
-                Box::new(move |strain| soil.drained(p0, strain))
+                Box::new(move |strain| {
+                    let (p, q, volume) = soil.drained(p0, strain);
+                    (p, q, volume, f64::NAN)
+                })
             }
             Self::HardeningSoil(_) => Box::new(self.follow(p0, ocr, f64::INFINITY)),
         }
     }
-    /// `p` and `q` in the undrained one, for the `storage` of the water.
-    fn undrained(&self, p0: f64, ocr: f64, storage: f64) -> Exact<(f64, f64)> {
+    /// `p`, `q` and `pc` in the undrained one, for the `storage` of the water.
+    fn undrained(&self, p0: f64, ocr: f64, storage: f64) -> Exact<(f64, f64, f64)> {
         match self {
             Self::CamClay(c) if storage == 0.0 => {
                 let clay = Clay::new(c);
@@ -723,13 +747,16 @@ impl Soil {
                 poisson,
             } => {
                 let soil = Frictional::new(strength, *young, *poisson);
-                Box::new(move |strain| soil.undrained(p0, storage, strain))
+                Box::new(move |strain| {
+                    let (p, q) = soil.undrained(p0, storage, strain);
+                    (p, q, f64::NAN)
+                })
             }
             Self::CamClay(_) | Self::HardeningSoil(_) => {
                 let mut follow = self.follow(p0, ocr, storage);
                 Box::new(move |strain| {
-                    let (p, q, _) = follow(strain);
-                    (p, q)
+                    let (p, q, _, pc) = follow(strain);
+                    (p, q, pc)
                 })
             }
         }
@@ -763,7 +790,7 @@ impl Soil {
             Self::HardeningSoil(s) => {
                 let sin = |angle: f64| angle.to_radians().sin();
                 let (phi, psi) = (sin(s.friction_angle), sin(s.dilation_angle));
-                let shift = s.cohesion / s.friction_angle.to_radians().tan();
+                let shift = self.shift();
                 let (alpha, cap) = s.cap().expect("checked when it was read");
                 let law = Hardening {
                     shift,
@@ -819,6 +846,7 @@ impl Soil {
                 Oedometer::HardeningSoil {
                     point: Reference::new(law, f64::INFINITY, start, history),
                     now: first,
+                    shift: self.shift(),
                 }
             }
         }
@@ -862,13 +890,13 @@ impl Clay {
     fn big_lambda(&self) -> f64 {
         1.0 - self.kappa / self.lambda
     }
-    /// `p` and `q` in the undrained triaxial test at the axial strain `strain`.
-    fn undrained(&self, p0: f64, ocr: f64, strain: f64) -> (f64, f64) {
+    /// `p`, `q` and `pc` in the undrained triaxial test at the axial strain `strain`.
+    fn undrained(&self, p0: f64, ocr: f64, strain: f64) -> (f64, f64, f64) {
         let (m, big) = (self.m, self.big_lambda());
         let eta0 = m * (ocr - 1.0).sqrt();
         let elastic = self.kappa / (3.0 * self.ratio);
         if strain <= elastic * eta0 {
-            return (p0, p0 * strain / elastic);
+            return (p0, p0 * strain / elastic, ocr * p0);
         }
         let sum = |x: f64| {
             let angle = (x / m).atan();
@@ -883,10 +911,10 @@ impl Clay {
             false => bisect(m, eta0, |x| !short(x)),
         };
         let p = p0 * ((m * m + eta0 * eta0) / (m * m + eta * eta)).powf(big);
-        (p, eta * p)
+        (p, eta * p, p * (1.0 + (eta / m).powi(2)))
     }
-    /// The same in the drained test, and the volume lost. Water leaves, so `q = 3 (p - p0)`.
-    fn drained(&self, p0: f64, ocr: f64, strain: f64) -> (f64, f64, f64) {
+    /// `p`, `q`, the volume lost and `pc` in the drained test. Water leaves, so `q = 3 (p - p0)`.
+    fn drained(&self, p0: f64, ocr: f64, strain: f64) -> (f64, f64, f64, f64) {
         let (m, m2) = (self.m, self.m * self.m);
         let (soft, stiff) = (self.lambda - self.kappa, self.kappa);
         let pressure = |x: f64| p0 / (1.0 - x / 3.0); // for x = q / p
@@ -899,7 +927,8 @@ impl Clay {
         let eta0 = 3.0 * (1.0 - p0 / p);
         let state = |x: f64, volume: f64| {
             let p = pressure(x);
-            (p, x * p, stiff * (p / p0).ln() + volume)
+            let pc = ocr * p0 * (volume / soft).exp(); // for this plastic volume
+            (p, x * p, stiff * (p / p0).ln() + volume, pc)
         };
         if strain <= elastic(eta0) {
             return state(bisect(0.0, eta0, |x| elastic(x) < strain), 0.0);
@@ -950,21 +979,25 @@ enum Oedometer {
     HardeningSoil {
         point: Reference,
         now: f64,
+        shift: f64,
     },
 }
 
 impl Oedometer {
-    /// Go to the vertical pressure `s`: volume lost, and horizontal over vertical pressure.
-    fn at(&mut self, s: f64) -> Option<(f64, f64)> {
+    /// Go to the vertical pressure `s`: volume lost, horizontal over vertical pressure, and `pc`.
+    fn at(&mut self, s: f64) -> Option<[f64; 3]> {
         match self {
             Self::CamClay(c) => c.at(s),
-            Self::MohrCoulomb(m) => Some(m.at(s)),
-            Self::HardeningSoil { point, now } => {
+            Self::MohrCoulomb(m) => {
+                let (volume, k0) = m.at(s);
+                Some([volume, k0, f64::NAN])
+            }
+            Self::HardeningSoil { point, now, shift } => {
                 if s != *now {
                     point.advance(Control::Confined(s - *now), 50_000);
                     *now = s;
                 }
-                (point.state).map(|x| (x.volume, (x.p - x.q / 3.0) / s))
+                (point.state).map(|x| [x.volume, (x.p - x.q / 3.0) / s, x.size - *shift])
             }
         }
     }
@@ -1108,24 +1141,25 @@ struct ClayOedometer {
 }
 
 impl ClayOedometer {
-    /// Volume lost, and horizontal over vertical pressure.
-    fn at(&mut self, s: f64) -> Option<(f64, f64)> {
+    /// Volume lost, horizontal over vertical pressure, and `pc`.
+    fn at(&mut self, s: f64) -> Option<[f64; 3]> {
         let (c, eta) = (self.clay, self.eta);
         let mean = |s: f64| s / (1.0 + 2.0 * eta / 3.0);
+        let size = |s: f64| mean(s) * (1.0 + (eta / c.m).powi(2));
         if !self.lost && s >= self.largest * (1.0 - 1e-12) {
             self.largest = s;
             let k0 = (3.0 - eta) / (3.0 + 2.0 * eta);
-            return Some((c.lambda * (s / self.first).ln(), k0));
+            return Some([c.lambda * (s / self.first).ln(), k0, size(s)]);
         }
         // elastic, from the largest pressure
         let pm = mean(self.largest);
         let slope = 2.0 * c.ratio;
         let p = (s - 2.0 / 3.0 * (eta - slope) * pm) / (1.0 + 2.0 / 3.0 * slope);
         let q = eta * pm + slope * (p - pm);
-        let pc = pm * (1.0 + (eta / c.m).powi(2));
+        let pc = size(self.largest);
         self.lost |= p <= 0.0 || (q / c.m).powi(2) + p * (p - pc) > 0.0;
         let volume = c.lambda * (self.largest / self.first).ln() + c.kappa * (p / pm).ln();
-        (!self.lost).then_some((volume, (p - q / 3.0) / s))
+        (!self.lost).then_some([volume, (p - q / 3.0) / s, pc])
     }
 }
 
@@ -1440,6 +1474,14 @@ impl<'a> Sample<'a> {
         let (side, axial) = (-0.5 * (r? + t?), -z?);
         Ok(((axial + 2.0 * side) / 3.0, axial - side))
     }
+    /// Average preconsolidation pressure; NaN for Mohr-Coulomb, which has none.
+    fn preconsolidation(&self) -> Result<f64> {
+        let name = "preconsolidation_pressure";
+        match self.history.contains(&name) {
+            true => self.average(name, 0),
+            false => Ok(f64::NAN),
+        }
+    }
     /// Volume lost, relative, from the way of the top and of the outside.
     fn volume(&self) -> Result<f64> {
         let u = self.data.field(names::DISPLACEMENT)?;
@@ -1500,6 +1542,14 @@ impl<'a> Sample<'a> {
         series.print(time);
         self.solver.print_memory(&self.data, self.asm.as_ref());
         Ok(())
+    }
+}
+
+/// A value for a CSV file, empty if there is none.
+fn cell(x: f64) -> String {
+    match x.is_nan() {
+        true => String::new(),
+        false => x.to_string(),
     }
 }
 
@@ -1568,8 +1618,9 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
     let mut series = Series::in_subfolder("triaxial", "triaxial")?;
     series.write(&s.data, 0.0)?;
     let mut csv = format!(
-        "p_kpa,p_exact,q_kpa,q_exact,ea_percent,ea_exact,ev_percent,ev_exact,u_kpa,u_exact,time_days\n\
-         {p0},{p0},0,0,0,0,0,0,0,0,0\n"
+        "p_kpa,p_exact,q_kpa,q_exact,ea_percent,ea_exact,ev_percent,ev_exact,pc_kpa,pc_exact,u_kpa,u_exact,time_days\n\
+         {p0},{p0},0,0,0,0,0,0,{pc},{pc},0,0,0\n",
+        pc = cell(soil.preconsolidation([p0, 0.0], ocr))
     );
     let (mut undrained, mut full) = (
         soil.undrained(p0, ocr, water.storage()),
@@ -1588,13 +1639,13 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
         let q = s.axial_pressure()? - p0;
         let (p, _) = s.invariants()?;
         let (u, volume) = (s.average("pore_pressure", 0)?, 100.0 * s.volume()?);
-        let (pe, qe, ue, ve) = if drained {
-            let (pe, qe, volume) = full(strain(i));
-            (pe, qe, 0.0, 100.0 * volume)
+        let (pe, qe, ue, ve, pce) = if drained {
+            let (pe, qe, volume, pc) = full(strain(i));
+            (pe, qe, 0.0, 100.0 * volume, pc)
         } else {
-            let (pe, qe) = undrained(strain(i));
+            let (pe, qe, pc) = undrained(strain(i));
             let ue = p0 + qe / 3.0 - pe;
-            (pe, qe, ue, 100.0 * water.storage() * ue)
+            (pe, qe, ue, 100.0 * water.storage() * ue, pc)
         };
         for (w, (a, b)) in (worst.iter_mut()).zip([(q, qe), (p, pe), (u, ue), (volume, ve)]) {
             *w = w.max((a - b).abs());
@@ -1605,7 +1656,10 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
             taken.newton.iterations, taken.newton.linear_iterations, taken.cuts
         );
         let time = strain(i) / end * days;
-        csv += &format!("{p},{pe},{q},{qe},{percent},{percent},{volume},{ve},{u},{ue},{time}\n");
+        let [pc, pce] = [s.preconsolidation()?, pce].map(cell);
+        csv += &format!(
+            "{p},{pe},{q},{qe},{percent},{percent},{volume},{ve},{pc},{pce},{u},{ue},{time}\n"
+        );
         series.write(&s.data, percent)?;
         peak = peak.max(q);
         last = q;
@@ -1734,8 +1788,9 @@ segment  step      P kPa      q kPa    exact      p kPa    exact      u kPa    e
     series.write(&s.data, 0.0)?;
     let mut csv = format!(
         "segment,p_total_kpa,p_total_exact,q_kpa,q_exact,p_kpa,p_exact,u_kpa,u_exact,\
-         ea_percent,ea_exact,ev_percent,ev_exact,time_days\n\
-         0,{p0},{p0},{q0},{q0},{p0},{p0},0,0,0,0,0,0,0\n"
+         ea_percent,ea_exact,ev_percent,ev_exact,pc_kpa,pc_exact,time_days\n\
+         0,{p0},{p0},{q0},{q0},{p0},{p0},0,0,0,0,0,0,{pc},{pc},0\n",
+        pc = cell(soil.preconsolidation(path.start, ocr))
     );
     let (law, history) = soil.law(path.start, ocr);
     let mut exact = Reference::new(law, storage, path.start, history);
@@ -1855,7 +1910,11 @@ segment  step      P kPa      q kPa    exact      p kPa    exact      u kPa    e
                     let x = solution.map_or(String::new(), |x| x[c].to_string());
                     csv += &format!(",{},{x}", values[c]);
                 }
-                csv += &format!(",{time}\n");
+                let pc = s.preconsolidation()?;
+                // the reference has no size of a yield surface for Mohr-Coulomb
+                let pce = (exact.state).map_or(f64::NAN, |x| x.size - soil.shift());
+                let pce = if pc.is_nan() { pc } else { pce };
+                csv += &format!(",{},{},{time}\n", cell(pc), cell(pce));
                 series.write(&s.data, f64::from(number))?;
             }
             if let Err(e) = result {
@@ -1911,7 +1970,7 @@ fn oedometer(
     let steps = count("--stage-steps", 10)?;
     let first = pressures[0];
     let mut exact = soil.oedometer(first);
-    let k0 = exact.at(first).map_or(f64::NAN, |x| x.1);
+    let k0 = exact.at(first).map_or(f64::NAN, |x| x[1]);
 
     println!("================ oedometer test ================\n");
     let drainage = water.drained();
@@ -1940,7 +1999,8 @@ fn oedometer(
   s           vertical pressure, prescribed
   settlement  of the top
   e           void ratio, from the settlement
-  K0          horizontal over vertical effective pressure, averages of the sample
+  K0          horizontal over vertical effective pressure, averages of the sample; above 1 after
+              much unloading, as the ring holds the soil, and then q is negative
   u           pressure of the water in excess of that before the test, average of the sample
   exact       {} for the column to its left; none (-) once clay has yielded
               while it was unloaded
@@ -1959,10 +2019,11 @@ step      s kPa  settlement mm        e    exact       K0    exact     u kPa  Ne
     let e0 = option("--void-ratio", 1.0)?;
     let mut csv = format!(
         "s_kpa,settlement_mm,p_kpa,p_exact,q_kpa,q_exact,ea_percent,ea_exact,ev_percent,ev_exact,\
-         void_ratio,void_ratio_exact,k0,k0_exact,u_kpa,time_days\n\
-         {first},0,{p},{p},{q},{q},0,0,0,0,{e0},{e0},{k0},{k0},0,0\n",
+         pc_kpa,pc_exact,void_ratio,void_ratio_exact,k0,k0_exact,u_kpa,time_days\n\
+         {first},0,{p},{p},{q},{q},0,0,0,0,{pc},{pc},{e0},{e0},{k0},{k0},0,0\n",
         p = (1.0 + 2.0 * k0) / 3.0 * first,
-        q = (1.0 - k0) * first
+        q = (1.0 - k0) * first,
+        pc = cell(soil.preconsolidation([(1.0 + 2.0 * k0) / 3.0 * first, (1.0 - k0) * first], 1.0))
     );
     let clock = Instant::now();
     let (mut worst, mut step) = ([0.0f64; 2], 0);
@@ -1986,14 +2047,14 @@ step      s kPa  settlement mm        e    exact       K0    exact     u kPa  Ne
             let (p, q) = s.invariants()?;
             let k = (p - q / 3.0) / (p + 2.0 * q / 3.0);
             let u = s.average("pore_pressure", 0)?;
-            let solution = exact.at(now).map(|(v, k)| [e0 - (1.0 + e0) * v, k]);
+            let solution = exact.at(now).map(|[v, k, pc]| [e0 - (1.0 + e0) * v, k, pc]);
             let [ee, ke] = match solution {
                 Some(x) => {
                     worst = [
                         worst[0].max((e - x[0]).abs()),
                         worst[1].max((k - x[1]).abs()),
                     ];
-                    x.map(|x| format!("{x:.4}"))
+                    [x[0], x[1]].map(|x| format!("{x:.4}"))
                 }
                 None => ["-".into(), "-".into()],
             };
@@ -2004,17 +2065,25 @@ step      s kPa  settlement mm        e    exact       K0    exact     u kPa  Ne
             );
             // p, q, strain, void ratio and K0; without strain sideways both strains are the same
             let strain = 100.0 * settlement / DISC[1];
-            let [pe, qe, ea, ee, ke] = match solution {
-                Some([e, k]) => {
+            let [pe, qe, ea, ee, ke, pce] = match solution {
+                Some([e, k, pc]) => {
                     let strain = 100.0 * (e0 - e) / (1.0 + e0);
-                    [(1.0 + 2.0 * k) / 3.0 * now, (1.0 - k) * now, strain, e, k]
-                        .map(|x| x.to_string())
+                    [
+                        (1.0 + 2.0 * k) / 3.0 * now,
+                        (1.0 - k) * now,
+                        strain,
+                        e,
+                        k,
+                        pc,
+                    ]
+                    .map(cell)
                 }
                 None => std::array::from_fn(|_| String::new()),
             };
             let time = f64::from(step) / steps as f64 * days;
+            let pc = cell(s.preconsolidation()?);
             csv += &format!(
-                "{now},{mm},{p},{pe},{q},{qe},{strain},{ea},{strain},{ea},{e},{ee},{k},{ke},{u},{time}\n"
+                "{now},{mm},{p},{pe},{q},{qe},{strain},{ea},{strain},{ea},{pc},{pce},{e},{ee},{k},{ke},{u},{time}\n"
             );
             series.write(&s.data, f64::from(step))?;
         }

@@ -755,7 +755,7 @@ strain, 20, 3, 60      # strain in percent, dq/dp, steps, days: by an axial stra
 * **A stress cannot go beyond the strength.** The run then stops there, tells where, and keeps the results. A line `strain` goes on, through a peak as well: the side pressure follows the axial one.
 * **Results** in `output/triaxial/path`: `path.csv` with the total and the effective stress, pore pressure, strains, and the solution of the equations of the law in very small steps; VTK files.
 
-**CSV files:** `triaxial.csv`, `oedometer.csv` and `path.csv` all have `p_kpa`, `q_kpa`, the axial strain `ea_percent` and the volume lost `ev_percent`, averages of the sample, each followed by its exact solution. `scripts/plot/triaxial_csv.py` plots one or several of them, without running anything:
+**CSV files:** `triaxial.csv`, `oedometer.csv` and `path.csv` all have `p_kpa`, `q_kpa`, the axial strain `ea_percent`, the volume lost `ev_percent` and the preconsolidation pressure `pc_kpa` (empty for Mohr–Coulomb), averages of the sample, each followed by its exact solution. In `oedometer.csv` `q` is negative after much unloading: the ring keeps the horizontal pressure, so `K0` rises above 1. `scripts/plot/triaxial_csv.py` plots one or several of them, without running anything:
 
 ```
 python3 scripts/plot/triaxial_csv.py output/triaxial/triaxial/triaxial.csv            # triaxial.png beside it
