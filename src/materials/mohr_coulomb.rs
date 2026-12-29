@@ -94,8 +94,10 @@
 
 use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
 use crate::data::GlobalData;
+use crate::elements::Solid;
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
+use crate::kernel::ElementKernel;
 use crate::kinematics::StrainMeasure;
 use crate::materials::LinearElastic;
 use crate::materials::log_strain::{LOG_STRAIN_WGSL, LogStrain, MATH_WGSL, PAIRS};
@@ -165,6 +167,62 @@ impl MohrCoulombParameters {
         let values = [c, sin_phi, cos_phi, psi.to_radians().sin()];
         let f = data.field_mut("mohr_coulomb")?;
         elems.for_each(|e| f.entity_mut(e).copy_from_slice(&values));
+        Ok(())
+    }
+
+    /// Start `elems`, made of `element` with [`MohrCoulomb`], from a stress. `stress` returns it for
+    /// a position, Voigt, tension positive. Displacements count from that state. The stress has
+    /// to be in equilibrium with the loads, for example with the residual at zero displacement as
+    /// `external_force`. Fails if it exceeds the strength, and for finite strain.
+    ///
+    /// It is kept as the plastic strain that gives this stress without deformation, so the history
+    /// variables 0-5 are not zero at the start; `equivalent_plastic_strain` is.
+    ///
+    /// Call this after [`PluginManager::setup`](crate::PluginManager::setup), after the fields
+    /// `youngs_modulus` and `poisson_ratio` are set, and before the GPU assembler is created.
+    pub fn set_initial_stress(
+        &self,
+        data: &mut GlobalData,
+        element: &Solid,
+        elems: Range<usize>,
+        stress: impl Fn([f64; 3]) -> [f64; 6],
+    ) -> Result<()> {
+        let bad = |e: String| Err(Error::Mesh(format!("Mohr-Coulomb: {e}")));
+        let name = ElementKernel::name(element).to_string();
+        if ["_ul_", "_tl_"].iter().any(|k| name.contains(k)) {
+            return bad("an initial stress needs the law for small strain".into());
+        }
+        let (sin, cos) = self.friction_angle.to_radians().sin_cos();
+        for e in elems {
+            let young = data.field("youngs_modulus")?.get(e, 0);
+            let nu = data.field("poisson_ratio")?.get(e, 0);
+            if !(young > 0.0 && young.is_finite()) {
+                return bad("an initial stress needs youngs_modulus first".into());
+            }
+            let mut states = Vec::new();
+            for x in element.integration_points(data, e) {
+                let s = stress(x);
+                let (p, _) =
+                    eigen_descending(&[[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]]);
+                let f = (p[0] - p[2]) + (p[0] + p[2]) * sin - 2.0 * self.cohesion * cos;
+                let size = p[0].abs() + p[2].abs() + self.cohesion;
+                if f.is_nan() || f > 1e-9 * size {
+                    return bad(format!(
+                        "the initial stress {s:?} at {x:?} exceeds the strength"
+                    ));
+                }
+                let sum = s[0] + s[1] + s[2];
+                states.extend((0..6).map(|i| match i < 3 {
+                    true => -((1.0 + nu) * s[i] - nu * sum) / young,
+                    false => -2.0 * (1.0 + nu) * s[i] / young,
+                }));
+                states.push(0.0);
+            }
+            for suffix in ["_state", "_state_old"] {
+                let f = data.field_mut(&format!("{name}{suffix}"))?;
+                f.entity_mut(e).copy_from_slice(&states);
+            }
+        }
         Ok(())
     }
 }
