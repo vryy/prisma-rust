@@ -1,10 +1,11 @@
 //! Two laboratory tests on soil, compared with their exact solutions: the triaxial test, undrained
-//! or drained, and the oedometer test, with one of two materials:
+//! or drained, and the oedometer test, with one of three materials:
 //!
 //! | | | |
 //! |---|---|---|
 //! | `--mcc` (default) | [`ModifiedCamClay`] | clay that hardens and softens with its volume, up to the critical state |
 //! | `--mohr-coulomb` | [`MohrCoulomb`] | linear elastic until the soil fails |
+//! | `--hardening-soil` | [`HardeningSoil`] | yields from the start, stiffer the higher the stress, fails as Mohr-Coulomb |
 //!
 //! # Triaxial test
 //!
@@ -47,6 +48,15 @@
 //! * **With dilation** there is no strength at all: `p` and `q` grow without end, as the water has to take
 //!   more and more tension.
 //!
+//! **Hardening soil** yields long before it fails, and its cap makes it contract, so `p` falls as in
+//! Cam Clay until the soil fails at the same line as Mohr-Coulomb. With the defaults `q` ends at 82.4 kPa,
+//! between the two. There is no closed form: the exact solution is that of the equations of the law at a
+//! point, integrated in very small steps.
+//!
+//! The sample counts as taken from the ground, where it was normally consolidated with `--k0` under the
+//! largest cell pressure times the OCR. So the shear strain of that time is in its history, and with OCR 1
+//! the first part of the test is elastic.
+//!
 //! ## Drained: `--drained`
 //!
 //! The test is slow enough for the water to leave without pressure, so the soil carries all and
@@ -68,6 +78,9 @@
 //!
 //! **Mohr-Coulomb** is elastic, `q = E eps`, until it fails at `q = 3 (M p0 + k) / (3 - M)`. Then `q` stays, and
 //! the volume grows by `N / (1 - N / 3)` per strain.
+//!
+//! **Hardening soil** follows a hyperbola to the same `q`. `E50` is the secant stiffness at half of it, of the cone
+//! alone; the cap adds some strain.
 //!
 //! # Water
 //!
@@ -126,6 +139,9 @@
 //! Only where that would exceed the strength, for a small `nu`, soil yields sideways, and in unloading
 //! too if the horizontal pressure stays locked in. The exact solution covers both.
 //!
+//! **Hardening soil** starts normally consolidated, with `--k0`. `Eoed` is the stiffness at the pressure `--pref`, and
+//! grows with the power `m` of the pressure. Unloading and reloading follow `Eur`.
+//!
 //! # Accuracy
 //!
 //! * **Modified Cam Clay** integrates the stress path of the triaxial test and both lines of the oedometer
@@ -138,18 +154,23 @@
 //!   solution. So the default is `q8` with full integration, which does not lock in these even
 //!   states. The triaxial test still takes many iterations and some halved increments. With a large friction angle
 //!   and no dilation it can end slightly below the exact strength, 0.2 % for 35 degrees, drained.
+//! * **Hardening soil** has errors of first order in the size of the increments, and fails on an edge as
+//!   Mohr-Coulomb does. In the undrained test without dilation the even state is not the only solution any more
+//!   once the soil has failed: with 4 cells `q` falls by 1.7 % from there, with 2 or 1 it stays on the exact
+//!   solution. So 2 cells are the default.
 //!
 //! # Running
 //!
-//! `cargo run --release --example triaxial -- [cells] [--mcc | --mohr-coulomb] [options]`, with `cells` over the
-//! radius, default 4. Options of the other material are an error.
+//! `cargo run --release --example triaxial -- [--mcc | --mohr-coulomb | --hardening-soil] [options]`.
+//! Options of another material are an error.
 //!
 //! | option | | default |
 //! |---|---|---|
 //! | `--triaxial`, `--oedometer` | only this test | both |
-//! | `--poisson <nu>` | | 0.3 |
-//! | `--void-ratio <e0>` | at the start; with Mohr-Coulomb it only turns the settlement into a void ratio and gives the porosity | 1 |
-//! | `--shape <name>` | `q8`, `q9`; append `r` for reduced integration | `q8r`, with Mohr-Coulomb `q8` |
+//! | `--cells <n>` | over the radius | 4, hardening soil 2 |
+//! | `--poisson <nu>` | hardening soil: for unloading and reloading | 0.3, hardening soil 0.2 |
+//! | `--void-ratio <e0>` | at the start; with the other two it only turns the settlement into a void ratio and gives the porosity | 1 |
+//! | `--shape <name>` | `q8`, `q9`; append `r` for reduced integration | `q8r`, with the other two `q8` |
 //! | `--out <folder>` | for all results | `output/triaxial` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //! | **water** | | |
@@ -160,12 +181,19 @@
 //! | **Modified Cam Clay** | | |
 //! | `--m <M>` | `q / p` at the critical state | 1 |
 //! | `--lambda`, `--kappa` | slopes of the void ratio over `ln p`, first loading and unloading | 0.2, 0.04 |
-//! | `--ocr <OCR>` | largest pressure of the past over `p0`, triaxial test | 1 |
-//! | **Mohr-Coulomb** | | |
+//! | `--ocr <OCR>` | largest pressure of the past over `p0`, triaxial test; also hardening soil | 1 |
+//! | **Mohr-Coulomb and hardening soil** | | |
 //! | `--friction <deg>` | friction angle `phi` | 25 |
 //! | `--dilatancy <deg>` | dilatancy angle `psi`, up to the friction angle; also `--dilation` | 0 |
 //! | `--cohesion <kPa>` | | 0 |
-//! | `--young <kPa>` | Young's modulus; the default is that of the default clay at 100 kPa | 6000 |
+//! | `--young <kPa>` | Mohr-Coulomb only: Young's modulus; the default is that of the default clay at 100 kPa | 6000 |
+//! | **hardening soil** | | |
+//! | `--e50 <kPa>` | secant stiffness at half the strength in the drained triaxial test at the cell pressure `pref` | 6000 |
+//! | `--eoed <kPa>` | tangent stiffness in the oedometer test at the vertical pressure `pref` | `E50` |
+//! | `--eur <kPa>` | Young's modulus for unloading and reloading at `pref` | 3 `E50` |
+//! | `--power <m>`, `--pref <kPa>` | dependence of the stiffness on the pressure | 0.5, 100 |
+//! | `--k0 <K0>` | of normally consolidated soil | 1 - sin(phi) |
+//! | `--failure-ratio <Rf>` | strength over the asymptote of the hyperbola | 0.9 |
 //! | **triaxial test** | | |
 //! | `--undrained`, `--drained` | whether the water stays in the sample; the oedometer test is always drained | undrained |
 //! | `--path <file>` | loading path, see above; not with the other options of both tests | constant cell pressure |
@@ -190,13 +218,16 @@
 //! `step_*.vtk`. Open `steps.vtk.series` in ParaView; its time is the axial strain in percent, and the
 //! number of the increment. The fields are those of the example `consolidation`, with
 //! the pressure of the water in `pressure` (nodes) and `pore_pressure` (elements), and
-//! `preconsolidation_pressure`, the size `pc` of the yield surface, or `equivalent_plastic_strain`.
+//! `preconsolidation_pressure`, the size `pc` of the yield surface, or of the cap, `plastic_shear_strain`, or
+//! `equivalent_plastic_strain`.
 //!
-//! `python3 scripts/plot/triaxial.py [--mcc | --mohr-coulomb]` runs both tests and plots them against the exact
+//! `python3 scripts/plot/triaxial.py [--mcc | --mohr-coulomb | --hardening-soil]` runs both tests and plots them against the exact
 //! solutions.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 #[path = "common/series.rs"]
 mod series;
 #[path = "common/stress_path.rs"]
@@ -209,7 +240,8 @@ use prisma::elements::{
 };
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{
-    ModifiedCamClay, ModifiedCamClayParameters, MohrCoulomb, MohrCoulombParameters,
+    HardeningSoil, HardeningSoilParameters, ModifiedCamClay, ModifiedCamClayParameters,
+    MohrCoulomb, MohrCoulombParameters,
 };
 use prisma::newton::{Criterion, NewtonStats};
 use prisma::statics::{Statics, StaticsOptions};
@@ -218,7 +250,7 @@ use series::Series;
 use std::f64::consts::PI;
 use std::ops::Range;
 use std::time::Instant;
-use stress_path::{Drive, Law, Reference, StressPath, side_axial};
+use stress_path::{Control, Drive, Hardening, Law, Reference, StressPath, side_axial};
 
 /// Radius and half of the height of the triaxial sample, m.
 const CYLINDER: [f64; 2] = [0.019, 0.038];
@@ -230,7 +262,36 @@ const DAY: f64 = 86400.0;
 /// An increment is halved at most this often.
 const MAX_CUTS: usize = 8;
 
-/// Options with a value, for both materials and for one of them.
+/// The materials.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    CamClay,
+    MohrCoulomb,
+    HardeningSoil,
+}
+
+impl Kind {
+    const ALL: [Self; 3] = [Self::CamClay, Self::MohrCoulomb, Self::HardeningSoil];
+    fn option(self) -> &'static str {
+        match self {
+            Self::CamClay => "--mcc",
+            Self::MohrCoulomb => "--mohr-coulomb",
+            Self::HardeningSoil => "--hardening-soil",
+        }
+    }
+    fn from_args() -> Result<Self> {
+        let mut given = Self::ALL.into_iter().filter(|k| flag(k.option()));
+        let kind = given.next().unwrap_or(Self::CamClay);
+        match given.next() {
+            None => Ok(kind),
+            Some(_) => Err(Error::Input(
+                "choose one of --mcc, --mohr-coulomb and --hardening-soil".into(),
+            )),
+        }
+    }
+}
+
+/// Options with a value for all materials.
 const VALUES: [&str; 14] = [
     "--path",
     "--permeability",
@@ -247,19 +308,31 @@ const VALUES: [&str; 14] = [
     "--pressures",
     "--stage-steps",
 ];
-const CAM_CLAY_VALUES: [&str; 4] = ["--m", "--lambda", "--kappa", "--ocr"];
-const MOHR_COULOMB_VALUES: [&str; 5] = [
-    "--friction",
-    "--dilatancy",
-    "--dilation",
-    "--cohesion",
-    "--young",
+/// Options with a value for some materials.
+const MATERIAL_VALUES: [(&str, &[Kind]); 16] = [
+    ("--m", &[Kind::CamClay]),
+    ("--lambda", &[Kind::CamClay]),
+    ("--kappa", &[Kind::CamClay]),
+    ("--ocr", &[Kind::CamClay, Kind::HardeningSoil]),
+    ("--friction", &[Kind::MohrCoulomb, Kind::HardeningSoil]),
+    ("--dilatancy", &[Kind::MohrCoulomb, Kind::HardeningSoil]),
+    ("--dilation", &[Kind::MohrCoulomb, Kind::HardeningSoil]),
+    ("--cohesion", &[Kind::MohrCoulomb, Kind::HardeningSoil]),
+    ("--young", &[Kind::MohrCoulomb]),
+    ("--e50", &[Kind::HardeningSoil]),
+    ("--eoed", &[Kind::HardeningSoil]),
+    ("--eur", &[Kind::HardeningSoil]),
+    ("--power", &[Kind::HardeningSoil]),
+    ("--pref", &[Kind::HardeningSoil]),
+    ("--k0", &[Kind::HardeningSoil]),
+    ("--failure-ratio", &[Kind::HardeningSoil]),
 ];
-const FLAGS: [&str; 9] = [
+const FLAGS: [&str; 10] = [
     "--undrained",
     "--drained",
     "--mcc",
     "--mohr-coulomb",
+    "--hardening-soil",
     "--triaxial",
     "--oedometer",
     "--rough",
@@ -296,36 +369,36 @@ fn count(name: &str, default: usize) -> Result<usize> {
         .ok_or_else(|| Error::Input(format!("{name} needs a positive whole number")))
 }
 /// The number of cells. Fails for options that do not exist, or not for this material.
-fn cells(cam_clay: bool) -> Result<usize> {
-    let (own, others, other) = match cam_clay {
-        true => (
-            &CAM_CLAY_VALUES[..],
-            &MOHR_COULOMB_VALUES[..],
-            "--mohr-coulomb",
-        ),
-        false => (&MOHR_COULOMB_VALUES[..], &CAM_CLAY_VALUES[..], "--mcc"),
-    };
+fn cells(kind: Kind) -> Result<usize> {
     let mut cells = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if VALUES.contains(&a.as_str()) || own.contains(&a.as_str()) {
-            args.next();
-        } else if others.contains(&a.as_str()) {
-            return Err(Error::Input(format!("{a} is an option of {other}")));
-        } else if !FLAGS.contains(&a.as_str()) {
-            match a.parse() {
-                Ok(n) if n > 0 && cells.is_none() => cells = Some(n),
-                _ => return Err(Error::Input(format!("unknown argument '{a}'"))),
+        let name = a.as_str();
+        let owners = MATERIAL_VALUES.iter().find(|(option, _)| *option == name);
+        if name == "--cells" {
+            cells = Some(mesh_args::count(name, &mut args).map_err(Error::Input)?);
+        } else if let Some((_, owners)) = owners {
+            if !owners.contains(&kind) {
+                let of: Vec<_> = owners.iter().map(|k| k.option()).collect();
+                let e = format!("{name} is an option of {}", of.join(" and "));
+                return Err(Error::Input(e));
             }
+            args.next();
+        } else if VALUES.contains(&name) {
+            args.next();
+        } else if !FLAGS.contains(&name) {
+            return Err(Error::Input(mesh_args::unknown(name, "--cells <n>")));
         }
     }
-    Ok(cells.unwrap_or(4))
+    // see Accuracy above
+    let usual = if kind == Kind::HardeningSoil { 2 } else { 4 };
+    Ok(cells.unwrap_or(usual))
 }
 fn element(soil: &Soil) -> Result<Solid> {
     // see Accuracy above
     let default = match soil {
         Soil::CamClay(_) => "q8r",
-        Soil::MohrCoulomb { .. } => "q8",
+        Soil::MohrCoulomb { .. } | Soil::HardeningSoil(_) => "q8",
     };
     let name = text("--shape").unwrap_or(default.into()).to_lowercase();
     let (shape, reduced) = match name.as_str() {
@@ -341,6 +414,7 @@ fn element(soil: &Soil) -> Result<Solid> {
     let e = match soil {
         Soil::CamClay(_) => Solid::new(shape, ModifiedCamClay),
         Soil::MohrCoulomb { .. } => Solid::new(shape, MohrCoulomb),
+        Soil::HardeningSoil(_) => Solid::new(shape, HardeningSoil),
     };
     let e = e.axisymmetric()?;
     if reduced { e.reduced() } else { Ok(e) }
@@ -441,36 +515,80 @@ enum Soil {
         young: f64,
         poisson: f64,
     },
+    HardeningSoil(HardeningSoilParameters),
 }
 
 impl Soil {
-    fn from_args(cam_clay: bool) -> Result<Self> {
-        let poisson = option("--poisson", 0.3)?;
-        if cam_clay {
+    fn from_args(kind: Kind) -> Result<Self> {
+        if kind == Kind::CamClay {
             return Ok(Self::CamClay(ModifiedCamClayParameters {
                 m: option("--m", 1.0)?,
                 lambda: option("--lambda", 0.2)?,
                 kappa: option("--kappa", 0.04)?,
                 void_ratio: option("--void-ratio", 1.0)?,
-                poisson,
+                poisson: option("--poisson", 0.3)?,
             }));
-        }
-        if poisson >= 0.5 {
-            return Err(Error::Input("--poisson has to be less than 0.5".into()));
         }
         let dilatancy = match text("--dilatancy") {
             Some(_) => "--dilatancy",
             None => "--dilation",
         };
+        let strength = MohrCoulombParameters {
+            cohesion: from_zero("--cohesion")?,
+            friction_angle: option("--friction", 25.0)?,
+            dilation_angle: from_zero(dilatancy)?,
+        };
+        if kind == Kind::HardeningSoil {
+            let usual = HardeningSoilParameters::new(
+                strength.cohesion,
+                strength.friction_angle,
+                strength.dilation_angle,
+                option("--e50", 6000.0)?,
+            );
+            let soil = HardeningSoilParameters {
+                eoed: option("--eoed", usual.eoed)?,
+                eur: option("--eur", usual.eur)?,
+                poisson_ur: option("--poisson", usual.poisson_ur)?,
+                power: match text("--power") {
+                    Some(_) => from_zero("--power")?,
+                    None => usual.power,
+                },
+                reference_pressure: option("--pref", usual.reference_pressure)?,
+                k0_nc: option("--k0", usual.k0_nc)?,
+                failure_ratio: match text("--failure-ratio") {
+                    Some(_) => from_zero("--failure-ratio")?,
+                    None => usual.failure_ratio,
+                },
+                ..usual
+            };
+            soil.cap()?; // checks the parameters
+            return Ok(Self::HardeningSoil(soil));
+        }
+        let poisson = option("--poisson", 0.3)?;
+        if poisson >= 0.5 {
+            return Err(Error::Input("--poisson has to be less than 0.5".into()));
+        }
         Ok(Self::MohrCoulomb {
-            strength: MohrCoulombParameters {
-                cohesion: from_zero("--cohesion")?,
-                friction_angle: option("--friction", 25.0)?,
-                dilation_angle: from_zero(dilatancy)?,
-            },
+            strength,
             young: option("--young", 6000.0)?,
             poisson,
         })
+    }
+    /// The lines of failure of soil with a friction angle.
+    fn lines(&self) -> Option<[Line; 2]> {
+        let (cohesion, friction_angle, dilation_angle) = match self {
+            Self::CamClay(_) => return None,
+            Self::MohrCoulomb { strength: s, .. } => {
+                (s.cohesion, s.friction_angle, s.dilation_angle)
+            }
+            Self::HardeningSoil(s) => (s.cohesion, s.friction_angle, s.dilation_angle),
+        };
+        let strength = MohrCoulombParameters {
+            cohesion,
+            friction_angle,
+            dilation_angle,
+        };
+        Some([1.0, -1.0].map(|sign| Line::new(&strength, sign)))
     }
     /// Set the parameters of `elems` and the stress at the start.
     fn apply(
@@ -496,13 +614,18 @@ impl Soil {
                 strength.apply(data, elems.clone())?;
                 strength.set_initial_stress(data, element, elems, |_| stress)
             }
+            Self::HardeningSoil(soil) => {
+                soil.apply(data, elems.clone())?;
+                soil.set_initial_stress(data, element, elems, ocr, |_| stress)
+            }
         }
     }
-    /// Element field of the history to write.
-    fn history(&self) -> &'static str {
+    /// Element fields of the history to write.
+    fn history(&self) -> &'static [&'static str] {
         match self {
-            Self::CamClay(_) => "preconsolidation_pressure",
-            Self::MohrCoulomb { .. } => "equivalent_plastic_strain",
+            Self::CamClay(_) => &["preconsolidation_pressure"],
+            Self::MohrCoulomb { .. } => &["equivalent_plastic_strain"],
+            Self::HardeningSoil(_) => &["preconsolidation_pressure", "plastic_shear_strain"],
         }
     }
     fn print(&self) {
@@ -516,43 +639,75 @@ impl Soil {
                 strength: s,
                 young,
                 poisson,
-            } => {
-                let f = Frictional::new(s, *young, *poisson);
-                println!(
-                    "soil      : Mohr-Coulomb, phi = {}, psi = {} degrees, c = {}, E = {young} kPa, nu = {poisson}\n\
-                     failure   : q = M p + k, M = {:.6}, k = {:.6} kPa; in extension -q = M' p + k', M' = {:.6}, k' = {:.6} kPa",
-                    s.friction_angle,
-                    s.dilation_angle,
-                    s.cohesion,
-                    f.compression.m,
-                    f.compression.k,
-                    f.extension.m,
-                    f.extension.k
-                );
-            }
+            } => println!(
+                "soil      : Mohr-Coulomb, phi = {}, psi = {} degrees, c = {}, E = {young} kPa, nu = {poisson}",
+                s.friction_angle, s.dilation_angle, s.cohesion,
+            ),
+            Self::HardeningSoil(s) => println!(
+                "soil      : hardening soil, phi = {}, psi = {} degrees, c = {} kPa, nu = {}\n            \
+                 E50 = {}, Eoed = {}, Eur = {} kPa at {} kPa, m = {}, K0 = {:.4}, Rf = {}",
+                s.friction_angle,
+                s.dilation_angle,
+                s.cohesion,
+                s.poisson_ur,
+                s.e50,
+                s.eoed,
+                s.eur,
+                s.reference_pressure,
+                s.power,
+                s.k0_nc,
+                s.failure_ratio
+            ),
+        }
+        if let Some([a, b]) = self.lines() {
+            println!(
+                "failure   : q = M p + k, M = {:.6}, k = {:.6} kPa; in extension -q = M' p + k', M' = {:.6}, k' = {:.6} kPa",
+                a.m, a.k, b.m, b.k
+            );
         }
     }
-    /// `p`, `q` and the volume lost in the drained triaxial test at the axial strain `strain`.
-    fn drained(&self, p0: f64, ocr: f64, strain: f64) -> (f64, f64, f64) {
+    /// The integration of the triaxial test at a constant cell pressure.
+    fn follow(
+        &self,
+        p0: f64,
+        ocr: f64,
+        storage: f64,
+    ) -> impl FnMut(f64) -> (f64, f64, f64) + 'static {
+        let (law, history) = self.law([p0, 0.0], ocr);
+        let mut point = Reference::new(law, storage, [p0, 0.0], history);
+        let mut now = 0.0;
+        move |strain| {
+            // steps of the order of 1e-6
+            let parts = ((strain - now) / 1e-6).ceil().clamp(1.0, 1e5) as usize;
+            point.advance(Control::Strain(strain - now, 1.0 / 3.0), parts);
+            now = strain;
+            (point.state).map_or((f64::NAN, f64::NAN, f64::NAN), |x| (x.p, x.q, x.volume))
+        }
+    }
+    /// `p`, `q` and the volume lost in the drained triaxial test.
+    fn drained(&self, p0: f64, ocr: f64) -> Exact<(f64, f64, f64)> {
         match self {
-            Self::CamClay(c) => Clay::new(c).drained(p0, ocr, strain),
+            Self::CamClay(c) => {
+                let clay = Clay::new(c);
+                Box::new(move |strain| clay.drained(p0, ocr, strain))
+            }
             Self::MohrCoulomb {
                 strength,
                 young,
                 poisson,
-            } => Frictional::new(strength, *young, *poisson).drained(p0, strain),
+            } => {
+                let soil = Frictional::new(strength, *young, *poisson);
+                Box::new(move |strain| soil.drained(p0, strain))
+            }
+            Self::HardeningSoil(_) => Box::new(self.follow(p0, ocr, f64::INFINITY)),
         }
     }
     /// `p` and `q` in the undrained one, for the `storage` of the water.
-    fn undrained(&self, p0: f64, ocr: f64, storage: f64) -> Undrained {
+    fn undrained(&self, p0: f64, ocr: f64, storage: f64) -> Exact<(f64, f64)> {
         match self {
             Self::CamClay(c) if storage == 0.0 => {
                 let clay = Clay::new(c);
                 Box::new(move |strain| clay.undrained(p0, ocr, strain))
-            }
-            Self::CamClay(c) => {
-                let mut path = ClayPath::new(Clay::new(c), p0, ocr, storage);
-                Box::new(move |strain| path.advance(strain))
             }
             Self::MohrCoulomb {
                 strength,
@@ -562,11 +717,17 @@ impl Soil {
                 let soil = Frictional::new(strength, *young, *poisson);
                 Box::new(move |strain| soil.undrained(p0, storage, strain))
             }
+            Self::CamClay(_) | Self::HardeningSoil(_) => {
+                let mut follow = self.follow(p0, ocr, storage);
+                Box::new(move |strain| {
+                    let (p, q, _) = follow(strain);
+                    (p, q)
+                })
+            }
         }
     }
-    /// Constants for the integration along any path, and the preconsolidation pressure for the
-    /// stress at the start.
-    fn law(&self, [p, q]: [f64; 2], ocr: f64) -> (Law, f64) {
+    /// Constants for the integration along any path, and the history for the stress at the start.
+    fn law(&self, [p, q]: [f64; 2], ocr: f64) -> (Law, [f64; 2]) {
         match self {
             Self::CamClay(c) => {
                 let clay = Clay::new(c);
@@ -576,7 +737,7 @@ impl Soil {
                     kappa: clay.kappa,
                     ratio: clay.ratio,
                 };
-                (law, ocr * c.yield_size(p, q))
+                (law, [ocr * c.yield_size(p, q), 0.0])
             }
             Self::MohrCoulomb {
                 strength,
@@ -589,7 +750,39 @@ impl Soil {
                     shear: f.shear,
                     lines: [f.compression, f.extension].map(|l| [l.m, l.k, l.n]),
                 };
-                (law, 0.0)
+                (law, [0.0; 2])
+            }
+            Self::HardeningSoil(s) => {
+                let sin = |angle: f64| angle.to_radians().sin();
+                let (phi, psi) = (sin(s.friction_angle), sin(s.dilation_angle));
+                let shift = s.cohesion / s.friction_angle.to_radians().tan();
+                let (alpha, cap) = s.cap().expect("checked when it was read");
+                let law = Hardening {
+                    shift,
+                    pref: s.reference_pressure + shift,
+                    slope: 2.0 * phi / (1.0 - phi),
+                    sin_cv: (phi - psi) / (1.0 - phi * psi),
+                    power: s.power,
+                    rf: s.failure_ratio,
+                    ei: 2.0 * s.e50 / (2.0 - s.failure_ratio),
+                    eur: s.eur,
+                    nu: s.poisson_ur,
+                    alpha,
+                    cap,
+                };
+                // Now, and when the soil was normally consolidated in the ground under the
+                // largest pressure times the OCR
+                let [side, axial] = side_axial([p, q]);
+                let past = side.max(axial) * ocr;
+                let states = [
+                    [side.min(axial), q.abs()],
+                    [s.k0_nc * past, (1.0 - s.k0_nc) * past],
+                ];
+                let means = [p, (1.0 + 2.0 * s.k0_nc) / 3.0 * past];
+                let gamma = states.map(|[least, q]| law.gamma(least + shift, q));
+                let size = [0, 1].map(|i| law.size(means[i] + shift, states[i][1]));
+                let history = [size[0].max(size[1]), gamma[0].max(gamma[1])];
+                (Law::HardeningSoil(law), history)
             }
         }
     }
@@ -611,14 +804,23 @@ impl Soil {
                 Frictional::new(strength, *young, *poisson),
                 first,
             )),
+            Self::HardeningSoil(s) => {
+                let side = s.k0_nc * first;
+                let start = [(first + 2.0 * side) / 3.0, first - side];
+                let (law, history) = self.law(start, 1.0);
+                Oedometer::HardeningSoil {
+                    point: Reference::new(law, f64::INFINITY, start, history),
+                    now: first,
+                }
+            }
         }
     }
 }
 
 // ------------------------------------------------------------ exact solutions ---
 
-/// `p` and `q` for axial strains that do not decrease from call to call.
-type Undrained = Box<dyn FnMut(f64) -> (f64, f64)>;
+/// A solution for axial strains that do not decrease from call to call.
+type Exact<T> = Box<dyn FnMut(f64) -> T>;
 
 fn bisect(mut lo: f64, mut hi: f64, below: impl Fn(f64) -> bool) -> f64 {
     for _ in 0..200 {
@@ -732,72 +934,15 @@ impl Clay {
     }
 }
 
-/// The undrained test on Modified Cam Clay with compressible water, for which there is no closed
-/// form: the differential equations of the law, integrated over the strain in very small steps.
-struct ClayPath {
-    clay: Clay,
-    storage: f64,
-    strain: f64,
-    /// `p`, `q` and `pc`.
-    state: [f64; 3],
-}
-
-impl ClayPath {
-    fn new(clay: Clay, p0: f64, ocr: f64, storage: f64) -> Self {
-        let (strain, state) = (0.0, [p0, 0.0, ocr * p0]);
-        Self {
-            clay,
-            storage,
-            strain,
-            state,
-        }
-    }
-    /// Derivatives of the state by the axial strain. The volume lost grows by
-    /// `storage (dq / 3 - dp)`, which is that of the water.
-    fn rate(&self, [p, q, pc]: [f64; 3]) -> [f64; 3] {
-        let (c, w) = (self.clay, self.storage);
-        let bulk = p / c.kappa;
-        let shear = 3.0 * c.ratio * bulk;
-        let (a, b) = (2.0 * p - pc, 2.0 * q / (c.m * c.m)); // gradient of the yield function
-        let sum = 1.0 + w * (shear / 9.0 + bulk);
-        // volume = v0 + v1 * (multiplier of the flow)
-        let v0 = w * shear / 3.0 / sum;
-        let v1 = w * (bulk * a - shear * b / 3.0) / sum;
-        let hardening = pc / (c.lambda - c.kappa);
-        let outside = (q / c.m).powi(2) + p * (p - pc) >= 0.0;
-        let flow = match outside {
-            true => {
-                (b * shear * (1.0 - v0 / 3.0) + a * bulk * v0)
-                    / (b * shear * (v1 / 3.0 + b) - a * bulk * (v1 - a) + p * hardening * a)
-            }
-            false => 0.0,
-        };
-        let flow = flow.max(0.0);
-        let volume = v0 + v1 * flow;
-        [
-            bulk * (volume - flow * a),
-            shear * (1.0 - volume / 3.0 - flow * b),
-            hardening * flow * a,
-        ]
-    }
-    fn advance(&mut self, strain: f64) -> (f64, f64) {
-        let n = ((strain - self.strain) / 2e-6).ceil().max(1.0);
-        let h = (strain - self.strain) / n;
-        for _ in 0..n as usize {
-            let x = self.state;
-            let k = self.rate(x);
-            let k = self.rate(std::array::from_fn(|i| x[i] + 0.5 * h * k[i]));
-            self.state = std::array::from_fn(|i| x[i] + h * k[i]);
-        }
-        self.strain = strain;
-        (self.state[0], self.state[1])
-    }
-}
-
 /// Follows the exact solution of the oedometer test.
 enum Oedometer {
     CamClay(ClayOedometer),
     MohrCoulomb(FrictionalOedometer),
+    /// No closed form: integrated, from the vertical pressure `now`.
+    HardeningSoil {
+        point: Reference,
+        now: f64,
+    },
 }
 
 impl Oedometer {
@@ -806,6 +951,13 @@ impl Oedometer {
         match self {
             Self::CamClay(c) => c.at(s),
             Self::MohrCoulomb(m) => Some(m.at(s)),
+            Self::HardeningSoil { point, now } => {
+                if s != *now {
+                    point.advance(Control::Confined(s - *now), 50_000);
+                    *now = s;
+                }
+                (point.state).map(|x| (x.volume, (x.p - x.q / 3.0) / s))
+            }
         }
     }
 }
@@ -819,6 +971,19 @@ struct Line {
     n: f64,
 }
 
+impl Line {
+    /// `sign` is 1 in compression and -1 in extension.
+    fn new(s: &MohrCoulombParameters, sign: f64) -> Self {
+        let (sin, cos) = s.friction_angle.to_radians().sin_cos();
+        let psi = s.dilation_angle.to_radians().sin();
+        Self {
+            m: 6.0 * sin / (3.0 - sign * sin),
+            k: 6.0 * s.cohesion * cos / (3.0 - sign * sin),
+            n: 6.0 * psi / (3.0 - sign * psi),
+        }
+    }
+}
+
 /// Constants of Mohr-Coulomb in the notation of the exact solutions.
 #[derive(Clone, Copy)]
 struct Frictional {
@@ -830,16 +995,9 @@ struct Frictional {
 
 impl Frictional {
     fn new(s: &MohrCoulombParameters, young: f64, poisson: f64) -> Self {
-        let (sin, cos) = s.friction_angle.to_radians().sin_cos();
-        let psi = s.dilation_angle.to_radians().sin();
-        let line = |sign: f64| Line {
-            m: 6.0 * sin / (3.0 - sign * sin),
-            k: 6.0 * s.cohesion * cos / (3.0 - sign * sin),
-            n: 6.0 * psi / (3.0 - sign * psi),
-        };
         Self {
-            compression: line(1.0),
-            extension: line(-1.0),
+            compression: Line::new(s, 1.0),
+            extension: Line::new(s, -1.0),
             bulk: young / (3.0 * (1.0 - 2.0 * poisson)),
             shear: young / (2.0 * (1.0 + poisson)),
         }
@@ -974,7 +1132,7 @@ struct Sample<'a> {
     options: StaticsOptions,
     /// Relative tolerance of forces.
     balance: f64,
-    history: &'static str,
+    history: &'static [&'static str],
     radius: f64,
     /// Dofs held at zero, and the vertical ones of the top.
     fixed: Vec<(usize, f64)>,
@@ -1089,8 +1247,8 @@ impl<'a> Sample<'a> {
         // Mohr-Coulomb fails on an edge of the yield surface here, where `K` is almost singular and
         // Newton's method does not always settle below this.
         let balance = match soil {
-            Soil::MohrCoulomb { .. } => 1e-5,
-            _ => 1e-8,
+            Soil::MohrCoulomb { .. } | Soil::HardeningSoil(_) => 1e-5,
+            Soil::CamClay(_) => 1e-8,
         };
         let (tol, balance) = match precision {
             Precision::F64 => (1e-8, balance),
@@ -1247,7 +1405,7 @@ impl<'a> Sample<'a> {
         };
         asm.upload_field(&self.data, names::DISPLACEMENT)?;
         asm.assemble();
-        for field in ["stress", self.history, "pore_pressure"] {
+        for field in ["stress", "pore_pressure"].iter().chain(self.history) {
             asm.download_field(&mut self.data, field)?;
         }
         Ok(())
@@ -1374,8 +1532,8 @@ fn triaxial(ctx: Option<&GpuContext>, n: usize, soil: &Soil, water: &Water) -> R
     (s.fixed.iter().map(|b| b.0).chain(s.top.iter().copied())).for_each(|d| load[d] = 0.0);
     s.data.field_mut(names::EXTERNAL_FORCE)?.data = load;
     match soil {
-        Soil::CamClay(_) => println!("start     : cell pressure {p0} kPa, OCR {ocr}"),
         Soil::MohrCoulomb { .. } => println!("start     : cell pressure {p0} kPa"),
+        _ => println!("start     : cell pressure {p0} kPa, OCR {ocr}"),
     }
     water.print(drainage, days, "until the end");
     println!("ends      : {}", if rough { "rough" } else { "smooth" });
@@ -1405,7 +1563,10 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
         "strain_percent,q_kpa,q_exact,p_kpa,p_exact,u_kpa,u_exact,volume_percent,volume_exact,time_days\n\
          0,0,0,{p0},{p0},0,0,0,0,0\n"
     );
-    let mut undrained = soil.undrained(p0, ocr, water.storage());
+    let (mut undrained, mut full) = (
+        soil.undrained(p0, ocr, water.storage()),
+        soil.drained(p0, ocr),
+    );
     let clock = Instant::now();
     let (mut worst, mut peak, mut last) = ([0.0f64; 4], 0.0f64, 0.0);
     // the stiffness falls quickly at first
@@ -1420,7 +1581,7 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
         let (p, _) = s.invariants()?;
         let (u, volume) = (s.average("pore_pressure", 0)?, 100.0 * s.volume()?);
         let (pe, qe, ue, ve) = if drained {
-            let (pe, qe, volume) = soil.drained(p0, ocr, strain(i));
+            let (pe, qe, volume) = full(strain(i));
             (pe, qe, 0.0, 100.0 * volume)
         } else {
             let (pe, qe) = undrained(strain(i));
@@ -1463,24 +1624,28 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
             },
             Clay::new(c).undrained_strength(p0, ocr, water.storage()),
         ),
-        Soil::MohrCoulomb { .. } if drained => (
-            "strength, 3 (M p0 + k) / (3 - M)",
-            soil.drained(p0, ocr, 1e9).1,
-        ),
+        _ if drained => {
+            let [Line { m, k, .. }, _] = soil.lines().expect("soil with a friction angle");
+            (
+                "strength, 3 (M p0 + k) / (3 - M)",
+                3.0 * (m * p0 + k) / (3.0 - m),
+            )
+        }
         Soil::MohrCoulomb { strength: m, .. } if m.dilation_angle == 0.0 => {
             ("strength", soil.undrained(p0, ocr, water.storage())(1e9).1)
         }
-        Soil::MohrCoulomb { .. } => ("", f64::NAN),
+        _ => ("", f64::NAN),
     };
-    match strength.is_nan() {
-        true => {
-            println!(
-                "strength                           : none, as soil that dilates sucks at the water"
-            )
-        }
-        false => println!(
+    match (strength.is_nan(), soil) {
+        (false, _) => println!(
             "{name:<35}: {strength:8.3} kPa, ratio {:.4}",
             last / strength
+        ),
+        (true, Soil::HardeningSoil(s)) if s.dilation_angle == 0.0 => {
+            println!("strength                           : no closed form, see the exact q")
+        }
+        (true, _) => println!(
+            "strength                           : none, as soil that dilates sucks at the water"
         ),
     }
     if !rough && drainage != Drainage::Ends {
@@ -1529,8 +1694,8 @@ fn along_path(
     s.press([Some(first[0]), Some(first[1])], first)?;
     let [p0, q0] = path.start;
     match soil {
-        Soil::CamClay(_) => println!("start     : p = {p0} kPa, q = {q0} kPa, OCR {ocr}"),
         Soil::MohrCoulomb { .. } => println!("start     : p = {p0} kPa, q = {q0} kPa"),
+        _ => println!("start     : p = {p0} kPa, q = {q0} kPa, OCR {ocr}"),
     }
     println!("path      : {file}, {} segments", path.segments.len());
     let timed = water.permeability.is_some();
@@ -1564,8 +1729,8 @@ segment  step      P kPa      q kPa    exact      p kPa    exact      u kPa    e
          strain_percent,strain_exact,volume_percent,volume_exact,time_days\n\
          0,{p0},{p0},{q0},{q0},{p0},{p0},0,0,0,0,0,0,0\n"
     );
-    let (law, pc) = soil.law(path.start, ocr);
-    let mut exact = Reference::new(law, storage, path.start, pc);
+    let (law, history) = soil.law(path.start, ocr);
+    let mut exact = Reference::new(law, storage, path.start, history);
     let clock = Instant::now();
     let (mut now, mut time, mut number) = (path.start, 0.0, 0u32);
     let mut worst = [0.0f64; 6];
@@ -1574,10 +1739,7 @@ segment  step      P kPa      q kPa    exact      p kPa    exact      u kPa    e
         let from = now;
         let steps = segment.steps as f64;
         let days = if timed { segment.days / steps } else { 0.0 };
-        let (stress, change) = match segment.drive {
-            Drive::Stress { p, q } => (true, [(p - from[0]) / steps, (q - from[1]) / steps]),
-            Drive::Strain { strain, dp_dq } => (false, [strain / steps, dp_dq]),
-        };
+        let stress = matches!(segment.drive, Drive::Stress { .. });
         // displacements at the start, from which a plate moves the top
         let u = s.data.field(names::DISPLACEMENT)?;
         let plate: Vec<(usize, f64)> = s.top.iter().map(|&d| (d, u.data[d])).collect();
@@ -1631,12 +1793,13 @@ segment  step      P kPa      q kPa    exact      p kPa    exact      u kPa    e
                 100.0 * s.axial_strain()?,
                 100.0 * s.volume()?,
             ];
-            let scaled = match stress {
-                true => change.map(|c| part * c),
-                false => [part * change[0], change[1]],
+            let x = part / steps;
+            let control = match segment.drive {
+                Drive::Stress { p, q } => Control::Stress([x * (p - from[0]), x * (q - from[1])]),
+                Drive::Strain { strain, dp_dq } => Control::Strain(x * strain, dp_dq),
             };
             if part > 0.0 {
-                exact.advance(stress, scaled, 20_000);
+                exact.advance(control, 20_000);
             }
             let solution = exact.state.map(|x| {
                 [
@@ -1852,12 +2015,7 @@ step      s kPa  settlement mm        e    exact       K0    exact     u kPa  Ne
 }
 
 fn main() -> Result<()> {
-    let cam_clay = !flag("--mohr-coulomb");
-    if !cam_clay && flag("--mcc") {
-        return Err(Error::Input(
-            "choose one of --mcc and --mohr-coulomb".into(),
-        ));
-    }
+    let kind = Kind::from_args()?;
     if flag("--drained") && flag("--undrained") {
         return Err(Error::Input(
             "choose one of --undrained and --drained".into(),
@@ -1868,8 +2026,8 @@ fn main() -> Result<()> {
             "--undrained is for the triaxial test; the oedometer test is always drained".into(),
         ));
     }
-    let n = cells(cam_clay)?;
-    let soil = Soil::from_args(cam_clay)?;
+    let n = cells(kind)?;
+    let soil = Soil::from_args(kind)?;
     let water = Water::from_args()?;
     let pressures = pressures()?;
     let both = flag("--triaxial") == flag("--oedometer");

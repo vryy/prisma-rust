@@ -5,7 +5,8 @@ Usage, from any folder:
 
     python3 scripts/plot/triaxial.py                       # Modified Cam Clay: OCR 1, 2 and 8
     python3 scripts/plot/triaxial.py --mohr-coulomb        # cell pressures 50, 100 and 200 kPa
-    python3 scripts/plot/triaxial.py --drained             # with either material
+    python3 scripts/plot/triaxial.py --hardening-soil      # the same, or with --ocr several OCR
+    python3 scripts/plot/triaxial.py --drained             # with any material
     python3 scripts/plot/triaxial.py --mcc --ocr 1 4 --format pdf
     python3 scripts/plot/triaxial.py --mohr-coulomb --cell-pressure 100 -- --dilatancy 5 --cpu
                                                            # options after -- go to the example
@@ -43,15 +44,16 @@ def arguments():
     soil = p.add_mutually_exclusive_group()
     soil.add_argument("--mcc", action="store_true", help="Modified Cam Clay, the default")
     soil.add_argument("--mohr-coulomb", action="store_true")
+    soil.add_argument("--hardening-soil", action="store_true")
     water = p.add_mutually_exclusive_group()
     water.add_argument("--undrained", action="store_true", help="triaxial tests, the default")
     water.add_argument("--drained", action="store_true", help="triaxial tests")
     p.add_argument("--ocr", type=float, nargs="+",
-                   help="Modified Cam Clay: overconsolidation ratios of the triaxial tests, "
-                   "at most five; default 1 2 8")
+                   help="overconsolidation ratios of the triaxial tests, at most five; default "
+                   "1 2 8 for Modified Cam Clay and 1 for hardening soil")
     p.add_argument("--cell-pressure", type=float, nargs="+",
-                   help="kPa. Mohr-Coulomb: those of the triaxial tests, at most five; default "
-                   "50 100 200. Modified Cam Clay: one for all tests; default 100")
+                   help="kPa, of the triaxial tests, at most five; default 100 for Modified Cam "
+                   "Clay and 50 100 200 for the others. Several OCR need one cell pressure")
     p.add_argument("--path", type=Path, help="file with a loading path, see examples/paths")
     p.add_argument("--out", type=Path, help="folder for the results and the plot")
     p.add_argument("--format", choices=["png", "pdf", "svg"], default="png")
@@ -59,23 +61,27 @@ def arguments():
     p.add_argument("example", nargs="*", metavar="-- option",
                    help="options for the example, such as --m 1.2")
     a = p.parse_args()
-    a.soil = "mohr-coulomb" if a.mohr_coulomb else "mcc"
+    a.soil = ("mohr-coulomb" if a.mohr_coulomb else
+              "hardening-soil" if a.hardening_soil else "mcc")
     if a.mohr_coulomb and a.ocr:
-        p.error("--ocr is an option of --mcc")
+        p.error("--ocr is an option of --mcc and --hardening-soil")
     if a.path:
         if a.cell_pressure or len(a.ocr or [1.0]) > 1:
             p.error("--path takes one --ocr and no --cell-pressure")
         a.path = a.path.resolve()
         a.ocr = a.ocr or [1.0]
-    a.ocr = sorted(set(a.ocr or [1.0, 2.0, 8.0]))
-    a.cell_pressure = sorted(set(a.cell_pressure or ([50, 100, 200] if a.mohr_coulomb else [100])))
-    if not a.mohr_coulomb and len(a.cell_pressure) > 1:
-        p.error("--mcc takes one --cell-pressure, and several --ocr")
+    several = a.soil == "mcc" or len(a.ocr or [1.0]) > 1  # OCR, else cell pressures
+    a.ocr = sorted(set(a.ocr or ([1.0, 2.0, 8.0] if a.soil == "mcc" else [1.0])))
+    a.cell_pressure = sorted(set(a.cell_pressure or ([100] if several else [50, 100, 200])))
+    if len(a.ocr) > 1 and len(a.cell_pressure) > 1:
+        if a.soil != "mcc" or "--ocr" in sys.argv:
+            p.error("several --ocr need one --cell-pressure")
+        a.ocr = [1.0]
     if max(len(a.ocr), len(a.cell_pressure)) > len(COLOURS):
         p.error(f"at most {len(COLOURS)} triaxial tests")
     if a.no_run and a.example:
         p.error("--no-run takes no options for the example")
-    for name in ("--mcc", "--mohr-coulomb", "--undrained", "--drained", "--ocr", "--cell-pressure", "--path", "--out", "--triaxial",
+    for name in ("--mcc", "--mohr-coulomb", "--hardening-soil", "--undrained", "--drained", "--ocr", "--cell-pressure", "--path", "--out", "--triaxial",
                  "--oedometer"):
         if name in a.example:
             p.error(f"{name} is set by this script and cannot follow --")
@@ -224,7 +230,7 @@ def plot(plt, triaxial, oedometer, failure, names, limits, path):
 
 def plot_pq(plt, triaxial, oedometer, failure, names, sizes, limits, path):
     """Stress paths with the failure line. `sizes` are the preconsolidation pressures at the start,
-    for the yield surfaces of Modified Cam Clay; None for Mohr-Coulomb, where the line is all."""
+    for the yield surfaces of Modified Cam Clay; None for the other materials."""
     fig, (left, right) = plt.subplots(1, 2, figsize=(11, 5.9))
 
     # axes first: the yield surface of strongly overconsolidated clay is much larger than the paths
@@ -329,6 +335,9 @@ def main():
         return [any(text in log for log in logs)
                 for text in ("ends      : rough", "leaves through both ends")]
 
+    line = "critical state line, q = M p" if a.soil == "mcc" else "failure line, q = M p + k"
+    material = {"mcc": "Modified Cam Clay", "mohr-coulomb": "Mohr-Coulomb",
+                "hardening-soil": "Hardening soil"}[a.soil]
     if a.path:
         if not a.no_run:
             run(a.out, [f"--{a.soil}", "--drained" if a.drained else "--undrained", "--path",
@@ -337,10 +346,9 @@ def main():
         t = read(a.out / "path" / "path.csv")
         failure = failure_line(a.out / "run.log")
         m, p, q = failure[0], t["p_kpa"][0], t["q_kpa"][0]
-        pc = None if a.mohr_coulomb else a.ocr[0] * (p + q * q / (m * m * p))
-        names = (("Mohr-Coulomb", "failure line, q = M p + k") if a.mohr_coulomb
-                 else (f"Modified Cam Clay, OCR {a.ocr[0]:g}", "critical state line, q = M p"))
-        names += ("Drained" if a.drained else "Undrained",)
+        pc = a.ocr[0] * (p + q * q / (m * m * p)) if a.soil == "mcc" else None
+        ocr = "" if a.mohr_coulomb else f", OCR {a.ocr[0]:g}"
+        names = (material + ocr, line, "Drained" if a.drained else "Undrained")
         style(plt)
         plot_path(plt, t, failure, pc, names, limits_of([(a.out / "run.log").read_text()]),
                   a.out / f"path.{a.format}")
@@ -348,16 +356,15 @@ def main():
 
     # name, folder and options of each triaxial test
     kind = "Drained" if a.drained else "Undrained"
-    if a.mohr_coulomb:
-        tests = [(f"{p:g} kPa", a.out / f"p0_{p:g}", ["--cell-pressure", f"{p:g}"])
-                 for p in a.cell_pressure]
-        names = ("Mohr-Coulomb", "failure line, q = M p + k", kind)
-        sizes = None  # no yield surface but the line
-    else:
+    names = (material, line, kind)
+    history = lambda o: [] if a.mohr_coulomb else ["--ocr", f"{o:g}"]
+    if len(a.ocr) > 1 or (a.soil == "mcc" and len(a.cell_pressure) == 1):
         p0 = a.cell_pressure[0]
-        tests = [(f"OCR {o:g}", a.out / f"ocr_{o:g}", ["--ocr", f"{o:g}", "--cell-pressure", f"{p0:g}"])
+        tests = [(f"OCR {o:g}", a.out / f"ocr_{o:g}", [*history(o), "--cell-pressure", f"{p0:g}"])
                  for o in a.ocr]
-        names = ("Modified Cam Clay", "critical state line, q = M p", kind)
+    else:
+        tests = [(f"{p:g} kPa", a.out / f"p0_{p:g}",
+                  [*history(a.ocr[0]), "--cell-pressure", f"{p:g}"]) for p in a.cell_pressure]
     if not a.no_run:
         for _, folder, options in tests:
             run(folder, [f"--{a.soil}", "--triaxial", f"--{kind.lower()}", *options, *a.example])
@@ -369,8 +376,10 @@ def main():
     # with --triaxial or --oedometer alone the example still uses a subfolder for each test
     triaxial = {name: read(f / "triaxial" / "triaxial.csv") for name, f, _ in tests}
     oedometer = read(a.out / "oedometer" / "oedometer.csv")
-    if not a.mohr_coulomb:
-        sizes = [o * t["p_kpa"][0] for o, t in zip(a.ocr, triaxial.values())]
+    sizes = None
+    if a.soil == "mcc":
+        ocr = a.ocr if len(a.ocr) > 1 else a.ocr * len(tests)
+        sizes = [o * t["p_kpa"][0] for o, t in zip(ocr, triaxial.values())]
     logs = [f / "run.log" for _, f, _ in tests]
     failure = failure_line(logs[0])
     logs = [log.read_text() for log in [*logs, a.out / "run.log"] if log.exists()]
