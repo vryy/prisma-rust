@@ -644,6 +644,7 @@ fn main() -> Result<()> {
             max_iter: 12,
             max_iter_line_search: 25,
             criterion: Criterion::Residual, // K is unsymmetric, and there is no potential
+            ..Default::default()
         },
         false => StaticsOptions {
             tol: tol(1e-8),

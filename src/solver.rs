@@ -39,6 +39,48 @@ pub fn apply_dirichlet(k: &mut CsrMatrix, rhs: &mut [f64], prescribed: &[(usize,
     }
 }
 
+/// Symmetric scaling `D K D` that makes the largest entry of every row about 1 (Ruiz), for
+/// systems whose equations have different units, such as forces and volumes of water. Without it
+/// a tolerance relative to the whole residual says nothing about the equations with the small
+/// numbers.
+pub struct Equilibration(Vec<f64>);
+
+impl Equilibration {
+    /// Scales `k` in place.
+    pub fn new(k: &mut CsrMatrix) -> Self {
+        const SWEEPS: usize = 8;
+        let n = k.nrows();
+        let mut d = vec![1.0; n];
+        let p = &k.pattern;
+        let row = |i: usize| p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize;
+        for _ in 0..SWEEPS {
+            let s: Vec<f64> = (0..n)
+                .map(|i| {
+                    let largest = k.values[row(i)]
+                        .iter()
+                        .fold(0.0, |m: f64, v| m.max(v.abs()));
+                    match largest > 0.0 && largest.is_finite() {
+                        true => 1.0 / largest.sqrt(),
+                        false => 1.0,
+                    }
+                })
+                .collect();
+            for i in 0..n {
+                for e in row(i) {
+                    k.values[e] *= s[i] * s[p.col_idx[e] as usize];
+                }
+                d[i] *= s[i];
+            }
+        }
+        Self(d)
+    }
+    /// Right-hand side of the scaled system, or the solution of the original from that of the
+    /// scaled one.
+    pub fn apply(&self, x: &mut [f64]) {
+        x.iter_mut().zip(&self.0).for_each(|(x, d)| *x *= d);
+    }
+}
+
 /// Make dof `slave` equal to dof `master` for each `(slave, master)`: adds the
 /// equations and columns of the slave to those of the master, which keeps `k`
 /// symmetric positive definite. The slave's own row becomes `x = 0`; call

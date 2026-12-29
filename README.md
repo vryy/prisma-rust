@@ -42,6 +42,7 @@ src/
                   shell/        reissner_mindlin (4-node shell, MITC4, six dofs per node, finite strain),
                                 kirchhoff_love (thin shell on NURBS of degree 2 to 4, three dofs per node)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
+                  pore_water    (water in the pores of soil, on top of a quadratic solid; consolidation)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
                   plasticity    (von Mises with isotropic hardening, Johnson-Cook; small and finite strain)
                   gurson        (metals with voids, GTN: ductile fracture; small and finite strain)
@@ -492,7 +493,7 @@ cpu::run_stage(&mut data, &plugins, COMMIT_STATE)?;
 * **Much less dilation than friction.** The solution then need not be unique and localises in bands as thin as the mesh allows. Newton's method has trouble close to failure, the more so the finer the mesh; see the example. Associated flow has no such problem.
 * **Tension** is limited to `c cot φ`, for every `ψ`. There the stiffness is zero. Incompatible modes and plane stress solve for some strains locally and fail at such points (`R` is not finite).
 * **Locking:** use reduced integration of quadratic elements. `Q4` overestimates the limit load below by 29 %.
-* **Not included:** hardening (see [hardening soil](#soils-hardening-soil)) and softening, a separate tension cut-off, pore pressure, and initial stress other than by loading in a first increment.
+* **Not included:** hardening (see [hardening soil](#soils-hardening-soil)) and softening, a separate tension cut-off, and initial stress other than by loading in a first increment.
 
 `examples/strip_footing.rs` pushes a rigid strip footing into weightless soil until the ground fails. For associated flow the pressure at failure is known exactly (Prandtl). With `φ = ψ = 20°`, `q8r`:
 
@@ -577,7 +578,7 @@ soil.set_initial_stress(&mut data, &element, elems, 1.0, |x| {  // OCR 1; weight
 * **Stress update** with bracketed scalar iterations, for increments of any size. `Eur` and the dilatancy are those of the start of the increment, so results depend on the increments to first order. The tangent is exact and unsymmetric; solve as for [Mohr–Coulomb](#soils-mohrcoulomb).
 * **Differences from the paper and other codes:** the cap uses the von Mises stress and is shifted by `c cot φ`; the dilatancy is Rowe's where that is positive, else zero.
 * **Reduced `H20`** fails in normally consolidated ground, which has no shear stiffness between the two directions of equal stress. `H20` and `H27`, also reduced, work.
-* **Not included:** small-strain stiffness, softening, end of dilation, tension cut-off, pore pressure.
+* **Not included:** small-strain stiffness, softening, end of dilation, tension cut-off.
 
 `strip_footing --hardening-soil` is the strip footing above on such soil, embedded so that a surcharge acts beside it. Besides cohesion, friction and dilatancy angle it takes the parameters `--e50`, `--eoed`, `--eur`, `--power`, `--pref`, `--poisson`, `--k0` and `--failure-ratio`, and the state of the ground, `--surcharge`, `--weight` and `--ocr`. For associated flow the pressure at failure is again known (Prandtl, Reissner). With `φ = ψ = 20°`, `q8r`, `--settlement 1000 --steps 200`:
 
@@ -606,6 +607,65 @@ let element = Solid::with_kinematics(Shape::Q8, TotalLagrangian, PullBack(Finite
 ### Hardening soil footing as an input file
 
 `--inp <file>` writes the model as an [input file](#hardening-soil-in-input-files) for the program `prisma`, for the 2-D shapes and without `--unload`. `examples/decks/strip_footing_hardening_soil.inp` is that of `strip_footing --hardening-soil 4 --inp`; the program gives the same force with it as the example.
+
+## Soils: pore water pressure
+
+The pores of soil below the water table are full of water. `PoreWater` adds its pressure `p` to a [solid element](#elements) with any small-strain material (consolidation theory of Biot):
+
+```
+div(σ' − p I) + b = 0                 equilibrium; the material gives the effective stress σ'
+div(u̇) + S ṗ + div(v) = 0             balance of the water
+v = −k/γw (grad p − g)                Darcy's law
+```
+
+| the soil is loaded | the water | the soil |
+|---|---|---|
+| fast compared to the flow, **undrained** | cannot leave, `p` rises | keeps its volume; friction does not grow with the load |
+| in between, **consolidation** | is squeezed out | settles while the load moves from the water to the grains |
+| slowly, **drained** | leaves without resistance | behaves as if dry |
+
+```rust
+use prisma::elements::{PoreWater, PoreWaterParameters, PoreWaterPlugin, pore_water};
+let mut data = GlobalData::new(2, 3, coords)?;                        // one more dof per node: the pressure
+plugins.add(SolidPlugin::from(Solid::new(Shape::Q8, MohrCoulomb).reduced()?))?;
+plugins.add(PoreWaterPlugin::new(Shape::Q8)?)?;                       // "q8_pore_water"
+let elems = data.add_block("clay", 8, &conn, &["q8r_mohr_coulomb", "q8r_mohr_coulomb_commit", "q8_pore_water"])?;
+plugins.setup(&mut data)?;
+PoreWaterParameters::new(1e-9, 9.81).apply(&mut data, elems)?;        // k in m/s, γw in kN/m³
+
+let mut bc = pore_water::idle_dofs(&data);                            // nodes without a pressure
+bc.push((pore_water::pressure_dof(&data, surface_node), 0.0));        // the water leaves here
+// each time step:
+pore_water::begin_step(&mut data, None, dt)?;                         // Some(&asm) if it is assembled on the GPU
+Statics::new(&mut data, &plugins, &bc).linear_solver(&mut statics::solve_ilu_gmres).solve(&options)?;
+// ... commit the history as usual; before output:
+pore_water::interpolate_pressure(&mut data)?;
+```
+
+* **Elements:** Q8, Q9 (plane strain, or `PoreWater::axisymmetric`), T10, H20, H27, each with the solid in full or reduced integration. The displacement is quadratic and the pressure linear, given at the corners. Linear elements are refused, because the pressure would oscillate.
+* **Boundaries** are impermeable unless a pressure is prescribed. The residual there is minus the volume that flows in during the step.
+* **Excess or total pressure.** By default `p` is the pressure above the hydrostatic one, and the weight of the soil that under buoyancy. With `PoreWaterParameters::gravity` it is the whole pressure, for seepage.
+* **Compressible water:** `PoreWaterParameters::new(k, γw).compressible(Kw, n)?` with the bulk modulus `Kw` (about 2.2e6 kPa, much less with a little air in it) and the porosity `n` gives `S = n/Kw`. Without it water is incompressible, which hardly differs unless the soil is very stiff.
+* **Time steps** are implicit Euler, first order. `dt = 0` is perfectly undrained. Right after a sudden load, steps shorter than `h²/(6 cv)` make the pressure overshoot at the drained surface.
+* **Solver:** `K` is indefinite. Use GMRES with an incomplete LU and `Criterion::Residual`. Undrained soil at failure is nearly singular and needs the complete factors (`IluPattern::new(.., usize::MAX)`) and `StaticsOptions::residual_tol`, as in the example. SA-AMG is not made for this system.
+* **Results:** `displacement` and `pressure` at the nodes, and for each element `stress` (effective), `pore_pressure` and `water_velocity`.
+* **Not included:** finite strain, unsaturated soil, permeability that changes with the volume, inertia, linear elements, and pore water in input files.
+
+**Consolidation.** `examples/consolidation.rs` loads a clay layer and compares settlement and pressure with Terzaghi's solution at every step. With the default 60 steps the degree of consolidation is within 0.011 and the pressure at the base within 0.017 of the initial one; with 240 steps within 0.002 and 0.003.
+
+Both examples take the bulk modulus of the water in kPa, `--bulk-modulus`, and the `--porosity` (default 0.4). They write the state after every step as `step_*.vtk` to `target/consolidation` and `target/strip_footing`, or the folder of `--out`; open `steps.vtk.series` there in ParaView, which has the time of each step.
+
+**Strip footing.** `--permeability` saturates the ground of `strip_footing`, for both materials, and `--duration` is the time in days in which the footing sinks in. Mohr–Coulomb with `φ = 20°`, `ψ = 0`, 40 mm in one day, 6 cells below half the footing:
+
+| permeability, m/s | pressure, kPa | |
+|---|---|---|
+| 1e-15 | 51.8 | undrained; exact `(2 + π) c cos φ` = 48.3 |
+| 1e-9 | 64.5 | |
+| 1e-8 | 95.7 | |
+| 1e-7 | 135.8 | |
+| 1 | 146.7 | drained, as dry soil |
+
+The same footing carries a third if it is loaded too fast for the water to leave. The error of the undrained pressure is 8.5, 7.2 and 4.8 % with 4, 6 and 8 cells. Use `--dilatancy 0` for undrained soil: dilation that never ends makes it stronger without limit. On hardening soil (`ψ = 0`, 200 mm, 4 cells) the pressure is 89.6 kPa undrained and 218.4 kPa drained.
 
 ## Reduced integration
 
@@ -1074,7 +1134,9 @@ cargo run --release --example necking              # necking of a bar in tension
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --no-coalescence, --no-voids, --amg)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--updated-lagrangian, --total-lagrangian or --small-strain, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
-cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --rough, --amg, --inp, --f32, --cpu)
+cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --rough, --amg, --inp, --out, --f32, --cpu)
+cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
+cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32, --cpu)
 cargo run --release --example strip_footing -- --hardening-soil  # the same on hardening soil with initial stress (instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio, --surcharge, --weight, --ocr)
 cargo run --release --example snap_through         # slender frame, arc-length method (elements per bar, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
 cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; elements per edge, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
@@ -1432,6 +1494,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Mohr–Coulomb (`tests/mohr_coulomb_tests.rs`) | 4,000 strains for each of four soils, in all parts of the yield surface: yield condition and flow rule; tangent against finite differences (1e-8), symmetric for associated flow only; stress continuous and isotropic; strength and dilation in triaxial compression and extension against the closed form; K matches finite differences of R for six kinds of elements; GPU matches CPU including history (1e-4 in f32, 1e-13 in f64). Force on the strip footing within 1e-5 of CalculiX 2.21 for a load in one increment (`tests/inp_model_tests.rs`); with several, CalculiX does not carry the plastic strain along. Finite strain: small strain limit; Cauchy stress on the yield surface and rotation from a history at large deformation; triaxial compression to 60 % of the height against the closed form; K for six kinds of elements and GPU against CPU as above |
 | Plasticity, total Lagrangian (`tests/pull_back_tests.rs`) | same K, R and history as updated Lagrangian (1e-9 required, at most 3e-14 found) for von Mises, Johnson–Cook, GTN and Mohr–Coulomb in six kinds of elements, from an existing history; stress is the second Piola–Kirchhoff stress; GPU matches CPU (1e-3 required, about 1e-6 found in f32; 1e-9 in f64) |
 | Hardening soil (`tests/hardening_soil_tests.rs`, `tests/inp_*.rs`) | triaxial test against the hyperbola and the Mohr–Coulomb strength (1e-6), at three cell pressures; oedometer test gives `Eoed` and `K0` (1 %); elastic unloading; yield conditions, plastic volume and tangent for 13,500 random steps from random states; stress continuous; first-order convergence with the increments; K matches finite differences of R; initial stress in equilibrium with the weight; GPU matches CPU including history; the program gives the force of the example for its deck; finite strain: K matches finite differences for strains of tens of percent with rotation, total and updated Lagrangian agree (1e-9), rotation turns the stress exactly, triaxial strength in true stress, same as small strain for small strain |
+| Pore water (`tests/pore_water_tests.rs`) | K matches finite differences of R for twelve elements, symmetric with an elastic solid; GPU matches CPU (2e-5 in f32, 1e-12 in f64); a solid gives the same K and R with and without the dof of the pressure; column against Terzaghi (0.007 of the load), first order in time; pressure in a cylinder against the coupled solution, which first rises (Mandel and Cryer); undrained and drained strength in plane strain against the closed form (1e-6); steady and hydrostatic flow; volume of the water that leaves equals the settlement; independent of the units |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
 | Reduced integration, St. Venant-Kirchhoff (`tests/hex8r_tests.rs`) | exactly 6 zero-energy modes with hourglass control, 18 without; homogeneous deformation of a distorted mesh exact; invariant under rigid rotation; K matches finite differences of R; GPU matches CPU. Both elements within 2e-6 of CalculiX 2.21 for a cantilever that bends by up to 0.8 L (with CalculiX's hourglass coefficient) |
@@ -1485,4 +1548,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil). The [Reissner–Mindlin shell](#shells) takes these materials, in plane stress, the Kirchhoff–Love shell has its own linear elastic material, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [Reissner–Mindlin shell](#shells) takes these materials, in plane stress, the Kirchhoff–Love shell has its own linear elastic material, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.
