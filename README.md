@@ -929,6 +929,7 @@ The die bends, so its lowest line sinks only about half as far as its edges in t
 * **Reach:** it has to be less than the thickness. Otherwise the two sides of the same piece of the beam, which face away from each other, count as contact.
 * **Slave:** the outside. With the inside (`--swap`) the end of the beam covers slave facets only in part, which gives false pressures and a force that is about ten times too large.
 * **Overlap:** the gap is closed on average around a node, so the edges of the straight facets overlap a little: 0.14 % of the area at the end, 0.04 % with the finer mesh, most of it at the end of the beam (about 0.04 and 0.015 mm deep).
+* **More turns** need a longer beam, because at some point the roll lies on the clamped end: after 4.86, 5.96 and 7.95 turns with 100, 178 and 316 mm. So `--turns` above 4.5 makes the beam `110 (turns / 4.5)²` mm long, and `--length` sets another length. 8 turns (348 mm) took 1,098 linear systems.
 * **Start of a step:** the tip turns by 10 degrees in each. The example gives Newton's method a start in which every cross-section goes on turning; with straight ways of the nodes it fails.
 
 `--friction <mu>` lets the turns rub on each other, with smooth friction (`--creep`, 0.01 mm). `--unwind` turns the tip back to the start. The work that the grip does in this loop is then that of the friction, which is found independently from the contact, so this checks the energy balance:
@@ -936,17 +937,25 @@ The die bends, so its lowest line sinks only about half as far as its edges in t
 | μ | turns | moment [N] | nodes in contact | work of the grip, there and back [N mm/mm] | work of the friction |
 |---|---|---|---|---|---|
 | 0 | 4.5 | 0.1849 | 74 | −0.000002 | 0 |
-| 0.1 | 4.5 | 0.1941 | 80 | 0.02212 | 0.02224 |
-| 0.3 | 4 | 0.1604 | 28 | 0.00453 | 0.00451 |
+| 0.1 | 4.5 | 0.1941 | 80 | 0.02250 | 0.02229 |
+| 0.3 | 4 | 0.1604 | 28 | 0.00449 | 0.00454 |
 | 0.3 | 4.5 | 0.2056 | 82 | not computed | |
 
-* **Cost:** with μ = 0.3 five times as many linear systems as without friction, because many steps are cut into halves.
+* **Cost:** with μ = 0.3 about six times as many linear systems as without friction, because many steps are cut into halves. The line search is on in every step then (`--line-search always`, `when-needed` or `never`). It shortens few Newton steps and saves no time here; most failures come from the changing set of nodes in contact.
+* **Stick and slip:** the table counts the nodes that slip by at most `--creep` in a step as sticking, and a map shows them along the beam (after every step with `--log`). While the beam is wound up nearly all slip towards the tip. At 4.5 turns with μ = 0.3 the outer turns stick, 23 of 82 nodes:
+
+```
+    34.0 -   83.5  ................====.===.===..==..==..===..==..==..==..>>..>>..>>>>>>>>>>>>>.>>>.>>.>>>.>>.>>.>>>>>>
+    84.0 -   99.5  .>>>>>>>>.>>.>>>>>>>>>>>>>.....>
+```
+
 * **`--creep`:** with μ = 0.3 the moment at 4.5 turns is 0.2035, 0.2056 and 0.2071 N for 0.03, 0.01 and 0.003 mm.
 
 ```
 cargo run --release --example self_contact
 cargo run --release --example self_contact -- 2 --turns 4
 cargo run --release --example self_contact -- --friction 0.1 --unwind
+cargo run --release --example self_contact -- --turns 6
 ```
 
 `examples/contact/overload_stop.rs` has a body that touches itself, with a closed solution: a slot in a steel block leaves an arm, 40 mm long and 2 mm thick, that bends until it lies on the floor of the slot, 0.5 mm below. First its tip touches, then the contact leaves the tip and rolls towards the load. The theory of beams has a closed solution for both; the flexibility of the root, which it lacks, follows from the deflection at a small load before contact. In finite strain, without friction:
@@ -1207,7 +1216,7 @@ cargo run --release --example navier_stokes -- --case channel --fluid bingham   
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, or --shape-die and --shape-slab, --swap, --f32, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, --shape, or --shape-die and --shape-slab, ...)
-cargo run --release --example self_contact         # a long beam rolls up into a spiral until its turns lie on each other (--friction, --unwind, --turns, --steps, --creep, --swap, --log, --total-lagrangian, 2 for a finer mesh, --cpu)
+cargo run --release --example self_contact         # a long beam rolls up into a spiral until its turns lie on each other (--friction, --unwind, --turns, --length, --steps, --creep, --line-search, --swap, --log, --total-lagrangian, 2 for a finer mesh, --cpu)
 cargo run --release --example overload_stop        # an arm bends until it touches the block it belongs to, compared with the theory of beams (--force, --steps, --friction, --swap, --total-lagrangian or --small-strain, 2 for a finer mesh, --cpu)
 cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --press, --slide, --steps 7 10, --shape, or --shape-die and --shape-slab, --cpu)
 cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --shape t3, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)

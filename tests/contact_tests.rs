@@ -1195,13 +1195,18 @@ fn friction_turns_with_the_bodies() {
 }
 
 /// Smooth friction approaches the law of Coulomb where the slip is large against its length,
-/// and never exceeds it: a body slides there and back.
+/// and never exceeds it: a body slides there and back. Nodes that slip by no more than this
+/// length count as sticking, and the line search does not change the result.
 #[test]
 fn smooth_friction_approaches_coulomb() {
     let mu = 0.3;
     for shape in [Shape::Q4, Shape::H8] {
         let d = shape.dim();
-        let run = |creep: f64| -> Vec<[f64; 4]> {
+        let run = |creep: f64, line_search: LineSearch| -> Vec<[f64; 4]> {
+            let opts = ContactOptions {
+                line_search,
+                ..Default::default()
+            };
             let mut m = runner(shape, 0.6);
             let mut c = m.contact().friction(mu).creep(creep);
             let mut out = Vec::new();
@@ -1211,7 +1216,15 @@ fn smooth_friction_approaches_coulomb() {
                 let moved = grip(&m, &top);
                 let rest = m.fixed.iter().filter(|f| !moved.iter().any(|g| g.0 == f.0));
                 let bc: Vec<_> = moved.iter().chain(rest).copied().collect();
-                let stats = m.solve(&mut c, &bc).unwrap();
+                let stats = c.solve(&mut m.data, &m.plugins, &bc, &opts).unwrap();
+                assert_eq!(stats.line_search, line_search == LineSearch::Always);
+                let stuck = c.status().iter().filter(|s| **s == Status::Stick).count();
+                assert_eq!(stuck, stats.stick, "{shape:?}");
+                if slide == 0.5 {
+                    // by 0.5 over a length of 1 or of up to 0.1
+                    let all = if creep == 1.0 { stats.active } else { 0 };
+                    assert_eq!(stuck, all, "{shape:?} {creep}");
+                }
                 check_balance(&m, &c);
                 for (t, p) in c.traction().iter().zip(c.pressure()) {
                     assert!(length(t) <= mu * p.max(0.0) + 1e-6, "{shape:?} {t:?} {p}");
@@ -1220,9 +1233,9 @@ fn smooth_friction_approaches_coulomb() {
             }
             out
         };
-        let coulomb = run(0.0);
+        let coulomb = run(0.0, LineSearch::WhenNeeded);
         let error = |creep: f64| {
-            let smooth = run(creep);
+            let smooth = run(creep, LineSearch::WhenNeeded);
             // from the second on, where the whole contact slips
             let pairs = coulomb.iter().zip(&smooth).skip(1);
             pairs.fold(0.0f64, |m, (a, b)| {
@@ -1232,5 +1245,13 @@ fn smooth_friction_approaches_coulomb() {
         let (coarse, fine) = (error(0.1), error(0.01));
         assert!(coarse < 0.1 && fine < 3e-3, "{shape:?} {coarse} {fine}");
         assert!(coarse > 10.0 * fine, "{shape:?} {coarse} {fine}");
+        if shape == Shape::Q4 {
+            run(1.0, LineSearch::WhenNeeded);
+            let full = run(0.01, LineSearch::WhenNeeded);
+            for (a, b) in full.iter().zip(run(0.01, LineSearch::Always)) {
+                let size = length(a);
+                (0..4).for_each(|i| assert!((a[i] - b[i]).abs() < 1e-5 * size, "{a:?} {b:?}"));
+            }
+        }
     }
 }

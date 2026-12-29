@@ -5,7 +5,7 @@
 //!  /|
 //!  /|=================-------------------   ) turned and led along the curl
 //!  /|
-//!  clamped, 1.05 thick        100 long        tip, 0.75 thick     E = 10 MPa, nu = 0.3
+//!  clamped, 1.05 thick     100 long or more   tip, 0.75 thick     E = 10 MPa, nu = 0.3
 //! ```
 //!
 //! Lengths are in mm, forces in N per mm of depth (plane strain).
@@ -21,6 +21,13 @@
 //! pure moment does ([`Beam`]). As long as nothing touches, the grip therefore has to exert just
 //! this moment and almost no force, which the example checks. Later the turns touch, first at the
 //! tip, and press on each other. The theory does not know about that, and a force arises.
+//!
+//! # How many turns
+//!
+//! The more the tip turns the smaller is the roll and the lower does it lie, until it rests on
+//! the clamped end. Then the beam cannot be wound any further. This was found at 4.86, 5.96 and
+//! 7.95 turns for beams of 100, 178 and 316 mm: the length has to grow like `turns^2`. So above 4.5
+//! turns the beam is `110 (turns / 4.5)^2` mm long, unless `--length` gives another length.
 //!
 //! # Contact of a body with itself
 //!
@@ -65,18 +72,32 @@
 //!
 //! Run: `cargo run --release --example self_contact [refinement]
 //! [--updated-lagrangian | --total-lagrangian] [--friction <mu>] [--creep <mm>] [--unwind]
-//! [--turns <n>] [--steps <n>] [--swap] [--log] [--out <folder>] [--cpu]`
+//! [--turns <n>] [--length <mm>] [--steps <n>] [--swap]
+//! [--line-search <when>] [--log] [--out <folder>] [--cpu]`
 //!
 //! * `refinement` (default 1), a whole number, multiplies the number of elements in each
 //!   direction.
-//! * `--turns` (default 4.5): how far the tip turns. At most 4.5; soon after that the
-//!   roll runs into the clamped end.
+//! * `--turns` (default 4.5): how far the tip turns.
+//! * `--length` in mm (default 100, more above 4.5 turns, see above). The elements keep their size,
+//!   so a longer beam has more of them.
 //! * `--friction` (default 0), from 0 to 1, and `--creep` (default 0.01), above 0.
-//! * `--steps` (default 36 for each turn), as many again with `--unwind`. A step that does not converge is cut into halves.
+//! * `--steps` (default 36 for each turn), as many again with `--unwind`. A step
+//!   that does not converge is cut into halves.
 //! * `--swap` makes the inside the slave, which is worse: where the beam ends, it covers
 //!   facets of the inside of the next turn only in part, which gives false pressures there and a
 //!   force on the grip that is about ten times too large.
-//! * `--log` prints the Newton iterations of each step.
+//! * `--line-search` is `always`, `when-needed` (after full Newton steps failed) or `never`. The
+//!   default is `always` with friction, because full steps then fail often, and otherwise
+//!   `when-needed`.
+//! * `--log` prints the Newton iterations of each step, with the length of each Newton step, and
+//!   which nodes stick and slip.
+//!
+//! # Output
+//!
+//! The program explains its table. In short: until the turns touch, `M` is `M beam` and the force
+//! almost zero. After that the turns press on each other, `M` rises above `M beam`, and the number of
+//! nodes in contact grows from the tip outwards. With friction it says how many of these nodes
+//! *stick*: they moved by less than `--creep` over the turn below in this step.
 //!
 //! Elements are Q4 with incompatible modes and neo-Hookean material. Assembly and linear
 //! solver run on the GPU in f64. Without a GPU that has f64, or with `--cpu`, the CPU does both.
@@ -87,7 +108,7 @@
 //!   Warp by `displacement`;
 //! * `forces.csv`: the table.
 
-use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
+use prisma::contact::{Contact, ContactOptions, ContactStats, Status, Surface};
 use prisma::elements::{Shape, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
@@ -111,14 +132,15 @@ use material::Material;
 
 const YOUNG: f64 = 10.0;
 const POISSON: f64 = 0.3; // the default of `Material`
+/// This beam can be wound up by so many turns, and a bit more, before it lies on its clamped end.
 const LENGTH: f64 = 100.0;
+const TURNS: f64 = 4.5;
 /// Thickness at the clamped end and at the tip.
 const THICKNESS: [f64; 2] = [1.05, 0.75];
 /// Less than the least thickness.
 const REACH: f64 = 0.6;
-/// Elements along the beam and through its thickness.
-const CELLS: [usize; 2] = [200, 2];
-const MAX_TURNS: f64 = 4.5;
+/// Elements for each mm along the beam, and through its thickness.
+const CELLS: [usize; 2] = [2, 2];
 
 struct Args {
     refinement: usize,
@@ -127,9 +149,11 @@ struct Args {
     creep: f64,
     unwind: bool,
     turns: f64,
+    length: Option<f64>,
     steps: Option<usize>,
     swap: bool,
     log: bool,
+    line_search: Option<LineSearch>,
     out: std::path::PathBuf,
     cpu: bool,
 }
@@ -141,10 +165,12 @@ fn parse_args() -> std::result::Result<Args, String> {
         friction: 0.0,
         creep: 0.01,
         unwind: false,
-        turns: MAX_TURNS,
+        turns: TURNS,
+        length: None,
         steps: None,
         swap: false,
         log: false,
+        line_search: None,
         out: "target/self_contact".into(),
         cpu: false,
     };
@@ -159,8 +185,15 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--turns" => {
                 let v = value()?;
                 a.turns = match v.parse::<f64>() {
-                    Ok(n) if n > 0.0 && n <= MAX_TURNS => n,
-                    _ => return Err(format!("--turns {v}: must be above 0, at most {MAX_TURNS}")),
+                    Ok(n) if n > 0.0 && n.is_finite() => n,
+                    _ => return Err(format!("--turns {v}: must be above 0")),
+                }
+            }
+            "--length" => {
+                let v = value()?;
+                a.length = match v.parse::<f64>() {
+                    Ok(l) if l >= 10.0 && l.is_finite() => Some(l),
+                    _ => return Err(format!("--length {v}: must be at least 10 mm")),
                 }
             }
             "--steps" => a.steps = Some(count("--steps", value()?)?),
@@ -181,6 +214,14 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--unwind" => a.unwind = true,
             "--swap" => a.swap = true,
             "--log" => a.log = true,
+            "--line-search" => {
+                a.line_search = match value()?.as_str() {
+                    "never" => Some(LineSearch::Never),
+                    "when-needed" => Some(LineSearch::WhenNeeded),
+                    "always" => Some(LineSearch::Always),
+                    v => return Err(format!("--line-search {v}: never, when-needed or always")),
+                }
+            }
             flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
@@ -202,26 +243,38 @@ fn norm(v: P2) -> f64 {
     v[0].hypot(v[1])
 }
 
-fn thickness(x: f64) -> f64 {
-    THICKNESS[0] + (THICKNESS[1] - THICKNESS[0]) * x / LENGTH
+/// The beam under a pure moment, without contact: curvature `M / EI`, no change of length.
+struct Beam {
+    length: f64,
 }
 
-/// The beam under a pure moment, without contact: curvature `M / EI`, no change of length.
-struct Beam;
-
 impl Beam {
+    /// Long enough for `turns` turns, in mm.
+    fn long_enough(turns: f64) -> f64 {
+        match turns <= TURNS {
+            true => LENGTH,
+            false => 1.1 * LENGTH * (turns / TURNS).powi(2),
+        }
+    }
+    /// After about how many turns it lies on its clamped end.
+    fn most_turns(&self) -> f64 {
+        4.47 * (self.length / LENGTH).sqrt()
+    }
+    fn thickness(&self, x: f64) -> f64 {
+        THICKNESS[0] + (THICKNESS[1] - THICKNESS[0]) * x / self.length
+    }
     /// Rotation at `x` for a unit moment: the integral of `1 / EI` from the clamped end.
-    fn flexibility(x: f64) -> f64 {
-        let slope = (THICKNESS[0] - THICKNESS[1]) / LENGTH;
+    fn flexibility(&self, x: f64) -> f64 {
+        let slope = (THICKNESS[0] - THICKNESS[1]) / self.length;
         let part = |t: f64| 1.0 / (2.0 * slope * t * t);
-        12.0 * (1.0 - POISSON * POISSON) / YOUNG * (part(thickness(x)) - part(THICKNESS[0]))
+        12.0 * (1.0 - POISSON * POISSON) / YOUNG * (part(self.thickness(x)) - part(THICKNESS[0]))
     }
     /// Where the middle of the tip is.
-    fn tip(moment: f64) -> P2 {
-        let n = 4000;
-        let d = LENGTH / n as f64;
+    fn tip(&self, moment: f64) -> P2 {
+        let n = (40.0 * self.length).ceil() as usize;
+        let d = self.length / n as f64;
         (0..n).fold([0.0; 2], |p, i| {
-            let (s, c) = (moment * Self::flexibility((i as f64 + 0.5) * d)).sin_cos();
+            let (s, c) = (moment * self.flexibility((i as f64 + 0.5) * d)).sin_cos();
             [p[0] + d * c, p[1] + d * s]
         })
     }
@@ -297,8 +350,119 @@ struct Row {
     peak: f64,
     /// Largest overlap, as a mean around a node.
     overlap: f64,
+    /// How often the step was cut into halves.
+    halved: usize,
     /// Sums over the parts of the step for `slip` and `dissipated`.
     stats: ContactStats,
+}
+
+impl Row {
+    /// How many Newton steps the line search shortened, and the length of the shortest.
+    fn shortened(&self) -> (usize, f64) {
+        let steps = &self.stats.steps;
+        (
+            steps.iter().filter(|s| **s < 1.0).count(),
+            steps.iter().fold(1.0, |m, s| m.min(*s)),
+        )
+    }
+    fn line(&self, friction: bool) -> String {
+        let s = &self.stats;
+        let dash = || "-".to_string();
+        let (stick, slip, far) = match friction && s.active > 0 {
+            true => (
+                s.stick.to_string(),
+                (s.active - s.stick).to_string(),
+                format!("{:.4}", s.slip),
+            ),
+            false => (dash(), dash(), dash()),
+        };
+        let (short, least) = match self.shortened() {
+            _ if !s.line_search => (dash(), dash()),
+            (n, least) => (n.to_string(), format!("{least:.2}")),
+        };
+        format!(
+            "{:6.3}  {:8.5}  {:8.5}  {:8.5}  {:5}  {stick:>5}  {slip:>4}  {far:>9}  {:9.4}  {:6}  \
+             {:5}  {short:>5}  {least:>5}  {:6}",
+            self.turns,
+            self.moment,
+            self.theory,
+            norm(self.force),
+            s.active,
+            self.peak,
+            s.iterations,
+            s.linear_iterations,
+            self.halved
+        )
+    }
+}
+
+/// What the columns of the table mean.
+fn explain(friction: bool, creep: f64) {
+    println!(
+        "\nEach line is the equilibrium after a further turn of the tip:\n  \
+         turns      of the tip, from the start\n  \
+         M          moment that the grip exerts on the tip, in N (N mm per mm of depth)\n  \
+         M beam     moment that would bend the beam so far if its turns did not touch\n  \
+         force      that the grip exerts besides, in N/mm; almost zero without contact\n  \
+         nodes      of the slave side that lie on the next turn"
+    );
+    match friction {
+        true => println!(
+            "  stick      those that slipped by at most {creep} mm in this step (--creep)\n  \
+             slip       the other ones; the friction there is at least 71 % of mu p\n  \
+             slip [mm]  largest slip in this step\n  \
+             If the step was halved, stick and slip are those of its last part."
+        ),
+        false => println!("  stick, slip, slip [mm]   only with friction"),
+    }
+    println!(
+        "  largest p  pressure between the turns in MPa\n  \
+         solves     Newton steps, each with one linear system\n  \
+         PCG        iterations of the linear solver, all systems together\n  \
+         short      Newton steps that the line search shortened; - if it was not used\n  \
+         least      length of the shortest one, 1 for a full step\n  \
+         halved     how often the turn was cut into halves because Newton's method failed\n"
+    );
+}
+
+/// State of the slave nodes along the beam, with their distance from the clamped end.
+fn map_of_slip(
+    data: &GlobalData,
+    contact: &Contact,
+    sections: &Sections,
+    state: &[Vec<f64>],
+) -> Vec<(f64, char)> {
+    let mut angle = vec![0.0; data.num_nodes()];
+    for (nodes, values) in sections.nodes.iter().zip(state) {
+        nodes.iter().for_each(|&n| angle[n] = values[0]);
+    }
+    let states = contact.nodes().iter().zip(contact.status());
+    let mut map: Vec<(f64, char)> = (states.zip(contact.traction()))
+        .map(|((s, status), t)| {
+            let n = s.node as usize;
+            let (sin, cos) = angle[n].sin_cos();
+            let mark = match status {
+                Status::Open => '.',
+                Status::Stick => '=',
+                Status::Slip if cos * t[0] + sin * t[1] > 0.0 => '>',
+                Status::Slip => '<',
+            };
+            (data.coords().get(n, 0), mark)
+        })
+        .collect();
+    map.sort_by(|a, b| a.0.total_cmp(&b.0));
+    map
+}
+
+fn print_map(map: &[(f64, char)]) {
+    println!(
+        "  Nodes from the clamped end to the tip, by their distance along the beam in mm:\n  \
+         . open   = stick   > slips towards the tip   < towards the clamped end, over the other turn"
+    );
+    for row in map.chunks(100) {
+        let marks: String = row.iter().map(|m| m.1).collect();
+        println!("  {:6.1} - {:6.1}  {marks}", row[0].0, row[row.len() - 1].0);
+    }
 }
 
 /// Compute the stress and write all fields.
@@ -335,9 +499,14 @@ fn main() -> Result<()> {
     let timer = Instant::now();
 
     // A box, tapered
-    let [along, across] = CELLS.map(|n| n * args.refinement);
-    let (mut coords, conn) = mesh_gen::box_mesh(Shape::Q4, [along, across, 0], [LENGTH, 1.0, 0.0]);
-    (coords.chunks_mut(2)).for_each(|p| p[1] = (p[1] - 0.5) * thickness(p[0]));
+    let beam = Beam {
+        length: args.length.unwrap_or(Beam::long_enough(args.turns)),
+    };
+    let across = CELLS[1] * args.refinement;
+    let along = (beam.length * CELLS[0] as f64).round() as usize * args.refinement;
+    let (mut coords, conn) =
+        mesh_gen::box_mesh(Shape::Q4, [along, across, 0], [beam.length, 1.0, 0.0]);
+    (coords.chunks_mut(2)).for_each(|p| p[1] = (p[1] - 0.5) * beam.thickness(p[0]));
     let mut data = GlobalData::new(2, 2, coords)?;
     let rubber = Material::linear(YOUNG);
     let solid = rubber.element(Shape::Q4, args.strain)?.incompatible()?;
@@ -357,7 +526,7 @@ fn main() -> Result<()> {
     // The two long sides: of the same body, without common nodes. The beam curls upwards.
     let side = |sign: f64| {
         Surface::boundary(&data, body.clone(), |x| {
-            (x[1] - sign * 0.5 * thickness(x[0])).abs() < 1e-9
+            (x[1] - sign * 0.5 * beam.thickness(x[0])).abs() < 1e-9
         })
     };
     let (inside, outside) = (side(1.0)?, side(-1.0)?);
@@ -411,7 +580,8 @@ fn main() -> Result<()> {
         ),
     }
     println!(
-        "mesh      : one body, {along} x {across} {name} elements, {} dofs",
+        "mesh      : one body, {:.1} mm long, {along} x {across} {name} elements, {} dofs",
+        beam.length,
         data.num_dofs()
     );
     println!("material  : {rubber}, neo-Hookean");
@@ -424,24 +594,31 @@ fn main() -> Result<()> {
             false => "no friction (--friction <mu> turns it on)".into(),
         }
     );
+    if args.turns > beam.most_turns() && args.length.is_some() {
+        println!(
+            "warning   : a beam of this length lies on its clamped end after about {:.1} turns, and \
+             the solution will probably fail there",
+            beam.most_turns()
+        );
+    }
 
     let dir = &args.out;
     std::fs::create_dir_all(dir).map_err(io_error)?;
+    let line_search = args.line_search.unwrap_or(match args.friction > 0.0 {
+        true => LineSearch::Always,
+        false => LineSearch::WhenNeeded,
+    });
     let opts = ContactOptions {
         tol: 1e-6,
-        // a step that takes longer is better cut into halves
-        // With friction convergence is linear, and the line search does not know its work.
-        // If it takes longer it hardly ever ends, and half of the step is faster.
-        max_iter: if args.friction > 0.0 { 20 } else { 30 },
-        max_iter_line_search: 60,
-        line_search: match args.friction > 0.0 {
-            true => LineSearch::Never,
-            false => LineSearch::WhenNeeded,
-        },
+        // Full steps that take longer hardly ever converge, least with friction. Then the
+        // line search is faster, and after that half of the step.
+        max_iter: 20,
+        max_iter_line_search: 20,
+        line_search,
         ..Default::default()
     };
     let steps = (args.steps).unwrap_or((36.0 * args.turns).ceil() as usize);
-    let flexibility = Beam::flexibility(LENGTH);
+    let flexibility = beam.flexibility(beam.length);
     let largest = args.turns * TAU / flexibility;
     let straight = data.coords().data.clone();
     let mut state = sections.take_apart(&straight);
@@ -449,7 +626,7 @@ fn main() -> Result<()> {
     let mut rates: Vec<Vec<f64>> = (state.iter().zip(&sections.nodes))
         .map(|(s, nodes)| {
             let mut rate = vec![0.0; s.len()];
-            rate[0] = Beam::flexibility(straight[2 * nodes[0]]);
+            rate[0] = beam.flexibility(straight[2 * nodes[0]]);
             rate
         })
         .collect();
@@ -458,23 +635,29 @@ fn main() -> Result<()> {
         explain_newton();
     }
     println!(
-        "\n   turns: of the tip; M: moment of the grip in N, and that of a beam without contact\n   \
-         force: of the grip in N/mm, almost zero without contact; nodes: in contact\n   \
-         slip: the largest in this step in mm, 0 without friction\n   \
-         largest p: pressure in MPa; solves: linear systems; PCG: their iterations\n"
+        "line search: {}",
+        match line_search {
+            LineSearch::Always => "in every Newton step",
+            LineSearch::WhenNeeded => "if 20 full Newton steps do not converge",
+            LineSearch::Never => "none",
+        }
     );
-    let header =
-        "   step   turns         M    M beam     force  nodes     slip  largest p  solves    PCG";
+    explain(args.friction > 0.0, args.creep);
+    let header = "   step   turns         M    M beam     force  nodes  stick  slip  slip [mm]  largest p  \
+                  solves    PCG  short  least  halved";
     println!("{header}");
     let mut table = std::fs::File::create(dir.join("forces.csv")).map_err(io_error)?;
     writeln!(
         table,
-        "step,turns,M,M_beam,force,nodes,slip,friction_work,largest_pressure"
+        "step,turns,M,M_beam,force,nodes,stick,largest_slip,friction_work,largest_pressure,solves,\
+         shortened,least_step,halved"
     )
     .map_err(io_error)?;
     write_step(&mut data, &plugins, asm.as_ref(), dir, 0)?;
     let mut rows: Vec<Row> = Vec::new();
-    let (mut at, mut cuts) = (0.0, 0);
+    // `failed`: Newton iterations of steps that were cut into halves
+    let (mut at, mut failed) = (0.0, 0);
+    let mut fullest = None;
     let all = if args.unwind { 2 * steps } else { steps };
     for step in 1..=all {
         let start = at;
@@ -482,11 +665,11 @@ fn main() -> Result<()> {
         let goal = largest * step.min(2 * steps - step) as f64 / steps as f64;
         // parts of the step that are done, and to be done next
         let (mut done, mut part) = (0.0, 1.0);
-        let mut total = ContactStats::default();
+        let (mut total, mut halved) = (ContactStats::default(), 0);
         while done < 1.0 {
             let next = start + (done + part) * (goal - start);
             // the grip
-            let (middle, angle) = (Beam::tip(next), next * flexibility);
+            let (middle, angle) = (beam.tip(next), next * flexibility);
             for (j, &n) in tip.iter().enumerate() {
                 let v = rotate([0.0, straight[2 * n + 1]], angle);
                 (0..2).for_each(|i| {
@@ -526,12 +709,18 @@ fn main() -> Result<()> {
                     total.dissipated += stats.dissipated;
                     total.slip += stats.slip;
                     total.active = stats.active;
-                    total.residual = stats.residual;
+                    total.stick = stats.stick;
+                    total.backtracks += stats.backtracks;
+                    total.line_search |= stats.line_search;
+                    total.discarded += stats.discarded;
+                    total.steps.extend(&stats.steps);
+                    total.residual = total.residual.max(stats.residual);
                 }
                 Err(e) if part < 0.02 => return Err(e),
                 Err(_) => {
                     part *= 0.5;
-                    cuts += 1;
+                    halved += 1;
+                    failed += contact.log().len() - 1;
                 }
             }
         }
@@ -542,7 +731,7 @@ fn main() -> Result<()> {
             Some(asm) => asm.download_residual()?,
             None => cpu::assemble(&mut data, &plugins)?.1,
         };
-        let (u, middle) = (data.field(names::DISPLACEMENT)?, Beam::tip(at));
+        let (u, middle) = (data.field(names::DISPLACEMENT)?, beam.tip(at));
         let (mut force, mut moment) = ([0.0; 2], 0.0);
         for &n in tip {
             let f = [r[2 * n], r[2 * n + 1]];
@@ -558,33 +747,35 @@ fn main() -> Result<()> {
             middle,
             peak: contact.pressure().iter().fold(0.0, |m, p| m.max(*p)),
             overlap: contact.log().last().map_or(0.0, |i| i.penetration),
+            halved,
             stats: total,
         };
-        println!(
-            "{step:7}  {:6.3}  {:8.5}  {:8.5}  {:8.5}  {:5}  {:7.4}  {:9.4}  {:6}  {:5}",
-            row.turns,
-            row.moment,
-            row.theory,
-            norm(row.force),
-            row.stats.active,
-            row.stats.slip,
-            row.peak,
-            row.stats.iterations,
-            row.stats.linear_iterations
-        );
+        println!("{step:7}  {}", row.line(args.friction > 0.0));
+        let (short, least) = row.shortened();
         writeln!(
             table,
-            "{step},{},{},{},{},{},{},{},{}",
+            "{step},{},{},{},{},{},{},{},{},{},{},{short},{least},{halved}",
             row.turns,
             row.moment,
             row.theory,
             norm(row.force),
             row.stats.active,
+            row.stats.stick,
             row.stats.slip,
             row.stats.dissipated,
-            row.peak
+            row.peak,
+            row.stats.iterations
         )
         .map_err(io_error)?;
+        if args.friction > 0.0 && (args.log || step == steps) {
+            let map = map_of_slip(&data, &contact, &sections, &state);
+            if args.log {
+                print_map(&map);
+            }
+            if step == steps {
+                fullest = Some(map);
+            }
+        }
         rows.push(row);
     }
     println!("{header}");
@@ -617,14 +808,28 @@ fn main() -> Result<()> {
     line("moment", format!("{:9.5} N", last.moment));
     line("force", format!("{:8.1e} N/mm", norm(last.force)));
     line("nodes in contact", format!("{:8}", last.stats.active));
+    if args.friction > 0.0 {
+        line("those that stick", format!("{:8}", last.stats.stick));
+        line(
+            "those that slip",
+            format!("{:8}", last.stats.active - last.stats.stick),
+        );
+    }
     line(
         "largest overlap, mean around a node",
         format!("{:8.1e} mm", last.overlap),
     );
     line(
-        "forces out of balance",
-        format!("{:8.1e}", last.stats.residual),
+        "forces out of balance, largest of all steps",
+        format!(
+            "{:8.1e}",
+            rows.iter().map(|r| r.stats.residual).fold(0.0, f64::max)
+        ),
     );
+    if let Some(map) = &fullest {
+        println!("Stick and slip at {} turns", args.turns);
+        print_map(map);
+    }
     if args.friction > 0.0 || args.unwind {
         // Work of the grip, with the mean of the forces before and after each step
         let work = |rows: &[Row]| -> f64 {
@@ -681,7 +886,18 @@ fn main() -> Result<()> {
         sum(&|s| s.setup_seconds),
         sum(&|s| s.solve_seconds)
     );
-    println!("            {cuts} times a step was cut into halves");
+    let cuts: usize = rows.iter().map(|r| r.halved).sum();
+    println!(
+        "            {cuts} times a step was cut into halves, {failed} linear systems in vain"
+    );
+    let short: usize = rows.iter().map(|r| r.shortened().0).sum();
+    let used = rows.iter().filter(|r| r.stats.line_search).count();
+    println!(
+        "line search: used in {used} of {all} steps; {short} of {solves} Newton steps shortened, the \
+         shortest to {:.4}; {} full Newton steps discarded before",
+        rows.iter().map(|r| r.shortened().1).fold(1.0, f64::min),
+        rows.iter().map(|r| r.stats.discarded).sum::<usize>()
+    );
     println!("            {solves} AMG setups, one for each system; the last one:");
     for l in contact.hierarchy().lines() {
         println!("            {l}");
