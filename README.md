@@ -37,8 +37,7 @@ src/
                                  and H8, for which Hex8 is a short form; also with reduced integration or
                                  incompatible modes; any kinematics and constitutive law)
                   cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
-                  embedded_crack (3-node triangle, plane stress; cohesive crack inside the element, SKON)
-                  cracked_solid (the same for Q4 in plane stress, T4 and H8)
+                  embedded_crack (T3 and Q4 in plane stress, T4, H8; cohesive crack inside the element, SKON)
                   shell/        reissner_mindlin (4-node shell, MITC4, six dofs per node),
                                 kirchhoff_love (thin shell on NURBS of degree 2 to 4, three dofs per node)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
@@ -903,40 +902,30 @@ let stats = ch.step(dt)?;                                          // on failure
 
 ## Embedded cracks
 
-`elements::EmbeddedCrack` is a 3-node triangle (plane stress, small strain) that can crack inside, so the mesh stays as it is when a crack grows and no dofs are added. The formulation is SKON, statically and kinematically optimal and nonsymmetric:
-
-```
-ε = B d − sym(∇φ ⊗ w)      the parts of the element move apart without strain   (kinematics)
-n·σ = t(w)                 the traction balances the stress next to the crack    (equilibrium)
-K = A h Bᵀ (D B − D G (Q + ∂t/∂w)⁻¹ Pᵀ D B),   Q = Pᵀ D G,   Pᵀσ = n·σ,   G w = sym(∇φ ⊗ w)
-```
-
-φ is the sum of the shape functions of the nodes on the positive side. The opening `w` is eliminated within the element. The cohesive law is rigid up to `tensile_strength`, then softens exponentially with `fracture_energy`, unloads to the origin and closes in compression.
-
-* **Where cracks are** is input: set `crack_normal` and `crack_side` of an element. After each converged step call `elements::embedded_crack::commit`.
-* **`K` is not symmetric**: use `solver::gmres_with`, not conjugate gradients.
-* **Use nearly equilateral triangles.** If the normal and ∇φ are far from parallel, as in right triangles cut at a bad angle, the opening need not be unique.
-
-### Q4, T4 and H8
-
-`elements::CrackedSolid` is the same formulation for other shape functions, in 2-D (plane stress) and 3-D:
+`elements::EmbeddedCrack` is an element that can crack inside, so the mesh stays as it is when a crack grows and no dofs are added. There is a T3 and a Q4 in plane stress, a T4 and an H8, with small strain and linear elasticity next to the crack:
 
 ```rust
-use prisma::elements::{CrackedSolidPlugin, Shape, cracked_solid, embedded_crack};
-plugins.add(CrackedSolidPlugin::new(Shape::H8)?)?;                        // "h8_embedded_crack"
-cracked_solid::insert(&mut data, Shape::H8, e, &point, &normal)?;         // a plane through element e
+use prisma::elements::{EmbeddedCrackPlugin, Shape, embedded_crack};
+plugins.add(EmbeddedCrackPlugin::new(Shape::H8)?)?;                       // "h8_embedded_crack"
+embedded_crack::insert(&mut data, Shape::H8, e, &point, &normal)?;        // a plane through element e
 embedded_crack::commit(&mut data)?;                                       // after each converged step
 ```
 
-The parts of a Q4 or H8 can also rotate against each other. Without that they lock when a crack opens like a hinge. With `K_el` the elastic stiffness, `R α` the relative motion of the parts at the nodes, `H` = 1 on the positive side, `S d` the work of the stress on the crack, and `T` the stiffness of the cohesive law:
+The formulation is SKON, statically and kinematically optimal and nonsymmetric. With `K_el` the elastic stiffness, `R α` the relative motion of the two parts of the element at the nodes, `H` = 1 for the nodes on the positive side, `S d` the work of the stress on the crack, and `T` the stiffness of the cohesive law:
 
 ```
-R = K_el (d − H R α)          K = K_el (I − H R (S H R + T)⁻¹ S)
+S H R α + ∫ rᵀ t(w) = S d      the traction balances the stress on the crack       (equilibrium, solved in the element)
+R = K_el (d − H R α)           the parts of the element move apart without strain   (kinematics)
+K = K_el (I − H R (S H R + T)⁻¹ S)
 ```
 
-* **The crack has to fit the element.** For a T4 the opening is unique only if cos²θ > ν, with θ between the crack normal and ∇φ. `cracked_solid::alignment` returns cos²θ. For ν = 0.18, 8 % of random cuts violate this in right-angled tetrahedra, as `mesh_gen::box_mesh` makes them, and 2 % in those of a body-centred cubic lattice.
+In a T3 or T4 the opening is constant. The parts of a Q4 or H8 can also rotate against each other; without that they lock when a crack opens like a hinge. The cohesive law is almost rigid up to `tensile_strength`, then softens exponentially with `fracture_energy`, unloads to the origin and closes in compression.
+
+* **Where cracks are** is input: call `insert` for the elements that a crack passes.
+* **`K` is not symmetric**: use `solver::gmres_with`, not conjugate gradients.
+* **The crack has to fit the element.** For a T3 or T4 the opening is unique only if cos²θ > ν, or ν / (1 + ν) in plane stress, with θ between the crack normal and ∇φ, where φ is the sum of the shape functions of the nodes on the positive side. `embedded_crack::alignment` returns cos²θ. Use nearly equilateral triangles. For ν = 0.18, 8 % of random cuts violate this in right-angled tetrahedra, as `mesh_gen::box_mesh` makes them, and 2 % in those of a body-centred cubic lattice.
 * **No crack tracking in 3-D.** Either give the crack surface, or let the elements [crack on their own](#cracks-without-tracking-in-3-d).
-* **One shape per model**, as the fields of the crack differ.
+* **One shape per model**, as the fields of the crack differ. `Shape::T3` is there for cracks only, not for the other elements or `mesh_gen`.
 
 ### Crack tracking
 
@@ -985,7 +974,7 @@ Its largest force is 6.92 kN. The path to the left of about x = 140 mm is uncert
 `examples/beam_crack.rs` is a notched concrete beam in three-point bending, 2000 × 200 × 50 mm, with T4. No crack path is computed. Each element decides from the state around it whether it cracks, and turns its crack while the opening is small:
 
 1. **Crack** perpendicular to the largest principal stress, where the traction reaches the strength. The stress is an average over the neighbouring elements: that of a single T4 scatters too much.
-2. **Sides.** `cracked_solid::orient` gives a T4 a crack without a place in it. It divides the nodes so that ∇φ fits the normal best. The first cracked element at a node decides on which side the node is, and all others follow.
+2. **Sides.** `embedded_crack::orient` gives a T4 a crack without a place in it. It divides the nodes so that ∇φ fits the normal best. The first cracked element at a node decides on which side the node is, and all others follow.
 3. **Rotate** the crack perpendicular to the largest principal strain after each step, as long as it has never opened more than 0.2 G_f / f_t (`--limit`).
 
 Rule 2 matters most. Without it, neighbours put more than half of their common nodes on different sides and lock, and rotating the cracks does not help. The rotation has to follow the strain, not the stress: the stress across a softening crack is soon no longer the largest.
@@ -1476,8 +1465,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
-| Embedded crack (`tests/embedded_crack_tests.rs`) | separation under uniform stress exact on a distorted mesh, mode I and mixed mode, loading and unloading (1e-9); traction balances the stress; K, unsymmetric, matches finite differences of R for opening, unloading and closed cracks; GPU matches CPU (2e-4 in f32, 1e-11 in f64) |
-| Embedded crack in Q4, T4, H8 (`tests/cracked_solid_tests.rs`) | without a crack equal to the elastic element; separation under uniform stress exact on distorted meshes; Q4 and H8 open like a hinge without stress; an H8 slab with ν = 0 equals Q4 in plane stress; K matches finite differences of R; GPU matches CPU (1e-3 in f32, 1e-9 in f64) |
+| Embedded crack in T3, Q4, T4, H8 (`tests/embedded_crack_tests.rs`) | without a crack equal to the elastic element; separation under uniform stress exact on distorted meshes, mode I and mixed mode, loading and unloading; the traction balances the stress; Q4 and H8 open like a hinge without stress; an H8 slab with ν = 0 equals Q4 in plane stress; K, unsymmetric, matches finite differences of R; GPU matches CPU (1e-3 in f32, 1e-9 in f64) |
 | Reissner–Mindlin shell (`tests/shell_tests.rs`) | patch tests for membrane, bending and transverse shear on distorted meshes in an inclined plane; exactly 6 modes without energy; no force under rigid motion of a curved, warped mesh; clamped plate within 0.3 % of Kirchhoff for thickness / length from 1e-2 to 1e-4 on the same mesh, and of the shear-flexible solution for 0.1 within 1 %; pinched cylinder 0.988 of the reference on 32×32; GPU matches CPU (1e-6 in f32, 1e-15 in f64) |
 | Kirchhoff–Love shell (`tests/kirchhoff_love_tests.rs`) | refinement keeps a sphere exact (1e-14); patch tests for membrane and bending on a skewed mesh in an inclined plane, degrees 2 to 4; no force under rigid motion of a doubly curved, rational surface; energy equals that from finite differences of metric and curvature (1e-3); simply supported and clamped plates within 5e-5 of the series solutions on 16×16 for degree 3, second order for degree 2; a quarter with tied dofs equals the whole plate (1e-7); pinched cylinder 0.989 of the reference on 16×16; GPU matches CPU (1e-6 in f32, 2e-15 in f64) |
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
