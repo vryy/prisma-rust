@@ -29,7 +29,7 @@
 //! by more than about 1.2 without friction, the slab would escape to one side and tilt the
 //! die, and `K` would not be positive definite.
 //!
-//! Run: `cargo run --release --example ironing [refinement] [--die <material>]
+//! Run: `cargo run --release --example ironing -- [--refinement <n>] [--die <material>]
 //! [--block <material>] [--updated-lagrangian | --total-lagrangian | --small-strain]
 //! [--fbar | --bbar]
 //! [--friction <mu>]
@@ -37,7 +37,7 @@
 //! [--speed <speed>] [--shape <element>] [--shape-die <element>] [--shape-slab <element>]
 //! [--out <folder>] [--cpu]`
 //!
-//! * `refinement` (default 1) multiplies the number of elements in each direction.
+//! * `--refinement` (default 1) multiplies the number of elements in each direction.
 //! * `--friction <mu>` turns friction on. Without it, or with 0, there is none.
 //! * `--steps <pressing> <sliding>`: number of load steps of each part (default 7 10). A step
 //!   that does not converge is cut into halves.
@@ -165,6 +165,8 @@ use std::time::Instant;
 
 #[path = "../common/hertz.rs"]
 mod hertz;
+#[path = "../common/mesh_args.rs"]
+mod mesh_args;
 use hertz::{PerBody, explain_newton, print_newton};
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
@@ -350,8 +352,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--speed" => a.speed = number(value()?)?,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
-            _ if arg.starts_with("--") => return Err(format!("{arg}: no such option")),
-            _ => a.refinement = number(arg)?,
+            "--refinement" => a.refinement = number(value()?)?,
+            _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
     }
     a.mean_dilatation = a.strain.mean_dilatation().map_err(|e| e.to_string())?;

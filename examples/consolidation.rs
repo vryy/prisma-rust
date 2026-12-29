@@ -22,11 +22,11 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example consolidation -- [cells] [options]`, with `cells` over the
-//! height, default 20.
+//! `cargo run --release --example consolidation -- [options]`
 //!
 //! | option | | default |
 //! |---|---|---|
+//! | `--cells <n>` | over the height | 20 |
 //! | `--height <m>` | thickness `H` of the layer | 5 |
 //! | `--load <kPa>` | load `q` | 100 |
 //! | `--young <kPa>`, `--poisson <nu>` | of the skeleton | 5000, 0.3 |
@@ -71,6 +71,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 #[path = "common/series.rs"]
 mod series;
 
@@ -126,13 +128,12 @@ fn cells() -> Result<usize> {
     let mut cells = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if OPTIONS.contains(&a.as_str()) {
+        if a == "--cells" {
+            cells = Some(mesh_args::count(&a, &mut args).map_err(Error::Input)?);
+        } else if OPTIONS.contains(&a.as_str()) {
             args.next();
         } else if a != "--f32" && a != "--cpu" {
-            match a.parse() {
-                Ok(n) if n > 0 && cells.is_none() => cells = Some(n),
-                _ => return Err(Error::Input(format!("unknown argument '{a}'"))),
-            }
+            return Err(Error::Input(mesh_args::unknown(&a, "--cells <n>")));
         }
     }
     Ok(cells.unwrap_or(20))

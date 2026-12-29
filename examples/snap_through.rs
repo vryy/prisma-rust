@@ -36,8 +36,10 @@
 //! [1] Williams, An approach to the non-linear behaviour of the members of a rigid
 //!     jointed plane framework with finite deflections, (1964)
 //!
-//! Run: `cargo run --release --example snap_through [elements per bar] [--rise <in>]
+//! Run: `cargo run --release --example snap_through -- [--cells <n>] [--rise <in>]
 //! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//!
+//! `--cells` is the number of elements per bar.
 //!
 //! Prints sideways and down as x (factor: 1) and y (factor: -1) displacement of the loading point
 //!

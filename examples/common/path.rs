@@ -3,6 +3,8 @@
 
 #[path = "lagrangian.rs"]
 mod lagrangian;
+#[path = "mesh_args.rs"]
+mod mesh_args;
 #[path = "output.rs"]
 mod output;
 
@@ -16,7 +18,7 @@ use prisma::statics::{self, LoadPath, PathSolver};
 use prisma::*;
 use std::io::Write;
 
-/// `[--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>] [--shape <name>] [--name <value>]... [cells]`
+/// `[--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>] [--shape <name>] [--name <value>]... [--cells <n>]`
 pub struct Args {
     /// 0 if not given.
     pub cells: usize,
@@ -56,6 +58,10 @@ impl Args {
             minres: false,
             vtk: false,
         };
+        let wrong = |message: &str| -> ! {
+            eprintln!("error: {message}");
+            std::process::exit(2)
+        };
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             let ok = match a.as_str() {
@@ -69,6 +75,10 @@ impl Args {
                 }
                 "--vtk" => {
                     s.vtk = true;
+                    true
+                }
+                "--cells" => {
+                    s.cells = mesh_args::count(&a, &mut args).unwrap_or_else(|e| wrong(&e));
                     true
                 }
                 "--out" => args.next().is_some(), // read by `output::folder`
@@ -89,14 +99,10 @@ impl Args {
                     let value = args.next().and_then(|v| v.parse().ok());
                     value.is_some_and(|v: f64| v > 0.0 && v.is_finite() && extra(&a, v))
                 }
-                _ => {
-                    s.cells = a.parse().unwrap_or(0);
-                    s.cells > 0
-                }
+                _ => wrong(&mesh_args::unknown(&a, "--cells <n>")),
             };
             if !ok {
-                eprintln!("error: wrong argument or value: {a}");
-                std::process::exit(2);
+                wrong(&format!("wrong argument or value: {a}"));
             }
         }
         s

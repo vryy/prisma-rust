@@ -5,18 +5,20 @@
 //! solves the same K; GPU solves are timed as the median of `--reps` runs after
 //! one warm-up. Accuracy is reported as the true residual ‖b − K u‖/‖b‖ in f64.
 //!
-//! Run: `cargo run --release --example solver_bench -- [nx ny nz] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--shape h8] [--out <folder>]`
+//! Run: `cargo run --release --example solver_bench -- [--cells <nx> <ny> <nz>] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--shape h8] [--out <folder>]`
 //!
 //! Writes the table as `solver_bench.csv` to `output/solver_bench` or the folder of `--out`.
 //!
 //! `--shape` is `h8`, `h20`, `h27`, `t4`, `t10`, or in plane strain `t3`, `q4`, `q8`, `q9`,
-//! which ignore `ny`. The default is 120x12x12 cells, half as many in each direction with
+//! which ignore `ny`. The default is `--cells 120 12 12`, half as many in each direction with
 //! quadratic shapes. A cell has six tetrahedra or two triangles.
 //!
 //! Note: with a very tight `--rtol` on stiff problems the true residual has an
 //! f64 round-off floor (about 1e-10 on these beams); GPU solves then report
 //! `converged = false` at that floor.
 
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 #[path = "common/output.rs"]
 mod output;
 
@@ -60,35 +62,38 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let opt = |name: &str, d: f64| -> f64 {
-        args.iter()
-            .position(|a| a == name)
-            .and_then(|i| args.get(i + 1))
-            .map_or(d, |v| v.parse().expect("numeric option"))
-    };
-    let rtol = opt("--rtol", 1e-8);
-    let reps = opt("--reps", 3.0) as usize;
-    let skip_jacobi = args.iter().any(|a| a == "--skip-jacobi");
-    let name = (args.iter().position(|a| a == "--shape"))
-        .map_or("h8", |i| args.get(i + 1).map_or("", String::as_str));
+    let (mut rtol, mut reps, mut skip_jacobi) = (1e-8, 3, false);
+    let (mut name, mut sizes) = ("h8".to_string(), Vec::new());
+    let mut args = std::env::args().skip(1).peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--cells" => sizes = mesh_args::counts(&arg, &mut args).map_err(Error::Input)?,
+            "--rtol" => {
+                let value = args.next().and_then(|v| v.parse().ok());
+                rtol = (value.filter(|v: &f64| *v > 0.0 && v.is_finite()))
+                    .ok_or_else(|| Error::Input("--rtol needs a positive number".into()))?;
+            }
+            "--reps" => reps = mesh_args::count(&arg, &mut args).map_err(Error::Input)?,
+            "--skip-jacobi" => skip_jacobi = true,
+            "--shape" => name = args.next().unwrap_or_default().to_lowercase(),
+            "--out" => _ = args.next(), // read by `output::folder`
+            _ => {
+                let message = mesh_args::unknown(&arg, "--cells <nx> <ny> <nz>");
+                return Err(Error::Input(message));
+            }
+        }
+    }
     let Some(shape) = Shape::ALL.into_iter().find(|&s| s.name() == name) else {
         let names = Shape::ALL.map(|s| s.name()).join(", ");
         return Err(Error::Input(format!("--shape needs one of {names}")));
     };
     let file = output::folder("solver_bench")?.join("solver_bench.csv");
     let dim = shape.dim();
-    let sizes: Vec<usize> = args
-        .iter()
-        .take_while(|a| !a.starts_with("--"))
-        .filter_map(|a| a.parse().ok())
-        .collect();
-    let (nx, ny, nz) = if sizes.len() == 3 {
-        (sizes[0], sizes[1], sizes[2])
-    } else if shape.is_quadratic() {
-        (60, 6, 6)
-    } else {
-        (120, 12, 12)
+    let (nx, ny, nz) = match sizes[..] {
+        [nx, ny, nz] => (nx, ny, nz),
+        [] if shape.is_quadratic() => (60, 6, 6),
+        [] => (120, 12, 12),
+        _ => return Err(Error::Input("--cells needs three numbers, nx ny nz".into())),
     };
 
     // ---- model and GPU assembly ----

@@ -70,12 +70,12 @@
 //! in the whole loop is that of the friction: two numbers that the example finds independently
 //! of each other, from the forces of the grip and from friction and slip in the contact.
 //!
-//! Run: `cargo run --release --example self_contact [refinement]
+//! Run: `cargo run --release --example self_contact -- [--refinement <n>]
 //! [--updated-lagrangian | --total-lagrangian] [--friction <mu>] [--creep <mm>] [--unwind]
 //! [--turns <n>] [--length <mm>] [--steps <n>] [--swap]
 //! [--line-search <when>] [--log] [--out <folder>] [--cpu]`
 //!
-//! * `refinement` (default 1), a whole number, multiplies the number of elements in each
+//! * `--refinement` (default 1), a whole number, multiplies the number of elements in each
 //!   direction.
 //! * `--turns` (default 4.5): how far the tip turns.
 //! * `--length` in mm (default 100, more above 4.5 turns, see above). The elements keep their size,
@@ -121,6 +121,8 @@ use std::time::Instant;
 
 #[path = "../common/hertz.rs"]
 mod hertz;
+#[path = "../common/mesh_args.rs"]
+mod mesh_args;
 use hertz::{explain_newton, print_newton};
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
@@ -177,10 +179,6 @@ fn parse_args() -> std::result::Result<Args, String> {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
-        let count = |name: &str, v: String| match v.parse::<usize>() {
-            Ok(n) if n > 0 => Ok(n),
-            _ => Err(format!("{name} {v}: must be a whole number above 0")),
-        };
         match arg.as_str() {
             "--turns" => {
                 let v = value()?;
@@ -196,7 +194,7 @@ fn parse_args() -> std::result::Result<Args, String> {
                     _ => return Err(format!("--length {v}: must be at least 10 mm")),
                 }
             }
-            "--steps" => a.steps = Some(count("--steps", value()?)?),
+            "--steps" => a.steps = Some(mesh_args::count(&arg, &mut args)?),
             "--friction" => {
                 let v = value()?;
                 a.friction = match v.parse::<f64>() {
@@ -225,8 +223,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
-            _ if arg.starts_with("--") => return Err(format!("{arg}: no such option")),
-            _ => a.refinement = count("refinement", arg)?,
+            "--refinement" => a.refinement = mesh_args::count(&arg, &mut args)?,
+            _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
     }
     Ok(a)

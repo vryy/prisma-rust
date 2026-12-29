@@ -8,7 +8,7 @@
 #
 # Usage: scripts/android-run.sh <example> [args...]
 #   scripts/android-run.sh cantilever --gpu-solve
-#   scripts/android-run.sh solver_bench 80 8 8
+#   scripts/android-run.sh solver_bench --cells 80 8 8
 set -euo pipefail
 
 example="${1:?usage: $0 <example> [args...]}"

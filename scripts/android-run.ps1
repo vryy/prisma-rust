@@ -10,7 +10,7 @@
 #
 # Usage (from any folder):
 #   powershell -ExecutionPolicy Bypass -File scripts\android-run.ps1 cantilever --gpu-solve
-#   .\scripts\android-run.ps1 solver_bench 80 8 8
+#   .\scripts\android-run.ps1 solver_bench --cells 80 8 8
 #
 # No param() block on purpose: arguments such as --gpu-solve must reach the
 # example unchanged instead of being parsed as PowerShell parameters.

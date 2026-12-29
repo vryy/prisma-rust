@@ -2,6 +2,7 @@
 //! and the summary.
 
 use crate::lagrangian::Strain;
+use crate::mesh_args;
 use prisma::amg::{Amg, AmgOptions};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
@@ -186,6 +187,7 @@ impl Options {
                 "--reissner-mindlin" => reissner_mindlin = true,
                 "--kirchhoff-love" => kirchhoff_love = true,
                 a if Strain::FLAGS.contains(&a) => {}
+                "--cells" => o.n = mesh_args::count(&arg, &mut args).map_err(Error::Input)?,
                 "--yield" => yield_stress = Some(positive()?),
                 "--hardening" => hardening = Some(positive()?),
                 "--load" => o.load = Some(positive()?),
@@ -217,10 +219,7 @@ impl Options {
                         _ => return error("--problem needs one of roof, cylinder, hemisphere"),
                     }
                 }
-                _ => match arg.parse() {
-                    Ok(n) if n > 0 => o.n = n,
-                    _ => return error(&format!("unknown argument '{arg}'")),
-                },
+                _ => return error(&mesh_args::unknown(&arg, "--cells <n>")),
             }
         }
         if reissner_mindlin && kirchhoff_love {

@@ -7,12 +7,12 @@
 //! fails, if `c` changes too much, or if the free energy, which can only fall,
 //! rises.
 //!
-//! Run: `cargo run --release --example cahn_hilliard [nx ny [nz]] [--dim <2|3>]
+//! Run: `cargo run --release --example cahn_hilliard -- [--cells <nx> <ny> [<nz>]] [--dim <2|3>]
 //! [--shape <name>] [--mean <c>] [--interface <width>] [--end <t>]
 //! [--dt <first step>] [--f64] [--cpu] [--no-line-search] [--verbose]
 //! [--out <folder>]`
 //!
-//! | `--dim` | `--shape` | cells | `--interface` | `--end` |
+//! | `--dim` | `--shape` | `--cells` | `--interface` | `--end` |
 //! |---|---|---|---|---|
 //! | 2 (default) | `q4`, `q8`, `q9`, `t3` | 128x128 | 0.015 | 0.1 |
 //! | 3 | `h8`, `h20`, `h27` | 32x32x32 | 0.06 | 0.5 |
@@ -78,6 +78,9 @@
 //! `history.csv` with a row for every accepted time step.
 //! Results of an earlier run are replaced. `--out` sets another folder.
 
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
+
 use prisma::cahn_hilliard::CahnHilliard;
 use prisma::elements::{CahnHilliardPlugin, Shape};
 use prisma::gpu::{GpuContext, Precision};
@@ -122,7 +125,7 @@ fn parse_args() -> std::result::Result<Args, String> {
     };
     let mut cells = Vec::new();
     let (mut dim, mut shape, mut interface, mut end) = (None, None, None, None);
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         let number = |v: String| v.parse::<f64>().map_err(|_| format!("{v}: not a number"));
@@ -140,6 +143,7 @@ fn parse_args() -> std::result::Result<Args, String> {
                 let found = all.find(|s| s.name() == name);
                 shape = Some(found.ok_or(format!("unknown shape {name}"))?);
             }
+            "--cells" => cells = mesh_args::counts(&arg, &mut args)?,
             "--interface" => interface = Some(number(value()?)?),
             "--mean" => a.mean = number(value()?)?,
             "--end" => end = Some(number(value()?)?),
@@ -149,10 +153,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--cpu" => a.cpu = true,
             "--no-line-search" => a.line_search = false,
             "--verbose" => a.verbose = true,
-            _ => match arg.parse() {
-                Ok(n) if n > 0 => cells.push(n),
-                _ => return Err(format!("unknown argument {arg}")),
-            },
+            _ => return Err(mesh_args::unknown(&arg, "--cells <nx> <ny> [<nz>]")),
         }
     }
     let dim = dim.or(shape.map(Shape::dim)).unwrap_or(2);
@@ -173,7 +174,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         [] => [n; 3],
         [nx, ny] if dim == 2 => [nx, ny, 0],
         [nx, ny, nz] if dim == 3 => [nx, ny, nz],
-        _ => return Err(format!("give {dim} numbers of cells")),
+        _ => return Err(format!("--cells needs {dim} numbers in {dim}-D")),
     };
     a.interface = interface.unwrap_or(width);
     if a.interface.is_nan() || a.interface <= 0.0 {

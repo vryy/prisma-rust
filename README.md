@@ -956,7 +956,7 @@ The die bends, so its lowest line sinks only about half as far as its edges in t
 
 `examples/contact/self_contact.rs` has a beam that bends inwards and rolls up until its turns lie on each other: 100 mm long, straight at the start, and thinner towards the tip (1.05 to 0.75 mm), so that it becomes a spiral and not a circle. The tip is gripped, turned by 4.5 turns and led along the way that it takes under a pure moment. Before the turns touch, at about 3.4 turns, the grip exerts the moment of the theory of beams, to 0.6 %, and almost no force. Then the force grows:
 
-| turns | nodes in contact | moment [N] | force of the grip [N/mm] | the same with `2`, a finer mesh |
+| turns | nodes in contact | moment [N] | force of the grip [N/mm] | the same with `--refinement 2` |
 |---|---|---|---|---|
 | 3.28 | 0 | 0.1292 | 0.0000 | 0.1291, 0.0000 |
 | 4.06 | 28 | 0.1606 | 0.0003 | 0.1603, 0.0003 |
@@ -989,7 +989,7 @@ The die bends, so its lowest line sinks only about half as far as its edges in t
 
 ```
 cargo run --release --example self_contact
-cargo run --release --example self_contact -- 2 --turns 4
+cargo run --release --example self_contact -- --refinement 2 --turns 4
 cargo run --release --example self_contact -- --friction 0.1 --unwind
 cargo run --release --example self_contact -- --turns 6
 ```
@@ -1004,7 +1004,7 @@ cargo run --release --example self_contact -- --turns 6
 
 ```
 cargo run --release --example overload_stop
-cargo run --release --example overload_stop -- 2 --friction 0.3 --swap
+cargo run --release --example overload_stop -- --refinement 2 --friction 0.3 --swap
 ```
 
 ## Cahn–Hilliard phase field
@@ -1224,24 +1224,24 @@ asm.download_field(&mut data, "von_mises")?;
 
 ```
 cargo test --release
-cargo run --release --example cantilever            # 80x6x6 steel cantilever under self-weight, small strain
+cargo run --release --example cantilever            # 80x6x6 steel cantilever under self-weight, small strain (--cells 40 3 3 for a coarser mesh)
 cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever -- --total-lagrangian  # finite strain, or --updated-lagrangian; the same here, because it hardly bends
 cargo run --release --example cantilever -- --load tip --updated-lagrangian  # large bending of a soft beam, Newton with adaptive load steps and AMG-PCG on the GPU (or --total-lagrangian, --small-strain; --fbar, or --bbar with small strain; --cpu-solve, --no-line-search, --one-step)
-cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --no-coalescence, --no-voids, --amg)
-cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
-cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --inp, --out, --f32, --cpu)
+cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
+cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --inp, --out, --f32, --cpu)
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
-cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32, --cpu)
+cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (--cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32, --cpu)
 cargo run --release --example strip_footing -- --hardening-soil  # the same on hardening soil with initial stress (instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio, --surcharge, --weight, --ocr)
-cargo run --release --example snap_through         # slender frame, arc-length method (elements per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
-cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; elements per edge, --shape h27|h20|t10, or q4|t3 for shells, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
-cargo run --release --example snap_back            # Lee's frame, arc-length method (elements per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
+cargo run --release --example snap_through         # slender frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
+cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; --cells per edge, --shape h27|h20|t10, or q4|t3 for shells, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
+cargo run --release --example snap_back            # Lee's frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock
@@ -1249,21 +1249,31 @@ cargo run --release --example navier_stokes -- --re 100 --domain box     # vorte
 cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylinder between walls, quadratic elements
 cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
-cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
-cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, or --shape-die and --shape-slab, --swap, --f32, --cpu)
+cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--cells, --dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
+cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, --refinement 2 for a finer mesh, --radius or --press, --shape, or --shape-die and --shape-slab, --swap, --f32, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, --shape, or --shape-die and --shape-slab, ...)
-cargo run --release --example self_contact         # a long beam rolls up into a spiral until its turns lie on each other (--friction, --unwind, --turns, --length, --steps, --creep, --line-search, --swap, --log, --total-lagrangian, 2 for a finer mesh, --cpu)
-cargo run --release --example overload_stop        # an arm bends until it touches the block it belongs to, compared with the theory of beams (--force, --steps, --friction, --swap, --total-lagrangian or --small-strain, 2 for a finer mesh, --cpu)
-cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --press, --slide, --steps 7 10, --shape, or --shape-die and --shape-slab, --cpu)
-cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --shape t3, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
+cargo run --release --example self_contact         # a long beam rolls up into a spiral until its turns lie on each other (--friction, --unwind, --turns, --length, --steps, --creep, --line-search, --swap, --log, --total-lagrangian, --refinement 2 for a finer mesh, --cpu)
+cargo run --release --example overload_stop        # an arm bends until it touches the block it belongs to, compared with the theory of beams (--force, --steps, --friction, --swap, --total-lagrangian or --small-strain, --refinement 2 for a finer mesh, --cpu)
+cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --press, --slide, --steps 7 10, --refinement, --shape, or --shape-die and --shape-slab, --cpu)
+cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (--cells 32 for a coarser mesh, --shape t3, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
 cargo run --release --example shell -- --problem hemisphere --total-lagrangian  # finite strain, 16x16 (--updated-lagrangian, --yield and --hardening for plasticity, --load, --step, --minres)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above, also --total-lagrangian and --yield)
-cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32, --cpu)
-cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
+cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--size, --crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32, --cpu)
+cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
-cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi)
+cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi)
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
+
+All arguments of the examples are named and come after `--`, which separates them from those of cargo: `cargo run --release --example <name> -- --shape h8`. The mesh is given by
+
+| option | examples |
+|---|---|
+| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell` |
+| `--refinement`, factor on the number of elements in each direction | `hertz_contact`, `frictional_contact`, `ironing`, `self_contact`, `overload_stop` |
+| `--size`, of the elements in mm | `beam_crack`, `l_panel_crack` |
+
+A number without an option, which used to give the mesh, is an error that names the option to use.
 
 Every example writes its results to `output/<example>` in the current folder, or to the folder given with `--out <folder>`. The one exception to the name is `l_panel_crack --shape q4`, which writes to `output/l_panel_crack_q4`.
 
@@ -1279,7 +1289,7 @@ Every example takes `--shape`. `t3` is one of its values in all of them but `con
 | `beam_crack` (needs `--crack plane`), `l_panel_crack` (default) | plane stress |
 | `shell` (not with `--kirchhoff-love`, which is on NURBS), `cylindrical_roof` | Reissner–Mindlin shell |
 
-`cantilever` takes `--shape` with `h8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `q4`, `q8`, `q9`, and `h8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `nx ny nz` are cells along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
+`cantilever` takes `--shape` with `h8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `q4`, `q8`, `q9`, and `h8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `--cells <nx> <ny> <nz>` are those along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
 
 Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %, and by much more on finer meshes, because the example does not use `restore_translations` (see [GPU assembly](#gpu-assembly)). With `--updated-lagrangian` or `--total-lagrangian` Newton's method removes that error: 0.989 for Hex8 also in f32.
 
@@ -1587,7 +1597,7 @@ On the phone, enable Developer options (tap *Build number* seven times) and *USB
 
 ```
 scripts/android-run.sh cantilever --gpu-solve          # build, push to /data/local/tmp/prisma, run
-scripts/android-run.sh solver_bench 80 8 8
+scripts/android-run.sh solver_bench --cells 80 8 8
 adb pull /data/local/tmp/prisma/output/cantilever/cantilever.vtk .
 ```
 
@@ -1595,7 +1605,7 @@ or on Windows (PowerShell; `-ExecutionPolicy Bypass` is only needed if script ex
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\android-run.ps1 cantilever --gpu-solve
-powershell -ExecutionPolicy Bypass -File scripts\android-run.ps1 solver_bench 80 8 8
+powershell -ExecutionPolicy Bypass -File scripts\android-run.ps1 solver_bench --cells 80 8 8
 adb pull /data/local/tmp/prisma/output/cantilever/cantilever.vtk .
 ```
 

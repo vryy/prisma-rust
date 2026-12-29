@@ -52,11 +52,11 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example cantilever -- [nx ny nz] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>]`
+//! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>]`
 //!
 //! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
 //! `t3`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
-//! integration. `nx ny nz` are cells along the length, width and height; a cell
+//! integration. `--cells` are those along the length, width and height; a cell
 //! has six tetrahedra or two triangles, and 2-D ignores `ny`. `t3` and `t4` are too stiff
 //! in bending. Writes `cantilever.vtk` to `output/cantilever` or the folder of `--out`.
 
@@ -64,6 +64,8 @@
 mod amg_pcg;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 #[path = "common/output.rs"]
 mod output;
 
@@ -159,7 +161,7 @@ impl Args {
             one_step: false,
         };
         let (mut cells, mut device) = (Vec::new(), None);
-        let mut args = std::env::args().skip(1);
+        let mut args = std::env::args().skip(1).peekable();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--load" => {
@@ -168,6 +170,9 @@ impl Args {
                         Some("tip") => Load::Tip,
                         _ => return bad("--load needs weight or tip".into()),
                     }
+                }
+                "--cells" => {
+                    cells = mesh_args::counts(&arg, &mut args).map_err(Error::Input)?;
                 }
                 "--shape" => a.element = Element::parse(&args.next().unwrap_or_default())?,
                 "--out" => _ = args.next(), // read by `output::folder`
@@ -188,10 +193,7 @@ impl Args {
                 "--one-step" => a.one_step = true,
                 flag if Strain::FLAGS.contains(&flag) => {} // read above
                 flag if Strain::MEAN_DILATATION_FLAGS.contains(&flag) => {}
-                _ => match arg.parse() {
-                    Ok(n) if n > 0 => cells.push(n),
-                    _ => return bad(format!("unknown argument '{arg}'")),
-                },
+                _ => return bad(mesh_args::unknown(&arg, "--cells <nx> <ny> <nz>")),
             }
         }
         if strain.mean_dilatation()? {
@@ -205,7 +207,7 @@ impl Args {
             // as many nodes with quadratic elements
             [] if a.element.shape.is_quadratic() => a.load.cells().map(|n| n / 2),
             [] => a.load.cells(),
-            _ => return bad("the cells are three numbers, nx ny nz".into()),
+            _ => return bad("--cells needs three numbers, nx ny nz".into()),
         };
         Ok(a)
     }

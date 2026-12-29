@@ -31,9 +31,9 @@
 //! The simulation is quasi-static. The speed enters through the yield stress
 //! only, there is no inertia. The heat stays where it is produced (adiabatic).
 //!
-//! Run: `cargo run --release --example upsetting [cells] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu] [--out <folder>]`
+//! Run: `cargo run --release --example upsetting -- [--cells <n>] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu] [--out <folder>]`
 //!
-//! `cells` along the radius, default 8, in 3-D 3, and twice that for linear elements.
+//! `--cells` are those along the radius, default 8, in 3-D 3, and twice that for linear elements.
 //! `--rate` is the nominal strain rate, plate speed over height; default 1000.
 //! `--reduction` is that of the height, default 0.2, in `--steps` (40) increments.
 //! `--isothermal` turns the heating off. `--mises` uses classical von Mises
@@ -53,6 +53,8 @@ mod amg_pcg;
 mod cylinder;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 #[path = "common/newton_log.rs"]
 mod newton_log;
 #[path = "common/output.rs"]
@@ -100,6 +102,34 @@ fn option(name: &str, default: f64) -> Result<f64> {
     (value.filter(|v| *v > 0.0))
         .ok_or_else(|| Error::Input(format!("{name} needs a positive number")))
 }
+/// The number of cells, if given. Fails for options that do not exist.
+fn cells() -> Result<Option<usize>> {
+    let values = ["--shape", "--rate", "--reduction", "--steps", "--out"];
+    let flags = [
+        "--slide",
+        "--isothermal",
+        "--mises",
+        "--no-line-search",
+        "--f32",
+        "--cpu",
+    ];
+    let mut cells = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let name = a.as_str();
+        if name == "--cells" {
+            cells = Some(mesh_args::count(name, &mut args).map_err(Error::Input)?);
+        } else if values.contains(&name) {
+            args.next();
+        } else if !flags.contains(&name)
+            && !Strain::FLAGS.contains(&name)
+            && !Strain::MEAN_DILATATION_FLAGS.contains(&name)
+        {
+            return Err(Error::Input(mesh_args::unknown(name, "--cells <n>")));
+        }
+    }
+    Ok(cells)
+}
 fn max(data: &GlobalData, field: &str) -> f64 {
     data.field(field)
         .map_or(0.0, |f| f.data.iter().copied().fold(0.0, f64::max))
@@ -107,19 +137,17 @@ fn max(data: &GlobalData, field: &str) -> f64 {
 
 fn main() -> Result<()> {
     let shape = Element::from_args()?;
-    let n: usize = (std::env::args().nth(1))
-        .and_then(|a| a.parse().ok())
-        .unwrap_or(match (shape.dim(), shape.default_cells()) {
-            (2, 5) => 8,
-            (2, _) => 16,
-            (_, n) => n,
-        });
+    let n = cells()?.unwrap_or(match (shape.dim(), shape.default_cells()) {
+        (2, 5) => 8,
+        (2, _) => 16,
+        (_, n) => n,
+    });
     let rate = option("--rate", 1000.0)?;
     let reduction = option("--reduction", 0.2)?;
     let steps = option("--steps", 40.0)? as usize;
     let (slide, mises) = (flag("--slide"), flag("--mises"));
-    if reduction >= 1.0 || n == 0 || steps == 0 {
-        return Err(Error::Input("no cells or steps, or nothing left".into()));
+    if reduction >= 1.0 || steps == 0 {
+        return Err(Error::Input("no steps, or nothing left".into()));
     }
     let file = output::folder("upsetting")?.join("upsetting.vtk");
 

@@ -14,13 +14,13 @@
 //!    ///////////////                      Each body is 20 mm high and 40 mm wide.
 //! ```
 //!
-//! Run: `cargo run --release --example frictional_contact [refinement] [--dim 3]
+//! Run: `cargo run --release --example frictional_contact -- [--refinement <n>] [--dim 3]
 //! [--shape t3|q4|h8|t4] [--shape-die <shape>] [--shape-slab <shape>] [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
 //! [--steps <pressing> <sliding>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
 //!
 //! `--shape` is `q4` (default) or `t3` in 2-D, `h8` (default) or `t4` in 3-D, for both
 //! bodies, and implies `--dim`. `--shape-die` sets it for the round body alone and
-//! `--shape-slab` for the block, also as `--shape-round` and `--shape-block`. `refinement` (default 1) multiplies the number of elements in each direction. The
+//! `--shape-slab` for the block, also as `--shape-round` and `--shape-block`. `--refinement` (default 1) multiplies the number of elements in each direction. The
 //! defaults are `--friction 0.3 --ratio 0.8 --steps 2 4`.
 //!
 //! * `--press <mm>`: how far the top of the upper body is moved down (default 0.03, or
@@ -83,6 +83,8 @@ use std::time::Instant;
 
 #[path = "../common/hertz.rs"]
 mod hertz;
+#[path = "../common/mesh_args.rs"]
+mod mesh_args;
 use hertz::{
     Hertz, MAX_PRESS, PerBody, SIZE, Steps, body, choose_shapes, close_gap, deformed, distance,
     explain_newton, face, line, parse_shape, print_newton, reach, warn_if_large,
@@ -162,7 +164,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
             "--f32" => a.f32 = true,
-            _ => a.refinement = number(arg)?,
+            "--refinement" => a.refinement = number(value()?)?,
+            _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
     }
     a.shapes = choose_shapes(dim, &shapes)?;
