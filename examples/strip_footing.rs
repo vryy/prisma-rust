@@ -164,7 +164,7 @@
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
 //! | `--inp <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; hardening soil: for `prisma` only, 2-D shapes | |
-//! | `--out <folder>` | for the VTK file of each increment | `target/strip_footing` |
+//! | `--out <folder>` | for all results | `target/strip_footing` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
 //! `--shape` is `t3`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
@@ -176,11 +176,13 @@
 //! is unsymmetric, so the linear systems are solved with GMRES on the CPU, preconditioned
 //! by an incomplete LU, which needs far fewer iterations here than SA-AMG (`--amg`), and with pore
 //! water by a complete one. Assembly
-//! runs on the GPU, or with `--cpu` on the CPU. Writes `strip_footing.vtk`, the state at the
-//! end, and the curve `strip_footing.csv`, and the state after each increment as `step_*.vtk` in the
-//! folder of `--out`. Open `steps.vtk.series` there in ParaView; its time is the
-//! settlement in mm (with `--unload` the path, down and up), with pore water the days since the start. Step 0 is the ground before the
-//! footing moves.
+//! runs on the GPU, or with `--cpu` on the CPU.
+//!
+//! All results are written to the folder of `--out`, `target/strip_footing` if not given:
+//! `strip_footing.vtk`, the state at the end, `strip_footing.csv`, the curve, and `step_*.vtk`, the
+//! state after each increment. Open `steps.vtk.series` there in ParaView; its time is the
+//! settlement in mm (with `--unload` the path, down and up), with pore water the days since the
+//! start. Step 0 is the ground before the footing moves.
 //!
 //! [`MohrCoulomb`]: prisma::materials::MohrCoulomb
 //! [`HardeningSoil`]: prisma::materials::HardeningSoil
@@ -1150,9 +1152,13 @@ step  settlement mm  pressure kPa  q/Prandtl{water_head}  stiffness MPa/m  {symb
         interpolate_pressure(&mut data)?;
     }
     let io_error = |e: std::io::Error| Error::Input(format!("cannot write the result: {e}"));
-    io::write_vtk(&data, "strip_footing.vtk").map_err(io_error)?;
-    std::fs::write("strip_footing.csv", csv).map_err(io_error)?;
-    println!("output  : strip_footing.vtk, strip_footing.csv");
+    io::write_vtk(&data, series.path("strip_footing.vtk")).map_err(io_error)?;
+    std::fs::write(series.path("strip_footing.csv"), csv).map_err(io_error)?;
+    println!(
+        "output  : {}, {}",
+        series.path("strip_footing.vtk").display(),
+        series.path("strip_footing.csv").display()
+    );
     series.print(match (wet, flag("--unload")) {
         (true, _) => "in days",
         (false, false) => "the settlement in mm",

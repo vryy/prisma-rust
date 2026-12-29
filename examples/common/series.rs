@@ -45,6 +45,10 @@ impl Series {
             times: Vec::new(),
         })
     }
+    /// Path of another result in the same folder.
+    pub fn path(&self, file: &str) -> PathBuf {
+        self.folder.join(file)
+    }
     /// Write the next file. The index is complete after each, also if the run stops later.
     pub fn write(&mut self, data: &GlobalData, time: f64) -> Result<()> {
         let file = self

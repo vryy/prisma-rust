@@ -36,7 +36,7 @@
 //! | `--time-factor <T>` | when to stop | 2 |
 //! | `--steps <n>` | time steps, each longer than the last by the same factor | 60 |
 //! | `--shape <name>` | `q8`, `q9`, `h20`, `h27`, `t10`; append `r` for reduced integration | `q8r` |
-//! | `--out <folder>` | for the VTK file of each step | `target/consolidation` |
+//! | `--out <folder>` | for all results | `target/consolidation` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
 //! The first step is `h^2 / (6 cv)` with the cell height `h`: shorter ones make the pressure
@@ -45,8 +45,9 @@
 //! `K` is indefinite, so the linear systems are solved with GMRES on the CPU, preconditioned by
 //! an incomplete LU.
 //!
-//! Writes `consolidation.csv`, the table with the exact solution, `consolidation.vtk`, the state at the end, and the state after each
-//! step as `step_*.vtk` in the folder of `--out`. Open `steps.vtk.series` there in ParaView; its
+//! All results are written to the folder of `--out`, `target/consolidation` if not given:
+//! `consolidation.csv`, the table with the exact solution, `consolidation.vtk`, the state at the
+//! end, and `step_*.vtk`, the state after each step. Open `steps.vtk.series` there in ParaView; its
 //! time is in days. Step 0 is that before the load, without pressure.
 //!
 //! # Fields in the VTK files
@@ -413,9 +414,13 @@ step   time days          T  settlement mm        U    exact  p base kPa    exac
     interpolate_pressure(&mut data)?;
     let io_error = |e: std::io::Error| Error::Input(format!("cannot write the result: {e}"));
     let result = with_exact(&data, height, |z| exact_at(z, t))?;
-    io::write_vtk(&result, "consolidation.vtk").map_err(io_error)?;
-    std::fs::write("consolidation.csv", csv).map_err(io_error)?;
-    println!("output  : consolidation.vtk, consolidation.csv");
+    io::write_vtk(&result, series.path("consolidation.vtk")).map_err(io_error)?;
+    std::fs::write(series.path("consolidation.csv"), csv).map_err(io_error)?;
+    println!(
+        "output  : {}, {}",
+        series.path("consolidation.vtk").display(),
+        series.path("consolidation.csv").display()
+    );
     series.print("in days");
     solver.print_memory(&data, asm.as_ref());
     Ok(())

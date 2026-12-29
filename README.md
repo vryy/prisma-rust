@@ -666,7 +666,7 @@ pore_water::interpolate_pressure(&mut data)?;
 
 **Consolidation.** `examples/consolidation.rs` loads a clay layer and compares settlement and pressure with Terzaghi's solution at every step. With the default 60 steps the degree of consolidation is within 0.011 and the pressure at the base within 0.017 of the initial one; with 240 steps within 0.002 and 0.003. The VTK files hold the exact solution as `terzaghi_pressure` and `terzaghi_displacement` next to the computed one.
 
-Both examples take the bulk modulus of the water in kPa, `--bulk-modulus`, and the `--porosity` (default 0.4). They write the state after every step as `step_*.vtk` to `target/consolidation` and `target/strip_footing`, or the folder of `--out`; open `steps.vtk.series` there in ParaView, which has the time of each step.
+Both examples take the bulk modulus of the water in kPa, `--bulk-modulus`, and the `--porosity` (default 0.4). They write all results to one folder, `target/consolidation` and `target/strip_footing` or that of `--out`: the state after every step as `step_*.vtk`, the state at the end and a CSV table; open `steps.vtk.series` there in ParaView, which has the time of each step.
 
 **Strip footing.** `--permeability` saturates the ground of `strip_footing`, for both materials, and `--duration` is the time in days in which the footing sinks in. Mohr–Coulomb with `φ = 20°`, `ψ = 0`, 40 mm in one day, 6 cells below half the footing:
 
