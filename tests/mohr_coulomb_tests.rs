@@ -659,10 +659,14 @@ fn tangent_error(data: &GlobalData, plugins: &PluginManager, h: f64) -> f64 {
 /// From a history, for the kinds of elements that treat the tangent differently.
 #[test]
 fn stiffness_is_consistent() {
-    let variants: [(&str, Shape, Variant); 12] = [
+    let variants: [(&str, Shape, Variant); 14] = [
         ("hex8", Shape::H8, |e| e),
         ("hex8r", Shape::H8, |e| e.reduced().unwrap()),
         ("h8i", Shape::H8, |e| e.incompatible().unwrap()),
+        ("h8b", Shape::H8, |e| e.mean_dilatation().unwrap()),
+        ("q4b_ul", Shape::Q4, |_| {
+            finite(Shape::Q4).mean_dilatation().unwrap()
+        }),
         ("q4_ps", Shape::Q4, |e| e.plane_stress().unwrap()),
         ("q8r", Shape::Q8, |e| e.reduced().unwrap()),
         ("q8r_ax", Shape::Q8, |e| {

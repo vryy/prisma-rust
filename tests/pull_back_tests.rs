@@ -37,13 +37,14 @@ enum Law {
 const LAWS: [Law; 4] = [Law::Mises, Law::JohnsonCook, Law::Gtn, Law::MohrCoulomb];
 
 type Variant = fn(Solid) -> Solid;
-const VARIANTS: [(Shape, Variant); 6] = [
+const VARIANTS: [(Shape, Variant); 7] = [
     (Shape::H8, |e| e),
     (Shape::H8, |e| e.reduced().unwrap()),
     (Shape::H8, |e| e.incompatible().unwrap()),
     (Shape::Q4, |e| e.plane_stress().unwrap()),
     (Shape::Q8, |e| e.reduced().unwrap()),
     (Shape::Q8, |e| e.reduced().unwrap().axisymmetric().unwrap()),
+    (Shape::H8, |e| e.mean_dilatation().unwrap()),
 ];
 
 /// Deterministic pseudo-random numbers in [-1, 1].

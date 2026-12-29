@@ -336,10 +336,14 @@ fn melted_material_has_no_strength() {
 #[test]
 fn tangent_is_consistent() {
     let full: Variant = |e| e;
-    let variants: [(&str, Shape, Variant); 5] = [
+    let variants: [(&str, Shape, Variant); 7] = [
         ("hex8", Shape::H8, full),
         ("hex8r", Shape::H8, |e| e.reduced().unwrap()),
         ("h8i", Shape::H8, |e| e.incompatible().unwrap()),
+        ("h8b", Shape::H8, |e| e.mean_dilatation().unwrap()),
+        ("q4b_ax", Shape::Q4, |e| {
+            e.mean_dilatation().unwrap().axisymmetric().unwrap()
+        }),
         ("q4_ps", Shape::Q4, |e| e.plane_stress().unwrap()),
         ("q8r_ax", Shape::Q8, |e| {
             e.reduced().unwrap().axisymmetric().unwrap()
@@ -545,9 +549,10 @@ fn gpu_matches_cpu() {
         Err(e) => return eprintln!("skipping GPU test: {e}"),
     };
     let full: Variant = |e| e;
-    let variants: [(Shape, Variant); 3] = [
+    let variants: [(Shape, Variant); 4] = [
         (Shape::H8, full),
         (Shape::H8, |e| e.incompatible().unwrap()),
+        (Shape::H8, |e| e.mean_dilatation().unwrap()),
         (Shape::Q8, |e| e.reduced().unwrap().plane_stress().unwrap()),
     ];
     for (prec, tol) in [(Precision::F32, 2e-4), (Precision::F64, 1e-10)] {

@@ -15,6 +15,9 @@
 //! also with small increments: they solve for their modes from zero every time, which
 //! no longer converges where the strain concentrates.
 //!
+//! `--fbar`, or `--bbar` with `--small-strain`, cures `q4` (then the default) and `hex8` of
+//! being too stiff in plastic flow: all points get the average volume change of the element.
+//!
 //! `--small-strain` uses small strain: the strain is `1 - h / h0` and the growing area
 //! does not count, so `uniform` is `sigma_y(1 - h / h0) A`. The default is finite strain,
 //! as `--updated-lagrangian`. `--total-lagrangian` gives the same results, but the output
@@ -28,7 +31,7 @@
 //! The simulation is quasi-static. The speed enters through the yield stress
 //! only, there is no inertia. The heat stays where it is produced (adiabatic).
 //!
-//! Run: `cargo run --release --example upsetting [cells] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu]`
+//! Run: `cargo run --release --example upsetting [cells] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu]`
 //!
 //! `cells` along the radius, default 8, in 3-D 3, and twice that for linear elements.
 //! `--rate` is the nominal strain rate, plate speed over height; default 1000.

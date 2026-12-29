@@ -19,7 +19,7 @@
 //! |---|---|
 //! | `*HEADING`, `*INCLUDE` | include paths are relative to the main file |
 //! | `*NODE` | `NSET` |
-//! | `*ELEMENT` | `TYPE`, `ELSET`; see [below](#element-types) |
+//! | `*ELEMENT` | `TYPE`, `ELSET`; see [below](#element-types). `BBAR` and `FBAR` are an extension, see [below](#b-bar-and-f-bar) |
 //! | `*NSET`, `*ELSET` | labels, names of earlier sets, `GENERATE`; `*NSET, ELSET=` |
 //! | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (used in plane strain and plane stress) |
 //! | `*MATERIAL` | `NAME` |
@@ -62,6 +62,21 @@
 //! As in Abaqus, axisymmetric elements have the radius as first and the axis
 //! of revolution as second coordinate, `*CLOAD` is the total force on the
 //! ring, and `stress_zz` is the hoop stress.
+//!
+//! # B-bar and F-bar
+//!
+//! `BBAR` and `FBAR` give all points of the elements `C3D8`, `CPE4` and `CAX4` the average
+//! volume change of the element, against locking near incompressibility and in plastic flow
+//! ([`Solid::mean_dilatation`](crate::elements::Solid::mean_dilatation)):
+//!
+//! ```text
+//! *ELEMENT, TYPE=C3D8, BBAR
+//! ```
+//!
+//! `BBAR` is for small strain and `FBAR` for a step with `NLGEOM`; the other one is an error.
+//! The parameters are an extension and have no value. Without them these elements are fully
+//! integrated. Abaqus does not know them and averages the volumetric strain of these
+//! elements in any case, so leave them out there.
 //!
 //! # Hardening soil
 //!
@@ -170,7 +185,8 @@ const TYPES: [&str; 30] = [
 fn element_type(ty: &str) -> Option<(ElementType, Option<&'static str>)> {
     const SELECTIVE: &str = "Abaqus integrates the volumetric strain at reduced order, Prisma uses \
          all points for everything. Expect a stiffer response near incompressibility (Poisson's \
-         ratio close to 0.5) and in plastic flow";
+         ratio close to 0.5) and in plastic flow, or add the parameter BBAR (small strain) or FBAR \
+         (NLGEOM) to *ELEMENT, which average it";
     const MODES: &str = "the internal degrees of freedom are not identical to Abaqus', which adds \
          modes for the volumetric strain. Results on coarse or distorted meshes will differ \
          slightly";
@@ -267,6 +283,8 @@ struct Parser {
     node_sets: LabelSets,
     elem_sets: LabelSets,
     section_locs: Vec<Loc>,
+    /// `BBAR` and `FBAR` as written, which must fit `NLGEOM`.
+    averaged: Vec<(&'static str, Loc)>,
     /// Material that `*ELASTIC` etc. belong to.
     material: Option<String>,
     constraints: Vec<Constraint>,
@@ -432,15 +450,30 @@ impl Parser {
     }
 
     fn element(&mut self, b: &Block) -> Result<()> {
-        b.allow(&["TYPE", "ELSET"])?;
+        b.allow(&["TYPE", "ELSET", "BBAR", "FBAR"])?;
         let ty = b.require("TYPE")?;
-        let Some((elem_type, difference)) = element_type(&ty) else {
+        let Some((mut elem_type, mut difference)) = element_type(&ty) else {
             return b.err(format!(
                 "element type {ty} is not supported, only C3D4, C3D8, C3D8I, C3D8R, C3D10, C3D20, \
                  C3D20R, C3D27, C3D27R and, in plane strain (CPE), plane stress (CPS) and \
                  axisymmetry (CAX), 3, 4, 4I, 8, 8R, 9 and 9R, e.g. CPS8R"
             ));
         };
+        let given: Vec<_> = ["BBAR", "FBAR"].into_iter().filter(|p| b.has(p)).collect();
+        if given.len() > 1 {
+            return b.err("BBAR is for small strain and FBAR for NLGEOM, not both");
+        }
+        if let [p] = given[..] {
+            if b.raw(p).is_ok() {
+                return b.err(format!("parameter {p} takes no value"));
+            }
+            if !matches!(ty.as_str(), "C3D8" | "CPE4" | "CAX4") {
+                return b.err(format!("{p} is only for C3D8, CPE4 and CAX4, not {ty}"));
+            }
+            elem_type = elem_type.mean_dilatation();
+            difference = None; // Abaqus averages, too
+            self.averaged.push((p, b.loc.clone()));
+        }
         if let Some(d) = difference {
             self.warn(&format!("{ty}: {d}"));
         }
@@ -1197,6 +1230,17 @@ impl Parser {
             self.model.elements.push(idx);
         }
         let nlgeom = self.model.step.as_ref().is_some_and(|s| s.nlgeom);
+        for (parameter, loc) in &self.averaged {
+            match (*parameter, nlgeom) {
+                ("BBAR", true) => {
+                    return loc.err("*ELEMENT: BBAR is for small strain; use FBAR with NLGEOM");
+                }
+                ("FBAR", false) => {
+                    return loc.err("*ELEMENT: FBAR needs a step with NLGEOM; use BBAR without");
+                }
+                _ => {}
+            }
+        }
         let elastic =
             |m: &Material| matches!(m.law, Some(Law::Elastic { .. })) && m.plasticity.is_none();
         if nlgeom

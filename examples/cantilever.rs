@@ -20,6 +20,9 @@
 //! * `--total-lagrangian`: the same model with the same results, but the output `stress` is
 //!   the second Piola-Kirchhoff stress, so `von_mises` is left out.
 //!
+//! `--bbar` with small strain, `--fbar` with finite strain: all points of a `hex8` or `q4` get
+//! the average volume change of the element, which cures locking near incompressibility.
+//!
 //! The result is compared with beam theory: Euler-Bernoulli, which is linear, and in finite
 //! strain the elastica, the exact solution for an inextensible beam without shear. This beam
 //! also stretches and shears, so under the full tip load it deflects 1 to 2 % further.
@@ -49,7 +52,7 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example cantilever -- [nx ny nz] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step]`
+//! `cargo run --release --example cantilever -- [nx ny nz] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step]`
 //!
 //! `--shape` is `hex8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
 //! `t3`, `q4`, `q8`, `q9`; `hex8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
@@ -181,11 +184,18 @@ impl Args {
                 "--no-line-search" => a.line_search = false,
                 "--one-step" => a.one_step = true,
                 flag if Strain::FLAGS.contains(&flag) => {} // read above
+                flag if Strain::MEAN_DILATATION_FLAGS.contains(&flag) => {}
                 _ => match arg.parse() {
                     Ok(n) if n > 0 => cells.push(n),
                     _ => return bad(format!("unknown argument '{arg}'")),
                 },
             }
+        }
+        if strain.mean_dilatation()? {
+            if a.element.reduced || !matches!(a.element.shape, Shape::H8 | Shape::Q4) {
+                return Strain::no_mean_dilatation(&a.element.name(), "hex8 or q4");
+            }
+            a.element.mean_dilatation = true;
         }
         a.cells = match cells[..] {
             [nx, ny, nz] => [nx, ny, nz],
@@ -203,6 +213,8 @@ impl Args {
 struct Element {
     shape: Shape,
     reduced: bool,
+    /// `--bbar` or `--fbar`
+    mean_dilatation: bool,
 }
 
 impl Element {
@@ -211,8 +223,11 @@ impl Element {
         use Shape::*;
         let full = [H8, H20, H27, T4, T10, T3, Q4, Q8, Q9].map(|s| (s, false));
         let reduced = [H8, H20, H27, T10, Q8, Q9].map(|s| (s, true));
-        let mut all =
-            (full.into_iter().chain(reduced)).map(|(shape, reduced)| Self { shape, reduced });
+        let mut all = (full.into_iter().chain(reduced)).map(|(shape, reduced)| Self {
+            shape,
+            reduced,
+            mean_dilatation: false,
+        });
         let names = || all.clone().map(Self::name).collect::<Vec<_>>().join(", ");
         let message = format!("--shape needs one of {}; got '{name}'", names());
         (all.find(|e| e.name() == name.to_lowercase())).ok_or(Error::Input(message))
@@ -234,6 +249,8 @@ impl Element {
         };
         if self.reduced {
             solid.reduced()
+        } else if self.mean_dilatation {
+            solid.mean_dilatation()
         } else {
             Ok(solid)
         }

@@ -52,6 +52,16 @@ impl ElementType {
         }
         self
     }
+    /// The same shape and stress state with the average volume change at all points, B-bar or
+    /// F-bar: [`Solid::mean_dilatation`]. Also for [`Hex8`](Self::Hex8), which becomes a
+    /// [`Solid`](Self::Solid).
+    pub fn mean_dilatation(self) -> Self {
+        match self {
+            Self::Hex8 | Self::Hex8Reduced => Self::solid(Shape::H8),
+            Self::Solid { .. } => self,
+        }
+        .with_integration(Integration::MeanDilatation)
+    }
     /// The same in another stress state; [`Hex8`](Self::Hex8) is left as it is.
     pub fn with_stress_state(mut self, new: StressState) -> Self {
         if let Self::Solid { state, .. } = &mut self {

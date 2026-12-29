@@ -30,7 +30,12 @@ const KINDS: [(Shape, Integration); 7] = [
 ];
 type Kind = ((Shape, Integration), StressState);
 fn kinds() -> impl Iterator<Item = Kind> {
-    KINDS.into_iter().flat_map(|k| [(k, PS), (k, AX)])
+    let bar = (Shape::Q4, Integration::MeanDilatation); // not in plane stress
+    (KINDS.into_iter().flat_map(|k| [(k, PS), (k, AX)])).chain([(bar, AX)])
+}
+/// The integrations of axisymmetric elements.
+fn axisymmetric_kinds() -> impl Iterator<Item = (Shape, Integration)> {
+    kinds().filter(|k| k.1 == AX).map(|k| k.0)
 }
 
 fn finish(e: Solid, ((_, integration), state): Kind) -> Solid {
@@ -160,6 +165,15 @@ fn names_and_invalid_combinations() {
     // the order of the options does not matter
     let e = Solid::new(Shape::Q8, LinearElastic).plane_stress().unwrap();
     assert_eq!(e.reduced().unwrap().name(), "q8r_ps_elastic");
+    let bar = || {
+        Solid::new(Shape::Q4, LinearElastic)
+            .mean_dilatation()
+            .unwrap()
+    };
+    assert_eq!(bar().axisymmetric().unwrap().name(), "q4b_ax_elastic");
+    assert!(bar().plane_stress().is_err());
+    let e = Solid::new(Shape::Q4, LinearElastic).plane_stress().unwrap();
+    assert!(e.mean_dilatation().is_err());
     for s in [Shape::T4, Shape::H8, Shape::H20] {
         assert!(Solid::new(s, LinearElastic).plane_stress().is_err());
         assert!(Solid::new(s, LinearElastic).axisymmetric().is_err());
@@ -297,7 +311,7 @@ fn total_and_updated_lagrangian_agree() {
 #[test]
 fn axisymmetric_patch_test() {
     let (lam, mu) = (E * NU / (1.3 * 0.4), E / 2.6);
-    for kind in KINDS {
+    for kind in axisymmetric_kinds() {
         for (element, a, b) in [
             (small as Element, 2e-3, -1e-3),
             (neo_ul, 0.3, -0.2),
@@ -419,7 +433,7 @@ fn solve(d: &mut GlobalData, p: &PluginManager, f: Vec<f64>, fixed: &[usize]) ->
 #[test]
 fn thick_cylinder() {
     let (ri, ro, pressure) = (1.0, 2.0, 3.0);
-    for kind in KINDS {
+    for kind in axisymmetric_kinds() {
         for nu in [0.3, 0.4999] {
             let n = [8, 2, 0];
             let (mut x, conn) = box_mesh(kind.0, n, [ro - ri, 0.25, 0.0]);
@@ -480,9 +494,9 @@ fn thick_cylinder() {
 }
 
 /// Bending of a nearly incompressible beam, relative to beam theory:
-/// incompatible modes hardly lock, full integration does.
+/// incompatible modes and B-bar hardly lock, full integration does.
 #[test]
-fn incompatible_modes_do_not_lock() {
+fn incompatible_modes_and_bbar_do_not_lock() {
     let nu = 0.4999;
     let (l, load) = (8.0, 1e-3);
     for (shape, state, limit) in [
@@ -490,7 +504,12 @@ fn incompatible_modes_do_not_lock() {
         (Shape::H8, StressState::PlaneStrain, 0.9),
     ] {
         let dim = shape.dim();
-        let [full, modes] = [Integration::Full, Integration::Incompatible].map(|i| {
+        let integrations = [
+            Integration::Full,
+            Integration::Incompatible,
+            Integration::MeanDilatation,
+        ];
+        let [full, modes, bbar] = integrations.map(|i| {
             let (x, conn) = box_mesh(shape, [32, 4, 4], [l, 1.0, 1.0]);
             let mut d = GlobalData::new(dim, dim, x).unwrap();
             let e = finish(Solid::new(shape, LinearElastic), ((shape, i), state));
@@ -519,8 +538,8 @@ fn incompatible_modes_do_not_lock() {
             let g = E / (2.0 * (1.0 + nu));
             tip_u / (load * l.powi(3) / (3.0 * em / 12.0) + load * l / (5.0 / 6.0 * g))
         });
-        println!("{shape:?}: full {full:.4}, incompatible modes {modes:.4}");
-        assert!(full < 0.7 && (limit..1.03).contains(&modes));
+        println!("{shape:?}: full {full:.4}, incompatible modes {modes:.4}, B-bar {bbar:.4}");
+        assert!(full < 0.7 && [modes, bbar].iter().all(|r| (limit..1.03).contains(r)));
     }
 }
 

@@ -32,6 +32,9 @@
 //! also with small increments: they solve for their modes from zero every time, which
 //! no longer converges where the strain concentrates.
 //!
+//! `--fbar`, or `--bbar` with `--small-strain`, cures `q4` (then the default) and `hex8` of
+//! being too stiff in plastic flow: all points get the average volume change of the element.
+//!
 //! Finite strain is the default, as `--updated-lagrangian`. `--total-lagrangian` gives the
 //! same results, but the output `stress` is then the second Piola-Kirchhoff stress, so
 //! `von_mises` is left out.
@@ -93,14 +96,15 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
+//! `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
 //! and the options of the materials.
 //!
 //! `cells` along the radius, four times as many along half the length. The default is 5,
 //! in 3-D 3, and twice that for linear elements. The default elongation is 14 mm, for
 //! `--gtn` in small strain 24 mm, in 100 increments.
 //!
-//! `--inp <file>` only writes the model as an Abaqus input file, for example
+//! `--inp <file>` only writes the model as an Abaqus input file (with `--fbar` or `--bbar` for
+//! the program `prisma` only), for example
 //! `examples/decks/necking_gtn.inp`. Johnson-Cook needs `--isothermal` for that.
 //!
 //! Prints the residual, the step length and the CG iterations of every Newton
@@ -217,6 +221,7 @@ fn arguments() -> Result<(Material, Option<usize>)> {
     let mut values = vec!["--shape", "--elongation", "--steps", "--inp"];
     let mut flags = vec!["--mises", "--johnson-cook", "--gtn", "--f32", "--cpu"];
     flags.extend(Strain::FLAGS);
+    flags.extend(Strain::MEAN_DILATATION_FLAGS);
     match material {
         Material::Mises => flags.push("--no-line-search"),
         Material::JohnsonCook => {

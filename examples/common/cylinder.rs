@@ -18,6 +18,8 @@ enum Rule {
     Full,
     Reduced,
     Incompatible,
+    /// `--bbar` or `--fbar`, not a name of its own.
+    MeanDilatation,
 }
 
 /// Element and strain measure chosen on the command line.
@@ -50,11 +52,14 @@ impl Element {
     ];
 
     /// The values of `--shape`, `q8r` if it is not given, and
-    /// `--updated-lagrangian` (default), `--total-lagrangian` or `--small-strain`.
+    /// `--updated-lagrangian` (default), `--total-lagrangian` or `--small-strain`. With
+    /// `--fbar` or `--bbar` the shape is `q4` (default) or `hex8`.
     pub fn from_args() -> Result<Self> {
+        let strain = Strain::from_args(&[Strain::Updated, Strain::Total, Strain::Small])?;
+        let mean = strain.mean_dilatation()?;
         let mut args = std::env::args().skip_while(|a| a != "--shape");
         let value = match args.next() {
-            None => "q8r".to_string(),
+            None => if mean { "q4" } else { "q8r" }.to_string(),
             Some(_) => args.next().unwrap_or_default().to_lowercase(),
         };
         let Some(&(_, shape, rule)) = Self::ALL.iter().find(|e| e.0 == value) else {
@@ -63,10 +68,15 @@ impl Element {
                 "--shape needs one of {names}; got '{value}'"
             )));
         };
+        let rule = match (mean, shape, rule) {
+            (false, ..) => rule,
+            (true, Shape::Q4 | Shape::H8, Rule::Full) => Rule::MeanDilatation,
+            _ => return Strain::no_mean_dilatation(&value, "q4 or hex8"),
+        };
         Ok(Self {
             shape,
             rule,
-            strain: Strain::from_args(&[Strain::Updated, Strain::Total, Strain::Small])?,
+            strain,
         })
     }
     /// What to expect from an element that is not suited to plastic flow.
@@ -92,6 +102,7 @@ impl Element {
             Rule::Full => Integration::Full,
             Rule::Reduced => Integration::Reduced,
             Rule::Incompatible => Integration::Incompatible,
+            Rule::MeanDilatation => Integration::MeanDilatation,
         };
         let e = ElementType::solid(self.shape).with_integration(integration);
         match self.dim() {
@@ -131,6 +142,7 @@ impl Element {
             Rule::Full => e,
             Rule::Reduced => e.reduced()?,
             Rule::Incompatible => e.incompatible()?,
+            Rule::MeanDilatation => e.mean_dilatation()?,
         };
         if self.dim() == 2 {
             e.axisymmetric()
