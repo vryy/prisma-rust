@@ -15,10 +15,11 @@
 //! ```
 //!
 //! Run: `cargo run --release --example hertz_contact [refinement] [--dim 3]
-//! [--shape t3|q4|h8|t4] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
+//! [--shape t3|q4|h8|t4] [--shape-die <shape>] [--shape-slab <shape>] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
 //!
-//! `--shape` is `q4` (default) or `t3` in 2-D, `h8` (default) or `t4` in 3-D, and implies
-//! `--dim`. `refinement` (default 1) multiplies the number of elements in each direction. The
+//! `--shape` is `q4` (default) or `t3` in 2-D, `h8` (default) or `t4` in 3-D, for both
+//! bodies, and implies `--dim`. `--shape-die` sets it for the round body alone and
+//! `--shape-slab` for the block, also as `--shape-round` and `--shape-block`. `refinement` (default 1) multiplies the number of elements in each direction. The
 //! load is given as the contact radius (half the width in 2-D) `a` that it has
 //! according to Hertz, in mm: `--radius 1`, or 2 in 3-D. It is applied in `--steps 4` equal
 //! parts. With `--press <mm>` the top of the round body is moved down by this distance
@@ -63,8 +64,8 @@ use std::time::Instant;
 #[path = "common/hertz.rs"]
 mod hertz;
 use hertz::{
-    Hertz, MAX_PRESS, SIZE, Steps, body, deformed, distance, explain_newton, face, line,
-    print_newton, reach, warn_if_large,
+    Hertz, MAX_PRESS, PerBody, SIZE, Steps, body, choose_shapes, close_gap, deformed, distance,
+    explain_newton, face, line, parse_shape, print_newton, reach, warn_if_large,
 };
 
 /// Young's modulus and Poisson's ratio of the block and of the round body.
@@ -73,7 +74,8 @@ const UPPER: [f64; 2] = [210_000.0, 0.3];
 
 struct Args {
     refinement: f64,
-    shape: Shape,
+    /// Of the block and of the round body.
+    shapes: [Shape; 2],
     radius: Option<f64>,
     press: Option<f64>,
     steps: usize,
@@ -87,7 +89,7 @@ struct Args {
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         refinement: 1.0,
-        shape: Shape::Q4,
+        shapes: [Shape::Q4; 2],
         radius: None,
         press: None,
         steps: 4,
@@ -97,6 +99,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         cpu: false,
         f32: false,
     };
+    let (mut dim, mut shapes) = (None, PerBody::new());
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -105,21 +108,15 @@ fn parse_args() -> std::result::Result<Args, String> {
             _ => Err(format!("{v}: not a positive number")),
         };
         match arg.as_str() {
-            "--dim" => match value()?.as_str() {
-                "2" if a.shape.dim() == 3 => a.shape = Shape::Q4,
-                "2" => {}
-                "3" if a.shape.dim() == 2 => a.shape = Shape::H8,
-                "3" => {}
-                v => return Err(format!("--dim {v}: must be 2 or 3")),
-            },
-            "--shape" => {
-                a.shape = match value()?.to_lowercase().as_str() {
-                    "t3" => Shape::T3,
-                    "q4" => Shape::Q4,
-                    "h8" => Shape::H8,
-                    "t4" => Shape::T4,
-                    v => return Err(format!("--shape {v}: must be t3, q4, h8 or t4")),
+            "--dim" => {
+                dim = match value()?.as_str() {
+                    "2" => Some(2),
+                    "3" => Some(3),
+                    v => return Err(format!("--dim {v}: must be 2 or 3")),
                 }
+            }
+            option if PerBody::<Shape>::has(option) => {
+                shapes.set(option, parse_shape(option, &value()?)?);
             }
             "--radius" => a.radius = Some(number(value()?)?),
             "--press" => a.press = Some(number(value()?)?),
@@ -132,6 +129,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             _ => a.refinement = number(arg)?,
         }
     }
+    a.shapes = choose_shapes(dim, &shapes)?;
     if a.radius.is_some_and(|a| a > SIZE / 4.0) {
         return Err(format!("--radius: at most {} mm", SIZE / 4.0));
     }
@@ -162,7 +160,7 @@ fn main() -> Result<()> {
     });
     let io_error = |e: std::io::Error| Error::Input(e.to_string());
     let timer = Instant::now();
-    let (shape, d) = (args.shape, args.shape.dim());
+    let ([lower_shape, upper_shape], d) = (args.shapes, args.shapes[0].dim());
 
     // Two meshes that do not match
     let cells = |n: f64| (n * args.refinement).round().max(2.0) as usize;
@@ -170,20 +168,26 @@ fn main() -> Result<()> {
         2 => ([cells(60.0), cells(47.0)], [cells(40.0), cells(31.0)]),
         _ => ([cells(20.0), cells(17.0)], [cells(12.0), cells(10.0)]),
     };
-    let (mut coords, lower) = body(shape, [n[0], m[0]], false, false);
-    let (above, upper) = body(shape, [n[1], m[1]], true, false);
+    let (mut coords, lower) = body(lower_shape, [n[0], m[0]], false, false);
+    let (above, upper) = body(upper_shape, [n[1], m[1]], true, false);
     let first = (coords.len() / d) as u32;
     coords.extend(above);
     let upper: Vec<u32> = upper.iter().map(|n| n + first).collect();
 
     let mut data = GlobalData::new(d, d, coords)?;
-    let solid = SolidPlugin::new(shape, LinearElastic);
-    let kernels = [solid.name().to_string(), "von_mises".to_string()];
-    let kernels = kernels.each_ref().map(String::as_str);
-    let block = data.add_block("block", shape.num_nodes(), &lower, &kernels)?;
-    let punch = data.add_block("round", shape.num_nodes(), &upper, &kernels)?;
     let mut plugins = PluginManager::new();
-    plugins.add(solid)?.add(VonMisesPlugin)?;
+    let mut add = |name: &str, shape: Shape, conn: &[u32]| {
+        let solid = SolidPlugin::new(shape, LinearElastic);
+        let kernels = [solid.name(), "von_mises"];
+        data.add_block(name, shape.num_nodes(), conn, &kernels)
+    };
+    let block = add("block", lower_shape, &lower)?;
+    let punch = add("round", upper_shape, &upper)?;
+    plugins.add(SolidPlugin::new(lower_shape, LinearElastic))?;
+    if upper_shape != lower_shape {
+        plugins.add(SolidPlugin::new(upper_shape, LinearElastic))?;
+    }
+    plugins.add(VonMisesPlugin)?;
     plugins.setup(&mut data)?;
     for (range, [young, poisson]) in [(&block, LOWER), (&punch, UPPER)] {
         for (name, v) in [("youngs_modulus", young), ("poisson_ratio", poisson)] {
@@ -213,6 +217,7 @@ fn main() -> Result<()> {
         true => (&curved, &flat),
     };
     let contact = Contact::new(&mut data, slave, master, &fixed, reach(args.press))?;
+    close_gap(&mut data, &contact, first as usize)?;
 
     let ctx = match args.cpu {
         true => None,
@@ -244,8 +249,9 @@ fn main() -> Result<()> {
         ),
     }
     println!(
-        "mesh      : {}, {} elements, {} nodes, {} dofs",
-        shape.name(),
+        "mesh      : block {}, round body {}, {} elements, {} nodes, {} dofs",
+        lower_shape.name(),
+        upper_shape.name(),
         data.num_elements(),
         data.num_nodes(),
         data.num_dofs()

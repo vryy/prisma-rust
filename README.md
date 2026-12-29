@@ -887,13 +887,14 @@ The theory is for undeformed bodies, so a small difference remains on fine meshe
 
 The stick radius lies between the two nodes given. The force `Q` was applied in 4, 4, 2, 2 and 1 steps. The theory is for a flat contact between undeformed bodies; that this one is slightly curved leaves about 2 % on fine meshes. For the sphere the theory itself is approximate, as it neglects friction across the direction of `Q`. In a cycle, the area of the loop of force over displacement and the work of the friction in the contact differ by 2.0 %, 0.3 % and 0.1 % with 4, 8 and 16 steps from 0 to `Q`, because the area is computed with straight lines between the steps.
 
-`examples/ironing.rs` has large strain and large sliding in 3-D: a thin, stiff cylindrical die (half of a tube with radius 3, wall 0.2 and width 5.2) is pressed into a soft slab (9 × 4 × 3) and slides along it, centred on its width. This is the ironing problem of Puso and Laursen (2004), but **elastic constants, distances and how the die is held are from memory, not compared with the paper**; they are at the top of the file. There is no friction unless `--friction <mu>` turns it on. Steps that do not converge are cut into halves. `--shape t3`, `q4` or `q4i` is the same problem in 2-D, a section in plane strain.
+`examples/ironing.rs` has large strain and large sliding in 3-D: a thin, stiff cylindrical die (half of a tube with radius 3, wall 0.2 and width 5.2) is pressed into a soft slab (9 × 4 × 3) and slides along it, centred on its width. This is the ironing problem of Puso and Laursen (2004), but **elastic constants, distances and how the die is held are from memory, not compared with the paper**; they are at the top of the file. There is no friction unless `--friction <mu>` turns it on. Steps that do not converge are cut into halves. `--shape t3`, `q4` or `q4i` is the same problem in 2-D, a section in plane strain. `--shape` sets the element of both bodies, `--shape-die` and `--shape-slab` that of one.
 
 ```
 cargo run --release --example ironing -- --friction 0.3 --block mises:E=1,nu=0.3,yield=0.1,H=0.1
 cargo run --release --example ironing -- --die linear:E=2000 --block johnson-cook:A=0.1,B=0.2,n=0.4,C=0.05,rate0=0.1 --speed 1
 cargo run --release --example ironing -- --small-strain --press 0.4
 cargo run --release --example ironing -- --shape t3
+cargo run --release --example ironing -- --shape-die q4i --shape-slab t3
 ```
 
 * **Materials:** `--die` and `--block` take `linear`, `mises` or `johnson-cook` with a list of constants; those left out have defaults, which are not those of any metal. See the top of the file for all of them.
@@ -1157,9 +1158,9 @@ cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylin
 cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
-cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
-cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
-cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --press, --slide, --steps 7 10, --shape, --cpu)
+cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, or --shape-die and --shape-slab, --swap, --f32, --cpu)
+cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, --shape, or --shape-die and --shape-slab, ...)
+cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --press, --slide, --steps 7 10, --shape, or --shape-die and --shape-slab, --cpu)
 cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --shape t3, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
 cargo run --release --example shell -- --problem hemisphere --total-lagrangian  # finite strain, 16x16 (--updated-lagrangian, --yield and --hardening for plasticity, --load, --step, --minres)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above)
@@ -1177,7 +1178,7 @@ Every example takes `--shape`. `t3` is one of its values in all of them but `con
 | `cantilever`, `solver_bench`, `strip_footing` | plane strain |
 | `necking`, `upsetting` | axisymmetric |
 | `snap_back`, `snap_through` | plane stress |
-| `hertz_contact`, `frictional_contact`, `ironing` | plane strain, in place of the problem in 3-D |
+| `hertz_contact`, `frictional_contact`, `ironing` | plane strain, in place of the problem in 3-D. `--shape` is for both bodies, `--shape-die` and `--shape-slab` for one; in the first two the round body and the block |
 | `cahn_hilliard`, `navier_stokes` | 2-D |
 | `beam_crack` (needs `--crack plane`), `l_panel_crack` (default) | plane stress |
 | `shell` (not with `--kirchhoff-love`, which is on NURBS), `cylindrical_roof` | Reissner–Mindlin shell |
