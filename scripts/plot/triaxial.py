@@ -4,6 +4,7 @@
 Usage, from any folder:
 
     python3 scripts/plot/triaxial.py                       # Modified Cam Clay: OCR 1, 2 and 8
+    python3 scripts/plot/triaxial.py --casm                # the same with CASM
     python3 scripts/plot/triaxial.py --mohr-coulomb        # cell pressures 50, 100 and 200 kPa
     python3 scripts/plot/triaxial.py --hardening-soil      # the same, or with --ocr several OCR
     python3 scripts/plot/triaxial.py --drained             # with any material
@@ -43,6 +44,7 @@ def arguments():
     )
     soil = p.add_mutually_exclusive_group()
     soil.add_argument("--mcc", action="store_true", help="Modified Cam Clay, the default")
+    soil.add_argument("--casm", action="store_true", help="Clay And Sand Model")
     soil.add_argument("--mohr-coulomb", action="store_true")
     soil.add_argument("--hardening-soil", action="store_true")
     water = p.add_mutually_exclusive_group()
@@ -50,10 +52,10 @@ def arguments():
     water.add_argument("--drained", action="store_true", help="triaxial tests")
     p.add_argument("--ocr", type=float, nargs="+",
                    help="overconsolidation ratios of the triaxial tests, at most five; default "
-                   "1 2 8 for Modified Cam Clay and 1 for hardening soil")
+                   "1 2 8 for Modified Cam Clay and CASM, 1 for hardening soil")
     p.add_argument("--cell-pressure", type=float, nargs="+",
                    help="kPa, of the triaxial tests, at most five; default 100 for Modified Cam "
-                   "Clay and 50 100 200 for the others. Several OCR need one cell pressure")
+                   "Clay and CASM, 50 100 200 for the others. Several OCR need one cell pressure")
     p.add_argument("--path", type=Path, help="file with a loading path, see examples/paths")
     p.add_argument("--out", type=Path, help="folder for the results and the plot")
     p.add_argument("--format", choices=["png", "pdf", "svg"], default="png")
@@ -62,26 +64,29 @@ def arguments():
                    help="options for the example, such as --m 1.2")
     a = p.parse_args()
     a.soil = ("mohr-coulomb" if a.mohr_coulomb else
-              "hardening-soil" if a.hardening_soil else "mcc")
+              "hardening-soil" if a.hardening_soil else "casm" if a.casm else "mcc")
+    a.critical = a.soil in ("mcc", "casm")  # critical state models
     if a.mohr_coulomb and a.ocr:
-        p.error("--ocr is an option of --mcc and --hardening-soil")
+        p.error("--ocr is an option of --mcc, --casm and --hardening-soil")
     if a.path:
         if a.cell_pressure or len(a.ocr or [1.0]) > 1:
             p.error("--path takes one --ocr and no --cell-pressure")
         a.path = a.path.resolve()
         a.ocr = a.ocr or [1.0]
-    several = a.soil == "mcc" or len(a.ocr or [1.0]) > 1  # OCR, else cell pressures
-    a.ocr = sorted(set(a.ocr or ([1.0, 2.0, 8.0] if a.soil == "mcc" else [1.0])))
+    several = a.critical or len(a.ocr or [1.0]) > 1  # OCR, else cell pressures
+    a.ocr = sorted(set(a.ocr or ([1.0, 2.0, 8.0] if a.critical else [1.0])))
     a.cell_pressure = sorted(set(a.cell_pressure or ([100] if several else [50, 100, 200])))
     if len(a.ocr) > 1 and len(a.cell_pressure) > 1:
-        if a.soil != "mcc" or "--ocr" in sys.argv:
+        if not a.critical or "--ocr" in sys.argv:
             p.error("several --ocr need one --cell-pressure")
         a.ocr = [1.0]
     if max(len(a.ocr), len(a.cell_pressure)) > len(COLOURS):
         p.error(f"at most {len(COLOURS)} triaxial tests")
     if a.no_run and a.example:
         p.error("--no-run takes no options for the example")
-    for name in ("--mcc", "--mohr-coulomb", "--hardening-soil", "--undrained", "--drained", "--ocr", "--cell-pressure", "--path", "--out", "--triaxial",
+    if "--rowe" in a.example and not a.path:
+        p.error("--rowe has no oedometer test, which this script also runs")
+    for name in ("--mcc", "--casm", "--mohr-coulomb", "--hardening-soil", "--undrained", "--drained", "--ocr", "--cell-pressure", "--path", "--out", "--triaxial",
                  "--oedometer"):
         if name in a.example:
             p.error(f"{name} is set by this script and cannot follow --")
@@ -128,6 +133,25 @@ def failure_line(log):
         sys.exit(f"{log} does not give the failure line; run without --no-run")
     m, k = float(m[1]), float(k[1]) if k else 0.0
     return m, k, float(m2[1]) if m2 else m, float(k2[1]) if k2 else k
+
+
+def yield_surface(log, soil, m):
+    """q over p on the yield surface of a critical state model for its size pc, as (p, q)."""
+    if soil == "mcc":
+        height = lambda p, pc: m * math.sqrt(max(p * (pc - p), 0))
+    else:
+        text = log.read_text() if log.exists() else ""
+        shape = re.search(r"^soil .*\bn = (\d[\d.eE+-]*), r = (\d[\d.eE+-]*)", text, re.MULTILINE)
+        if not shape:
+            sys.exit(f"{log} does not give n and r; run without --no-run")
+        n, r = float(shape[1]), float(shape[2])
+        height = lambda p, pc: m * p * (math.log(pc / p) / math.log(r)) ** (1 / n) if p else 0
+
+    def curve(pc):
+        p = [0.5 * pc * (1 - math.cos(math.pi * i / 400)) for i in range(401)]
+        return p, [height(p, pc) for p in p]
+
+    return curve
 
 
 def style(plt):
@@ -228,9 +252,9 @@ def plot(plt, triaxial, oedometer, failure, names, limits, path):
     finish(fig, limits, title, path)
 
 
-def plot_pq(plt, triaxial, oedometer, failure, names, sizes, limits, path):
-    """Stress paths with the failure line. `sizes` are the preconsolidation pressures at the start,
-    for the yield surfaces of Modified Cam Clay; None for the other materials."""
+def plot_pq(plt, triaxial, oedometer, failure, names, surfaces, limits, path):
+    """Stress paths with the failure line. `surfaces` are the yield surfaces at the start of the
+    critical state models; None for the other materials."""
     fig, (left, right) = plt.subplots(1, 2, figsize=(11, 5.9))
 
     # axes first: the yield surface of strongly overconsolidated clay is much larger than the paths
@@ -240,15 +264,13 @@ def plot_pq(plt, triaxial, oedometer, failure, names, sizes, limits, path):
     q_max = 1.15 * max(m * p_max / 1.12 + k, *(v for t in triaxial.values()
                                                  for v in t["q_exact"] + t["q_kpa"]))
     left.plot([0, 2 * p_max], [k, 2 * m * p_max + k], "--", color=INK, lw=1.2, label=line)
-    for (name, t), pc, colour in zip(triaxial.items(), sizes or [None] * len(triaxial), COLOURS):
-        if pc:
-            p = [0.5 * pc * (1 - math.cos(math.pi * i / 400)) for i in range(401)]
-            left.plot(p, [m * math.sqrt(max(p * (pc - p), 0)) for p in p], ":", color=colour,
-                      lw=1.5)
+    for (name, t), surface, colour in zip(triaxial.items(), surfaces or [None] * len(triaxial), COLOURS):
+        if surface:
+            left.plot(*surface, ":", color=colour, lw=1.5)
         every = max(1, len(t["p_kpa"]) // 20)
         compare(left, (t["p_exact"], t["q_exact"]), (t["p_kpa"], t["q_kpa"]), colour, every,
                 name)
-    if sizes:
+    if surfaces:
         left.plot([], [], ":", color=MUTED, lw=1.5, label="yield surface at the start")
     left.set(title=f"{kind} triaxial test", xlabel="p, kPa", ylabel="q, kPa",
              xlim=(0, p_max), ylim=(0, q_max))
@@ -276,7 +298,7 @@ def plot_pq(plt, triaxial, oedometer, failure, names, sizes, limits, path):
     finish(fig, limits, title + ": stress paths", path)
 
 
-def plot_path(plt, t, failure, pc, names, limits, path):
+def plot_path(plt, t, failure, surface, names, limits, path):
     """The test along a path: stress, strain, pressure of the water and volume."""
     title, line, kind = names
     m, k, m2, k2 = failure
@@ -294,9 +316,8 @@ def plot_path(plt, t, failure, pc, names, limits, path):
     if q_low < 0:
         plane.plot([0, 2 * p_max], [-k2, -2 * m2 * p_max - k2], "--", color=MUTED, lw=1.2,
                    label="the same in extension")
-    if pc:
-        p = [0.5 * pc * (1 - math.cos(math.pi * i / 400)) for i in range(401)]
-        q = [m * math.sqrt(max(p * (pc - p), 0)) for p in p]
+    if surface:
+        p, q = surface
         for sign in (1, -1) if q_low < 0 else (1,):
             plane.plot(p, [sign * q for q in q], ":", color=MUTED, lw=1.5,
                        label="yield surface at the start" if sign > 0 else None)
@@ -335,8 +356,8 @@ def main():
         return [any(text in log for log in logs)
                 for text in ("ends      : rough", "leaves through both ends")]
 
-    line = "critical state line, q = M p" if a.soil == "mcc" else "failure line, q = M p + k"
-    material = {"mcc": "Modified Cam Clay", "mohr-coulomb": "Mohr-Coulomb",
+    line = "critical state line, q = M p" if a.critical else "failure line, q = M p + k"
+    material = {"mcc": "Modified Cam Clay", "casm": "CASM", "mohr-coulomb": "Mohr-Coulomb",
                 "hardening-soil": "Hardening soil"}[a.soil]
     if a.path:
         if not a.no_run:
@@ -345,12 +366,13 @@ def main():
                         *a.example])
         t = read(a.out / "path" / "path.csv")
         failure = failure_line(a.out / "run.log")
-        m, p, q = failure[0], t["p_kpa"][0], t["q_kpa"][0]
-        pc = a.ocr[0] * (p + q * q / (m * m * p)) if a.soil == "mcc" else None
+        surface = None
+        if a.critical:
+            surface = yield_surface(a.out / "run.log", a.soil, failure[0])(t["pc_exact"][0])
         ocr = "" if a.mohr_coulomb else f", OCR {a.ocr[0]:g}"
         names = (material + ocr, line, "Drained" if a.drained else "Undrained")
         style(plt)
-        plot_path(plt, t, failure, pc, names, limits_of([(a.out / "run.log").read_text()]),
+        plot_path(plt, t, failure, surface, names, limits_of([(a.out / "run.log").read_text()]),
                   a.out / f"path.{a.format}")
         return
 
@@ -358,7 +380,7 @@ def main():
     kind = "Drained" if a.drained else "Undrained"
     names = (material, line, kind)
     history = lambda o: [] if a.mohr_coulomb else ["--ocr", f"{o:g}"]
-    if len(a.ocr) > 1 or (a.soil == "mcc" and len(a.cell_pressure) == 1):
+    if len(a.ocr) > 1 or (a.critical and len(a.cell_pressure) == 1):
         p0 = a.cell_pressure[0]
         tests = [(f"OCR {o:g}", a.out / f"ocr_{o:g}", [*history(o), "--cell-pressure", f"{p0:g}"])
                  for o in a.ocr]
@@ -376,17 +398,17 @@ def main():
     # with --triaxial or --oedometer alone the example still uses a subfolder for each test
     triaxial = {name: read(f / "triaxial" / "triaxial.csv") for name, f, _ in tests}
     oedometer = read(a.out / "oedometer" / "oedometer.csv")
-    sizes = None
-    if a.soil == "mcc":
-        ocr = a.ocr if len(a.ocr) > 1 else a.ocr * len(tests)
-        sizes = [o * t["p_kpa"][0] for o, t in zip(ocr, triaxial.values())]
     logs = [f / "run.log" for _, f, _ in tests]
     failure = failure_line(logs[0])
+    surfaces = None
+    if a.critical:
+        surface = yield_surface(logs[0], a.soil, failure[0])
+        surfaces = [surface(t["pc_exact"][0]) for t in triaxial.values()]
     logs = [log.read_text() for log in [*logs, a.out / "run.log"] if log.exists()]
     limits = limits_of(logs)
     style(plt)
     plot(plt, triaxial, oedometer, failure, names, limits, a.out / f"triaxial.{a.format}")
-    plot_pq(plt, triaxial, oedometer, failure, names, sizes, limits,
+    plot_pq(plt, triaxial, oedometer, failure, names, surfaces, limits,
             a.out / f"triaxial_pq.{a.format}")
 
 

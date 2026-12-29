@@ -107,6 +107,7 @@ pub mod elements {
 }
 
 pub mod materials {
+    pub mod casm;
     pub mod gurson;
     pub mod hardening_soil;
     pub mod linear_elastic;
@@ -118,6 +119,7 @@ pub mod materials {
     pub mod pull_back;
     pub mod st_venant_kirchhoff;
     pub mod viscosity;
+    pub use casm::{Casm, CasmFlow, CasmParameters};
     pub use gurson::{Gtn, GtnParameters};
     pub use hardening_soil::{FiniteHardeningSoil, HardeningSoil, HardeningSoilParameters};
     pub use linear_elastic::LinearElastic;
