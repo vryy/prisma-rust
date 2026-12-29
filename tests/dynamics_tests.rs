@@ -1,8 +1,8 @@
 use prisma::dynamics::DynamicsStepStats;
 use prisma::model::Increments;
 use prisma::{
-    Dynamics, DynamicsMethod, DynamicsOptions, DynamicsStats, Newmark, Result, StepProcedure, cpu,
-    io, names, newton::NewtonOptions,
+    Dynamics, DynamicsMethod, DynamicsOptions, DynamicsStats, LoadHistory, Newmark, Result,
+    StepProcedure, cpu, io, names, newton::NewtonOptions,
 };
 
 const DECK: &str = include_str!("../examples/decks/dynamics.inp");
@@ -585,5 +585,41 @@ fn results_of_each_step_are_up_to_date() {
                 .unwrap();
             assert!(last > 0.0);
         }
+    }
+}
+
+/// A load that acts at once: `u = F / k (1 - cos(w t))`, and `a = F / m` at the start.
+#[test]
+fn sudden_load_swings_to_twice_the_static_displacement() {
+    let (deck, stiffness, omega) = oscillator();
+    let period = 2.2 * std::f64::consts::TAU / omega;
+    for method in [DynamicsMethod::Implicit, DynamicsMethod::Explicit] {
+        let mut a = io::abaqus::parse(&deck).unwrap().build().unwrap();
+        let options = DynamicsOptions {
+            method,
+            increments: equal_steps(period, 400),
+            load: LoadHistory::Step,
+            newton: NewtonOptions {
+                tol: 1e-8,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let u = 100.0 / stiffness;
+        let mut most = 0.0f64;
+        Dynamics::new(&mut a.data, &a.plugins, &a.mass, &a.prescribed)
+            .unwrap()
+            .solve_with_state(&options, |state| {
+                let data = state.data();
+                let load: f64 = data.field(names::EXTERNAL_FORCE)?.data.iter().sum();
+                assert!((load - 100.0).abs() < 1e-12);
+                let fe = data.field(names::DISPLACEMENT)?.data[3];
+                let exact = u * (1.0 - (omega * state.stats.time).cos());
+                assert!((fe - exact).abs() < 2e-3 * u, "{method:?} {fe} {exact}");
+                most = most.max(fe);
+                Ok(())
+            })
+            .unwrap();
+        assert!((most / u - 2.0).abs() < 1e-3, "{method:?} {most}");
     }
 }

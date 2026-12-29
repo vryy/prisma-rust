@@ -4,13 +4,13 @@
 //!
 //! A solve starts from the fields `displacement` and `velocity`, which are zero unless they
 //! are set before: the body is at rest in its undeformed shape. The acceleration at the start
-//! is no input. It follows from the equation of motion, `M a = f(0) - f_int(u)`, and is zero
-//! for a body at rest.
+//! is no input. It follows from the equation of motion, `M a = f(0) - f_int(u)`.
 //!
-//! The load and the prescribed displacements grow linearly from zero at the start to their
-//! full value at the end of the time. So nothing jumps at the start but the velocity of
-//! moving supports and the rate of the load, and the body swings about the static solution.
-//! A second solve goes on from the end of the first, but again with no load at its start.
+//! [`LoadHistory`] says how the load acts from there on. By default it grows linearly from
+//! zero to its full value at the end of the time, so that a body at rest starts without
+//! acceleration. With [`LoadHistory::Step`] all of it acts from the start. Prescribed
+//! displacements always grow linearly from zero. A second solve goes on from the end of the
+//! first, but its load has the same history again.
 
 use crate::amg::{Amg, AmgOptions};
 use crate::constitutive::COMMIT_STATE;
@@ -33,6 +33,28 @@ pub enum DynamicsMethod {
     /// [`Newmark`]'s method with Newton equilibrium iterations.
     #[default]
     Implicit,
+}
+
+/// How the external force acts over the time of a solve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LoadHistory {
+    /// It grows linearly from zero to its full value at the end. The body swings about the
+    /// static solution of the current load, the less the slower the load grows.
+    #[default]
+    Ramp,
+    /// All of it acts from the start and stays, like gravity on a body that is let go. A
+    /// linear structure swings between its state at rest and twice the static solution.
+    Step,
+}
+
+impl LoadHistory {
+    /// The part of the load that acts at `time`.
+    pub fn factor(self, time: f64, period: f64) -> f64 {
+        match self {
+            Self::Ramp => (time / period).clamp(0.0, 1.0),
+            Self::Step => 1.0,
+        }
+    }
 }
 
 /// Parameters of Newmark's method, for the step from `u, v, a` to `u', v', a'`:
@@ -98,6 +120,8 @@ pub struct DynamicsOptions {
     pub method: DynamicsMethod,
     /// Initial, total, minimum and maximum time increments.
     pub increments: Increments,
+    /// How the external force acts over this time.
+    pub load: LoadHistory,
     /// Newton settings for implicit steps. Here `tol` is relative to the largest of the
     /// applied, internal and inertia forces. A full step is also the last one if it
     /// changes the displacement by at most `dx_tol` of the increment; 0 stands for `tol`.
@@ -121,6 +145,7 @@ impl Default for DynamicsOptions {
                 min: 1e-6,
                 max: 0.1,
             },
+            load: LoadHistory::default(),
             newton: NewtonOptions::default(),
             newmark: Newmark::default(),
             critical_dt_safety_factor: 0.9,
@@ -241,6 +266,8 @@ pub struct Dynamics<'a, 'g> {
     mass: &'a [f64],
     prescribed: Vec<(usize, f64)>,
     gpu: Option<&'g GpuAssembler<'g>>,
+    /// That of the options.
+    load: LoadHistory,
 }
 
 impl<'a, 'g> Dynamics<'a, 'g> {
@@ -293,6 +320,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
             mass,
             prescribed: prescribed.to_vec(),
             gpu: None,
+            load: LoadHistory::default(),
         })
     }
 
@@ -302,8 +330,8 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         self
     }
 
-    /// Advance a linearly ramped load and prescribed displacement to the end
-    /// of `options.increments.period`.
+    /// Advance to the end of `options.increments.period`, under the external force with the
+    /// history `options.load` and prescribed displacements that grow linearly.
     pub fn solve(&mut self, options: &DynamicsOptions) -> Result<DynamicsStats> {
         self.solve_with(options, |_, _, _| Ok(()))
     }
@@ -356,6 +384,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         mut monitor: impl FnMut(&mut DynamicsState) -> Result<()>,
     ) -> Result<DynamicsStats> {
         validate_options(options)?;
+        self.load = options.load;
         let force = self.data.field(names::EXTERNAL_FORCE)?.data.clone();
         if force.iter().any(|v| !v.is_finite()) {
             return Err(Error::Solver(
@@ -548,12 +577,15 @@ impl<'a, 'g> Dynamics<'a, 'g> {
 
     /// `M a = f(0) - f_int(u)`. Returns the norm of the internal force.
     fn initial_acceleration(&mut self, force: &[f64], period: f64) -> Result<f64> {
-        // there is no load at the start, so the residual is the internal force
         self.set_load(force, 0.0, period)?;
         let assembled = self.assemble();
         self.set_load(force, period, period)?;
-        let (_, internal) = assembled?;
-        let mut acceleration = self.acceleration_from_residual(&internal);
+        let (_, residual) = assembled?;
+        let factor = self.load.factor(0.0, period);
+        let internal: Vec<f64> = (residual.iter().zip(force))
+            .map(|(r, f)| r + factor * f)
+            .collect();
+        let mut acceleration = self.acceleration_from_residual(&residual);
         self.zero_constrained_acceleration(&mut acceleration);
         self.data.field_mut("acceleration")?.data = acceleration;
         Ok(norm(&internal))
@@ -699,7 +731,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
     }
 
     fn set_load(&mut self, force: &[f64], time: f64, period: f64) -> Result<()> {
-        let scale = (time / period).clamp(0.0, 1.0);
+        let scale = self.load.factor(time, period);
         self.data
             .field_mut(names::EXTERNAL_FORCE)?
             .data

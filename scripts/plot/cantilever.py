@@ -14,8 +14,8 @@ Usage, from any folder:
 Without --shape after --, the example runs with --shape h20. --beta and --gamma go only to
 --newmark, so that both methods can be plotted with them.
 
-At t = 0 the beam is at rest in its undeformed shape without load. The load then grows in
-proportion to time.
+At t = 0 the beam is at rest in its undeformed shape. Its weight acts at once, a load at the tip
+(--load tip) grows in proportion to time; --load-history step or ramp after -- changes that.
 
 Writes cantilever.png with the deflection and the velocity of the tip over time to
 output/cantilever_plot or the folder of --out, next to the results of the runs. The line is the
@@ -110,6 +110,8 @@ def plot(plt, results, path):
     # the solution of beam theory at the finest steps
     fine = max(results.values(), key=lambda r: len(r["time"]))
     end = fine["time"][-1]
+    static = fine["static_deflection"]
+    history = "acts at once" if static[0] == static[-1] else "grows with time"
     # millimetres for the stiff beam under its weight
     large = max(abs(v) for r in results.values() for v in r["deflection"])
     factor, unit = (1e3, "mm") if large < 0.1 else (1, "m")
@@ -137,7 +139,7 @@ def plot(plt, results, path):
                     label=f"{NAMES[method]}, {len(r['time'])} steps")
     axes[0].set(title="Deflection of the tip", ylabel=f"w, {unit}")
     axes[1].set(title="Velocity of the tip", ylabel=f"v, {unit}/s", xlabel="time, s")
-    fig.suptitle("Cantilever from rest, under a load that grows with time", x=0.065, ha="left",
+    fig.suptitle(f"Cantilever from rest, under a load that {history}", x=0.065, ha="left",
                  fontsize=13)
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, loc="upper left", bbox_to_anchor=(0.055, 0.955), ncol=4,

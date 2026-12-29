@@ -48,10 +48,18 @@
 //! `--dynamics` solves the equation of motion with either load and any kinematics.
 //!
 //! **Initial condition.** At `t = 0` the beam is at rest in its undeformed, straight shape:
-//! displacement and velocity are zero. There is no load yet, so the acceleration is zero as
-//! well. The load then grows in proportion to time and is complete at the end, `--t`. The beam
-//! follows it and swings about the static deflection at that load, the more the faster the
-//! load grows: a load that grows over many periods of the beam gives the static solution.
+//! displacement and velocity are zero. The acceleration follows from the load at that time.
+//!
+//! **Load over time**, `--load-history <step | ramp>`:
+//!
+//! * `step`, the default for `--load weight`: all of the load acts from `t = 0` and stays, as
+//!   if supports below the beam were taken away at once. Every free node starts with the
+//!   acceleration of gravity, and the tip swings between zero and about twice the static
+//!   deflection.
+//! * `ramp`, the default for `--load tip`: the load grows from zero in proportion to time and is
+//!   complete at the end, `--t`. The acceleration is zero at the start. The beam follows the
+//!   load and swings about the static deflection of the current load, the less the slower
+//!   the load grows.
 //!
 //! * `--newmark` (default): Newmark's method, implicit, with `--beta` and `--gamma`.
 //!   `--gamma` is 0.5 by default, without damping; up to 1 it damps the swinging, at the cost
@@ -62,7 +70,7 @@
 //! * `--dt`: first and largest time step, by default 1/100 of this period. Steps are cut back
 //!   where Newton's method fails or, with `--explicit`, to the stability limit.
 //!
-//! The weight acts as forces at the nodes, computed once by the plugin; the mass is lumped.
+//! The mass is lumped at the nodes, and the weight acts there as mass times gravity.
 //! Small deflections are compared with the exact solution of Euler-Bernoulli beam theory for
 //! this load, a sum over the modes; those in finite strain under `--load tip` only with the
 //! static solution. Linear systems are always solved with SA-AMG-PCG on the CPU. The default
@@ -88,7 +96,7 @@
 //!
 //! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>]`
 //!
-//! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--t <s>] [--dt <s>] [--vtk | --vtk-every <n>] [...]`
+//! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--load-history <step | ramp>] [--t <s>] [--dt <s>] [--vtk | --vtk-every <n>] [...]`
 //!
 //! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
 //! `t3`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
@@ -109,7 +117,7 @@ mod series;
 
 use amg_pcg::Solver;
 use lagrangian::Strain;
-use prisma::dynamics::{Dynamics, DynamicsMethod, DynamicsOptions, Newmark};
+use prisma::dynamics::{Dynamics, DynamicsMethod, DynamicsOptions, LoadHistory, Newmark};
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{LinearElastic, NeoHookean};
@@ -200,6 +208,8 @@ struct TimeStepping {
     end: Option<f64>,
     dt: Option<f64>,
     vtk: Option<Frames>,
+    /// `--load-history`, if given
+    history: Option<LoadHistory>,
 }
 
 /// Which steps get a VTK file.
@@ -243,6 +253,10 @@ impl TimeStepping {
         };
         Ok(Self {
             vtk,
+            history: value("--load-history").map(|v| match v == 0.0 {
+                true => LoadHistory::Step,
+                false => LoadHistory::Ramp,
+            }),
             method: match explicit {
                 true => DynamicsMethod::Explicit,
                 false => DynamicsMethod::Implicit,
@@ -296,6 +310,11 @@ impl Args {
                     }
                 }
                 "--dynamics" => dynamics = true,
+                "--load-history" => match args.next().as_deref() {
+                    Some("step") => stepping.push((arg, 0.0)),
+                    Some("ramp") => stepping.push((arg, 1.0)),
+                    _ => return bad("--load-history needs step or ramp".into()),
+                },
                 flag if TimeStepping::FLAGS.contains(&flag) => stepping.push((arg, 0.0)),
                 flag if TimeStepping::VALUES.contains(&flag) => {
                     let value = args.next().and_then(|v| v.parse().ok());
@@ -560,8 +579,8 @@ fn elastica(load: Load, k: f64) -> (f64, f64) {
     (y[2], y[3])
 }
 
-/// Small vibrations of a clamped beam by Euler-Bernoulli, under a load that grows from zero in
-/// proportion to time, from rest: `m q'' + m w^2 q = F t / T` for each mode.
+/// Small vibrations of a clamped beam from rest by Euler-Bernoulli: `m q'' + m w^2 q = F(t)`
+/// for each mode, where `F` is constant or grows from zero in proportion to time.
 struct Vibration {
     /// For each mode the angular frequency, and the deflection of the tip under the full load
     /// if it were static.
@@ -596,11 +615,14 @@ impl Vibration {
     fn period(&self) -> f64 {
         std::f64::consts::TAU / self.modes[0].0
     }
-    /// Deflection and velocity of the tip at `t`, with the full load at `end`.
-    fn tip(&self, t: f64, end: f64) -> (f64, f64) {
+    /// Deflection and velocity of the tip at `t`; a growing load is complete at `end`.
+    fn tip(&self, history: LoadHistory, t: f64, end: f64) -> (f64, f64) {
         let modes = self.modes.iter().map(|(omega, u)| {
-            let swing = (omega * t).sin() / omega;
-            (u / end * (t - swing), u / end * (1.0 - (omega * t).cos()))
+            let (sin, cos) = (omega * t).sin_cos();
+            match history {
+                LoadHistory::Step => (u * (1.0 - cos), u * omega * sin),
+                LoadHistory::Ramp => (u / end * (t - sin / omega), u / end * (1.0 - cos)),
+            }
         });
         modes.fold((0.0, 0.0), |sum, m| (sum.0 + m.0, sum.1 + m.1))
     }
@@ -850,21 +872,7 @@ fn lumped_mass(data: &GlobalData, element: Element) -> Result<Vec<f64>> {
 }
 
 impl Beam<'_> {
-    /// The full load as forces at the nodes, which `Dynamics` can let grow. The weight is a
-    /// dead load on the undeformed beam, so its forces do not change with the deformation.
-    fn full_load_at_nodes(&self, data: &mut GlobalData) -> Result<()> {
-        self.set_load(data, self.full())?;
-        if self.load == Load::Weight {
-            // the undeformed beam has no other forces
-            self.asm.assemble();
-            let force = self.asm.download_residual()?.iter().map(|r| -r).collect();
-            data.field_mut(names::EXTERNAL_FORCE)?.data = force;
-            self.set_load(data, 0.0)?;
-        }
-        Ok(())
-    }
-
-    /// From rest at `t = 0`, with a load that grows in proportion to time.
+    /// From rest at `t = 0`.
     fn solve_dynamics(
         &self,
         data: &mut GlobalData,
@@ -892,21 +900,44 @@ impl Beam<'_> {
                 }
             })
             .collect();
+        let history = stepping.history.unwrap_or(match self.load {
+            Load::Weight => LoadHistory::Step,
+            Load::Tip => LoadHistory::Ramp,
+        });
         let static_at = |t: f64| {
-            let x = 100.0 * t / end;
+            let x = 100.0 * history.factor(t, end);
             let i = (x as usize).min(99);
             statics[i] + (x - i as f64) * (statics[i + 1] - statics[i])
         };
 
         let mass = lumped_mass(data, element)?;
-        self.full_load_at_nodes(data)?;
+        let up = data.dim - 1;
+        match self.load {
+            Load::Tip => self.set_load(data, self.full())?,
+            // Mass times gravity at the nodes, without the plugin, whose `gravity` stays 0. So
+            // the forces agree with the lumped mass, and in free fall no node would move
+            // relative to another.
+            Load::Weight => {
+                let dim = data.dim;
+                let force = &mut data.field_mut(names::EXTERNAL_FORCE)?.data;
+                for (dof, m) in mass.iter().enumerate().filter(|m| m.0 % dim == up) {
+                    force[dof] = -GRAVITY * m;
+                }
+            }
+        }
         let mut series = match stepping.vtk {
             None => None,
             Some(frames) => {
                 let mut series = Series::from_args("cantilever")?;
-                // at rest, without load
+                // at rest, with the load and the acceleration of this time
                 let mut start = data.clone();
-                start.field_mut(names::EXTERNAL_FORCE)?.fill(0.0);
+                let factor = history.factor(0.0, end);
+                let force = &mut start.field_mut(names::EXTERNAL_FORCE)?.data;
+                force.iter_mut().for_each(|f| *f *= factor);
+                let mut acceleration: Vec<f64> =
+                    force.iter().zip(&mass).map(|(f, m)| f / m).collect();
+                self.bc.iter().for_each(|b| acceleration[b.0] = 0.0);
+                start.field_mut("acceleration")?.data = acceleration;
                 series.write(&start, 0.0)?;
                 Some((series, frames))
             }
@@ -916,9 +947,14 @@ impl Beam<'_> {
             results.push("von_mises");
         }
         println!(
-            "\nstart   : at rest in the undeformed shape, displacement and velocity 0. No load at \
-             t = 0,\n          so the acceleration is 0 too. The load grows in proportion to time \
-             until t = {end:.4e} s"
+            "\nstart   : at rest in the undeformed shape, displacement and velocity 0\n\
+             history : {}",
+            match history {
+                LoadHistory::Step => "step, the full load acts from t = 0 on".to_string(),
+                LoadHistory::Ramp => format!(
+                    "ramp, the load grows from 0 in proportion to time until t = {end:.4e} s"
+                ),
+            }
         );
         println!(
             "time    : steps of at most {dt:.3e} s; first bending mode of the beam {:.4e} s",
@@ -976,7 +1012,6 @@ impl Beam<'_> {
             "time,deflection,velocity,beam_deflection,beam_velocity,static_deflection"
         )
         .map_err(io)?;
-        let up = data.dim - 1;
         let tip: Vec<(usize, f64)> = (self.tip.iter())
             .map(|&(n, share)| (data.dof(n, up), share))
             .collect();
@@ -987,6 +1022,7 @@ impl Beam<'_> {
         let options = DynamicsOptions {
             method: stepping.method,
             newmark: stepping.newmark,
+            load: history,
             increments: Increments {
                 initial: dt,
                 period: end,
@@ -1019,7 +1055,7 @@ impl Beam<'_> {
                 }
                 let field = |name| state.data().field(name).map(|f| mean(&f.data));
                 let (w, v) = (field(names::DISPLACEMENT)?, field("velocity")?);
-                let (beam_w, beam_v) = vibration.tip(t, end);
+                let (beam_w, beam_v) = vibration.tip(history, t, end);
                 difference = difference.max((w - beam_w).abs());
                 largest = largest.max(beam_w.abs());
                 let beam = match small {
