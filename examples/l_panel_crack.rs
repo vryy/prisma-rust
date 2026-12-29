@@ -59,6 +59,12 @@
 //! not lower the residual; each shortening is a backtrack. `--no-line-search` turns it
 //! off, and `--verbose` prints every iteration.
 //!
+//! The line search cannot help where there is no equilibrium close by: the panel can snap
+//! while the crack passes an element, above all a square of which it cuts off a flat
+//! corner. If Newton's method fails, the load step is repeated from its start with half
+//! the size, down to 1/64 of `--step`. The crack may then enter the next element already
+//! at 95 % of the strength. The summary has the number of both.
+//!
 //! # Crack tracking
 //!
 //! The elements do not decide where a crack goes. `Path` does, on the host, for both
@@ -296,6 +302,7 @@ fn triangles(h: f64) -> (Vec<f64>, Vec<u32>) {
 }
 
 /// One element of the crack, from where it enters to where it leaves.
+#[derive(Clone)]
 struct Segment {
     elem: usize,
     from: P2,
@@ -309,7 +316,12 @@ impl Segment {
     }
 }
 
+/// Part of the strength at which the crack enters an element after Newton's method has
+/// failed.
+const EARLY: f64 = 0.95;
+
 /// The crack path, which grows element by element.
+#[derive(Clone)]
 struct Path {
     segments: Vec<Segment>,
     /// The element the crack enters next, and where. `None` after the crack has
@@ -471,8 +483,8 @@ impl Path {
         Ok(rotated(full * (1.0 - (-self.grown() / RADIUS).exp())))
     }
 
-    /// Let the crack enter the next element if the stress is high enough.
-    fn grow(&mut self, data: &mut GlobalData, shear: f64) -> Result<bool> {
+    /// Let the crack enter the next element if the traction there is above `strength`.
+    fn grow(&mut self, data: &mut GlobalData, shear: f64, strength: f64) -> Result<bool> {
         let Some((e, from)) = self.next else {
             return Ok(false);
         };
@@ -493,7 +505,7 @@ impl Path {
         let s = data.field("stress")?.entity(e);
         let t = [s[0] * n[0] + s[3] * n[1], s[3] * n[0] + s[1] * n[1]];
         let (tn, ts) = (dot(t, n), dot(t, direction));
-        if tn.max(0.0).hypot(ts / shear) <= STRENGTH {
+        if tn.max(0.0).hypot(ts / shear) <= strength {
             return Ok(false);
         }
         insert(data, shape(data, e), e, &from, &n)?;
@@ -661,32 +673,53 @@ fn main() -> Result<()> {
     let mut x = vec![0.0; panel.data.num_dofs()];
     let mut before = x.clone();
     let (mut work, mut last_force, mut peak) = (0.0, 0.0, (0.0, 0.0));
-    let mut newton = 0;
+    let (mut newton, mut step, mut halved, mut early) = (0, 0, 0, 0);
+    let (mut last_u, mut last_du, mut size) = (0.0, 0.0, args.step);
     let steps = (args.end / args.step - 1e-9).ceil() as usize;
     let frames = steps.div_ceil(20);
+    let mut searched = 0;
     println!("\n   step   u [mm]   force [N]  crack [mm]  elements  Newton  GMRES  backtracks");
-    for step in 1..=steps {
-        let u = (step as f64 * args.step).min(args.end);
-        let du = u - x[load];
+    while last_u < args.end - 1e-9 {
+        // the steps end at multiples of the given one, also after smaller ones
+        let done = (last_u / args.step + 1e-6).floor() as usize;
+        let next = ((done + 1) as f64 * args.step).min(args.end);
+        let whole = last_u + size > next - 1e-9;
+        let u = if whole { next } else { last_u + size };
+        let du = u - last_u;
+        let saved = (panel.data.clone(), path.clone(), x.clone());
         // start from the last state, moved on as in the step before
-        let last_du = x[load] - before[load];
         let scale = if last_du > 0.0 { du / last_du } else { 0.0 };
-        let start = x.clone();
         (x.iter_mut().zip(&before)).for_each(|(x, b)| *x += scale * (*x - b));
         x[load] = u;
-        before = start;
 
         let (mut its, mut lin) = (0, 0);
-        let searched = panel.search.backtracks;
-        loop {
-            let mut stats = NewtonStats::default();
-            panel.equilibrium(&mut x, &mut stats)?;
-            its += stats.iterations;
-            lin += stats.linear_iterations;
-            if !path.grow(&mut panel.data, args.shear)? {
-                break;
+        let mut solve = || -> Result<()> {
+            loop {
+                let mut stats = NewtonStats::default();
+                panel.equilibrium(&mut x, &mut stats)?;
+                its += stats.iterations;
+                lin += stats.linear_iterations;
+                if !path.grow(&mut panel.data, args.shear, STRENGTH)? {
+                    return Ok(());
+                }
             }
+        };
+        if let Err(error) = solve() {
+            // again from the last state with half the step, and the next element cracked
+            // if it was about to
+            (panel.data, path, x) = saved;
+            early += usize::from(path.grow(&mut panel.data, args.shear, EARLY * STRENGTH)?);
+            size = 0.5 * du;
+            halved += 1;
+            if size < args.step / 64.0 {
+                println!("stopped at u = {last_u:.4} mm");
+                return Err(error);
+            }
+            continue;
         }
+        size = (2.0 * size).min(args.step);
+        before = saved.2;
+        (last_u, last_du) = (u, du);
         commit(&mut panel.data)?;
         newton += its;
         let force = panel.force;
@@ -697,11 +730,17 @@ fn main() -> Result<()> {
         }
         let length = path.length();
         writeln!(csv, "{u},{force},{length},{its},{lin}").map_err(io_error)?;
+        if !whole {
+            continue;
+        }
+        let backtracks = panel.search.backtracks - searched;
+        searched = panel.search.backtracks;
+        step += 1;
         if step % frames == 0 || step == steps {
             println!(
                 "{step:7}  {u:7.4}  {force:10.1}  {length:10.1}  {:8}  {its:6}  {lin:5}  {:10}",
                 path.segments.len(),
-                panel.search.backtracks - searched
+                backtracks
             );
             let frame = step.div_ceil(frames);
             let file = |name: &str| dir.join(format!("{name}_{frame:03}.vtk"));
@@ -766,7 +805,10 @@ fn main() -> Result<()> {
             100.0 * (crack / taken - 1.0)
         ),
     );
-    line("load steps", format!("{steps:10}"));
+    line(
+        "load steps",
+        format!("{steps:10}      halved {halved} times, crack let in early {early} times"),
+    );
     line(
         "Newton iterations",
         format!(
