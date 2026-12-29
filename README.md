@@ -554,7 +554,13 @@ implicit_gradient::interpolate(&mut data)?;                                   //
 * **Increments** now matter more than the mesh: with 100, 200 and 400 (8 cells) the force at 10.50 mm, where it falls steeply, is 30.0, 35.3 and 37.7 kN. That is a shift of the fracture by 0.1 to 0.2 mm.
 * **The tail** still depends on the mesh a little: with `--length 1` the force at 14 mm is 11.7, 10.7 and 10.4 kN with 5, 8 and 10 cells.
 * **Small strain:** the run now follows the fracture to the end, at 23.4 mm, where the local model stops.
-* **Plot:** `python3 scripts/plot/necking.py <folder> ...` draws the forces of several runs.
+* **Plot:** `scripts/plot/necking.py` runs the local and the nonlocal model on these meshes and plots force against elongation (needs matplotlib):
+
+```
+python3 scripts/plot/necking.py                       # all meshes of the table, about an hour; output/necking_plot/necking.png
+python3 scripts/plot/necking.py --cells 5 8 10        # a few minutes
+python3 scripts/plot/necking.py --compare a b         # plot existing results of the example
+```
 
 ### Tearing of a sheet with a hole
 

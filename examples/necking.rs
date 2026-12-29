@@ -71,13 +71,9 @@
 //! not depend on the mesh. The size of the increments shifts the fracture a little, too.
 //!
 //! With `--length 0.5` the height of the elements no longer matters, if the row in the middle is
-//! not higher than about half of the length. Compare
-//!
-//! ```text
-//! necking -- --gtn --cells 5 --out output/local-5                  and --cells 8, 10, 16, 20
-//! necking -- --gtn --length 0.5 --cells 5 --out output/length-5    and --cells 8, 10, 16, 20
-//! python3 scripts/plot/necking.py output/local-* output/length-* --out mesh.png
-//! ```
+//! not higher than about half of the length.
+//! `python3 scripts/plot/necking.py --cells 5 8 10` runs both versions on several meshes and plots
+//! force against elongation; `--compare <folders>` plots runs that are there already.
 //!
 //! The run ends when the bar is broken, at the prescribed elongation, or when also tiny
 //! increments fail. In small strain the last is usual during the fracture itself, probably
