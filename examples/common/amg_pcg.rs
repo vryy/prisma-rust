@@ -32,8 +32,9 @@ pub struct Solver<'a> {
 /// Level of fill of the incomplete LU.
 const FILL: usize = 2;
 
-#[derive(Default)]
 struct Ilu {
+    /// [`FILL`], or `usize::MAX` for the complete factors.
+    fill: usize,
     pattern: Option<IluPattern>,
     solves: usize,
     failed: usize,
@@ -83,9 +84,25 @@ impl<'a> Solver<'a> {
     pub fn gmres(ilu: bool, num_bc: usize) -> Self {
         Self {
             gmres: true,
-            ilu: ilu.then(Ilu::default),
+            ilu: ilu.then_some(Ilu {
+                fill: FILL,
+                pattern: None,
+                solves: 0,
+                failed: 0,
+                iterations: 0,
+                seconds: 0.0,
+            }),
             ..Self::new(None, num_bc)
         }
+    }
+    /// Keep all of the fill, which makes the incomplete LU a direct solver: for nearly
+    /// singular systems with pore water. For small meshes, above all in 2-D.
+    #[allow(dead_code)]
+    pub fn complete(mut self) -> Self {
+        if let Some(ilu) = &mut self.ilu {
+            ilu.fill = usize::MAX;
+        }
+        self
     }
     fn method(&self) -> &'static str {
         if self.gmres { "GMRES" } else { "CG" }
@@ -170,7 +187,8 @@ impl<'a> Solver<'a> {
         let ilu = self.ilu.as_mut()?;
         let t = Instant::now();
         let block = data.ndof_per_node;
-        let pattern = (ilu.pattern).get_or_insert_with(|| IluPattern::new(&k.pattern, block, FILL));
+        let pattern =
+            (ilu.pattern).get_or_insert_with(|| IluPattern::new(&k.pattern, block, ilu.fill));
         let result = BlockIlu::new(pattern, k)
             .and_then(|mut m| solver::gmres_with(k, rhs, du, &mut m, rtol, 500));
         ilu.solves += 1;
@@ -198,8 +216,12 @@ impl<'a> Solver<'a> {
         let n = &self.totals;
         if let Some(ilu) = &self.ilu {
             let solved = ilu.solves - ilu.failed;
+            let name = match ilu.fill {
+                usize::MAX => "LU    ".to_string(),
+                fill => format!("ILU({fill})"),
+            };
             println!(
-                "ILU({FILL})  : {} linear solves, {} GMRES iterations ({:.0} per solve), {:.2} s; {} failed",
+                "{name}  : {} linear solves, {} GMRES iterations ({:.0} per solve), {:.2} s; {} failed",
                 ilu.solves,
                 ilu.iterations,
                 ilu.iterations as f64 / solved.max(1) as f64,
