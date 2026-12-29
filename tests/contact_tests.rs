@@ -5,7 +5,7 @@ use prisma::contact::{
 };
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::materials::{IsotropicHardening, LinearElastic, MetalPlasticity};
+use prisma::materials::{IsotropicHardening, LinearElastic, MetalPlasticity, NeoHookean};
 use prisma::statics::LineSearch;
 use prisma::*;
 
@@ -1081,4 +1081,149 @@ fn surfaces_may_start_apart() {
     check_conditions(&c, &m.data, 10.0);
     let (a, b) = (c.force()[1], near.force()[1]);
     assert!(a.abs() > 1.0 && (a / b - 1.0).abs() < 1e-7, "{a} {b}");
+}
+
+/// Two blocks, the upper one with a bent face, are pressed together with friction, once at
+/// rest and once while both turn by 20 degrees in the same increment. The state relative to
+/// the blocks must be the same: neither the rotation of a gap that closes nor the start of
+/// Newton's method, here the turned bodies, counts as slip.
+#[test]
+fn friction_turns_with_the_bodies() {
+    for shape in [Shape::Q4, Shape::H8] {
+        let d = shape.dim();
+        let (mut x, conn) = mesh_gen::box_mesh(shape, [5, 2, 2], [2.0, 1.0, 1.0]);
+        let (mut upper, other) = mesh_gen::box_mesh(shape, [4, 2, 2], [1.6, 1.0, 1.0]);
+        let first = (x.len() / d) as u32;
+        x.chunks_mut(d).for_each(|p| p[0] -= 1.0);
+        for p in upper.chunks_mut(d) {
+            p[0] -= 0.7; // not symmetric, so that there is friction
+            p[d - 1] += 1.0 + 0.05 * p[0] * p[0] * (1.0 - p[d - 1]);
+        }
+        x.extend(upper);
+        let mut data = GlobalData::new(d, d, x.clone()).unwrap();
+        let plugin = SolidPlugin::with_kinematics(shape, TotalLagrangian, NeoHookean::Material);
+        let plugin = plugin.unwrap();
+        let name = plugin.name().to_string();
+        let nen = shape.num_nodes();
+        let below = data.add_block("lower", nen, &conn, &[&name]).unwrap();
+        let other: Vec<u32> = other.iter().map(|n| n + first).collect();
+        let above = data.add_block("upper", nen, &other, &[&name]).unwrap();
+        let mut plugins = PluginManager::new();
+        plugins.add(plugin).unwrap();
+        plugins.setup(&mut data).unwrap();
+        data.field_mut("poisson_ratio").unwrap().fill(NU);
+        data.field_mut("youngs_modulus").unwrap().fill(100.0);
+        let master = Surface::boundary(&data, below, |p| (p[d - 1] - 1.0).abs() < 1e-9).unwrap();
+        let slave =
+            Surface::boundary(&data, above, |p| p[d - 1] > 1.0 - 1e-9 && p[d - 1] < 1.2).unwrap();
+
+        // bottom and top are held, and both turn by `angle` about the origin
+        let turn = |p: &[f64], angle: f64| {
+            let ((s, c), mut q) = (angle.sin_cos(), p.to_vec());
+            (q[0], q[d - 1]) = (c * p[0] - s * p[d - 1], s * p[0] + c * p[d - 1]);
+            q
+        };
+        let grip = |down: f64, angle: f64| -> Vec<(usize, f64)> {
+            let ends = (0..x.len() / d).filter(|n| {
+                let z = x[n * d + d - 1];
+                z.abs() < 1e-9 || (z - 2.0).abs() < 1e-9
+            });
+            ends.flat_map(|n| {
+                let old = &x[n * d..][..d];
+                let mut p = old.to_vec();
+                p[d - 1] -= if p[d - 1] > 1.0 { down } else { 0.0 };
+                let new = turn(&p, angle);
+                (0..d).map(move |i| (n * d + i, new[i] - old[i]))
+            })
+            .collect()
+        };
+        let opts = ContactOptions::default();
+        let mut run = |angle: f64| {
+            data.field_mut(names::DISPLACEMENT).unwrap().fill(0.0);
+            let fixed = grip(0.0, 0.0);
+            let mut c = Contact::new(&mut data, &slave, &master, &fixed, 0.3).unwrap();
+            c = c.friction(0.1);
+            let first = c
+                .solve(&mut data, &plugins, &grip(0.01, 0.0), &opts)
+                .unwrap();
+            let u = &data.field(names::DISPLACEMENT).unwrap().data;
+            let guess: Vec<f64> = (u.chunks(d).zip(x.chunks(d)))
+                .flat_map(|(u, x)| {
+                    let p: Vec<f64> = u.iter().zip(x).map(|(u, x)| u + x).collect();
+                    let q = turn(&p, angle);
+                    (0..d).map(|i| q[i] - x[i]).collect::<Vec<_>>()
+                })
+                .collect();
+            let bc = grip(0.06, angle);
+            let stats = c
+                .solve_from(&guess, &mut data, &plugins, &bc, &opts)
+                .unwrap();
+            assert!(stats.active > first.active, "{shape:?}: no gap closes");
+            assert!(stats.stick < stats.active, "{shape:?}: nothing slips");
+            check_friction(&c, &data, 0.1, 100.0);
+            let f = c.force();
+            let back = turn(&f[..d], -angle);
+            (back, c.pressure().to_vec(), stats)
+        };
+        let (force, pressure, rest) = run(0.0);
+        let (turned, other, moving) = run(20f64.to_radians());
+        assert_eq!(
+            (rest.active, rest.stick),
+            (moving.active, moving.stick),
+            "{shape:?}"
+        );
+        assert!(force[0].abs() > 1e-3 * force[d - 1].abs(), "{force:?}");
+        for (a, b) in force.iter().zip(&turned) {
+            assert!(
+                (a - b).abs() < 1e-5 * length(&force),
+                "{force:?} {turned:?}"
+            );
+        }
+        for (a, b) in pressure.iter().zip(&other) {
+            assert!((a - b).abs() < 1e-4 * length(&pressure), "{a} {b}");
+        }
+        assert!((rest.slip / moving.slip - 1.0).abs() < 1e-3);
+        assert!((rest.dissipated / moving.dissipated - 1.0).abs() < 1e-3);
+    }
+}
+
+/// Smooth friction approaches the law of Coulomb where the slip is large against its length,
+/// and never exceeds it: a body slides there and back.
+#[test]
+fn smooth_friction_approaches_coulomb() {
+    let mu = 0.3;
+    for shape in [Shape::Q4, Shape::H8] {
+        let d = shape.dim();
+        let run = |creep: f64| -> Vec<[f64; 4]> {
+            let mut m = runner(shape, 0.6);
+            let mut c = m.contact().friction(mu).creep(creep);
+            let mut out = Vec::new();
+            for slide in [0.0, 0.5, 0.2] {
+                let mut top = vec![0.0; d];
+                (top[0], top[d - 1]) = (slide, -0.05);
+                let moved = grip(&m, &top);
+                let rest = m.fixed.iter().filter(|f| !moved.iter().any(|g| g.0 == f.0));
+                let bc: Vec<_> = moved.iter().chain(rest).copied().collect();
+                let stats = m.solve(&mut c, &bc).unwrap();
+                check_balance(&m, &c);
+                for (t, p) in c.traction().iter().zip(c.pressure()) {
+                    assert!(length(t) <= mu * p.max(0.0) + 1e-6, "{shape:?} {t:?} {p}");
+                }
+                out.push([c.force()[0], c.force()[d - 1], stats.slip, stats.dissipated]);
+            }
+            out
+        };
+        let coulomb = run(0.0);
+        let error = |creep: f64| {
+            let smooth = run(creep);
+            // from the second on, where the whole contact slips
+            let pairs = coulomb.iter().zip(&smooth).skip(1);
+            pairs.fold(0.0f64, |m, (a, b)| {
+                (0..4).fold(m, |m, i| m.max((b[i] / a[i] - 1.0).abs()))
+            })
+        };
+        let (coarse, fine) = (error(0.1), error(0.01));
+        assert!(coarse < 0.1 && fine < 3e-3, "{shape:?} {coarse} {fine}");
+        assert!(coarse > 10.0 * fine, "{shape:?} {coarse} {fine}");
+    }
 }

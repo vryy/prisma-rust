@@ -328,6 +328,34 @@ pub struct SlaveNode {
 /// facet.
 const LEAST_COVER: f64 = 0.02;
 
+/// Mean normal at each node of a surface, weighted with the area of the facets. Not of
+/// unit length.
+pub(super) fn normals(dim: usize, coords: &[f64], surface: &Surface) -> HashMap<u32, V3> {
+    let mut normals: HashMap<u32, V3> = HashMap::new();
+    for f in surface.facets.chunks(surface.nodes_per_facet) {
+        let x: Vec<V3> = f.iter().map(|&n| position(dim, coords, n)).collect();
+        let a = area_vector(&x);
+        for &n in f {
+            let sum = normals.entry(n).or_insert([0.0; 3]);
+            (0..3).for_each(|i| sum[i] += a[i]);
+        }
+    }
+    normals
+}
+
+/// `v` turned like the direction `a`, which becomes `b`, on the shortest way. In 3-D this
+/// leaves out a rotation about `b`.
+pub(super) fn turned(v: V3, a: V3, b: V3) -> V3 {
+    let (a, b) = (unit(a), unit(b));
+    let (axis, cosine) = (cross(a, b), dot(a, b));
+    if cosine < -0.99 {
+        return v; // no unique way
+    }
+    let once = cross(axis, v);
+    let twice = cross(axis, once);
+    [0, 1, 2].map(|i| v[i] + once[i] + twice[i] / (1.0 + cosine))
+}
+
 /// Slave nodes that have a part of the master surface within `reach` of their facets, for
 /// nodes at `coords`.
 ///
@@ -353,15 +381,7 @@ pub(super) fn interface(
             "node {n} is on both contact surfaces; the bodies must not share nodes"
         )));
     }
-    let mut normals: HashMap<u32, V3> = HashMap::new();
-    for f in slave.facets.chunks(slave.nodes_per_facet) {
-        let x: Vec<V3> = f.iter().map(|&n| position(dim, coords, n)).collect();
-        let a = area_vector(&x);
-        for &n in f {
-            let sum = normals.entry(n).or_insert([0.0; 3]);
-            (0..3).for_each(|i| sum[i] += a[i]);
-        }
-    }
+    let normals = normals(dim, coords, slave);
 
     let mut whole: HashMap<u32, f64> = HashMap::new(); // area of each node if all is covered
     for f in slave.facets.chunks(slave.nodes_per_facet) {

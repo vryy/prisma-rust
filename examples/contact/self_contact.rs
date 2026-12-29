@@ -46,18 +46,33 @@
 //! changing, as in the last step, and the beam is put together again from these. Without contact
 //! one or two linear systems per step are then enough.
 //!
-//! There is no friction here: `Contact` measures the slip from the start of the increment,
-//! which is this guess and not the last solution.
+//! # Friction
+//!
+//! With `--friction <mu>` the turns rub on each other. The slip `w` counts from the last solution
+//! and not from the guess, which is why the example calls `Contact::solve_from`, and in a frame
+//! that turns with the beam.
+//!
+//! The turns are so soft along the beam that nodes which change between stick and slip
+//! overshoot and change back for ever. So the friction is smooth, `Contact::creep`:
+//! `t = mu p w / sqrt(w^2 + c^2)` with `c` from `--creep`. In a step the turns slip by about 0.15 mm,
+//! where `c = 0.01` mm changes the friction by 0.2 %. Where they hardly slip it is too small: at 4.5
+//! turns with `mu = 0.3`, a third of this `c` raises the moment by 0.7 %.
+//!
+//! `--unwind` turns the tip back to where it was. Without friction the moment on the way back
+//! is that on the way there. With friction it is smaller, and the work that the grip does
+//! in the whole loop is that of the friction: two numbers that the example finds independently
+//! of each other, from the forces of the grip and from friction and slip in the contact.
 //!
 //! Run: `cargo run --release --example self_contact [refinement]
-//! [--updated-lagrangian | --total-lagrangian] [--turns <n>] [--steps <n>] [--swap]
-//! [--log] [--out <folder>] [--cpu]`
+//! [--updated-lagrangian | --total-lagrangian] [--friction <mu>] [--creep <mm>] [--unwind]
+//! [--turns <n>] [--steps <n>] [--swap] [--log] [--out <folder>] [--cpu]`
 //!
 //! * `refinement` (default 1), a whole number, multiplies the number of elements in each
 //!   direction.
 //! * `--turns` (default 4.5): how far the tip turns. At most 4.5; soon after that the
 //!   roll runs into the clamped end.
-//! * `--steps` (default 36 for each turn). A step that does not converge is cut into halves.
+//! * `--friction` (default 0), from 0 to 1, and `--creep` (default 0.01), above 0.
+//! * `--steps` (default 36 for each turn), as many again with `--unwind`. A step that does not converge is cut into halves.
 //! * `--swap` makes the inside the slave, which is worse: where the beam ends, it covers
 //!   facets of the inside of the next turn only in part, which gives false pressures there and a
 //!   force on the grip that is about ten times too large.
@@ -77,6 +92,7 @@ use prisma::elements::{Shape, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
+use prisma::statics::LineSearch;
 use prisma::*;
 use std::f64::consts::TAU;
 use std::io::Write;
@@ -107,6 +123,9 @@ const MAX_TURNS: f64 = 4.5;
 struct Args {
     refinement: usize,
     strain: Strain,
+    friction: f64,
+    creep: f64,
+    unwind: bool,
     turns: f64,
     steps: Option<usize>,
     swap: bool,
@@ -119,6 +138,9 @@ fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         refinement: 1,
         strain: Strain::from_args(&[Strain::Updated, Strain::Total]).map_err(|e| e.to_string())?,
+        friction: 0.0,
+        creep: 0.01,
+        unwind: false,
         turns: MAX_TURNS,
         steps: None,
         swap: false,
@@ -142,6 +164,21 @@ fn parse_args() -> std::result::Result<Args, String> {
                 }
             }
             "--steps" => a.steps = Some(count("--steps", value()?)?),
+            "--friction" => {
+                let v = value()?;
+                a.friction = match v.parse::<f64>() {
+                    Ok(mu) if (0.0..=1.0).contains(&mu) => mu,
+                    _ => return Err(format!("--friction {v}: must be from 0 to 1")),
+                }
+            }
+            "--creep" => {
+                let v = value()?;
+                a.creep = match v.parse::<f64>() {
+                    Ok(c) if c > 0.0 && c.is_finite() => c,
+                    _ => return Err(format!("--creep {v}: must be a positive length")),
+                }
+            }
+            "--unwind" => a.unwind = true,
             "--swap" => a.swap = true,
             "--log" => a.log = true,
             flag if Strain::FLAGS.contains(&flag) => {} // read above
@@ -159,6 +196,10 @@ type P2 = [f64; 2];
 fn rotate(v: P2, angle: f64) -> P2 {
     let (s, c) = angle.sin_cos();
     [c * v[0] - s * v[1], s * v[0] + c * v[1]]
+}
+
+fn norm(v: P2) -> f64 {
+    v[0].hypot(v[1])
 }
 
 fn thickness(x: f64) -> f64 {
@@ -250,8 +291,13 @@ struct Row {
     /// Moment and force that the grip exerts on the tip, and the moment of the theory.
     moment: f64,
     theory: f64,
-    force: f64,
+    force: P2,
+    /// Middle of the tip.
+    middle: P2,
     peak: f64,
+    /// Largest overlap, as a mean around a node.
+    overlap: f64,
+    /// Sums over the parts of the step for `slip` and `dissipated`.
     stats: ContactStats,
 }
 
@@ -327,7 +373,10 @@ fn main() -> Result<()> {
         true => (&inside, &outside),
         false => (&outside, &inside),
     };
-    let contact = Contact::new_apart(&mut data, slave, master, &fixed, REACH)?;
+    let mut contact = Contact::new_apart(&mut data, slave, master, &fixed, REACH)?;
+    if args.friction > 0.0 {
+        contact = contact.friction(args.friction).creep(args.creep);
+    }
 
     let ctx = match args.cpu {
         true => None,
@@ -368,8 +417,12 @@ fn main() -> Result<()> {
     println!("material  : {rubber}, neo-Hookean");
     println!("strain    : {}", args.strain.describe());
     println!(
-        "contact   : between the two long sides, the {} is the slave; no friction",
-        if args.swap { "inside" } else { "outside" }
+        "contact   : between the two long sides, the {} is the slave; {}",
+        if args.swap { "inside" } else { "outside" },
+        match args.friction > 0.0 {
+            true => format!("friction {}, smooth over {} mm", args.friction, args.creep),
+            false => "no friction (--friction <mu> turns it on)".into(),
+        }
     );
 
     let dir = &args.out;
@@ -377,8 +430,14 @@ fn main() -> Result<()> {
     let opts = ContactOptions {
         tol: 1e-6,
         // a step that takes longer is better cut into halves
-        max_iter: 30,
+        // With friction convergence is linear, and the line search does not know its work.
+        // If it takes longer it hardly ever ends, and half of the step is faster.
+        max_iter: if args.friction > 0.0 { 20 } else { 30 },
         max_iter_line_search: 60,
+        line_search: match args.friction > 0.0 {
+            true => LineSearch::Never,
+            false => LineSearch::WhenNeeded,
+        },
         ..Default::default()
     };
     let steps = (args.steps).unwrap_or((36.0 * args.turns).ceil() as usize);
@@ -401,18 +460,26 @@ fn main() -> Result<()> {
     println!(
         "\n   turns: of the tip; M: moment of the grip in N, and that of a beam without contact\n   \
          force: of the grip in N/mm, almost zero without contact; nodes: in contact\n   \
+         slip: the largest in this step in mm, 0 without friction\n   \
          largest p: pressure in MPa; solves: linear systems; PCG: their iterations\n"
     );
-    let header = "   step   turns         M    M beam     force  nodes  largest p  solves    PCG";
+    let header =
+        "   step   turns         M    M beam     force  nodes     slip  largest p  solves    PCG";
     println!("{header}");
     let mut table = std::fs::File::create(dir.join("forces.csv")).map_err(io_error)?;
-    writeln!(table, "step,turns,M,M_beam,force,nodes,largest_pressure").map_err(io_error)?;
+    writeln!(
+        table,
+        "step,turns,M,M_beam,force,nodes,slip,friction_work,largest_pressure"
+    )
+    .map_err(io_error)?;
     write_step(&mut data, &plugins, asm.as_ref(), dir, 0)?;
     let mut rows: Vec<Row> = Vec::new();
     let (mut at, mut cuts) = (0.0, 0);
-    for step in 1..=steps {
+    let all = if args.unwind { 2 * steps } else { steps };
+    for step in 1..=all {
         let start = at;
-        let goal = largest * step as f64 / steps as f64;
+        // there and back
+        let goal = largest * step.min(2 * steps - step) as f64 / steps as f64;
         // parts of the step that are done, and to be done next
         let (mut done, mut part) = (0.0, 1.0);
         let mut total = ContactStats::default();
@@ -431,13 +498,11 @@ fn main() -> Result<()> {
                 .map(|(s, r)| s.iter().zip(r).map(|(s, r)| s + r * (next - at)).collect())
                 .collect();
             let guess = sections.put_together(&guess);
-            let u = &mut data.field_mut(names::DISPLACEMENT)?.data;
-            let before = u.clone();
-            (u.iter_mut().zip(guess.iter().zip(&straight))).for_each(|(u, (x, o))| *u = x - o);
+            let guess: Vec<f64> = guess.iter().zip(&straight).map(|(x, o)| x - o).collect();
 
-            let result = contact.solve(&mut data, &plugins, &fixed, &opts);
+            let result = contact.solve_from(&guess, &mut data, &plugins, &fixed, &opts);
             if args.log {
-                let title = format!("Step {step} of {steps}: {:.4} turns", angle / TAU);
+                let title = format!("Step {step} of {all}: {:.4} turns", angle / TAU);
                 print_newton(&title, contact.log(), &result);
             }
             match result {
@@ -458,13 +523,13 @@ fn main() -> Result<()> {
                     total.assembly_seconds += stats.assembly_seconds;
                     total.setup_seconds += stats.setup_seconds;
                     total.solve_seconds += stats.solve_seconds;
+                    total.dissipated += stats.dissipated;
+                    total.slip += stats.slip;
                     total.active = stats.active;
                     total.residual = stats.residual;
                 }
                 Err(e) if part < 0.02 => return Err(e),
                 Err(_) => {
-                    // `solve` went back to the guess, not to the last solution
-                    (data.field_mut(names::DISPLACEMENT)?.data).copy_from_slice(&before);
                     part *= 0.5;
                     cuts += 1;
                 }
@@ -489,25 +554,35 @@ fn main() -> Result<()> {
             turns: at * flexibility / TAU,
             moment,
             theory: at,
-            force: force[0].hypot(force[1]),
+            force,
+            middle,
             peak: contact.pressure().iter().fold(0.0, |m, p| m.max(*p)),
+            overlap: contact.log().last().map_or(0.0, |i| i.penetration),
             stats: total,
         };
         println!(
-            "{step:7}  {:6.3}  {:8.5}  {:8.5}  {:8.5}  {:5}  {:9.4}  {:6}  {:5}",
+            "{step:7}  {:6.3}  {:8.5}  {:8.5}  {:8.5}  {:5}  {:7.4}  {:9.4}  {:6}  {:5}",
             row.turns,
             row.moment,
             row.theory,
-            row.force,
+            norm(row.force),
             row.stats.active,
+            row.stats.slip,
             row.peak,
             row.stats.iterations,
             row.stats.linear_iterations
         );
         writeln!(
             table,
-            "{step},{},{},{},{},{},{}",
-            row.turns, row.moment, row.theory, row.force, row.stats.active, row.peak
+            "{step},{},{},{},{},{},{},{},{}",
+            row.turns,
+            row.moment,
+            row.theory,
+            norm(row.force),
+            row.stats.active,
+            row.stats.slip,
+            row.stats.dissipated,
+            row.peak
         )
         .map_err(io_error)?;
         rows.push(row);
@@ -527,7 +602,7 @@ fn main() -> Result<()> {
     );
     line(
         "force, at most",
-        format!("{:8.1e} N/mm", worst(&|r| r.force)),
+        format!("{:8.1e} N/mm", worst(&|r| norm(r.force))),
     );
     println!("With contact");
     match rows.get(free) {
@@ -537,23 +612,55 @@ fn main() -> Result<()> {
         ),
         None => println!("  the beam does not touch itself"),
     }
-    let last = &rows[rows.len() - 1];
-    line("force at the end", format!("{:8.1e} N/mm", last.force));
+    let last = &rows[steps - 1];
+    println!("At {} turns", args.turns);
+    line("moment", format!("{:9.5} N", last.moment));
+    line("force", format!("{:8.1e} N/mm", norm(last.force)));
+    line("nodes in contact", format!("{:8}", last.stats.active));
     line(
-        "nodes in contact at the end",
-        format!("{:8}", last.stats.active),
-    );
-    line(
-        "largest overlap at the end, mean around a node",
-        format!(
-            "{:8.1e} mm",
-            contact.log().last().map_or(0.0, |i| i.penetration)
-        ),
+        "largest overlap, mean around a node",
+        format!("{:8.1e} mm", last.overlap),
     );
     line(
         "forces out of balance",
         format!("{:8.1e}", last.stats.residual),
     );
+    if args.friction > 0.0 || args.unwind {
+        // Work of the grip, with the mean of the forces before and after each step
+        let work = |rows: &[Row]| -> f64 {
+            let first = rows[0].moment * rows[0].turns * TAU / 2.0; // linear until then
+            let steps = rows.windows(2).map(|w| {
+                let turned = (w[1].turns - w[0].turns) * TAU;
+                let moved = |i: usize| {
+                    0.5 * (w[0].force[i] + w[1].force[i]) * (w[1].middle[i] - w[0].middle[i])
+                };
+                0.5 * (w[0].moment + w[1].moment) * turned + moved(0) + moved(1)
+            });
+            first + steps.sum::<f64>()
+        };
+        let friction =
+            |rows: &[Row]| -> f64 { rows.iter().map(|r| r.stats.dissipated).sum::<f64>() };
+        println!("Work, in N mm per mm of depth");
+        let there = &rows[..steps];
+        line(
+            "of the grip, on the way there",
+            format!("{:10.6}", work(there)),
+        );
+        line(
+            "of the friction, on the way there",
+            format!("{:10.6}", friction(there)),
+        );
+        if args.unwind {
+            line(
+                "of the grip, there and back",
+                format!("{:10.6}", work(&rows)),
+            );
+            line(
+                "of the friction, there and back",
+                format!("{:10.6}", friction(&rows)),
+            );
+        }
+    }
 
     let sum = |f: &dyn Fn(&ContactStats) -> f64| rows.iter().map(|r| f(&r.stats)).sum::<f64>();
     let (solves, iterations) = (
