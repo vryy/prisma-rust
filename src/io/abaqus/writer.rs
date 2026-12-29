@@ -481,9 +481,13 @@ impl Writer<'_> {
         self.line(match s.procedure {
             StepProcedure::Static => format!("*STATIC\n{times}"),
             StepProcedure::DynamicImplicit => format!("*DYNAMIC\n{times}"),
-            // the reader takes the period only
+            // the program chooses the other increments
+            StepProcedure::DynamicExplicit if i.max < i.period => {
+                let (period, max) = (number(i.period), number(i.max));
+                format!("*DYNAMIC, EXPLICIT\n, {period}, , {max}")
+            }
             StepProcedure::DynamicExplicit => {
-                format!("*DYNAMIC, EXPLICIT\n{}", number(i.period))
+                format!("*DYNAMIC, EXPLICIT\n, {}", number(i.period))
             }
         });
         self.boundary(later)?;

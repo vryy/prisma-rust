@@ -28,7 +28,9 @@ pub struct DynamicsOptions {
     pub method: DynamicsMethod,
     /// Initial, total, minimum and maximum time increments.
     pub increments: Increments,
-    /// Newton settings for implicit steps.
+    /// Newton settings for implicit steps. Here `tol` is relative to the largest of the
+    /// applied, internal and inertia forces. A full step is also the last one if it
+    /// changes the displacement by at most `dx_tol` of the increment; 0 stands for `tol`.
     pub newton: NewtonOptions,
     /// Multiplier for the explicit stability limit.
     pub critical_dt_safety_factor: f64,
@@ -75,6 +77,33 @@ pub struct DynamicsStats {
     pub linear_iterations: usize,
     /// Estimated peak host bytes for solver working storage.
     pub peak_solver_bytes: usize,
+    /// AMG setups, one for each linear solve, also of rejected steps.
+    pub amg_setups: usize,
+    /// Seconds in all AMG setups.
+    pub amg_setup_seconds: f64,
+    /// The last AMG hierarchy, see [`Amg::report`]. Empty without a linear solve.
+    pub amg_report: String,
+}
+
+/// Size of the next time step: `dt`, or less so that no tiny rest remains at the end. A
+/// step of the size of the round-off in the time cannot be solved.
+fn fit_step(dt: f64, remaining: f64) -> f64 {
+    if 1.001 * dt >= remaining {
+        remaining
+    } else if 2.0 * dt > 1.001 * remaining {
+        0.5 * remaining
+    } else {
+        dt
+    }
+}
+
+/// Time after a step of `dt`, exactly the period after the last one.
+fn end_of_step(time: f64, dt: f64, period: f64) -> f64 {
+    if dt >= period - time {
+        period
+    } else {
+        time + dt
+    }
 }
 
 /// Solver work performed during one accepted dynamics increment.
@@ -212,22 +241,31 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         let mut stats = DynamicsStats::default();
         let mut time = 0.0;
         let mut proposed = inc.initial.min(inc.max);
+        let mut internal_force = 0.0;
         while time < inc.period {
-            let remaining = inc.period - time;
-            let mut dt = proposed.min(remaining);
-            let min_dt = inc.min.min(remaining);
+            let mut dt = fit_step(proposed, inc.period - time);
+            let min_dt = inc.min.min(dt);
             loop {
                 let saved = self.data.clone();
-                let end = time + dt;
-                let attempt =
-                    self.implicit_step(dt, end, inc.period, force, beta, gamma, options.newton);
+                let end = end_of_step(time, dt, inc.period);
+                let attempt = self.implicit_step(
+                    dt,
+                    end,
+                    inc.period,
+                    force,
+                    beta,
+                    gamma,
+                    options.newton,
+                    internal_force,
+                    &mut stats,
+                );
                 match attempt {
-                    Ok((newton, linear_solves, linear_iterations, peak_solver_bytes)) => {
+                    Ok((newton, linear_solves, linear_iterations, norm)) => {
+                        internal_force = norm;
                         stats.steps += 1;
                         stats.newton_iterations += newton.iterations;
                         stats.linear_solves += linear_solves;
                         stats.linear_iterations += linear_iterations;
-                        stats.peak_solver_bytes = stats.peak_solver_bytes.max(peak_solver_bytes);
                         stats.final_time = end;
                         stats.smallest_step = if stats.steps == 1 {
                             dt
@@ -288,8 +326,10 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         force: &[f64],
         beta: f64,
         gamma: f64,
-        newton_options: NewtonOptions,
-    ) -> Result<(NewtonStats, usize, usize, usize)> {
+        mut newton_options: NewtonOptions,
+        internal_force: f64,
+        totals: &mut DynamicsStats,
+    ) -> Result<(NewtonStats, usize, usize, f64)> {
         let u_old = self.data.field(names::DISPLACEMENT)?.data.clone();
         let v_old = self.data.field("velocity")?.data.clone();
         let a_old = self.data.field("acceleration")?.data.clone();
@@ -313,7 +353,17 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         for &(d, value) in &end_bc {
             x[d] = value;
         }
+        let inertia: Vec<f64> = a_old.iter().zip(self.mass).map(|(a, m)| a * m).collect();
+        let applied = &self.data.field(names::EXTERNAL_FORCE)?.data;
+        let scale = norm(applied).max(norm(&inertia)).max(internal_force);
+        if newton_options.dx_tol == 0.0 {
+            newton_options.dx_tol = newton_options.tol;
+        }
         let mut problem = ImplicitStep {
+            start: &u_old,
+            scale,
+            internal_force,
+            totals,
             data: self.data,
             plugins: self.plugins,
             mass: self.mass,
@@ -324,31 +374,36 @@ impl<'a, 'g> Dynamics<'a, 'g> {
             k: None,
             linear_solves: 0,
             linear_iterations: 0,
-            peak_solver_bytes: 0,
         };
         let mut stats = NewtonStats::default();
         newton::solve(&mut problem, &mut x, &newton_options, &mut stats)?;
         let linear_solves = problem.linear_solves;
         let linear_iterations = problem.linear_iterations;
-        let peak_solver_bytes = problem.peak_solver_bytes;
+        let internal_force = problem.internal_force;
         drop(problem);
-        let acceleration: Vec<f64> = x
+        let mut acceleration: Vec<f64> = x
             .iter()
             .zip(&predictor)
             .map(|(&u, &p)| (u - p) * inv_beta_dt2)
             .collect();
-        let velocity: Vec<f64> = v_old
+        let mut velocity: Vec<f64> = v_old
             .iter()
             .zip(&a_old)
             .zip(&acceleration)
             .map(|((&v, &a0), &a1)| v + dt * ((1.0 - gamma) * a0 + gamma * a1))
             .collect();
+        // The motion of these is given. Newmark's formula turns the jump of the velocity at
+        // the start into an oscillation that never ends.
+        for &(d, value) in &self.prescribed {
+            velocity[d] = value / period;
+            acceleration[d] = 0.0;
+        }
         self.data.field_mut(names::DISPLACEMENT)?.data = x;
         self.data.field_mut("velocity")?.data = velocity;
         self.data.field_mut("acceleration")?.data = acceleration;
         self.data.field_mut("time")?.data[0] = end_time;
         self.commit_state()?;
-        Ok((stats, linear_solves, linear_iterations, peak_solver_bytes))
+        Ok((stats, linear_solves, linear_iterations, internal_force))
     }
 
     fn explicit(
@@ -387,14 +442,14 @@ impl<'a, 'g> Dynamics<'a, 'g> {
                 )));
             }
             let remaining = inc.period - time;
-            let dt = proposed.min(critical).min(remaining);
             let min_dt = inc.min.min(remaining);
-            if dt < min_dt {
+            if critical < min_dt {
                 *self.data = saved;
                 return Err(Error::Solver(format!(
                     "explicit stability limit {critical:.6e} is below the minimum time step {min_dt:.6e}"
                 )));
             }
+            let dt = fit_step(proposed.min(critical), remaining);
 
             let mut half = match half_velocity.take() {
                 Some(v) => v,
@@ -416,7 +471,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
                 .for_each(|(v, &a)| *v += half_interval * a);
 
             let start = self.data.field(names::DISPLACEMENT)?.data.clone();
-            let end = time + dt;
+            let end = end_of_step(time, dt, inc.period);
             let mut displacement: Vec<f64> =
                 start.iter().zip(&half).map(|(&u, &v)| u + dt * v).collect();
             for &(d, value) in &self.prescribed {
@@ -555,16 +610,34 @@ struct ImplicitStep<'a, 'g> {
     plugins: &'a PluginManager,
     mass: &'a [f64],
     predictor: &'a [f64],
+    /// Displacement at the start of the step.
+    start: &'a [f64],
+    /// Norm of the forces that residuals are relative to; 0 if none is known yet.
+    scale: f64,
+    /// Norm of the internal force at the last residual, reactions included.
+    internal_force: f64,
+    totals: &'a mut DynamicsStats,
     fixed: Vec<(usize, f64)>,
     inv_beta_dt2: f64,
     gpu: Option<&'g GpuAssembler<'g>>,
     k: Option<CsrMatrix>,
     linear_solves: usize,
     linear_iterations: usize,
-    peak_solver_bytes: usize,
+}
+
+fn norm(v: &[f64]) -> f64 {
+    v.iter().map(|v| v * v).sum::<f64>().sqrt()
 }
 
 impl NonlinearProblem for ImplicitStep<'_, '_> {
+    fn norm(&self, r: &[f64]) -> f64 {
+        // without any force r is zero
+        norm(r) / self.scale.max(f64::MIN_POSITIVE)
+    }
+    fn is_last_step(&self, dx: &[f64], x: &[f64], tol: f64) -> bool {
+        let increment: Vec<f64> = x.iter().zip(self.start).map(|(a, b)| a - b).collect();
+        norm(dx) <= tol * norm(&increment)
+    }
     fn residual(&mut self, x: &[f64], r: &mut [f64]) -> Result<()> {
         self.data
             .field_mut(names::DISPLACEMENT)?
@@ -582,6 +655,13 @@ impl NonlinearProblem for ImplicitStep<'_, '_> {
             }
             None => cpu::assemble(self.data, self.plugins)?,
         };
+        let applied = &self.data.field(names::EXTERNAL_FORCE)?.data;
+        let internal: Vec<f64> = residual.iter().zip(applied).map(|(r, f)| r + f).collect();
+        self.internal_force = norm(&internal);
+        if self.scale == 0.0 {
+            // nothing but a prescribed motion, in the first step
+            self.scale = self.internal_force;
+        }
         for i in 0..residual.len() {
             residual[i] += self.mass[i] * (x[i] - self.predictor[i]) * self.inv_beta_dt2;
         }
@@ -607,9 +687,11 @@ impl NonlinearProblem for ImplicitStep<'_, '_> {
         let mut amg = Amg::for_model(&k, self.data, &AmgOptions::default())?;
         let n = k.nrows();
         let vectors = 6 * n * std::mem::size_of::<f64>();
-        self.peak_solver_bytes = self
-            .peak_solver_bytes
-            .max(k.memory_bytes() + amg.memory_bytes() + vectors);
+        self.totals.peak_solver_bytes =
+            (self.totals.peak_solver_bytes).max(k.memory_bytes() + amg.memory_bytes() + vectors);
+        self.totals.amg_setups += 1;
+        self.totals.amg_setup_seconds += amg.setup_seconds();
+        self.totals.amg_report = amg.report();
         let iterations = solver::pcg_with(&k, &rhs, dx, &mut amg, 1e-10, 2000)?.iterations;
         self.linear_solves += 1;
         self.linear_iterations += iterations;

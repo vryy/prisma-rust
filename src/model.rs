@@ -603,6 +603,25 @@ impl Model {
             return err("shells need 2 to 20 points through the thickness".into());
         }
         let mut warnings = self.warnings.clone();
+        if let Some(step) = &self.step
+            && step.procedure != StepProcedure::Static
+        {
+            if shells {
+                return err("*DYNAMIC is not supported for shells".into());
+            }
+            if !self.ties.is_empty() {
+                return err("*DYNAMIC is not supported together with *EQUATION".into());
+            }
+            let moved = self.constraints.iter().any(|c| c.2 != 0.0);
+            if moved || !step.point_loads.is_empty() || !step.gravity.is_empty() {
+                warnings.push(
+                    "*DYNAMIC: loads and prescribed displacements grow linearly from zero over \
+                     the step. Abaqus applies them at once by default, and like this only with \
+                     AMPLITUDE=RAMP on *STEP"
+                        .into(),
+                );
+            }
+        }
 
         // nodes
         let mut used = vec![false; self.coords.len()];
@@ -937,7 +956,9 @@ impl Model {
             match self.elem_types[e].nodal_volumes(&x) {
                 Some(v) => {
                     let mapped_elem = elem_map[e] as usize;
-                    if let (Some(rho), false) = (props[mapped_elem].2, self.elem_types[e].is_shell()) {
+                    if let (Some(rho), false) =
+                        (props[mapped_elem].2, self.elem_types[e].is_shell())
+                    {
                         if !(rho > 0.0 && rho.is_finite()) {
                             return err(format!(
                                 "material density for element {} must be positive and finite",

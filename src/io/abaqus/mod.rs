@@ -40,7 +40,7 @@
 //! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
 //! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil only |
 //! | `*GEOSTATIC` | the procedure of a first step, before that with `*STATIC`: its loads act in full from the start and hold the initial stress |
-//! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts the period |
+//! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts `, period, , max increment` |
 //! | `*CLOAD` | forces, and moments on shells, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
@@ -71,7 +71,8 @@
 //! # Dynamics
 //!
 //! Dynamic loads and prescribed displacements are ramped linearly from zero
-//! to their input values over the step. Dynamic solves use CPU assembly.
+//! to their input values over the step, where Abaqus applies them at once unless the step
+//! has `AMPLITUDE=RAMP`; a warning says so. Dynamic solves use CPU assembly.
 //!
 //! # B-bar and F-bar
 //!
@@ -333,6 +334,39 @@ struct Parser {
     in_geostatic: bool,
     /// A step with `*GEOSTATIC` has ended; whether it had `NLGEOM`.
     geostatic: Option<bool>,
+}
+
+/// The data line of `*DYNAMIC, EXPLICIT`: a blank, the time period, a blank and the largest
+/// increment, as in Abaqus. The stability limit gives the size of the increments.
+fn explicit_increments(b: &Block) -> Result<Increments> {
+    let (period, max) = match b.data.is_empty() {
+        true => (1.0, 1.0),
+        false => {
+            let l = b.one_line()?;
+            let f = l.fields(4)?;
+            if [0, 2]
+                .iter()
+                .any(|&i| f.get(i).is_some_and(|f| !f.is_empty()))
+            {
+                return l.loc.err(
+                    "the first and the third value must be blank; the time period is the second \
+                     and the largest increment the fourth value, as in ', 0.1, , 1e-5'",
+                );
+            }
+            let period = l.real(&f, 1, 1.0)?;
+            (period, l.real(&f, 3, period)?)
+        }
+    };
+    if !(period > 0.0 && max > 0.0) {
+        return b.data[0].loc.err("times must be positive");
+    }
+    let max = max.min(period);
+    Ok(Increments {
+        initial: max,
+        period,
+        min: 1e-12 * max,
+        max,
+    })
 }
 
 impl Parser {
@@ -1208,41 +1242,25 @@ impl Parser {
         } else {
             StepProcedure::DynamicImplicit
         };
+        if explicit {
+            step.increments = explicit_increments(b)?;
+            return Ok(());
+        }
         let line = if b.data.is_empty() {
             None
         } else {
             Some(b.one_line()?)
         };
-        let period = match line {
-            Some(l) if explicit => {
-                let f = l.fields(1)?;
-                match l.real(&f, 0, 1.0)? {
-                    t if t > 0.0 => t,
-                    _ => return l.loc.err("time period must be positive"),
-                }
-            }
-            Some(l) => {
-                let f = l.fields(4)?;
-                match l.real(&f, 1, 1.0)? {
-                    t if t > 0.0 => t,
-                    _ => return l.loc.err("time period must be positive"),
-                }
-            }
-            None => 1.0,
-        };
-        let inc = if explicit {
-            Increments {
-                initial: period,
-                period,
-                min: period * 1e-12,
-                max: period,
-            }
-        } else if let Some(l) = b.data.first() {
+        let inc = if let Some(l) = line {
             let f = l.fields(4)?;
             let get = |i, default| match l.real(&f, i, 0.0) {
                 Ok(0.0) => Ok(default),
                 Ok(v) if v < 0.0 => l.loc.err("times must not be negative"),
                 r => r,
+            };
+            let period = match l.real(&f, 1, 1.0)? {
+                t if t > 0.0 => t,
+                _ => return l.loc.err("time period must be positive"),
             };
             let initial = get(0, period)?;
             Increments {
@@ -1253,13 +1271,13 @@ impl Parser {
             }
         } else {
             Increments {
-                initial: period,
-                period,
-                min: 1e-5 * period,
-                max: period,
+                initial: 1.0,
+                period: 1.0,
+                min: 1e-5,
+                max: 1.0,
             }
         };
-        if !explicit && let Some(l) = line {
+        if let Some(l) = line {
             if inc.initial > inc.period {
                 return l.loc.err("the initial increment is longer than the step");
             }

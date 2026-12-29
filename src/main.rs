@@ -288,6 +288,15 @@ fn run(args: &Args) -> Result<()> {
             println!("PCG iterations     : {}", stats.linear_iterations);
             println!("max Newton/step    : {}", stats.max_newton_iterations);
         }
+        if stats.amg_setups > 0 {
+            println!(
+                "AMG setups         : {}, {:.2} s; hierarchy of the last one:",
+                stats.amg_setups, stats.amg_setup_seconds
+            );
+            for line in stats.amg_report.lines() {
+                println!("  {line}");
+            }
+        }
         let data_bytes = data.memory_report().total(memory::MemSpace::Host);
         let mut memory = data.memory_report();
         memory.title = "Dynamics memory footprint (host estimate)".into();

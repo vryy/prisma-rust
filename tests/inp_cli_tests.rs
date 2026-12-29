@@ -159,6 +159,8 @@ fn dynamic_decks_run_in_the_cli() {
         "solver summary",
         "Newton iterations",
         "PCG iterations",
+        "SA-AMG: ",
+        "Abaqus applies them at once",
         "memory footprint",
         "rollback snapshot",
     ] {
@@ -171,7 +173,7 @@ fn dynamic_decks_run_in_the_cli() {
     let explicit_deck = std::fs::read_to_string(DYNAMICS_DECK)
         .unwrap()
         .replace("*DYNAMIC\n", "*DYNAMIC, EXPLICIT\n")
-        .replace("0.0001, 0.001, 0.000001, 0.0002", "0.001");
+        .replace("0.0001, 0.001, 0.000001, 0.0002", ", 0.001");
     std::fs::write(dir.join("explicit.inp"), explicit_deck).unwrap();
     let explicit = succeeds(&dir, &["-i", "explicit.inp", "-o", "explicit"]);
     assert!(explicit.contains("solver summary"), "{explicit}");

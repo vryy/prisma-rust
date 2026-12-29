@@ -94,15 +94,25 @@ fn dynamic_procedures_and_increments() {
         }
     );
 
-    let explicit = cube("*STEP\n*DYNAMIC, EXPLICIT\n0.1\n*END STEP\n");
+    let explicit = cube("*STEP\n*DYNAMIC, EXPLICIT\n, 0.1\n*END STEP\n");
     let step = explicit.step.unwrap();
     assert_eq!(step.procedure, StepProcedure::DynamicExplicit);
     assert_eq!(step.increments.period, 0.1);
     assert_eq!(step.increments.initial, 0.1);
 
+    let explicit = cube("*STEP\n*DYNAMIC, EXPLICIT\n, 0.1, , 1e-5\n*END STEP\n");
+    let increments = explicit.step.unwrap().increments;
+    assert_eq!((increments.period, increments.max), (0.1, 1e-5));
+    assert_eq!(increments.initial, 1e-5);
+    for line in ["0.1", "0.1, 0.2", ", 0.2, 0.1"] {
+        cube_fails(
+            &format!("*STEP\n*DYNAMIC, EXPLICIT\n{line}\n*END STEP\n"),
+            &["must be blank", "the time period is the second"],
+        );
+    }
     cube_fails(
-        "*STEP\n*DYNAMIC, EXPLICIT\n0.1, 0.2\n*END STEP\n",
-        &["expected at most 1 values"],
+        "*STEP\n*DYNAMIC, EXPLICIT\n, -0.1\n*END STEP\n",
+        &["times must be positive"],
     );
     cube_fails(
         "*STEP\n*DYNAMIC\n0.1, 1., 0.2, 2.\n*END STEP\n",
