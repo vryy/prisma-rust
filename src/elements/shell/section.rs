@@ -87,6 +87,17 @@ pub enum Lagrangian {
 }
 
 /// Law and integration points of a shell.
+/// Shells have no dof for the variable of a nonlocal law.
+fn local_only(law: &dyn ConstitutiveLaw) -> Result<()> {
+    match law.nonlocal() {
+        true => Err(Error::Mesh(format!(
+            "shells do not support nonlocal laws: '{}'",
+            law.name()
+        ))),
+        false => Ok(()),
+    }
+}
+
 #[derive(Clone)]
 pub struct Section {
     form: Formulation,
@@ -97,11 +108,13 @@ pub struct Section {
 
 impl Section {
     pub fn small_strain(law: impl ConstitutiveLaw + 'static) -> Result<Self> {
+        local_only(&law)?;
         let form = Formulation::new(Arc::new(SmallStrain), Arc::new(law))?;
         Ok(Self::new(form, None))
     }
     /// For a law for the total or for the updated Lagrangian formulation.
     pub fn finite_strain(law: impl ConstitutiveLaw + 'static) -> Result<Self> {
+        local_only(&law)?;
         let spatial = law.accepts(StrainMeasure::Almansi);
         let law: Arc<dyn ConstitutiveLaw> = match law.accepts(StrainMeasure::GreenLagrange) {
             false if spatial => Arc::new(PullBack(law)),

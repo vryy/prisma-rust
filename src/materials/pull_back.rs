@@ -12,7 +12,7 @@
 //! Residual, stiffness and history are the same as with `UpdatedLagrangian`; only
 //! `stress` differs. It costs a few matrix products more at every point.
 
-use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
+use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint, NonlocalPoint};
 use crate::data::GlobalData;
 use crate::field::FieldSpec;
 use crate::kinematics::StrainMeasure;
@@ -61,7 +61,19 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
             (*mp).tangent[6u * s + r] = j * sum;
         }
     }
-}
+PULL_BACK_NONLOCAL}
+"#;
+
+/// The same for a nonlocal law: `d stress / d value` like a stress, and the derivative of the
+/// source by the strain likewise, but it is per undeformed volume already.
+const NONLOCAL_WGSL: &str = r#"
+    let nl = (*mp).nl;
+    for (var s = 0u; s < 6u; s++) {
+        var sum = vec2<real>(0.0);
+        for (var a = 0u; a < 6u; a++) { sum += t[s][a] * vec2<real>(nl.stress[a], nl.source_strain[a]); }
+        (*mp).nl.stress[s] = j * sum.x;
+        (*mp).nl.source_strain[s] = sum.y;
+    }
 "#;
 
 /// A law for [`UpdatedLagrangian`](crate::UpdatedLagrangian), made to work with
@@ -94,9 +106,13 @@ impl<L: ConstitutiveLaw> ConstitutiveLaw for PullBack<L> {
     fn averages(&self) -> Vec<(&str, usize)> {
         self.0.averages()
     }
+    fn nonlocal(&self) -> bool {
+        self.0.nonlocal()
+    }
     fn wgsl(&self) -> String {
         let law = (self.0.wgsl()).replace("fn constitutive_law(", "fn pb_spatial_law(");
-        format!("{law}{WGSL}")
+        let nonlocal = if self.nonlocal() { NONLOCAL_WGSL } else { "" };
+        format!("{law}{}", WGSL.replace("PULL_BACK_NONLOCAL", nonlocal))
     }
     fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
         self.0.cpu().map(|_| self as &dyn CpuConstitutiveLaw)
@@ -108,6 +124,9 @@ const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (0, 
 
 impl<L: ConstitutiveLaw> CpuConstitutiveLaw for PullBack<L> {
     fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint) {
+        self.evaluate_nonlocal(data, mp, &mut NonlocalPoint::default());
+    }
+    fn evaluate_nonlocal(&self, data: &GlobalData, mp: &mut MaterialPoint, nl: &mut NonlocalPoint) {
         let j = det(&mp.def_grad);
         let g = transpose(&cofactor(&mp.def_grad)).map(|r| r.map(|v| v / j)); // F^-1
 
@@ -120,7 +139,10 @@ impl<L: ConstitutiveLaw> CpuConstitutiveLaw for PullBack<L> {
         ];
         mp.strain = voigt_strain(&mul(&mul(&transpose(&g), &e), &g));
         let law = self.0.cpu().expect("checked in cpu()");
-        law.evaluate(data, mp);
+        match self.nonlocal() {
+            true => law.evaluate_nonlocal(data, mp, nl),
+            false => law.evaluate(data, mp),
+        }
         mp.strain = v;
 
         // S = J T sigma, C = J T c T^T
@@ -135,6 +157,10 @@ impl<L: ConstitutiveLaw> CpuConstitutiveLaw for PullBack<L> {
             std::array::from_fn::<f64, 6, _>(|b| (0..6).map(|a| t[a] * c[a][b]).sum::<f64>())
         });
         mp.stress = t.map(|t| j * (0..6).map(|a| t[a] * sigma[a]).sum::<f64>());
+        // per undeformed volume already
+        let (stress, strain) = (nl.stress, nl.source_strain);
+        nl.stress = t.map(|t| j * (0..6).map(|a| t[a] * stress[a]).sum::<f64>());
+        nl.source_strain = t.map(|t| (0..6).map(|a| t[a] * strain[a]).sum::<f64>());
         mp.tangent = tc.map(|tc| t.map(|t| j * (0..6).map(|b| tc[b] * t[b]).sum::<f64>()));
     }
 }

@@ -23,6 +23,9 @@
 //!   `--f0 <porosity>` at the start, default 0; `--fN <porosity>` that nucleates, default
 //!   0.04 (`--porosity` and `--nucleation` mean the same); `--no-coalescence` (voids do not
 //!   join), `--no-voids` (for comparison), `--amg` (instead of an incomplete LU).
+//!   `--length <mm>` is the internal length of the nonlocal version by gradient theory, see
+//!   `materials::gurson`; the fracture then does not depend on the mesh. Without it the model
+//!   is local.
 //!
 //! `--shape` is `q8r` (default), `t3`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
 //! or in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`,
@@ -66,6 +69,11 @@
 //! With `--gtn` the strain concentrates in the row of elements in the middle, so after the
 //! first failure its height decides how fast the force drops. Before that the results do
 //! not depend on the mesh. The size of the increments shifts the fracture a little, too.
+//!
+//! With `--length 0.5` the height of the elements no longer matters, if the row in the middle is
+//! not higher than about half of the length.
+//! `python3 scripts/plot/necking.py --cells 5 8 10` runs both versions on several meshes and plots
+//! force against elongation; `--compare <folders>` plots runs that are there already.
 //!
 //! The run ends when the bar is broken, at the prescribed elongation, or when also tiny
 //! increments fail. In small strain the last is usual during the fracture itself, probably
@@ -111,7 +119,7 @@
 //! iteration, and at the end the results, a summary of the solvers and the memory
 //! footprint; `--gtn` prints one line for each increment. Writes `necking.csv`, the force
 //! and the neck in every increment, and `necking.vtk`; with the other materials
-//! `necking_johnson_cook` and `necking_gtn`. They go to `output/necking` or the folder of
+//! `necking_johnson_cook` and `necking_gtn`, with `--length` `necking_gtn_nonlocal`. They go to `output/necking` or the folder of
 //! `--out`.
 
 #[path = "common/amg_pcg.rs"]
@@ -131,7 +139,7 @@ use amg_pcg::Solver;
 use cylinder::Element;
 use lagrangian::Strain;
 use newton_log::NewtonLog;
-use prisma::elements::SolidPlugin;
+use prisma::elements::{SolidPlugin, implicit_gradient};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{
     Gtn, GtnParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters,
@@ -234,7 +242,7 @@ fn arguments() -> Result<(Material, Option<usize>)> {
             flags.extend(["--no-line-search", "--isothermal"]);
         }
         Material::Gtn => {
-            values.extend(["--f0", "--fN", "--porosity", "--nucleation"]);
+            values.extend(["--f0", "--fN", "--porosity", "--nucleation", "--length"]);
             flags.extend(["--no-coalescence", "--no-voids", "--amg"]);
         }
     }
@@ -552,8 +560,17 @@ fn main() -> Result<()> {
     if rate == 0.0 {
         return Err(Error::Input("--rate must be positive".into()));
     }
+    // internal length of the nonlocal version of GTN
+    let length = match flag("--length") {
+        true => Some(option("--length", 0.0)?),
+        false => None,
+    };
     let mut args = std::env::args().skip_while(|a| a != "--inp");
     if args.next().is_some() {
+        if length.is_some() {
+            let m = "--inp: input files have no nonlocal materials; leave out --length";
+            return Err(Error::Input(m.into()));
+        }
         let file = (args.next().filter(|f| !f.starts_with("--")))
             .ok_or_else(|| Error::Input("--inp needs a file name".into()))?;
         let model = model(shape, n, material, [elongation, rate], steps)?;
@@ -575,14 +592,24 @@ fn main() -> Result<()> {
     let element = match material {
         Material::Mises => shape.build(table)?,
         Material::JohnsonCook => shape.build(JohnsonCook)?,
-        Material::Gtn if shape.strain.is_small() => shape.build_with(Gtn::small_strain(table))?,
-        Material::Gtn => shape.build_with(Gtn::finite_strain(table))?,
+        Material::Gtn => {
+            let law = match shape.strain.is_small() {
+                true => Gtn::small_strain(table),
+                false => Gtn::finite_strain(table),
+            };
+            shape.build_with(if length.is_some() {
+                law.nonlocal()
+            } else {
+                law
+            })?
+        }
     };
     let kernel = ElementKernel::name(&element).to_string();
     let commit = format!("{kernel}_commit"); // accepts the history after each increment
     let (rows, dim) = (4 * n, shape.dim());
     let (coords, conn) = shape.mesh(n, rows, |row| height(row / rows as f64), initial_radius);
-    let mut data = GlobalData::new(dim, dim, coords)?;
+    // the nonlocal variable is one more dof
+    let mut data = GlobalData::new(dim, dim + usize::from(length.is_some()), coords)?;
     let mut kernels = vec![kernel.as_str(), &commit];
     // of the Cauchy stress, which the total Lagrangian formulation does not have
     let von_mises = shape.strain != Strain::Total;
@@ -611,7 +638,11 @@ fn main() -> Result<()> {
     } else {
         set_steel(&table, &mut data, elems.clone())?;
         if let Some(voids) = &voids {
-            voids.apply(&mut data, elems)?;
+            voids.apply(&mut data, elems.clone())?;
+            if let Some(length) = length {
+                implicit_gradient::set_length(&mut data, elems, length)?;
+                implicit_gradient::set_value(&mut data, voids.initial_nonlocal_value())?;
+            }
         }
     }
 
@@ -625,7 +656,10 @@ fn main() -> Result<()> {
     };
     let (middle, end) = (on(0.0), on(HALF_LENGTH));
     let mut fixed: Vec<(usize, f64)> = (shape.symmetry(&data).iter().map(|&d| (d, 0.0))).collect();
-    fixed.extend(middle.iter().map(|&i| (dim * i + up, 0.0)));
+    fixed.extend(middle.iter().map(|&i| (data.dof(i, up), 0.0)));
+    if length.is_some() {
+        fixed.extend(implicit_gradient::idle_dofs(&data));
+    }
     let radius = |data: &GlobalData, i: usize| -> f64 {
         data.coords().get(i, 0) + data.field(names::DISPLACEMENT).unwrap().get(i, 0)
     };
@@ -701,6 +735,12 @@ fn main() -> Result<()> {
             }
         );
     }
+    if let Some(l) = length {
+        let row = height(0.25 / n as f64);
+        println!(
+            "nonlocal  : gradient theory, internal length {l} mm; elements in the neck {row:.3} mm high"
+        );
+    }
     if let Some(note) = shape.note() {
         println!("note      : {note}");
     }
@@ -754,7 +794,7 @@ fn main() -> Result<()> {
             }
             let mut bc = fixed.clone();
             let u = 0.5 * (done + increment);
-            bc.extend(end.iter().map(|&i| (dim * i + up, u)));
+            bc.extend(end.iter().map(|&i| (data.dof(i, up), u)));
             if johnson_cook {
                 let dt = increment / (2.0 * HALF_LENGTH * rate);
                 data.field_mut("time_increment")?.fill(dt);
@@ -829,7 +869,7 @@ fn main() -> Result<()> {
                 r
             }
         };
-        let force = shape.sectors() * end.iter().map(|&i| r[dim * i + up]).sum::<f64>() / 1000.0;
+        let force = shape.sectors() * end.iter().map(|&i| r[data.dof(i, up)]).sum::<f64>() / 1000.0;
         let neck = radius(&data, surface) / RADIUS;
         let p = max(&data, STRAIN);
         if force > largest.0 {
@@ -924,10 +964,14 @@ fn main() -> Result<()> {
     let name = match material {
         Material::Mises => "necking",
         Material::JohnsonCook => "necking_johnson_cook",
+        Material::Gtn if length.is_some() => "necking_gtn_nonlocal",
         Material::Gtn => "necking_gtn",
     };
     let [table, vtk] = ["csv", "vtk"].map(|e| folder.join(format!("{name}.{e}")));
     std::fs::write(&table, csv).map_err(write)?;
+    if length.is_some() {
+        implicit_gradient::interpolate(&mut data)?;
+    }
     io::write_vtk(&data, &vtk).map_err(write)?;
     println!("output  : {}, {}", table.display(), vtk.display());
     solver.print_memory(&data, asm.as_ref());

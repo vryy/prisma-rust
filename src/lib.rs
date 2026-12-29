@@ -31,6 +31,8 @@
 //! * **Contact** ([`contact`]): contact of two bodies with non-matching meshes,
 //!   with or without friction, by the mortar method.
 //! * **NURBS** ([`nurbs`]): smooth surfaces for Kirchhoff-Love shells.
+//! * **Nonlocal softening** ([`elements::implicit_gradient`]): gradient-enhanced materials, such as
+//!   [`materials::Gtn::nonlocal`], whose fracture does not depend on the mesh.
 //! * **Pore water** ([`elements::pore_water`]): consolidation of saturated soil, coupled
 //!   to a solid element with any material.
 //! * **Phase field** ([`cahn_hilliard`]): the Cahn-Hilliard equation.
@@ -91,6 +93,7 @@ pub mod elements {
     mod common;
     pub mod embedded_crack;
     pub mod flow;
+    pub mod implicit_gradient;
     pub mod pore_water;
     pub mod shape;
     pub mod shell;
@@ -137,7 +140,9 @@ pub mod plugins {
     pub use von_mises::VonMisesPlugin;
 }
 
-pub use constitutive::{COMMIT_STATE, ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
+pub use constitutive::{
+    COMMIT_STATE, ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint, NonlocalPoint,
+};
 pub use data::{ElementBlock, GlobalData, names};
 pub use dynamics::{
     Dynamics, DynamicsMethod, DynamicsOptions, DynamicsState, DynamicsStats, LoadHistory, Newmark,

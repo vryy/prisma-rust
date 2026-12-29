@@ -55,6 +55,9 @@
 //! the others alone; they belong to another kernel on the same block, such as
 //! [`PoreWater`](super::PoreWater).
 //!
+//! With a nonlocal law, see [`nonlocal`](super::implicit_gradient), the element itself has one more dof
+//! at its corners.
+//!
 //! # Incompatible modes
 //!
 //! Q4 and H8 are too stiff in bending, because their edges stay straight, and
@@ -179,8 +182,11 @@
 //! up. The shader reads them, so [`Shape`] is their only definition.
 
 use super::common::{dot, mat_vec};
+use super::implicit_gradient;
 use super::shape::{Shape, gradients, radius};
-use crate::constitutive::{COMMIT_STATE, ConstitutiveLaw, MaterialPoint, material_point_wgsl};
+use crate::constitutive::{
+    COMMIT_STATE, ConstitutiveLaw, MaterialPoint, NONLOCAL_SUFFIX, NonlocalPoint, point_wgsl,
+};
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
@@ -191,6 +197,71 @@ use crate::plugin::Plugin;
 use crate::tensor::{cofactor, mat3, mul, transpose, voigt_strain};
 use std::f64::consts::TAU;
 use std::sync::Arc;
+
+/// Equation of the nonlocal variable and its coupling, at the integration point `q`; WGSL twin
+/// of [`Nonlocal::add_point`].
+const NONLOCAL_WGSL: &str = r#"
+                {
+                    let nl = mp.nl;
+                    let sv = mat3x3<real>(
+                        vec3<real>(nl.stress[0], nl.stress[3], nl.stress[5]),
+                        vec3<real>(nl.stress[3], nl.stress[1], nl.stress[4]),
+                        vec3<real>(nl.stress[5], nl.stress[4], nl.stress[2]));
+                    let qs = mat3x3<real>(
+                        vec3<real>(nl.source_strain[0], nl.source_strain[3], nl.source_strain[5]),
+                        vec3<real>(nl.source_strain[3], nl.source_strain[1], nl.source_strain[4]),
+                        vec3<real>(nl.source_strain[5], nl.source_strain[4], nl.source_strain[2]));
+                    let ap = kp.disp_map[2][2] * kp.grad_map[2][2];
+                    let m = dvol * nl.scale;
+                    let l2 = nonlocal_length_get(e, 0u) * nonlocal_length_get(e, 0u);
+                    var h: array<vec3<real>, NC>;       // gradients in the undeformed body
+                    var grad = vec3<real>(0.0);
+                    for (var a = 0u; a < NC; a++) {
+                        h[a] = jit * solid_dcorner(q, a);
+                        grad += h[a] * displacement_get(node_of(e, a), DIM);
+                    }
+                    for (var a = 0u; a < NC; a++) {
+                        let n = solid_corner(q, a);
+                        let row = NDOF_PER_NODE * a + DIM;
+                        add_r(e, row, m * (n * (nl.value - nl.source) + l2 * dot(h[a], grad)));
+                        for (var b = 0u; b < NC; b++) {
+                            let k = n * solid_corner(q, b) * (1.0 - nl.source_value) + l2 * dot(h[a], h[b]);
+                            add_k(e, row, NDOF_PER_NODE * b + DIM, m * k);
+                        }
+                    }
+                    for (var b = 0u; b < NEN; b++) {
+                        let gb = gmap[q] * solid_natural(q, b, &mean);
+                        var ds = kp.disp_map * (sv * gb);
+                        var df = kp.disp_map * (qs * gb);
+                        if (AXISYMMETRIC) {
+                            let hb = solid_shape(q, b) * rinv[q] * ap;
+                            ds.x += hb * sv[2][2];
+                            df.x += hb * qs[2][2];
+                        }
+                        for (var a = 0u; a < NC; a++) {
+                            let n = solid_corner(q, a);
+                            for (var i = 0u; i < DIM; i++) {
+                                add_k(e, NDOF_PER_NODE * b + i, NDOF_PER_NODE * a + DIM, w * n * ds[i]);
+                                add_k(e, NDOF_PER_NODE * a + DIM, NDOF_PER_NODE * b + i, -m * n * df[i]);
+                            }
+                        }
+                    }
+                }
+"#;
+/// The shape functions of the nonlocal variable and its value.
+const CORNER_WGSL: &str = "
+fn solid_corner(q: u32, a: u32) -> real { return SHAPE_corner_get(0u, q * NC + a); }
+fn solid_dcorner(q: u32, a: u32) -> vec3<real> {
+    var d = vec3<real>(0.0);
+    for (var c = 0u; c < DIM; c++) { d[c] = SHAPE_dcorner_get(0u, (q * NC + a) * DIM + c); }
+    return d;
+}
+fn solid_nonlocal(e: u32, q: u32) -> real {
+    var v = real(0.0);
+    for (var a = 0u; a < NC; a++) { v += solid_corner(q, a) * displacement_get(node_of(e, a), DIM); }
+    return v;
+}
+";
 
 /// Of every solid element.
 const DSHAPE_WGSL: &str = "
@@ -383,7 +454,7 @@ fn element_kernel(e: u32) {
                     if (INCOMPATIBLE) { fint[NT - 1u].x += gamp[q] * ap * ws[2][2]; }
                 }
                 for (var c = 0u; c < 6u; c++) { sig[c] += dvol * mp.stress[c]; }
-SOLID_ADD_AVERAGES                for (var c = 0u; c < 36u; c++) { wc[q][c] = w * mp.tangent[c]; }
+SOLID_ADD_NONLOCALSOLID_ADD_AVERAGES                for (var c = 0u; c < 36u; c++) { wc[q][c] = w * mp.tangent[c]; }
                 volume += dvol;
             }
 
@@ -994,7 +1065,7 @@ fn PREFIX_point(e: u32, q: u32, grad_u: mat3x3<real>,
         (*mp).qp = q;
         (*mp).strain = (*kp).strain;
         (*mp).def_grad = (*kp).def_grad;
-        constitutive_law(mp);
+POINT_LOAD_NONLOCAL        constitutive_law(mp);
         if (!PLANE_STRESS) { return; }
 
         // Newton step for h_zz
@@ -1038,8 +1109,18 @@ fn PREFIX_point(e: u32, q: u32, grad_u: mat3x3<real>,
             (*mp).tangent[6u * i + j] = c[6u * i + j] - c[6u * i + 2u] * c[12u + j] / c[14];
         }
     }
-}
+POINT_CONDENSE_NONLOCAL}
 "#;
+
+/// The same condensation for the derivatives of a nonlocal law.
+const CONDENSE_NONLOCAL_WGSL: &str = "
+    let nl = (*mp).nl;
+    for (var i = 0u; i < 6u; i++) {
+        (*mp).nl.stress[i] -= c[6u * i + 2u] * nl.stress[2] / c[14];
+        (*mp).nl.source_strain[i] -= nl.source_strain[2] * c[12u + i] / c[14];
+    }
+    (*mp).nl.source_value -= nl.source_strain[2] * nl.stress[2] / c[14];
+";
 
 /// Out-of-plane displacement gradient of an axisymmetric element,
 /// `h_zz = sum_a n[a] u_a[0]`, with `n = N_a / r`.
@@ -1053,6 +1134,12 @@ impl Formulation {
                 law.name(),
                 kin.strain_measure(),
                 kin.name()
+            )));
+        }
+        if law.nonlocal() && !law.name().ends_with(NONLOCAL_SUFFIX) {
+            return Err(Error::Mesh(format!(
+                "the name of the nonlocal law '{}' must end in '{NONLOCAL_SUFFIX}'",
+                law.name()
             )));
         }
         Ok(Self {
@@ -1100,6 +1187,14 @@ impl Formulation {
     /// the law's shear modulus at zero strain.
     pub fn wgsl(&self, name: &str, prefix: &str) -> String {
         let (nk, nl) = (self.kin.num_state(), self.law.num_state());
+        let nonlocal = self.law.nonlocal();
+        let (load_nonlocal, condense) = match nonlocal {
+            true => (
+                format!("        (*mp).nl.value = {prefix}_nonlocal(e, q);\n"),
+                CONDENSE_NONLOCAL_WGSL,
+            ),
+            false => (String::new(), ""),
+        };
         let (mut load, mut store) = (String::new(), String::new());
         for (n, ptr, ofs) in [(nk, "kp", 0), (nl, "mp", nk)] {
             if n > 0 {
@@ -1126,11 +1221,13 @@ impl Formulation {
 const PLANE_STRESS: bool = {};
 const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
             kinematic_point_wgsl(self.kin.as_ref()),
-            material_point_wgsl(nl),
+            point_wgsl(nl, nonlocal),
             self.kin.wgsl(),
             self.law.wgsl(),
             self.plane_stress,
-            POINT_WGSL.replace("PREFIX", prefix),
+            (POINT_WGSL.replace("PREFIX", prefix))
+                .replace("POINT_LOAD_NONLOCAL", &load_nonlocal)
+                .replace("POINT_CONDENSE_NONLOCAL", condense),
         )
     }
 
@@ -1161,10 +1258,24 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
         &self,
         name: &str,
         data: &GlobalData,
-        (e, q): (usize, usize),
-        mut h: [[f64; 3]; 3],
+        at: (usize, usize),
+        h: [[f64; 3]; 3],
         state_old: &[f64],
     ) -> (KinematicPoint, MaterialPoint) {
+        let (kp, mp, _) = self.evaluate_nonlocal(name, data, at, h, 0.0, state_old);
+        (kp, mp)
+    }
+
+    /// The same for a law that may be nonlocal, with the nonlocal variable `value`.
+    fn evaluate_nonlocal(
+        &self,
+        name: &str,
+        data: &GlobalData,
+        (e, q): (usize, usize),
+        mut h: [[f64; 3]; 3],
+        value: f64,
+        state_old: &[f64],
+    ) -> (KinematicPoint, MaterialPoint, NonlocalPoint) {
         let kin = self.kin.cpu().expect("checked in ElementKernel::cpu");
         let law = self.law.cpu().expect("checked in ElementKernel::cpu");
         let terms = self.kin.terms();
@@ -1188,9 +1299,16 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
                 tangent: [[0.0; 6]; 6],
                 state: law_old.to_vec(),
             };
-            law.evaluate(data, &mut mp);
+            let mut nl = NonlocalPoint {
+                value,
+                ..Default::default()
+            };
+            match self.law.nonlocal() {
+                true => law.evaluate_nonlocal(data, &mut mp, &mut nl),
+                false => law.evaluate(data, &mut mp),
+            }
             if !self.plane_stress {
-                return (kp, mp);
+                return (kp, mp, nl);
             }
 
             // the out-of-plane force is A P s, its derivative A^2 P^2 C + P^2 s
@@ -1225,11 +1343,17 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
                 mp.tangent = std::array::from_fn(|i| {
                     std::array::from_fn(|j| c[i][j] - c[i][2] * c[2][j] / c[2][2])
                 });
-                return (kp, mp);
+                let (stress, strain) = (nl.stress[2] / c[2][2], nl.source_strain[2]);
+                for i in 0..6 {
+                    nl.stress[i] -= c[i][2] * stress;
+                    nl.source_strain[i] -= strain * c[2][i] / c[2][2];
+                }
+                nl.source_value -= strain * stress;
+                return (kp, mp, nl);
             }
             if iter + 1 == MAX_THICKNESS_ITER || d.is_nan() || d > 1e30 {
                 mp.stress = [f64::NEG_INFINITY; 6];
-                return (kp, mp);
+                return (kp, mp, nl);
             }
             if newton
                 && d >= 0.5 * last
@@ -1252,7 +1376,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
     /// element. The updated
     /// history is appended to `state`. Returns the stress.
     #[allow(clippy::too_many_arguments)]
-    pub fn add_point(
+    fn add_point(
         &self,
         name: &str,
         data: &GlobalData,
@@ -1264,6 +1388,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
         vol: f64,
         state_old: &[f64],
         state: &mut Vec<f64>,
+        nonlocal: Option<&mut Nonlocal>,
         out: &mut ElementOutput,
     ) -> [f64; 6] {
         let terms = self.kin.terms();
@@ -1274,15 +1399,29 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
             h[2][2] = n.iter().zip(u).map(|(n, u)| n * u[0]).sum();
         }
         let old = &state_old[q * ns..(q + 1) * ns];
-        let (kp, mp) = self.evaluate(name, data, (e, q), h, old);
+        let value = nonlocal.as_ref().map_or(0.0, |n| n.value(q));
+        let (kp, mp, nl) = self.evaluate_nonlocal(name, data, (e, q), h, value, old);
         state.extend_from_slice(&kp.state);
         state.extend_from_slice(&mp.state);
         assert_eq!(state.len(), (q + 1) * ns, "{name}: state resized");
 
         let w = vol * kp.vol;
         let ap = kp.disp_map[2][2] * kp.grad_map[2][2]; // d strain_zz / d h_zz
+        let undeformed = nonlocal.is_some().then(|| g.to_vec());
         if terms.grad_map {
             g.iter_mut().for_each(|v| *v = mat_vec(&kp.grad_map, *v));
+        }
+        if let (Some(n), Some(g0)) = (nonlocal, undeformed) {
+            let hoop = hoop.map(|n| n.iter().map(|n| n * ap).collect::<Vec<_>>());
+            n.add_point(
+                q,
+                dim,
+                &nl,
+                &kp.disp_map,
+                (&g0, g),
+                hoop.as_deref(),
+                [vol, w],
+            );
         }
         // sg[a] = w sigma g_a
         let sg: Vec<[f64; 3]> = g
@@ -1356,6 +1495,111 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
         }
         mp.stress
     }
+}
+
+/// The equation of the nonlocal variable in one element, see [`super::implicit_gradient`].
+struct Nonlocal<'a> {
+    /// Linear shape functions of the corners at the integration points, and their
+    /// [weights](implicit_gradient::corner_weights).
+    n: &'a [Vec<f64>],
+    weights: &'a [Vec<f64>],
+    /// Nonlocal variable at the corners.
+    phi: Vec<f64>,
+    length: f64,
+    /// Residual and stiffness of the variable, and its coupling with the displacements:
+    /// `[corner][corner]`, `[dof][corner]` and `[corner][dof]`.
+    r: Vec<f64>,
+    k: Vec<Vec<f64>>,
+    k_up: Vec<Vec<f64>>,
+    k_pu: Vec<Vec<f64>>,
+}
+
+impl<'a> Nonlocal<'a> {
+    fn new(corners: &'a Corners, data: &GlobalData, e: usize, nd: usize) -> Self {
+        let nc = corners.weights.len();
+        let u = data.field(names::DISPLACEMENT).unwrap();
+        let nodes = &data.element_nodes(e)[..nc];
+        Self {
+            n: &corners.n,
+            weights: &corners.weights,
+            phi: nodes.iter().map(|&n| u.get(n as usize, data.dim)).collect(),
+            length: data.field(implicit_gradient::LENGTH).unwrap().get(e, 0),
+            r: vec![0.0; nc],
+            k: vec![vec![0.0; nc]; nc],
+            k_up: vec![vec![0.0; nc]; nd],
+            k_pu: vec![vec![0.0; nd]; nc],
+        }
+    }
+    fn value(&self, q: usize) -> f64 {
+        self.n[q].iter().zip(&self.phi).map(|(n, p)| n * p).sum()
+    }
+    /// `g0` are the gradients of the displacements' shape functions in the undeformed body, `g`
+    /// those of the kinematics, `hoop` is `d strain_zz / d u_r`; `vol` and `w` are the
+    /// undeformed volume and that of the stress.
+    #[allow(clippy::too_many_arguments)]
+    fn add_point(
+        &mut self,
+        q: usize,
+        dim: usize,
+        nl: &NonlocalPoint,
+        disp_map: &[[f64; 3]; 3],
+        (g0, g): (&[[f64; 3]], &[[f64; 3]]),
+        hoop: Option<&[f64]>,
+        [vol, w]: [f64; 2],
+    ) {
+        let (n, nc) = (&self.n[q], self.phi.len());
+        let h: Vec<[f64; 3]> = (self.weights.iter())
+            .map(|w| [0, 1, 2].map(|i| w.iter().zip(g0).map(|(w, g)| w * g[i]).sum()))
+            .collect();
+        let grad = [0, 1, 2].map(|i| h.iter().zip(&self.phi).map(|(h, p)| h[i] * p).sum());
+        let (m, l2) = (vol * nl.scale, self.length * self.length);
+        for a in 0..nc {
+            self.r[a] += m * (n[a] * (nl.value - nl.source) + l2 * dot(h[a], grad));
+            for b in 0..nc {
+                let mass = n[a] * n[b] * (1.0 - nl.source_value);
+                self.k[a][b] += m * (mass + l2 * dot(h[a], h[b]));
+            }
+        }
+        for (b, g) in g.iter().enumerate() {
+            let force = |s: &[f64; 6]| {
+                let mut f = mat_vec(disp_map, mat_vec(&mat3(|i, j| s[VOIGT[i][j]]), *g));
+                f[0] += hoop.map_or(0.0, |n| n[b] * s[2]);
+                f
+            };
+            let (ds, df) = (force(&nl.stress), force(&nl.source_strain));
+            for i in 0..dim {
+                for a in 0..nc {
+                    self.k_up[dim * b + i][a] += w * n[a] * ds[i];
+                    self.k_pu[a][dim * b + i] -= m * n[a] * df[i];
+                }
+            }
+        }
+    }
+    /// Add everything to the matrix of the element with `dim + 1` dofs per node.
+    fn finish(&self, dim: usize, out: &mut ElementOutput) {
+        let n = out.re.len();
+        let at = |i: usize| i / dim * (dim + 1) + i % dim;
+        for (a, r) in self.r.iter().enumerate() {
+            let row = (dim + 1) * a + dim;
+            out.re[row] += r;
+            for (b, k) in self.k[a].iter().enumerate() {
+                out.ke[row * n + (dim + 1) * b + dim] += k;
+            }
+            for (i, k) in self.k_pu[a].iter().enumerate() {
+                out.ke[row * n + at(i)] += k;
+                out.ke[at(i) * n + row] += self.k_up[i][a];
+            }
+        }
+    }
+}
+
+/// Linear interpolation of the nonlocal variable between the corners of the element.
+#[derive(Clone)]
+struct Corners {
+    /// Shape functions and their derivatives at the integration points.
+    n: Vec<Vec<f64>>,
+    dn: Vec<Vec<[f64; 3]>>,
+    weights: Vec<Vec<f64>>,
 }
 
 /// An integration point and the shape functions there.
@@ -1576,6 +1820,18 @@ impl Solid {
         let suffix = &self.suffix;
         self.name = format!("{shape}{integration}{state}_{suffix}");
     }
+    /// Interpolation of the nonlocal variable, if the law has one.
+    fn corners(&self) -> Option<Corners> {
+        self.form.law.nonlocal().then(|| {
+            let linear = self.shape.corners();
+            let (n, dn) = self.points.iter().map(|p| linear.eval(p.xi)).unzip();
+            Corners {
+                n,
+                dn,
+                weights: implicit_gradient::corner_weights(self.shape),
+            }
+        })
+    }
     fn invalid<T>(&self, what: &str) -> Result<T> {
         Err(Error::Mesh(format!("{}: {what}", self.name)))
     }
@@ -1590,6 +1846,9 @@ impl Solid {
     /// [`Solid::reduced`] with another hourglass coefficient, zero for none.
     pub fn reduced_with(mut self, hourglass: f64) -> Result<Self> {
         let shape = self.shape;
+        if shape == Shape::H8 && self.form.law.nonlocal() {
+            return self.invalid("one point cannot control the nonlocal variable; use h20r");
+        }
         if shape == Shape::H8 {
             self.integration = Integration::Reduced;
             self.rename();
@@ -1624,6 +1883,9 @@ impl Solid {
         if !matches!(self.shape, Shape::Q4 | Shape::H8) {
             return self.invalid("there are no incompatible modes for this shape");
         }
+        if self.form.law.nonlocal() {
+            return self.invalid("incompatible modes do not support nonlocal laws");
+        }
         self.integration = Integration::Incompatible;
         self.points = tabulate(self.shape, self.shape.quadrature());
         (self.hourglass, self.mean) = (None, None);
@@ -1637,6 +1899,9 @@ impl Solid {
     pub fn mean_dilatation(mut self) -> Result<Self> {
         if !matches!(self.shape, Shape::Q4 | Shape::H8) {
             return self.invalid("B-bar and F-bar are only for Q4 and H8");
+        }
+        if self.form.law.nonlocal() {
+            return self.invalid("B-bar and F-bar do not support nonlocal laws");
         }
         if self.state == StressState::PlaneStress {
             return self.invalid("B-bar and F-bar do not apply to plane stress");
@@ -1725,6 +1990,12 @@ impl Solid {
             add(self.prefix(false), &h.full);
             t.push((format!("{}_project", self.prefix(true)), h.project.concat()));
         }
+        if let Some(c) = self.corners() {
+            let prefix = self.prefix(reduced);
+            let dn = (c.dn.iter().flatten()).flat_map(|d| d[..dim].to_vec());
+            t.push((format!("{prefix}_corner"), c.n.concat()));
+            t.push((format!("{prefix}_dcorner"), dn.collect()));
+        }
         t
     }
     pub fn shape(&self) -> Shape {
@@ -1770,6 +2041,11 @@ impl ElementKernel for Solid {
         }
         if let Some(c) = self.commit_kernel() {
             f.extend(c.fields());
+        }
+        if self.form.law.nonlocal() {
+            // fails unless the model has a dof for the nonlocal variable
+            f.push(FieldSpec::node(names::DISPLACEMENT, self.shape.dim() + 1));
+            f.push(FieldSpec::element(implicit_gradient::LENGTH, 1));
         }
         f
     }
@@ -1849,12 +2125,20 @@ impl ElementKernel for Solid {
             helpers += &format!("fn {name}(q: u32, a: u32) -> real {{ return {value}; }}\n");
         }
         helpers += HOOP_WGSL;
+        let mut add_nonlocal = "";
+        let mut corner = String::new(); // before `solid_point`, which needs it
+        if self.form.law.nonlocal() {
+            add_nonlocal = NONLOCAL_WGSL;
+            let nc = self.shape.corners().num_nodes();
+            corner = format!("const NC: u32 = {nc}u;{CORNER_WGSL}");
+            corner = corner.replace("SHAPE", &self.prefix(reduced));
+        }
         format!(
             "const NEN: u32 = {nen}u;\nconst NQP: u32 = {nqp}u;\n\
              const NQP_GEO: u32 = {}u;\nconst NQP_DISP: u32 = {}u;\n\
              const USE_HOURGLASS: bool = {on};\nconst HOURGLASS: real = {:?};\n\
              const NFULL: u32 = {}u;\nconst NQP_HG: u32 = {}u;\nconst NEN2_HG: u32 = {}u;\n\
-             {}// ---- element ----\n{helpers}{}",
+             {corner}{}// ---- element ----\n{helpers}{}",
             size(terms.geometric),
             size(terms.disp_map),
             self.hourglass.as_ref().map_or(0.0, |h| h.coefficient),
@@ -1866,6 +2150,7 @@ impl ElementKernel for Solid {
                 .concat()
                 .replace("SOLID_HOURGLASS", hourglass)
                 .replace("SOLID_MEAN", mean_wgsl)
+                .replace("SOLID_ADD_NONLOCAL", add_nonlocal)
                 .replace("SOLID_ADD_AVERAGES", &add_averages)
                 .replace("SOLID_STORE_AVERAGES", &store_averages)
                 .replace("SHAPE", &self.prefix(reduced))
@@ -1909,6 +2194,9 @@ impl CpuElementKernel for Solid {
         let modes = (nim > 0).then(|| Modes::new(self.shape, &x, &self.points, axisymmetric));
 
         let mean = self.mean.as_ref().map(|full| mean_gradients(&x, full));
+
+        let corners = self.corners();
+        let mut nonlocal = (corners.as_ref()).map(|c| Nonlocal::new(c, data, e, nen * dim));
 
         let averages = self.form.law.averages();
         let first = self.form.kin.num_state(); // the law's history follows
@@ -1977,6 +2265,7 @@ impl CpuElementKernel for Solid {
                     vol,
                     state_old,
                     &mut state,
+                    nonlocal.as_mut(),
                     out,
                 );
                 for c in 0..6 {
@@ -2017,6 +2306,9 @@ impl CpuElementKernel for Solid {
                 }
             }
             spread_dofs(nen, dim, data.ndof_per_node, out);
+            if let Some(n) = &nonlocal {
+                n.finish(dim, out);
+            }
             let stress = sig.map(|s| s / volume).to_vec();
             out.field_writes.push(("stress".into(), stress));
             for ((name, _), a) in averages.iter().zip(avg) {

@@ -46,7 +46,7 @@
 //! * **The mesh matters.** The material softens, so the strain concentrates in one row of
 //!   elements, however thin. The force after the start of fracture, and the energy spent,
 //!   depend on the size of the elements, which has to be chosen as a parameter of the
-//!   material (often the distance of the voids). There is no nonlocal regularisation.
+//!   material (often the distance of the voids), unless the nonlocal version is used.
 //!
 //! * **Closed voids.** Beyond a pressure of about eight times the yield stress the yield
 //!   function no longer depends on it, because the porosity would have to be resolved to
@@ -71,6 +71,35 @@
 //!
 //! Commit it after every converged increment, see [`crate::constitutive`].
 //!
+//! # Nonlocal version
+//!
+//! [`Gtn::nonlocal`] takes the porosity from the neighbourhood of the point by gradient theory
+//! ([`crate::elements::implicit_gradient`]), so force and energy of the fracture do not depend on the
+//! mesh once the elements are small compared with the internal length `l`. The variable that is
+//! averaged is the **logarithmic porosity**
+//!
+//! ```text
+//! kappa = -ln(1 - f)
+//! local         d kappa = tr(deps_p) + A(p) dp / (1 - f)      from  df = (1 - f) tr(deps_p) + A(p) dp
+//! nonlocal      phi - l^2 div(grad(phi)) = kappa
+//! porosity      f = 1 - exp(-phi)
+//! ```
+//!
+//! and this `f` is used everywhere in the equations above. Where the strain is uniform,
+//! `phi = kappa`, and the model is exactly the local one.
+//!
+//! * **Why not the porosity itself?** It cannot exceed 1. In a row of elements that opens like a
+//!   crack its average then stops rising while the row is still thin, and the finer the mesh, the
+//!   less the strength falls: the results depend on the mesh again. `kappa`
+//!   grows with the opening without limit, so its average does not depend on how wide the row is.
+//! * **The strain itself** is not averaged. With `f` given the matrix still hardens, which spreads the
+//!   strain; if it hardens little, the strain near the end can still concentrate in few elements.
+//!   Force, energy and porosity do not.
+//! * **`l`** is a material parameter, of the order of the distance of the voids. It adds to
+//!   the energy of fracture. Local constants need to be fitted again with it.
+//! * **Output:** `porosity` is `f`, `void_strain` the local `kappa`. In the history 7 is `kappa` and
+//!   8 is `f`.
+//!
 //! # Locking
 //!
 //! Prefer reduced integration, as for [metals](crate::materials::plasticity). Incompatible
@@ -81,9 +110,10 @@
 //!
 //! Quoted from memory, please check: A. L. Gurson, J. Eng. Mater. Technol. 99, 2-15 (1977);
 //! V. Tvergaard and A. Needleman, Acta Metall. 32, 157-169 (1984); N. Aravas, IJNME 24,
-//! 1395-1416 (1987).
+//! 1395-1416 (1987). Gradient-enhanced versions with a nonlocal volumetric plastic strain, to
+//! which this one is similar: T. Linse, G. Hütter and M. Kuna, Eng. Fract. Mech. 95, 13-28 (2012).
 
-use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
+use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint, NonlocalPoint};
 use crate::data::GlobalData;
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
@@ -113,6 +143,7 @@ use std::ops::Range;
 pub struct Gtn {
     hardening: IsotropicHardening,
     finite: bool,
+    nonlocal: bool,
 }
 
 impl Gtn {
@@ -121,6 +152,7 @@ impl Gtn {
         Self {
             hardening,
             finite: false,
+            nonlocal: false,
         }
     }
     /// For [`UpdatedLagrangian`](crate::UpdatedLagrangian). The stress is the Cauchy
@@ -129,6 +161,15 @@ impl Gtn {
         Self {
             hardening,
             finite: true,
+            nonlocal: false,
+        }
+    }
+    /// The nonlocal version, `gtn_nonlocal`; see [Nonlocal version](self#nonlocal-version). Needs
+    /// one more dof per node and [`set_length`](crate::elements::implicit_gradient::set_length).
+    pub fn nonlocal(self) -> Self {
+        Self {
+            nonlocal: true,
+            ..self
         }
     }
 }
@@ -172,6 +213,11 @@ impl Default for GtnParameters {
 }
 
 impl GtnParameters {
+    /// Start value of the variable of the [nonlocal version](self#nonlocal-version), for
+    /// [`set_value`](crate::elements::implicit_gradient::set_value).
+    pub fn initial_nonlocal_value(&self) -> f64 {
+        -(-self.initial_porosity).ln_1p()
+    }
     /// Set the field `gtn` of `elems`. Fails if the parameters make no sense.
     pub fn apply(&self, data: &mut GlobalData, elems: Range<usize>) -> Result<()> {
         let bad = |m: &str| Err(Error::Mesh(format!("GTN: {m}: {self:?}")));
@@ -237,6 +283,7 @@ impl GtnParameters {
 /// History variables.
 const P: usize = 6;
 const POROSITY: usize = 7;
+const NONLOCAL: usize = 8;
 /// Newton iterations of the stress update, and how often a step is halved.
 const MAX_ITER: usize = 50;
 const MAX_HALVINGS: usize = 12;
@@ -260,6 +307,8 @@ struct GtnPoint {
     f: real,
     mean: real,         // mean and von Mises stress of the elastic trial state
     q: real,
+    value: real,        // nonlocal variable, and the local one at the start
+    source: real,
 }
 // The equations at one iterate and their derivatives by the unknowns, and by the trial
 // mean stress, the trial von Mises stress and ln J: [column][equation]
@@ -271,6 +320,7 @@ struct GtnEquations {
     h: real,
     f: real,
     cosh_w: real,
+    by_value: vec3<real>,   // derivatives by the nonlocal variable
 }
 struct GtnSolution {
     ok: bool,
@@ -287,6 +337,9 @@ struct GtnUpdate {
     shape: real,
     p: real,
     f: real,
+    source: real,           // local variable of the nonlocal version
+    d_source: vec3<real>,
+    by_value: vec3<real>,   // derivatives of mean, theta and source by the nonlocal variable
 }
 
 fn gtn_erf(x: real) -> real {
@@ -319,24 +372,35 @@ fn gtn_effective(e: u32, f: real) -> vec2<real> {
     if (x.x < limit) { return x; }
     return vec2<real>(limit, 0.0);
 }
+// 1 - exp(-x), in f32 without losing the small porosities
+fn gtn_grown(x: real) -> real {
+    if (REAL_EPSILON > 1e-10 && abs(x) < 0.1) {
+        return x * (1.0 - x * (0.5 - x * (1.0 / 6.0 - x * (1.0 / 24.0 - x / 120.0))));
+    }
+    return 1.0 - pl_exp(-x);
+}
+// porosity that nucleates in the increment and its derivative by dp
+fn gtn_nucleated(pt: GtnPoint, dp: real) -> vec2<real> {
+    let total = gtn_get(pt.e, 4u);
+    if (pt.mean <= 0.0 || total <= 0.0) { return vec2<real>(); }
+    let width = gtn_get(pt.e, 6u) * 1.4142135623730951;
+    let z0 = (pt.p - gtn_get(pt.e, 5u)) / width;
+    let z1 = (pt.p + dp - gtn_get(pt.e, 5u)) / width;
+    return vec2<real>(0.5 * total * (gtn_erf(z1) - gtn_erf(z0)),
+                      0.5 * total * 1.1283791670955126 * pl_exp(-z1 * z1) / width);
+}
 // f and its derivatives by the plastic volume strain and dp
 fn gtn_porosity(pt: GtnPoint, volume: real, dp: real) -> vec3<real> {
+    if (GTN_NONLOCAL) { return vec3<real>(pt.f, 0.0, 0.0); }
     let total = gtn_get(pt.e, 4u);
     if (pt.f == 0.0 && (pt.mean <= 0.0 || total == 0.0)) { return vec3<real>(); }
     let solid = (1.0 - pt.f) * pl_exp(-volume);
     var f = vec3<real>(1.0 - solid, solid, 0.0);
     // in f32, 1 - solid would lose the small porosities
-    if (REAL_EPSILON > 1e-10 && abs(volume) < 0.1) {
-        let grown = volume * (1.0 - volume * (0.5 - volume * (1.0 / 6.0 - volume * (1.0 / 24.0 - volume / 120.0))));
-        f.x = pt.f + (1.0 - pt.f) * grown;
-    }
-    if (pt.mean > 0.0 && total > 0.0) {
-        let width = gtn_get(pt.e, 6u) * 1.4142135623730951;
-        let z0 = (pt.p - gtn_get(pt.e, 5u)) / width;
-        let z1 = (pt.p + dp - gtn_get(pt.e, 5u)) / width;
-        f.x += 0.5 * total * (gtn_erf(z1) - gtn_erf(z0));
-        f.z = 0.5 * total * 1.1283791670955126 * pl_exp(-z1 * z1) / width;
-    }
+    if (REAL_EPSILON > 1e-10 && abs(volume) < 0.1) { f.x = pt.f + (1.0 - pt.f) * gtn_grown(volume); }
+    let n = gtn_nucleated(pt, dp);
+    f.x += n.x;
+    f.z = n.y;
     return f;
 }
 // sinh and cosh
@@ -407,6 +471,7 @@ fn gtn_equations(pt: GtnPoint, z: vec3<real>) -> GtnEquations {
     eq.parameters[0] = gtn_row(t, 1.0 / pt.k, -fm, o, o, o);
     eq.parameters[1] = gtn_row(t, o, o, o, 1.0 / b, o);
     eq.parameters[2] = gtn_row(t, o, o, -free * w, -y * s / b, t.ms * volume);
+    if (GTN_NONLOCAL && pt.value > 0.0) { eq.by_value = gtn_row(t, o, 1.0 - f.x, o, o, o); }
     eq.s = s;
     eq.h = h;
     eq.f = f.x;
@@ -512,13 +577,23 @@ fn gtn_follow(pt: GtnPoint, first: real) -> GtnSolution {
 // the trial von Mises stress and ln J. Advances p and f in the history.
 fn gtn_update(mp: ptr<function, MaterialPoint>, k: real, g: real, scale: real, mean: real, q: real) -> GtnUpdate {
     let e = (*mp).elem;
-    if ((*mp).state[7] == 0.0) { (*mp).state[7] = gtn_get(e, 3u); }
-    let pt = GtnPoint(e, k, 3.0 * g, scale, (*mp).state[6], (*mp).state[7], mean, q);
+    if ((*mp).state[7] == 0.0) {
+        (*mp).state[7] = gtn_get(e, 3u);
+        if (GTN_NONLOCAL) { (*mp).state[7] = -pl_log(1.0 - gtn_get(e, 3u)); }
+    }
+    var pt = GtnPoint(e, k, 3.0 * g, scale, (*mp).state[6], (*mp).state[7], mean, q, real(0.0), real(0.0));
+    if (GTN_NONLOCAL) {
+        pt.source = (*mp).state[7];
+        pt.value = gtn_value(mp);
+        pt.f = gtn_grown(max(pt.value, real(0.0)));
+        gtn_keep(mp, pt.f);
+    }
     var u: GtnUpdate;
     u.ok = gtn_get(e, 0u) > 0.0;
     u.mean = mean;
     u.theta = 1.0;
     u.d_mean = vec3<real>(1.0, 0.0, 0.0);
+    u.source = pt.source;
     let s = gtn_yield_stress(pt, real(0.0)).x;
     let fs = gtn_effective(e, pt.f).x;
     if (!u.ok || gtn_yield_function(e, mean, q, s, fs) <= 0.0) { return u; }
@@ -532,12 +607,23 @@ fn gtn_update(mp: ptr<function, MaterialPoint>, k: real, g: real, scale: real, m
     if (!u.ok) { return u; }
     let x = sol.z.x;
     let b = sol.eq.s + pt.g3 * x;
+    let voids = gtn_nucleated(pt, sol.z.z);
+    let nucleation = voids.y / (1.0 - pt.f + voids.x);
     for (var i = 0u; i < 3u; i++) {
         let d = gtn_solve(sol.eq.jacobian, -sol.eq.parameters[i]);
         var ds = sol.eq.h * d.z;
         if (i == 2u) { ds += sol.eq.s; }
         u.d_mean[i] = d.y;
         u.d_theta[i] = pt.g3 * (x * ds - sol.eq.s * d.x) / (b * b);
+        u.d_source[i] = (select(real(0.0), real(1.0), i == 0u) - d.y) / k + nucleation * d.z;
+    }
+    if (GTN_NONLOCAL) {
+        let d = gtn_solve(sol.eq.jacobian, -sol.eq.by_value);
+        var direct = real(0.0);
+        if (pt.value > 0.0) { direct = voids.x / (1.0 - pt.f + voids.x); }
+        u.by_value = vec3<real>(d.y, pt.g3 * (x * sol.eq.h * d.z - sol.eq.s * d.x) / (b * b),
+                                nucleation * d.z - d.y / k + direct);
+        u.source += (mean - sol.z.y) / k + pl_log(1.0 + voids.x / (1.0 - pt.f));
     }
     u.mean = sol.z.y;
     u.theta = sol.eq.s / b;
@@ -545,7 +631,8 @@ fn gtn_update(mp: ptr<function, MaterialPoint>, k: real, g: real, scale: real, m
     u.shape = 1.5 * x / b;
     u.p = sol.z.z;
     (*mp).state[6] += sol.z.z;
-    (*mp).state[7] = sol.eq.f;
+    u.f = sol.eq.f;
+    (*mp).state[7] = select(u.f, u.source, GTN_NONLOCAL);
     return u;
 }
 // The stress is not finite if the parameters are not set or the update fails
@@ -587,7 +674,7 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
             (*mp).tangent[6u * i + j] = c;
         }
     }
-}
+GTN_SMALL_NONLOCAL}
 "#;
 
 const FINITE_WGSL: &str = r#"
@@ -617,8 +704,41 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
         c[l][l] += 2.0 * G * u.theta;
     }
     ls_output(mp, t, u.theta * s + vec3<real>(u.mean), c, vec3<real>(G * u.theta));
-}
+GTN_FINITE_NONLOCAL}
 "#;
+
+/// What the nonlocal version adds to the end of [`SMALL_WGSL`].
+const SMALL_NONLOCAL_WGSL: &str = r#"
+    gtn_source(mp, E, u);
+    for (var i = 0u; i < 6u; i++) {
+        let unit = select(real(0.0), real(1.0), i < 3u);
+        (*mp).nl.stress[i] = unit * u.by_value.x + u.by_value.y * s[i];
+        (*mp).nl.source_strain[i] = unit * u.d_source.x * K + u.d_source.y * dq * s[i];
+    }
+"#;
+/// The same for [`FINITE_WGSL`].
+const FINITE_NONLOCAL_WGSL: &str = r#"
+    gtn_source(mp, E, u);
+    (*mp).nl.stress = ls_tensor(t, (vec3<real>(u.by_value.x) + u.by_value.y * s) * (1.0 / t.j));
+    (*mp).nl.source_strain = ls_tensor(t, vec3<real>(u.d_source.x * K + u.d_source.z) + u.d_source.y * dq * s);
+"#;
+const LOCAL_WGSL: &str = "
+const GTN_NONLOCAL = false;
+fn gtn_value(mp: ptr<function, MaterialPoint>) -> real { return 0.0; }
+fn gtn_keep(mp: ptr<function, MaterialPoint>, f: real) {}
+";
+const NONLOCAL_WGSL: &str = "
+const GTN_NONLOCAL = true;
+fn gtn_value(mp: ptr<function, MaterialPoint>) -> real { return (*mp).nl.value; }
+fn gtn_keep(mp: ptr<function, MaterialPoint>, f: real) { (*mp).state[8] = f; }
+";
+const SOURCE_WGSL: &str = "
+fn gtn_source(mp: ptr<function, MaterialPoint>, E: real, u: GtnUpdate) {
+    (*mp).nl.source = u.source;
+    (*mp).nl.source_value = u.by_value.z;
+    (*mp).nl.scale = E;
+}
+";
 
 /// Error function.
 fn erf(x: f64) -> f64 {
@@ -660,6 +780,9 @@ struct Point<'a> {
     /// Mean and von Mises stress of the elastic trial state.
     mean: f64,
     q: f64,
+    /// The variable of the neighbourhood, in the nonlocal version. `f` is then the porosity
+    /// that belongs to it, and is given.
+    value: Option<f64>,
 }
 
 /// The equations at one iterate, with their derivatives.
@@ -669,7 +792,9 @@ struct Equations {
     jacobian: Mat3,
     /// `[equation][parameter]`: trial mean stress, trial von Mises stress, `ln J`.
     parameters: Mat3,
-    /// Yield stress and its slope, porosity.
+    /// Derivatives by the nonlocal variable.
+    by_value: [f64; 3],
+    /// Yield stress and its slope.
     s: f64,
     h: f64,
     f: f64,
@@ -689,6 +814,11 @@ struct Update {
     shape: f64,
     p: f64,
     f: f64,
+    /// Increment of the local variable of the nonlocal version, see [`Point::source`].
+    source: f64,
+    d_source: [f64; 3],
+    /// Derivatives of `mean`, `theta` and `source` by the nonlocal variable.
+    by_value: [f64; 3],
 }
 
 fn solve3(a: &Mat3, b: [f64; 3]) -> [f64; 3] {
@@ -710,25 +840,43 @@ impl Point<'_> {
         };
         if x < limit { [x, d] } else { [limit, 0.0] }
     }
+    /// Porosity that nucleates in the increment, and its derivative by `dp`.
+    fn nucleated(&self, dp: f64) -> [f64; 2] {
+        let (f_n, e_n, s_n) = (self.gtn[4], self.gtn[5], self.gtn[6]);
+        if self.mean <= 0.0 || f_n <= 0.0 {
+            return [0.0; 2];
+        }
+        let width = s_n * std::f64::consts::SQRT_2;
+        let z = |p: f64| (p - e_n) / width;
+        let (z0, z1) = (z(self.p), z(self.p + dp));
+        let density = 0.5 * f_n * std::f64::consts::FRAC_2_SQRT_PI * (-z1 * z1).exp() / width;
+        [0.5 * f_n * (erf(z1) - erf(z0)), density]
+    }
+    /// Increment of the local variable `-ln(1 - f)`, and its derivatives by the plastic volume
+    /// strain, `dp` and the nonlocal variable. See [Nonlocal version](self#nonlocal-version).
+    fn source(&self, volume: f64, dp: f64) -> [f64; 4] {
+        let ([n, d_n], solid) = (self.nucleated(dp), 1.0 - self.f);
+        let explicit = match self.value {
+            Some(value) if value > 0.0 => n / (solid + n),
+            _ => 0.0,
+        };
+        let source = volume + (n / solid).ln_1p();
+        [source, 1.0, d_n / (solid + n), explicit]
+    }
     /// Porosity for the increments `volume` of the plastic volume strain and `dp`, and its
     /// derivatives by them.
     fn porosity(&self, volume: f64, dp: f64) -> [f64; 3] {
-        let (f_n, e_n, s_n) = (self.gtn[4], self.gtn[5], self.gtn[6]);
+        if self.value.is_some() {
+            return [self.f, 0.0, 0.0];
+        }
         // No voids, and none nucleate. The equations would also allow voids to grow from
         // nothing.
-        if self.f == 0.0 && (self.mean <= 0.0 || f_n == 0.0) {
+        if self.f == 0.0 && (self.mean <= 0.0 || self.gtn[4] == 0.0) {
             return [0.0; 3];
         }
         let solid = (1.0 - self.f) * (-volume).exp(); // volume of the matrix
-        let mut f = [1.0 - solid, solid, 0.0];
-        if self.mean > 0.0 && f_n > 0.0 {
-            let width = s_n * std::f64::consts::SQRT_2;
-            let z = |p: f64| (p - e_n) / width;
-            let (z0, z1) = (z(self.p), z(self.p + dp));
-            f[0] += 0.5 * f_n * (erf(z1) - erf(z0));
-            f[2] = 0.5 * f_n * std::f64::consts::FRAC_2_SQRT_PI * (-z1 * z1).exp() / width;
-        }
-        f
+        let [n, d_n] = self.nucleated(dp);
+        [1.0 - solid + n, solid, d_n]
     }
     fn yield_function(&self, mean: f64, q: f64, s: f64, fs: f64) -> f64 {
         let (q1, q2, q3) = (self.gtn[0], self.gtn[1], self.gtn[2]);
@@ -790,6 +938,10 @@ impl Point<'_> {
             r,
             jacobian,
             parameters: mat3(|i, j| parameters[j][i]),
+            by_value: match self.value {
+                Some(value) if value > 0.0 => row(0.0, 1.0 - f, 0.0, 0.0, 0.0),
+                _ => [0.0; 3],
+            },
             s,
             h,
             f,
@@ -926,12 +1078,22 @@ impl Point<'_> {
         let ([x, m, dp], b) = (z, eq.s + self.g3 * z[0]);
         let mut d_mean = [0.0; 3];
         let mut d_theta = [0.0; 3];
+        let mut d_source = [0.0; 3];
+        let source = self.source((self.mean - m) / self.k, dp);
+        let derivative = |rhs: [f64; 3], mean: f64, scale: f64| {
+            let d = solve3(&eq.jacobian, rhs.map(|r| -r));
+            let s_d = eq.h * d[2] + scale;
+            let theta = self.g3 * (x * s_d - eq.s * d[0]) / (b * b);
+            let source = source[1] * (mean - d[1]) / self.k + source[2] * d[2];
+            [d[1], theta, source]
+        };
         for i in 0..3 {
-            let d = solve3(&eq.jacobian, [0, 1, 2].map(|r| -eq.parameters[r][i]));
-            let s_d = eq.h * d[2] + if i == 2 { eq.s } else { 0.0 };
-            d_mean[i] = d[1];
-            d_theta[i] = self.g3 * (x * s_d - eq.s * d[0]) / (b * b);
+            let (mean, scale) = [(1.0, 0.0), (0.0, 0.0), (0.0, eq.s)][i];
+            [d_mean[i], d_theta[i], d_source[i]] =
+                derivative([0, 1, 2].map(|r| eq.parameters[r][i]), mean, scale);
         }
+        let mut by_value = derivative(eq.by_value, 0.0, 0.0);
+        by_value[2] += source[3];
         Ok(Some(Update {
             mean: m,
             theta: eq.s / b,
@@ -941,6 +1103,9 @@ impl Point<'_> {
             shape: 1.5 * x / b, // 3/2 (x q / s) / q_trial
             p: dp,
             f: eq.f,
+            source: source[0],
+            d_source,
+            by_value,
         }))
     }
 }
@@ -953,8 +1118,8 @@ impl Gtn {
         data: &GlobalData,
         mp: &mut MaterialPoint,
         [k, g, scale]: [f64; 3],
-        mean: f64,
-        q: f64,
+        [mean, q]: [f64; 2],
+        value: Option<f64>,
     ) -> Option<Update> {
         let gtn = data
             .field("gtn")
@@ -963,10 +1128,18 @@ impl Gtn {
         if gtn[0] <= 0.0 || !(mean + q).is_finite() {
             return None;
         }
+        // the local variable in the nonlocal version
         let f = &mut mp.state[POROSITY];
         if *f == 0.0 {
-            *f = gtn[3];
+            *f = match value {
+                None => gtn[3],
+                Some(_) => -(-gtn[3]).ln_1p(),
+            };
         }
+        let f = match value {
+            None => *f,
+            Some(value) => -(-value.max(0.0)).exp_m1(), // coarse meshes undershoot
+        };
         let point = Point {
             law: &self.hardening,
             data,
@@ -976,9 +1149,10 @@ impl Gtn {
             g3: 3.0 * g,
             scale,
             p: mp.state[P],
-            f: mp.state[POROSITY],
+            f,
             mean,
             q,
+            value,
         };
         let u = point.update().ok()?.unwrap_or(Update {
             mean,
@@ -989,13 +1163,28 @@ impl Gtn {
             shape: 0.0,
             p: 0.0,
             f: point.f,
+            source: 0.0,
+            d_source: [0.0; 3],
+            by_value: [0.0; 3],
         });
         mp.state[P] += u.p;
-        mp.state[POROSITY] = u.f;
+        match value {
+            None => mp.state[POROSITY] = u.f,
+            Some(_) => {
+                mp.state[POROSITY] += u.source;
+                mp.state[NONLOCAL] = u.f;
+            }
+        }
         Some(u)
     }
 
-    fn small(&self, data: &GlobalData, mp: &mut MaterialPoint, g: f64, k: f64) -> Option<()> {
+    fn small(
+        &self,
+        data: &GlobalData,
+        mp: &mut MaterialPoint,
+        [g, k]: [f64; 2],
+        nl: Option<&mut NonlocalPoint>,
+    ) -> Option<()> {
         let ee: [f64; 6] = std::array::from_fn(|i| mp.strain[i] - mp.state[i]);
         let tr = ee[0] + ee[1] + ee[2];
         let s: [f64; 6] = std::array::from_fn(|i| match i {
@@ -1004,7 +1193,8 @@ impl Gtn {
         });
         let square = |r: Range<usize>| s[r].iter().map(|s| s * s).sum::<f64>();
         let q = (1.5 * square(0..3) + 3.0 * square(3..6)).sqrt();
-        let u = self.update(data, mp, [k, g, 1.0], k * tr, q)?;
+        let value = nl.as_ref().map(|nl| nl.value);
+        let u = self.update(data, mp, [k, g, 1.0], [k * tr, q], value)?;
         // d q_trial / d strain
         let dq = s.map(|s| if q > 0.0 { 3.0 * g * s / q } else { 0.0 });
         for i in 0..6 {
@@ -1024,16 +1214,30 @@ impl Gtn {
                 mp.tangent[i][j] = c;
             }
         }
+        if let Some(nl) = nl {
+            let unit = |i: usize| if i < 3 { 1.0 } else { 0.0 };
+            nl.stress = std::array::from_fn(|i| unit(i) * u.by_value[0] + u.by_value[1] * s[i]);
+            nl.source_strain =
+                std::array::from_fn(|j| unit(j) * u.d_source[0] * k + u.d_source[1] * dq[j]);
+            (nl.source, nl.source_value) = (mp.state[POROSITY], u.by_value[2]);
+        }
         Some(())
     }
 
-    fn finite(&self, data: &GlobalData, mp: &mut MaterialPoint, g: f64, k: f64) -> Option<()> {
+    fn finite(
+        &self,
+        data: &GlobalData,
+        mp: &mut MaterialPoint,
+        [g, k]: [f64; 2],
+        nl: Option<&mut NonlocalPoint>,
+    ) -> Option<()> {
         let trial = LogStrain::trial(mp)?;
         let tr: f64 = trial.strain.iter().sum();
         let s = trial.strain.map(|e| 2.0 * g * (e - tr / 3.0));
         let q = (1.5 * s.iter().map(|s| s * s).sum::<f64>()).sqrt();
         // Kirchhoff stresses, so the yield stress takes the factor J
-        let u = self.update(data, mp, [k, g, trial.j], k * tr, q)?;
+        let value = nl.as_ref().map(|nl| nl.value);
+        let u = self.update(data, mp, [k, g, trial.j], [k * tr, q], value)?;
         if u.p > 0.0 {
             let dp = s.map(|s| u.volume / 3.0 + u.shape * s);
             trial.flow(&mut mp.state, dp);
@@ -1047,13 +1251,19 @@ impl Gtn {
         });
         let tau = s.map(|s| u.mean + u.theta * s);
         trial.output(mp, tau, &c, [g * u.theta; 3]);
+        if let Some(nl) = nl {
+            nl.stress = trial.tensor(s.map(|s| (u.by_value[0] + u.by_value[1] * s) / trial.j));
+            let volumetric = u.d_source[0] * k + u.d_source[2];
+            nl.source_strain = trial.tensor(dq.map(|dq| volumetric + u.d_source[1] * dq));
+            (nl.source, nl.source_value) = (mp.state[POROSITY], u.by_value[2]);
+        }
         Some(())
     }
 }
 
 impl ConstitutiveLaw for Gtn {
     fn name(&self) -> &str {
-        "gtn"
+        if self.nonlocal { "gtn_nonlocal" } else { "gtn" }
     }
     fn accepts(&self, measure: StrainMeasure) -> bool {
         measure
@@ -1069,22 +1279,41 @@ impl ConstitutiveLaw for Gtn {
         f
     }
     fn num_state(&self) -> usize {
-        POROSITY + 1
+        POROSITY + 1 + usize::from(self.nonlocal)
     }
     fn averages(&self) -> Vec<(&str, usize)> {
-        vec![("equivalent_plastic_strain", P), ("porosity", POROSITY)]
+        let strain = ("equivalent_plastic_strain", P);
+        match self.nonlocal {
+            false => vec![strain, ("porosity", POROSITY)],
+            true => vec![strain, ("porosity", NONLOCAL), ("void_strain", POROSITY)],
+        }
+    }
+    fn nonlocal(&self) -> bool {
+        self.nonlocal
     }
     fn wgsl(&self) -> String {
+        let (small, finite, version, source) = match self.nonlocal {
+            false => ("", "", LOCAL_WGSL, ""),
+            true => (
+                SMALL_NONLOCAL_WGSL,
+                FINITE_NONLOCAL_WGSL,
+                NONLOCAL_WGSL,
+                SOURCE_WGSL,
+            ),
+        };
         let law = match self.finite {
-            false => SMALL_WGSL.to_string(),
-            true => format!("{EIGEN_WGSL}{LOG_STRAIN_WGSL}{FINITE_WGSL}"),
+            false => SMALL_WGSL.replace("GTN_SMALL_NONLOCAL", small),
+            true => {
+                let law = FINITE_WGSL.replace("GTN_FINITE_NONLOCAL", finite);
+                format!("{EIGEN_WGSL}{LOG_STRAIN_WGSL}{law}")
+            }
         };
         format!(
             "const GTN_MAX_ITER: u32 = {MAX_ITER}u;
 const GTN_MAX_HALVINGS: u32 = {MAX_HALVINGS}u;
 const GTN_MAX_FOLLOW: u32 = {MAX_FOLLOW}u;
 const GTN_MAX_ARGUMENT = {MAX_ARGUMENT:?};
-{MATH_WGSL}{}{WGSL}{law}",
+{version}{MATH_WGSL}{}{WGSL}{source}{law}",
             self.hardening.wgsl()
         )
     }
@@ -1095,6 +1324,9 @@ const GTN_MAX_ARGUMENT = {MAX_ARGUMENT:?};
 
 impl CpuConstitutiveLaw for Gtn {
     fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint) {
+        self.evaluate_nonlocal(data, mp, &mut NonlocalPoint::default());
+    }
+    fn evaluate_nonlocal(&self, data: &GlobalData, mp: &mut MaterialPoint, nl: &mut NonlocalPoint) {
         let field = |name: &str| {
             data.field(name)
                 .expect("registered by the law")
@@ -1102,9 +1334,11 @@ impl CpuConstitutiveLaw for Gtn {
         };
         let (young, nu) = (field("youngs_modulus"), field("poisson_ratio"));
         let (g, k) = (young / (2.0 * (1.0 + nu)), young / (3.0 * (1.0 - 2.0 * nu)));
+        nl.scale = young;
+        let nl = self.nonlocal.then_some(nl);
         let result = match self.finite {
-            false => self.small(data, mp, g, k),
-            true => self.finite(data, mp, g, k),
+            false => self.small(data, mp, [g, k], nl),
+            true => self.finite(data, mp, [g, k], nl),
         };
         if result.is_none() {
             mp.stress = [f64::NEG_INFINITY; 6];
