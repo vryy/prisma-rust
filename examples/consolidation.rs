@@ -10,12 +10,14 @@
 //! # Exact solution
 //!
 //! Terzaghi (1923), with the time factor `T = cv t / H^2`, the coefficient of consolidation
-//! `cv = k / (gamma_w (1/Eoed + S))`, the storage `S = n / Kw` of compressible water and `M = pi (m + 1/2)`, `m = 0, 1, ...`:
+//! `cv = k / (gamma_w (1/Eoed + S))`, the storage `S = n / Kw` of compressible water and
+//! `M = pi (m + 1/2)`, `m = 0, 1, ...`:
 //!
 //! ```text
 //! p(z, t) = p0 sum 2/M sin(M z/H) exp(-M^2 T)      excess pressure at the depth z
 //! U(t)    = 1 - sum 2/M^2 exp(-M^2 T)              part of the consolidation that is over
 //! p0      = q / (1 + S Eoed)                       at the start
+//! w(z, t) = (q (H - z) - p0 H sum 2/M^2 cos(M z/H) exp(-M^2 T)) / Eoed      settlement at the depth z
 //! ```
 //!
 //! # Running
@@ -43,7 +45,7 @@
 //! `K` is indefinite, so the linear systems are solved with GMRES on the CPU, preconditioned by
 //! an incomplete LU.
 //!
-//! Writes `consolidation.csv`, `consolidation.vtk`, the state at the end, and the state after each
+//! Writes `consolidation.csv`, the table with the exact solution, `consolidation.vtk`, the state at the end, and the state after each
 //! step as `step_*.vtk` in the folder of `--out`. Open `steps.vtk.series` there in ParaView; its
 //! time is in days. Step 0 is that before the load, without pressure.
 //!
@@ -60,6 +62,11 @@
 //! | `external_flow` | nodes | volume of water supplied, here 0 |
 //! | `pore_water` | elements | not a result but the parameters: `k / gamma_w` in x, y and z, the storage `S = n / Kw`, and the weight of the water in x, y and z, here 0 because the pressure is the excess one |
 //! | `pore_water_old` | nodes | displacement and pressure at the start of the step, for the time integration |
+//! | `terzaghi_pressure` | nodes | exact solution for `pressure` at the time of the file |
+//! | `terzaghi_displacement` | nodes | exact solution for `displacement` |
+//!
+//! To compare, plot `pressure` and `terzaghi_pressure` over the height with *Plot Over Line*, or
+//! subtract them with the *Calculator*.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
@@ -142,16 +149,38 @@ fn element() -> Result<Solid> {
     }
 }
 
-/// Excess pressure at the depth `z / H`, relative to that at the start, and degree of
-/// consolidation.
+/// At the depth `z / H`: excess pressure relative to that at the start, and what is missing of
+/// the settlement, relative to `p0 H / Eoed`.
 fn terzaghi(z: f64, t: f64) -> (f64, f64) {
     let (mut p, mut left) = (0.0, 0.0);
     for m in (0..500).map(|m| PI * (f64::from(m) + 0.5)) {
         let decay = (-m * m * t).exp();
         p += 2.0 / m * (m * z).sin() * decay;
-        left += 2.0 / (m * m) * decay;
+        left += 2.0 / (m * m) * (m * z).cos() * decay;
     }
-    (p, 1.0 - left)
+    (p, left)
+}
+
+/// A copy of the model with the exact solution as further fields at the nodes. `exact` gives the
+/// pressure and the settlement at a depth in m.
+fn with_exact(
+    data: &GlobalData,
+    height: f64,
+    exact: impl Fn(f64) -> (f64, f64),
+) -> Result<GlobalData> {
+    let mut out = data.clone();
+    let up = data.dim - 1;
+    let (mut p, mut u) = (Vec::new(), Vec::new());
+    for i in 0..data.num_nodes() {
+        let (pressure, settlement) = exact(height - data.coords().get(i, up));
+        p.push(pressure);
+        u.extend((0..3).map(|c| if c == up { -settlement } else { 0.0 }));
+    }
+    for (name, ncomp, values) in [("terzaghi_pressure", 1, p), ("terzaghi_displacement", 3, u)] {
+        out.register_field(FieldSpec::node(name, ncomp))?;
+        out.field_mut(name)?.data = values;
+    }
+    Ok(out)
 }
 
 /// Factor `f` for which `first (1 + f + ... + f^(n-1))` is `total`.
@@ -270,6 +299,11 @@ fn main() -> Result<()> {
     // settlement at once, if the water is compressible, and at the end
     let (s0, s1) = ((load - p0) * height / eoed, load * height / eoed);
     let unit = height * height / cv; // time for T = 1
+    // exact pressure in kPa and settlement in m at the depth z in m
+    let exact_at = |z: f64, t: f64| {
+        let (p, left) = terzaghi(z / height, t / unit);
+        (p0 * p, (load * (height - z) - p0 * height * left) / eoed)
+    };
     let first = (h * h / (6.0 * cv)).min(end * unit / f64::from(steps));
     let factor = growth(first, end * unit, steps);
 
@@ -306,10 +340,10 @@ step   time days          T  settlement mm        U    exact  p base kPa    exac
 
     let mut solver = Solver::gmres(true, bc.len());
     let mut csv = String::from(
-        "days,time_factor,settlement_mm,degree,degree_exact,p_base_kpa,p_base_exact\n",
+        "days,time_factor,settlement_mm,settlement_exact_mm,degree,degree_exact,p_base_kpa,p_base_exact\n",
     );
     let mut series = Series::from_args("consolidation")?;
-    series.write(&data, 0.0)?;
+    series.write(&with_exact(&data, height, |_| (0.0, 0.0))?, 0.0)?; // no load yet
     let clock = Instant::now();
     let (mut t, mut dt) = (0.0, first);
     let (mut newton, mut worst) = (0, [0.0f64; 2]);
@@ -331,32 +365,34 @@ step   time days          T  settlement mm        U    exact  p base kPa    exac
                 asm.download_field(&mut data, field)?;
             }
         }
-        series.write(&data, t / DAY)?;
+        let result = with_exact(&data, height, |z| exact_at(z, t))?;
+        series.write(&result, t / DAY)?;
 
         let u = &data.field(names::DISPLACEMENT)?.data;
         let settlement = -u[data.dof(top[0], up)];
         let degree = (settlement - s0) / (s1 - s0);
         let pressure = u[pressure_dof(&data, corner)];
-        let (p, exact) = terzaghi(1.0, t / unit);
+        let (p_exact, settlement_exact) = (exact_at(height, t).0, exact_at(0.0, t).1);
+        let exact = (settlement_exact - s0) / (s1 - s0);
         worst = [
             worst[0].max((degree - exact).abs()),
-            worst[1].max((pressure / p0 - p).abs()),
+            worst[1].max((pressure - p_exact).abs() / p0),
         ];
         println!(
             "{step:4}  {:10.3}  {:9.5}  {:13.4}  {degree:7.4}  {exact:7.4}  {pressure:10.3}  {:7.3}  {:6}  {:5}",
             t / DAY,
             t / unit,
             1000.0 * settlement,
-            p * p0,
+            p_exact,
             stats.iterations,
             stats.linear_iterations,
         );
         csv += &format!(
-            "{},{},{},{degree},{exact},{pressure},{}\n",
+            "{},{},{},{},{degree},{exact},{pressure},{p_exact}\n",
             t / DAY,
             t / unit,
             1000.0 * settlement,
-            p * p0
+            1000.0 * settlement_exact
         );
     }
 
@@ -376,7 +412,8 @@ step   time days          T  settlement mm        U    exact  p base kPa    exac
     solver.print_summary();
     interpolate_pressure(&mut data)?;
     let io_error = |e: std::io::Error| Error::Input(format!("cannot write the result: {e}"));
-    io::write_vtk(&data, "consolidation.vtk").map_err(io_error)?;
+    let result = with_exact(&data, height, |z| exact_at(z, t))?;
+    io::write_vtk(&result, "consolidation.vtk").map_err(io_error)?;
     std::fs::write("consolidation.csv", csv).map_err(io_error)?;
     println!("output  : consolidation.vtk, consolidation.csv");
     series.print("in days");
