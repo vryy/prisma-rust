@@ -1,9 +1,9 @@
 //! Fluid dynamics with the Navier-Stokes equations: liquids and gases, Newtonian or
 //! not, at low and high Mach numbers, all with the same element and solver.
 //!
-//! Run: `cargo run --release --example navier_stokes [--case <name>] [--domain box]
+//! Run: `cargo run --release --example navier_stokes -- [--case <name>] [--domain box]
 //! [--dim 3] [--shape <name>] [--mach <M>] [--re <Re>] [--fluid <name>] [--index <n>]
-//! [--bingham <Bn>] [--time <lambda>] [nx ny [nz]] [--end <t>] [--dt <step>] [--f64]
+//! [--bingham <Bn>] [--time <lambda>] [--cells <nx> <ny> [<nz>]] [--end <t>] [--dt <step>] [--f64]
 //! [--cpu] [--verbose] [--out <folder>]`
 //!
 //! | `--case` | flow | compared with | cells |
@@ -19,9 +19,9 @@
 //! have no friction, with the cylinder at (0, 0) and 64x10 cells as in `tunnel`.
 //!
 //! With `--dim 3` the cylinder becomes a sphere, by default with 6x10x10 cells around
-//! it and 16 away from it (`nx ny` are the 10 and the 16), and the cavity a cube of
+//! it and 16 away from it (the two numbers of `--cells` are the 10 and the 16), and the cavity a cube of
 //! 20x20x20 cells. The others, and the cylinder with `--domain box`, are extruded in the
-//! direction z in `nz` layers. The sides there have no friction, but are walls in
+//! direction z in `nz` layers, the third of `--cells`. The sides there have no friction, but are walls in
 //! `tunnel`, whose section is a square.
 //!
 //! | `--shape` | element |
@@ -89,6 +89,9 @@
 //!
 //! The GPU assembles and solves the linear systems; without one, or with `--cpu`, the
 //! CPU does both, with another solver.
+
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 
 use prisma::elements::{FlowPlugin, Shape};
 use prisma::flow::*;
@@ -167,7 +170,7 @@ fn parse_args() -> std::result::Result<Args, String> {
     };
     let (mut cells, mut mach, mut re) = (Vec::new(), None, None);
     let (mut dim, mut shape, mut domain) = (None, None, None);
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         let number = |v: String| match v.parse::<f64>() {
@@ -218,6 +221,7 @@ fn parse_args() -> std::result::Result<Args, String> {
                     s => return Err(format!("--domain {s}: must be round or box")),
                 }
             }
+            "--cells" => cells = mesh_args::counts(&arg, &mut args)?,
             "--mach" => mach = Some(number(value()?)?),
             "--re" => re = Some(number(value()?)?),
             "--index" => a.index = number(value()?)?,
@@ -229,10 +233,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--f64" => a.f64 = true,
             "--cpu" => a.cpu = true,
             "--verbose" => a.verbose = true,
-            _ => match arg.parse() {
-                Ok(n) if n > 0 => cells.push(n),
-                _ => return Err(format!("unknown argument {arg}")),
-            },
+            _ => return Err(mesh_args::unknown(&arg, "--cells <nx> <ny> [<nz>]")),
         }
     }
     a.dim = dim.or(shape.map(Shape::dim)).unwrap_or(2);
@@ -270,8 +271,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         [nx, ny] if a.case == Case::Cavity => [nx, ny, nx],
         [nx, ny] => [nx, ny, default_cells[2]],
         [nx, ny, nz] if solid && !sphere => [nx, ny, nz],
-        _ if solid && !sphere => return Err("give two or three numbers of cells".into()),
-        _ => return Err("give two numbers of cells".into()),
+        _ if solid && !sphere => return Err("--cells needs two or three numbers here".into()),
+        _ => return Err("--cells needs two numbers here".into()),
     };
     if a.re <= 0.0 || a.index <= 0.0 || a.lambda <= 0.0 || a.dt == Some(0.0) {
         return Err("--re, --index, --time and --dt must be positive".into());

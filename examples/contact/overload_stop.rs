@@ -45,11 +45,11 @@
 //! whose length follows from the deflection at a small load *before* the arm touches. The
 //! contact is therefore not fitted to the theory. Both agree within about 1 % after that.
 //!
-//! Run: `cargo run --release --example overload_stop [refinement]
+//! Run: `cargo run --release --example overload_stop -- [--refinement <n>]
 //! [--updated-lagrangian | --total-lagrangian | --small-strain] [--friction <mu>]
 //! [--force <N/mm>] [--steps <n>] [--swap] [--out <folder>] [--cpu]`
 //!
-//! * `refinement` (default 1), a whole number, multiplies the number of elements in each direction.
+//! * `--refinement` (default 1), a whole number, multiplies the number of elements in each direction.
 //! * `--force` (default 120) is the largest force, reached in `--steps` (default 12) equal
 //!   steps. If full Newton steps do not converge, the line search is tried, then half of the step:
 //!   when the arm touches first, the nodes in contact can alternate for ever if the step is large.
@@ -80,6 +80,8 @@ use std::time::Instant;
 
 #[path = "../common/hertz.rs"]
 mod hertz;
+#[path = "../common/mesh_args.rs"]
+mod mesh_args;
 use hertz::{explain_newton, print_newton};
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
@@ -145,24 +147,13 @@ fn parse_args() -> std::result::Result<Args, String> {
                 }
             }
             "--force" => a.force = number(value()?)?,
-            "--steps" => {
-                let v = value()?;
-                a.steps = match v.parse() {
-                    Ok(n) if n > 0 => n,
-                    _ => return Err(format!("--steps {v}: must be a whole number above 0")),
-                }
-            }
+            "--steps" => a.steps = mesh_args::count(&arg, &mut args)?,
             "--swap" => a.swap = true,
             flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
-            _ if arg.starts_with("--") => return Err(format!("{arg}: no such option")),
-            _ => {
-                a.refinement = match arg.parse() {
-                    Ok(n) if n > 0 => n,
-                    _ => return Err(format!("refinement {arg}: must be a whole number above 0")),
-                }
-            }
+            "--refinement" => a.refinement = mesh_args::count(&arg, &mut args)?,
+            _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
     }
     Ok(a)

@@ -17,7 +17,7 @@ log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
 
 # Assemble and solve on the device. Fails if there is no adapter.
-cargo run --release --example cantilever -- 20 3 3 --gpu-solve 2>&1 | tee "$log"
+cargo run --release --example cantilever -- --cells 20 3 3 --gpu-solve 2>&1 | tee "$log"
 if ! grep '^device' "$log" | grep -Eiq "$expected"; then
   echo "error: the device line does not match '$expected'" >&2
   exit 1

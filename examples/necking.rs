@@ -96,10 +96,10 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu] [--out <folder>]`
+//! `cargo run --release --example necking -- [--cells <n>] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu] [--out <folder>]`
 //! and the options of the materials.
 //!
-//! `cells` along the radius, four times as many along half the length. The default is 5,
+//! `--cells` are those along the radius, four times as many along half the length. The default is 5,
 //! in 3-D 3, and twice that for linear elements. The default elongation is 14 mm, for
 //! `--gtn` in small strain 24 mm, in 100 increments.
 //!
@@ -120,6 +120,8 @@ mod amg_pcg;
 mod cylinder;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 #[path = "common/newton_log.rs"]
 mod newton_log;
 #[path = "common/output.rs"]
@@ -239,13 +241,15 @@ fn arguments() -> Result<(Material, Option<usize>)> {
     let mut cells = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if values.contains(&a.as_str()) {
+        if a == "--cells" {
+            cells = Some(mesh_args::count(&a, &mut args).map_err(Error::Input)?);
+        } else if values.contains(&a.as_str()) {
             args.next();
         } else if !flags.contains(&a.as_str()) {
-            match a.parse() {
-                Ok(n) if n > 0 && cells.is_none() => cells = Some(n),
-                _ => return bad(format!("unknown argument '{a}', or not for this material")),
-            }
+            return bad(match a.starts_with("--") {
+                true => format!("unknown argument '{a}', or not for this material"),
+                false => mesh_args::unknown(&a, "--cells <n>"),
+            });
         }
     }
     Ok((material, cells))

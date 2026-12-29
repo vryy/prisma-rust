@@ -14,12 +14,12 @@
 //!      /////////////////
 //! ```
 //!
-//! Run: `cargo run --release --example hertz_contact [refinement] [--dim 3]
+//! Run: `cargo run --release --example hertz_contact -- [--refinement <n>] [--dim 3]
 //! [--shape t3|q4|h8|t4] [--shape-die <shape>] [--shape-slab <shape>] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
 //!
 //! `--shape` is `q4` (default) or `t3` in 2-D, `h8` (default) or `t4` in 3-D, for both
 //! bodies, and implies `--dim`. `--shape-die` sets it for the round body alone and
-//! `--shape-slab` for the block, also as `--shape-round` and `--shape-block`. `refinement` (default 1) multiplies the number of elements in each direction. The
+//! `--shape-slab` for the block, also as `--shape-round` and `--shape-block`. `--refinement` (default 1) multiplies the number of elements in each direction. The
 //! load is given as the contact radius (half the width in 2-D) `a` that it has
 //! according to Hertz, in mm: `--radius 1`, or 2 in 3-D. It is applied in `--steps 4` equal
 //! parts. With `--press <mm>` the top of the round body is moved down by this distance
@@ -63,6 +63,8 @@ use std::time::Instant;
 
 #[path = "../common/hertz.rs"]
 mod hertz;
+#[path = "../common/mesh_args.rs"]
+mod mesh_args;
 use hertz::{
     Hertz, MAX_PRESS, PerBody, SIZE, Steps, body, choose_shapes, close_gap, deformed, distance,
     explain_newton, face, line, parse_shape, print_newton, reach, warn_if_large,
@@ -126,7 +128,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
             "--f32" => a.f32 = true,
-            _ => a.refinement = number(arg)?,
+            "--refinement" => a.refinement = number(value()?)?,
+            _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
     }
     a.shapes = choose_shapes(dim, &shapes)?;

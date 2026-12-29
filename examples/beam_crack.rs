@@ -15,12 +15,12 @@
 //!
 //! The dimensions are those of the beams of Petersson (1981).
 //!
-//! Run: `cargo run --release --example beam_crack [element size in mm]
+//! Run: `cargo run --release --example beam_crack -- [--size <mm>]
 //! [--crack rotating|fixed|plane] [--shape t4|t3|q4|h8] [--limit <l>] [--distort <d>]
 //! [--width <w>] [--end <u>] [--step <du>] [--shear <b>] [--out <folder>] [--f32] [--cpu]
 //! [--no-line-search] [--verbose]`
 //!
-//! The defaults are 10 mm, `--crack rotating`, `--shape t4`, `--limit 0.2`,
+//! The defaults are `--size 10`, the size of the elements in mm, `--crack rotating`, `--shape t4`, `--limit 0.2`,
 //! `--distort 0.15`, `--width 50`, `--end 0.8`, `--step 0.02` and `--shear 1`. The size has
 //! to divide the notch and the width. Assembly and linear solver run on the GPU, in f64 if
 //! it can (`--f32` turns that off). Without a GPU, or with `--cpu`, the CPU does both.
@@ -84,6 +84,8 @@
 
 #[path = "common/crack.rs"]
 mod crack;
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 
 use crack::{Problem, device, largest_opening, print_memory, print_search, print_solver};
 use prisma::elements::embedded_crack::{alignment, commit, insert, orient, principal};
@@ -190,7 +192,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--no-line-search" => a.line_search = false,
             "--verbose" => a.verbose = true,
             "--cpu" => a.cpu = true,
-            _ => a.h = number(arg)?,
+            "--size" => a.h = number(value()?)?,
+            _ => return Err(mesh_args::unknown(&arg, "--size <mm>")),
         }
     }
     if a.end <= 0.0 || a.step <= 0.0 || a.shear <= 0.0 || a.h <= 0.0 || a.width <= 0.0 {

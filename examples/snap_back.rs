@@ -33,8 +33,10 @@
 //! [2] Schweizerhof and Wriggers, Consistent linearization for path following methods in
 //!     nonlinear FE analysis, (1986)
 //!
-//! Run: `cargo run --release --example snap_back [elements per bar, a multiple of 5]
+//! Run: `cargo run --release --example snap_back -- [--cells <n>]
 //! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//!
+//! `--cells` is the number of elements per bar, a multiple of 5.
 //!
 //! Prints down as y (factor: -1) displacement of the loading point, and right as x (factor: 1)
 //! displacement of the point at x = LEN + LOAD_AT and HEIGHT / 2.0

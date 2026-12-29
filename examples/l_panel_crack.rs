@@ -21,12 +21,12 @@
 //! [2] Winkler et al, Application of a constitutive model for concrete to the analysis
 //!     of a precast segmental tunnel lining, (2024)
 //!
-//! Run: `cargo run --release --example l_panel_crack [element size in mm]
+//! Run: `cargo run --release --example l_panel_crack -- [--size <mm>]
 //! [--shape t3|q4] [--end <u>] [--step <du>] [--shear <b>] [--energy <G_f>]
 //! [--out <folder>] [--f32] [--cpu]
 //! [--no-line-search] [--verbose]`
 //!
-//! The defaults are 10 mm, `--shape t3`, `--end 1`, `--step 0.005` and `--shear 1`. The size has to
+//! The defaults are `--size 10`, the size of the elements in mm, `--shape t3`, `--end 1`, `--step 0.005` and `--shear 1`. The size has to
 //! divide 10 mm, so that there is a node under the load. Assembly and
 //! linear solver run on the GPU, in f64 if it can (`--f32` turns that off). Without a
 //! GPU, or with `--cpu`, the CPU does both.
@@ -139,6 +139,8 @@
 
 #[path = "common/crack.rs"]
 mod crack;
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 
 use crack::{Problem, device, largest_opening, print_memory, print_search, print_solver};
 use prisma::elements::embedded_crack::{commit, faces, insert};
@@ -219,7 +221,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--f32" => a.f32 = true,
             "--no-line-search" => a.line_search = false,
             "--verbose" => a.verbose = true,
-            _ => a.h = number(arg)?,
+            "--size" => a.h = number(value()?)?,
+            _ => return Err(mesh_args::unknown(&arg, "--size <mm>")),
         }
     }
     if a.out.as_os_str().is_empty() {

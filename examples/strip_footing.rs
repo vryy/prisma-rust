@@ -152,11 +152,12 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example strip_footing -- [cells] [--mohr-coulomb | --hardening-soil] [options]`,
-//! with `cells` below half the footing, default 6. Besides those of the materials:
+//! `cargo run --release --example strip_footing -- [--mohr-coulomb | --hardening-soil] [options]`.
+//! Besides those of the materials:
 //!
 //! | option | | default |
 //! |---|---|---|
+//! | `--cells <n>` | below half the footing | 6 |
 //! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60; with pore water 40, 80; hardening soil 200, 100 |
 //! | `--unload` | unload to a fifth of the pressure at half the settlement, then go on | |
 //! | `--small-strain`, `--updated-lagrangian`, `--total-lagrangian` | the last two are for large deformation, `NLGEOM` in Abaqus, and give the same pressure; `stress` is the Cauchy or the second Piola-Kirchhoff stress | small strain |
@@ -193,6 +194,8 @@
 mod amg_pcg;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
+#[path = "common/mesh_args.rs"]
+mod mesh_args;
 #[path = "common/series.rs"]
 mod series;
 
@@ -455,7 +458,9 @@ fn arguments() -> Result<(bool, usize)> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let a = a.as_str();
-        if common.contains(&a) {
+        if a == "--cells" {
+            cells = Some(mesh_args::count(a, &mut args).map_err(Error::Input)?);
+        } else if common.contains(&a) {
             args.next();
         } else if mohr_coulomb.contains(&a) || hardening_soil.contains(&a) {
             if hardening != hardening_soil.contains(&a) {
@@ -470,10 +475,7 @@ fn arguments() -> Result<(bool, usize)> {
             && !Strain::FLAGS.contains(&a)
             && !Strain::MEAN_DILATATION_FLAGS.contains(&a)
         {
-            match a.parse() {
-                Ok(n) if n > 0 && cells.is_none() => cells = Some(n),
-                _ => return bad(format!("unknown argument '{a}'")),
-            }
+            return bad(mesh_args::unknown(a, "--cells <n>"));
         }
     }
     Ok((hardening, cells.unwrap_or(6)))

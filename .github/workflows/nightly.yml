@@ -53,8 +53,8 @@ jobs:
         run: |
           cargo build --release --examples
           cargo run --release --example cantilever -- --f64 --gpu-solve
-          cargo run --release --example cantilever -- 20 2 2 --load tip --updated-lagrangian --f64
-          cargo run --release --example cantilever -- 20 2 2 --load tip --total-lagrangian --f64
+          cargo run --release --example cantilever -- --cells 20 2 2 --load tip --updated-lagrangian --f64
+          cargo run --release --example cantilever -- --cells 20 2 2 --load tip --total-lagrangian --f64
       - name: Install the program and run it
         run: |
           scripts/install.sh --prefix "$RUNNER_TEMP/prisma"
