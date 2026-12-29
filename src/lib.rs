@@ -110,6 +110,7 @@ pub mod materials {
     pub mod hardening_soil;
     pub mod linear_elastic;
     mod log_strain;
+    pub mod modified_cam_clay;
     pub mod mohr_coulomb;
     pub mod neo_hookean;
     pub mod plasticity;
@@ -119,6 +120,7 @@ pub mod materials {
     pub use gurson::{Gtn, GtnParameters};
     pub use hardening_soil::{FiniteHardeningSoil, HardeningSoil, HardeningSoilParameters};
     pub use linear_elastic::LinearElastic;
+    pub use modified_cam_clay::{ModifiedCamClay, ModifiedCamClayParameters};
     pub use mohr_coulomb::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
     pub use neo_hookean::NeoHookean;
     pub use plasticity::{
