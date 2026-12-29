@@ -116,7 +116,7 @@ pub fn solve_ilu_gmres(
 }
 
 /// One load increment, or time step if there is [pore water](crate::elements::pore_water): the
-/// last of `dim + 1` dofs of a node is then its pressure. With a [nonlocal](crate::elements::nonlocal)
+/// last of `dim + 1` dofs of a node is then its pressure. With a [nonlocal](crate::elements::implicit_gradient)
 /// material it is the nonlocal variable. Such a system is scaled before the
 /// linear solver gets it, and needs one for indefinite or unsymmetric matrices. Dead loads in `external_force` and any kinematics and
 /// material; history is not committed.
@@ -200,7 +200,7 @@ impl<'a> Statics<'a> {
         let (lo, hi) = (x.iter()).fold((f64::MAX, f64::MIN), |(l, h), &x| (l.min(x), h.max(x)));
         let dim = self.data.dim;
         let extra = self.data.ndof_per_node == dim + 1;
-        let nonlocal = extra && crate::elements::nonlocal::is_nonlocal(self.data);
+        let nonlocal = extra && crate::elements::implicit_gradient::is_nonlocal(self.data);
         let pressure = extra.then_some((dim, hi - lo));
         let mut problem = Equilibrium {
             data: self.data,

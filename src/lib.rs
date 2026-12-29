@@ -31,7 +31,7 @@
 //! * **Contact** ([`contact`]): contact of two bodies with non-matching meshes,
 //!   with or without friction, by the mortar method.
 //! * **NURBS** ([`nurbs`]): smooth surfaces for Kirchhoff-Love shells.
-//! * **Nonlocal softening** ([`elements::nonlocal`]): gradient-enhanced materials, such as
+//! * **Nonlocal softening** ([`elements::implicit_gradient`]): gradient-enhanced materials, such as
 //!   [`materials::Gtn::nonlocal`], whose fracture does not depend on the mesh.
 //! * **Pore water** ([`elements::pore_water`]): consolidation of saturated soil, coupled
 //!   to a solid element with any material.
@@ -92,7 +92,7 @@ pub mod elements {
     mod common;
     pub mod embedded_crack;
     pub mod flow;
-    pub mod nonlocal;
+    pub mod implicit_gradient;
     pub mod pore_water;
     pub mod shape;
     pub mod shell;

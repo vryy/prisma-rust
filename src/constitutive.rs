@@ -57,7 +57,7 @@
 //! # Nonlocal laws
 //!
 //! A law that softens can depend on a variable that is smoothed over the neighbourhood by a
-//! differential equation, see [`crate::elements::nonlocal`]. It returns `true` from
+//! differential equation, see [`crate::elements::implicit_gradient`]. It returns `true` from
 //! [`ConstitutiveLaw::nonlocal`], its name ends in [`NONLOCAL_SUFFIX`], and `MaterialPoint` has
 //! one more member:
 //!

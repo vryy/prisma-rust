@@ -1,4 +1,4 @@
-//! Nonlocal materials: gradient-enhanced softening, whose results do not depend on the mesh.
+//! Implicit gradient enhancement: softening whose results do not depend on the mesh.
 //!
 //! Material that softens strains further where it is already weakest, until all of the strain is
 //! in one row of elements, however thin these are. Force and energy then depend on the mesh. The
@@ -19,6 +19,14 @@
 //! The gradient is that in the **undeformed** body, also in finite strain. So `l` is
 //! a length in the undeformed material, and failed material that is stretched without end does
 //! not widen the zone.
+//!
+//! # Scope
+//!
+//! Nothing here knows what `f` is: any law can supply **one scalar** per point, with one constant
+//! length per element. [`Gtn`](crate::materials::Gtn) supplies its logarithmic porosity. Several
+//! variables, an anisotropic or variable length and other nonlocal theories (integral averages,
+//! gradient plasticity, phase field) are not covered; they belong in modules of their own, and the
+//! name `nonlocal` is left free for what they will have in common.
 //!
 //! # Elements
 //!

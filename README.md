@@ -42,7 +42,7 @@ src/
                                 kirchhoff_love (thin shell on NURBS of degree 2 to 4, three dofs per node, finite strain)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
                   pore_water    (water in the pores of soil, on top of a quadratic solid; consolidation)
-                  nonlocal      (gradient theory for materials that soften, part of the solid)
+                  implicit_gradient  (averages one variable of a softening material by gradient theory, part of the solid)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
                   plasticity    (von Mises with isotropic hardening, Johnson-Cook; small and finite strain)
                   gurson        (metals with voids, GTN: ductile fracture; small and finite strain)
@@ -383,7 +383,7 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 * **History.** With `num_state() > 0`, `(*mp).state` holds the last committed history on entry and the updated history on exit. Put both `h8_mylaw` and `h8_mylaw_commit` on the block (`setup` checks this). After Newton has converged, assemble at the solution and call `asm.run_stage(COMMIT_STATE)`. Newton iterates always restart from the committed state.
 * **Host version.** Implement `CpuConstitutiveLaw` and return it from `cpu()` to use the host assembler.
 
-* **Nonlocal laws.** A law that softens can depend on a variable that is smoothed by gradient theory: `nonlocal()` and `evaluate_nonlocal()`, see `elements::nonlocal` and the [nonlocal GTN](#nonlocal-version-by-gradient-theory).
+* **Nonlocal laws.** A law that softens can depend on a variable that is smoothed by gradient theory: `nonlocal()` and `evaluate_nonlocal()`, see `elements::implicit_gradient` and the [nonlocal GTN](#nonlocal-version-by-gradient-theory).
 * **Output of history.** `averages()` names history variables whose element average is written to an element field, such as `equivalent_plastic_strain`.
 
 `tests/constitutive_tests.rs` has two complete laws: general anisotropy, and J2 plasticity with a consistent tangent. For metals, use the built-in [plasticity](#metal-plasticity), also [with voids](#ductile-fracture-gursontvergaardneedleman), for soils [Mohr–Coulomb](#soils-mohrcoulomb) or [hardening soil](#soils-hardening-soil).
@@ -526,10 +526,10 @@ f = 1 - exp(-phi)                  used everywhere in the model
 let mut data = GlobalData::new(2, 3, coords)?;                                // one more dof per node: phi
 let law = Gtn::finite_strain(matrix).nonlocal();                              // "q8r_ul_gtn_nonlocal"
 // ... block, plugins, setup and voids.apply as above, then
-nonlocal::set_length(&mut data, elems, 0.5)?;
-nonlocal::set_value(&mut data, voids.initial_nonlocal_value())?;
-bc.extend(nonlocal::idle_dofs(&data));                                        // nodes without phi, in every increment
-nonlocal::interpolate(&mut data)?;                                            // before output
+implicit_gradient::set_length(&mut data, elems, 0.5)?;
+implicit_gradient::set_value(&mut data, voids.initial_nonlocal_value())?;
+bc.extend(implicit_gradient::idle_dofs(&data));                               // nodes without phi, in every increment
+implicit_gradient::interpolate(&mut data)?;                                   // before output
 ```
 
 * **Same as the local model** where the strain is uniform.

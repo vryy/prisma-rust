@@ -143,7 +143,7 @@ use amg_pcg::Solver;
 use cylinder::Element;
 use lagrangian::Strain;
 use newton_log::NewtonLog;
-use prisma::elements::{SolidPlugin, nonlocal};
+use prisma::elements::{SolidPlugin, implicit_gradient};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{
     Gtn, GtnParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters,
@@ -643,8 +643,8 @@ fn main() -> Result<()> {
         if let Some(voids) = &voids {
             voids.apply(&mut data, elems.clone())?;
             if let Some(length) = length {
-                nonlocal::set_length(&mut data, elems, length)?;
-                nonlocal::set_value(&mut data, voids.initial_nonlocal_value())?;
+                implicit_gradient::set_length(&mut data, elems, length)?;
+                implicit_gradient::set_value(&mut data, voids.initial_nonlocal_value())?;
             }
         }
     }
@@ -661,7 +661,7 @@ fn main() -> Result<()> {
     let mut fixed: Vec<(usize, f64)> = (shape.symmetry(&data).iter().map(|&d| (d, 0.0))).collect();
     fixed.extend(middle.iter().map(|&i| (data.dof(i, up), 0.0)));
     if length.is_some() {
-        fixed.extend(nonlocal::idle_dofs(&data));
+        fixed.extend(implicit_gradient::idle_dofs(&data));
     }
     let radius = |data: &GlobalData, i: usize| -> f64 {
         data.coords().get(i, 0) + data.field(names::DISPLACEMENT).unwrap().get(i, 0)
@@ -973,7 +973,7 @@ fn main() -> Result<()> {
     let [table, vtk] = ["csv", "vtk"].map(|e| folder.join(format!("{name}.{e}")));
     std::fs::write(&table, csv).map_err(write)?;
     if length.is_some() {
-        nonlocal::interpolate(&mut data)?;
+        implicit_gradient::interpolate(&mut data)?;
     }
     io::write_vtk(&data, &vtk).map_err(write)?;
     println!("output  : {}, {}", table.display(), vtk.display());

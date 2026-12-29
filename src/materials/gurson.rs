@@ -74,7 +74,7 @@
 //! # Nonlocal version
 //!
 //! [`Gtn::nonlocal`] takes the porosity from the neighbourhood of the point by gradient theory
-//! ([`crate::elements::nonlocal`]), so force and energy of the fracture do not depend on the
+//! ([`crate::elements::implicit_gradient`]), so force and energy of the fracture do not depend on the
 //! mesh once the elements are small compared with the internal length `l`. The variable that is
 //! averaged is the **logarithmic porosity**
 //!
@@ -165,7 +165,7 @@ impl Gtn {
         }
     }
     /// The nonlocal version, `gtn_nonlocal`; see [Nonlocal version](self#nonlocal-version). Needs
-    /// one more dof per node and [`set_length`](crate::elements::nonlocal::set_length).
+    /// one more dof per node and [`set_length`](crate::elements::implicit_gradient::set_length).
     pub fn nonlocal(self) -> Self {
         Self {
             nonlocal: true,
@@ -214,7 +214,7 @@ impl Default for GtnParameters {
 
 impl GtnParameters {
     /// Start value of the variable of the [nonlocal version](self#nonlocal-version), for
-    /// [`set_value`](crate::elements::nonlocal::set_value).
+    /// [`set_value`](crate::elements::implicit_gradient::set_value).
     pub fn initial_nonlocal_value(&self) -> f64 {
         -(-self.initial_porosity).ln_1p()
     }

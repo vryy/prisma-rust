@@ -1,7 +1,7 @@
 //! The gradient-enhanced (nonlocal) version of the model of Gurson, Tvergaard and Needleman.
 #![allow(clippy::needless_range_loop)]
 
-use prisma::elements::nonlocal;
+use prisma::elements::implicit_gradient;
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::*;
@@ -129,8 +129,8 @@ impl Setup {
         (HARDENING.set_curve(&mut data, elems.clone(), &CURVE)).unwrap();
         self.voids.apply(&mut data, elems.clone()).unwrap();
         if let Some(l) = self.length {
-            nonlocal::set_length(&mut data, elems, l).unwrap();
-            nonlocal::set_value(&mut data, self.voids.initial_nonlocal_value()).unwrap();
+            implicit_gradient::set_length(&mut data, elems, l).unwrap();
+            implicit_gradient::set_value(&mut data, self.voids.initial_nonlocal_value()).unwrap();
         }
         (data, plugins, name)
     }
@@ -277,8 +277,8 @@ fn solve(
     plugins: &PluginManager,
     mut bc: Vec<(usize, f64)>,
 ) -> Result<StaticsStats> {
-    if nonlocal::is_nonlocal(data) {
-        bc.extend(nonlocal::idle_dofs(data));
+    if implicit_gradient::is_nonlocal(data) {
+        bc.extend(implicit_gradient::idle_dofs(data));
     }
     let options = StaticsOptions {
         tol: 1e-9,
@@ -439,7 +439,7 @@ fn averaging_follows_the_differential_equation() {
             .flat_map(|n| [(data.dof(n, 0), 0.0), (data.dof(n, 1), 0.0)])
             .collect();
         solve(&mut data, &plugins, bc).unwrap();
-        nonlocal::interpolate(&mut data).unwrap();
+        implicit_gradient::interpolate(&mut data).unwrap();
         let exact = |x: f64| {
             let [a, b] = [a, b].map(|f: f64| -(1.0 - f).ln());
             let (mean, half) = (0.5 * (a + b), 0.5 * (b - a));
@@ -524,6 +524,6 @@ fn unsupported_combinations_are_refused() {
 
     let (mut data, ..) = Setup::new(Shape::Q4, |e| e, [1, 1, 1], Strain::Small).build();
     for l in [0.0, -1.0, f64::NAN] {
-        assert!(nonlocal::set_length(&mut data, 0..1, l).is_err());
+        assert!(implicit_gradient::set_length(&mut data, 0..1, l).is_err());
     }
 }

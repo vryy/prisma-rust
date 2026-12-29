@@ -55,7 +55,7 @@
 //! the others alone; they belong to another kernel on the same block, such as
 //! [`PoreWater`](super::PoreWater).
 //!
-//! With a nonlocal law, see [`nonlocal`](super::nonlocal), the element itself has one more dof
+//! With a nonlocal law, see [`nonlocal`](super::implicit_gradient), the element itself has one more dof
 //! at its corners.
 //!
 //! # Incompatible modes
@@ -182,7 +182,7 @@
 //! up. The shader reads them, so [`Shape`] is their only definition.
 
 use super::common::{dot, mat_vec};
-use super::nonlocal;
+use super::implicit_gradient;
 use super::shape::{Shape, gradients, radius};
 use crate::constitutive::{
     COMMIT_STATE, ConstitutiveLaw, MaterialPoint, NONLOCAL_SUFFIX, NonlocalPoint, point_wgsl,
@@ -1497,10 +1497,10 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
     }
 }
 
-/// The equation of the nonlocal variable in one element, see [`super::nonlocal`].
+/// The equation of the nonlocal variable in one element, see [`super::implicit_gradient`].
 struct Nonlocal<'a> {
     /// Linear shape functions of the corners at the integration points, and their
-    /// [weights](nonlocal::corner_weights).
+    /// [weights](implicit_gradient::corner_weights).
     n: &'a [Vec<f64>],
     weights: &'a [Vec<f64>],
     /// Nonlocal variable at the corners.
@@ -1523,7 +1523,7 @@ impl<'a> Nonlocal<'a> {
             n: &corners.n,
             weights: &corners.weights,
             phi: nodes.iter().map(|&n| u.get(n as usize, data.dim)).collect(),
-            length: data.field(nonlocal::LENGTH).unwrap().get(e, 0),
+            length: data.field(implicit_gradient::LENGTH).unwrap().get(e, 0),
             r: vec![0.0; nc],
             k: vec![vec![0.0; nc]; nc],
             k_up: vec![vec![0.0; nc]; nd],
@@ -1828,7 +1828,7 @@ impl Solid {
             Corners {
                 n,
                 dn,
-                weights: nonlocal::corner_weights(self.shape),
+                weights: implicit_gradient::corner_weights(self.shape),
             }
         })
     }
@@ -2045,7 +2045,7 @@ impl ElementKernel for Solid {
         if self.form.law.nonlocal() {
             // fails unless the model has a dof for the nonlocal variable
             f.push(FieldSpec::node(names::DISPLACEMENT, self.shape.dim() + 1));
-            f.push(FieldSpec::element(nonlocal::LENGTH, 1));
+            f.push(FieldSpec::element(implicit_gradient::LENGTH, 1));
         }
         f
     }
