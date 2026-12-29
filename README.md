@@ -28,7 +28,7 @@ src/
   statics.rs      Statics                            – equilibrium of a solid under one load increment
                   LoadPath                           – equilibrium path beyond limit points
   contact/        Contact, Surface                   – contact of non-matching meshes with friction, mortar method
-  dynamics.rs     Dynamics                           – explicit and implicit solid dynamics with adaptive steps
+  dynamics/       solid: Dynamics, Newmark           – explicit and implicit solid dynamics with adaptive steps
   cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
   flow.rs         NavierStokes                       – fluid dynamics: time steps, steady flow, boundary conditions, forces
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
