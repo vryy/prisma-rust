@@ -660,7 +660,7 @@ plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;               
 
 `K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
 
-The examples with finite strain (`cantilever`, `necking`, `upsetting`, `ironing`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`.
+The examples with finite strain (`cantilever`, `necking`, `upsetting`, `ironing`, `self_contact`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`.
 
 #### Notes
 
@@ -758,7 +758,8 @@ let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?
 * **Results** are the nodal fields `contact_pressure`, `contact_gap`, `contact_friction` and `contact_status` (0 open, 1 stick, 2 slip), and `contact.force()`.
 * **On the CPU** in any case: the mortar integrals, the elimination, and the setup of the AMG.
 * **Sliding** may be large: the surfaces are integrated again in the deformed state, each time contact and friction have settled. This takes about two to three times as many linear systems as `contact.small_sliding()`, which keeps the integrals of the undeformed bodies and is right only as long as sliding is much smaller than an element. Use f64 for long slides: in f32 the round-off of the internal forces grows with the displacement (0.5 % of the forces after 2 mm in the example below).
-* **Not included:** quadratic and axisymmetric elements, self-contact, several pairs of surfaces.
+* **Self-contact** works between two parts of the surface of one body that are named beforehand and share no nodes, see the example `self_contact` below. There is no search for contact of a surface with itself, so folds whose place is not known in advance are not covered.
+* **Not included:** quadratic and axisymmetric elements, several pairs of surfaces.
 
 `examples/hertz_contact.rs` presses a steel cylinder, or with `--dim 3` a sphere, onto an aluminium block and compares it with the solution of Hertz. It writes VTK files and the pressure distribution, and prints a summary of the solver and the memory. The load is given by the contact radius in mm that it has according to Hertz (`--radius`), or as the distance in mm by which the top is moved down (`--press`). At the end of the load, largest pressure and rms error of the pressure relative to Hertz:
 
@@ -810,6 +811,19 @@ Default mesh, 15,375 dofs, the edges of the die pressed by 1.4 in 7 steps and mo
 | Linear systems, PCG iterations per system | 398, 132 | 319, 129 | 411, 119 |
 
 The die bends, so its lowest line sinks only about half as far as its edges in the linear slab. Without friction and plastic flow `P` is symmetric about the middle of the way and `Q` antisymmetric, to 4e-5. With friction `Q / P` reaches 0.31 in the linear slab, a little more than `μ`, because the surface is not level, and 0.60 in the plastic one, where the die pushes material ahead of it.
+
+`examples/self_contact.rs` has one body that touches itself: a slot in a steel block leaves an arm, 40 mm long and 2 mm thick, that bends until it lies on the floor of the slot, 0.5 mm below. First its tip touches, then the contact leaves the tip and rolls towards the load. The theory of beams has a closed solution for both; the flexibility of the root, which it lacks, follows from the deflection at a small load before contact. In finite strain, without friction:
+
+| F [N/mm] | contact force | theory | acts at x [mm] | theory |
+|---|---|---|---|---|
+| 40 | 9.85 | 9.83 | 39.99 | 40.00 |
+| 80 | 31.04 | 30.89 | 32.83 | 32.89 |
+| 120 | 60.95 | 60.69 | 28.54 | 28.59 |
+
+```
+cargo run --release --example self_contact
+cargo run --release --example self_contact -- 2 --friction 0.3 --swap
+```
 
 ## Cahn–Hilliard phase field
 
@@ -1064,6 +1078,7 @@ cargo run --release --example navier_stokes -- --case channel --fluid bingham   
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
 cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
+cargo run --release --example self_contact         # an arm bends until it touches the block it belongs to, compared with the theory of beams (--force, --steps, --friction, --swap, --total-lagrangian or --small-strain, 2 for a finer mesh, --cpu)
 cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --press, --slide, --steps 7 10, --shape, --cpu)
 cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above)
@@ -1420,7 +1435,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4, above 3 for Q8, Q9, T10 and H20; cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
-| Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching Q4, T4 (1e-9) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64) |
+| Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching Q4, T4 (1e-9) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64); a body that touches itself against the theory of beams (1.5 %), with either side as the slave |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |

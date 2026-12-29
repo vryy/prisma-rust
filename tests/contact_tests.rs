@@ -3,7 +3,7 @@
 use prisma::contact::{
     Contact, ContactOptions, ContactStats, FRICTION, GAP, PRESSURE, STATUS, Status, Surface,
 };
-use prisma::elements::{Shape, SolidPlugin};
+use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{IsotropicHardening, LinearElastic, MetalPlasticity};
 use prisma::statics::LineSearch;
@@ -967,6 +967,95 @@ fn friction_follows_a_sliding_body() {
                 (centre - 1.6 - slide).abs() < 0.15,
                 "{shape:?} {slide} {centre}"
             );
+        }
+    }
+}
+
+/// An arm, cut free from a block by a slot, bends until it touches the block: contact of a
+/// body with itself, between two parts of its surface without common nodes. Against the
+/// theory of beams, as in `examples/self_contact.rs`: first the tip touches, then the
+/// contact moves towards the load. The flexibility of the root comes from the deflection
+/// before contact.
+#[test]
+fn a_body_touches_itself() {
+    let (length, slot, load, young) = (40.0, 0.5, 20.0, 210_000.0);
+    // a grid with cells of 1 x 0.5, without those of the slot
+    let id = |i: usize, j: usize| (i + 51 * j) as u32;
+    let (mut x, mut conn) = (Vec::new(), Vec::new());
+    for j in 0..14 {
+        x.extend((0..51).flat_map(|i| [i as f64 - 10.0, 0.5 * j as f64 - 4.0]));
+    }
+    for (i, j) in (0..13).flat_map(|j| (0..50).map(move |i| (i, j))) {
+        if i < 10 || j != 8 {
+            conn.extend([id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)]);
+        }
+    }
+    let mut data = GlobalData::new(2, 2, x).unwrap();
+    let solid = Solid::new(Shape::Q4, LinearElastic).incompatible().unwrap();
+    let name = ElementKernel::name(&solid).to_string();
+    let mut plugins = PluginManager::new();
+    plugins.add(SolidPlugin::from(solid)).unwrap();
+    let block = data.add_block("block", 4, &conn, &[&name]).unwrap();
+    plugins.setup(&mut data).unwrap();
+    data.field_mut("poisson_ratio").unwrap().fill(NU);
+    data.field_mut("youngs_modulus").unwrap().fill(young);
+
+    let at = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let part = |select: &dyn Fn(&[f64]) -> bool| {
+        Surface::boundary(&data, block.clone(), |x: &[f64]| select(x)).unwrap()
+    };
+    let arm = part(&|x| at(x[1], slot) && x[0] > 0.5);
+    let floor = part(&|x| at(x[1], 0.0) && x[0] > 0.5);
+    let pad = part(&|x| at(x[1], slot + 2.0) && (x[0] - load).abs() < 1.5).nodal_areas(&data);
+    let width: f64 = pad.iter().map(|a| a.1).sum();
+    let fixed: Vec<(usize, f64)> = (0..data.num_nodes())
+        .filter(|&n| at(data.coords().get(n, 1), -4.0))
+        .flat_map(|n| [(2 * n, 0.0), (2 * n + 1, 0.0)])
+        .collect();
+    let tip = id(50, 9) as usize;
+
+    let bending = young / (1.0 - NU * NU) * 8.0 / 12.0;
+    for (slave, master) in [(&arm, &floor), (&floor, &arm)] {
+        data.field_mut(names::DISPLACEMENT).unwrap().fill(0.0);
+        let mut contact = Contact::new(&mut data, slave, master, &fixed, 1.0).unwrap();
+        let mut extra = 0.0; // length of the beam that stands for the root
+        for force in [5.0, 30.0, 80.0, 110.0] {
+            let f = data.field_mut(names::EXTERNAL_FORCE).unwrap();
+            (pad.iter()).for_each(|&(n, a)| f.set(n as usize, 1, -force * a / width));
+            let stats = contact
+                .solve(&mut data, &plugins, &fixed, &ContactOptions::default())
+                .unwrap();
+            check_conditions(&contact, &data, 10.0);
+            let sink = |e: f64| {
+                let (a, l) = (load + e, length + e);
+                force * a * a * (3.0 * l - a) / (6.0 * bending)
+            };
+            if force == 5.0 {
+                assert_eq!(stats.active, 0);
+                let tip = -data.field(names::DISPLACEMENT).unwrap().get(tip, 1);
+                let (mut low, mut high) = (0.0, 10.0);
+                for _ in 0..50 {
+                    extra = 0.5 * (low + high);
+                    match sink(extra) < tip {
+                        true => low = extra,
+                        false => high = extra,
+                    }
+                }
+                continue;
+            }
+            let (a, l) = (load + extra, length + extra);
+            let moved = a + 6.0 * bending * slot / (force * a * a);
+            let (reaction, place) = match moved < l {
+                true => (force * (a / moved).powi(2), moved - extra),
+                false => (3.0 * bending * (sink(extra) - slot) / l.powi(3), length),
+            };
+            assert_eq!(moved < l, force > 50.0);
+            let got = contact.force()[1].abs();
+            assert!((got / reaction - 1.0).abs() < 0.015, "{got} {reaction}");
+            let forces = (contact.nodes().iter().zip(contact.pressure()))
+                .map(|(s, p)| (p * s.area, data.coords().get(s.node as usize, 0)));
+            let centre = forces.map(|(f, x)| f * x).sum::<f64>() / got;
+            assert!((centre - place).abs() < 0.3, "{centre} {place}");
         }
     }
 }
