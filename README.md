@@ -700,7 +700,7 @@ pore_water::interpolate_pressure(&mut data)?;
 
 **Consolidation.** `examples/consolidation.rs` loads a clay layer and compares settlement and pressure with Terzaghi's solution at every step. With the default 60 steps the degree of consolidation is within 0.011 and the pressure at the base within 0.017 of the initial one; with 240 steps within 0.002 and 0.003. The VTK files hold the exact solution as `terzaghi_pressure` and `terzaghi_displacement` next to the computed one.
 
-Both examples take the bulk modulus of the water in kPa, `--bulk-modulus`, and the `--porosity` (default 0.4). They write all results to one folder, `target/consolidation` and `target/strip_footing` or that of `--out`: the state after every step as `step_*.vtk`, the state at the end and a CSV table; open `steps.vtk.series` there in ParaView, which has the time of each step.
+Both examples take the bulk modulus of the water in kPa, `--bulk-modulus`, and the `--porosity` (default 0.4). They write all results to one folder, `output/consolidation` and `output/strip_footing` or that of `--out`: the state after every step as `step_*.vtk`, the state at the end and a CSV table; open `steps.vtk.series` there in ParaView, which has the time of each step.
 
 **Strip footing.** `--permeability` saturates the ground of `strip_footing`, for both materials, and `--duration` is the time in days in which the footing sinks in. Mohr–Coulomb with `φ = 20°`, `ψ = 0`, 40 mm in one day, 6 cells below half the footing:
 
@@ -853,7 +853,7 @@ while path.load() < 1.0 {
 * **Corrections and cuts.** Each step starts along the tangent, which is not yet an equilibrium. `step.iterations` counts the Newton corrections of displacement and load that follow, each with a new `K`; 3 to 5 are normal. `step.cuts` counts how often the step was halved and tried again, because it did not converge in `max_iter` corrections or turned by more than `max_turn`; 0 is normal. Many cuts mean that `first_load` or `max_step` is too large. The examples explain these columns in their output.
 * **Cost.** `step.linear_iterations` counts the MINRES iterations in the step; the examples print them for each step with `--minres`, and at the end the AMG hierarchy, from `path.preconditioner_report()`. `path.memory_report()` lists the memory of the model, assembler, `K` and linear solver on the host and the GPU; the examples print it at the end.
 
-Three classic benchmarks are included. They write the path to `target/<example>/path.csv`:
+Three classic benchmarks are included. They write the path to `output/<example>/path.csv`:
 
 | Example | Limit loads | Reference |
 |---|---|---|
@@ -1263,6 +1263,8 @@ cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
 
+Every example writes its results to `output/<example>` in the current folder, or to the folder given with `--out <folder>`. The one exception to the name is `l_panel_crack --shape q4`, which writes to `output/l_panel_crack_q4`.
+
 Every example takes `--shape`. `t3` is one of its values in all of them but `consolidation`, where the pore water needs quadratic elements, as also in `strip_footing --permeability`:
 
 | example | with `t3` |
@@ -1552,7 +1554,7 @@ On the phone, enable Developer options (tap *Build number* seven times) and *USB
 ```
 scripts/android-run.sh cantilever --gpu-solve          # build, push to /data/local/tmp/prisma, run
 scripts/android-run.sh solver_bench 80 8 8
-adb pull /data/local/tmp/prisma/cantilever.vtk .
+adb pull /data/local/tmp/prisma/output/cantilever/cantilever.vtk .
 ```
 
 or on Windows (PowerShell; `-ExecutionPolicy Bypass` is only needed if script execution is disabled):
@@ -1560,7 +1562,7 @@ or on Windows (PowerShell; `-ExecutionPolicy Bypass` is only needed if script ex
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\android-run.ps1 cantilever --gpu-solve
 powershell -ExecutionPolicy Bypass -File scripts\android-run.ps1 solver_bench 80 8 8
-adb pull /data/local/tmp/prisma/cantilever.vtk .
+adb pull /data/local/tmp/prisma/output/cantilever/cantilever.vtk .
 ```
 
 For 32-bit devices, set `ANDROID_ABI=armeabi-v7a` and `ANDROID_TRIPLE=armv7-linux-androideabi` (in PowerShell: `$env:ANDROID_ABI = 'armeabi-v7a'`, `$env:ANDROID_TRIPLE = 'armv7-linux-androideabi'`).

@@ -5,7 +5,9 @@
 //! solves the same K; GPU solves are timed as the median of `--reps` runs after
 //! one warm-up. Accuracy is reported as the true residual ‖b − K u‖/‖b‖ in f64.
 //!
-//! Run: `cargo run --release --example solver_bench -- [nx ny nz] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--shape hex8]`
+//! Run: `cargo run --release --example solver_bench -- [nx ny nz] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--shape hex8] [--out <folder>]`
+//!
+//! Writes the table as `solver_bench.csv` to `output/solver_bench` or the folder of `--out`.
 //!
 //! `--shape` is `hex8`, `h20`, `h27`, `t4`, `t10`, or in plane strain `t3`, `q4`, `q8`, `q9`,
 //! which ignore `ny`. The default is 120x12x12 cells, half as many in each direction with
@@ -14,6 +16,9 @@
 //! Note: with a very tight `--rtol` on stiff problems the true residual has an
 //! f64 round-off floor (about 1e-10 on these beams); GPU solves then report
 //! `converged = false` at that floor.
+
+#[path = "common/output.rs"]
+mod output;
 
 use prisma::amg::{Amg, AmgOptions};
 use prisma::elements::{Shape, SolidPlugin};
@@ -72,6 +77,7 @@ fn main() -> Result<()> {
         let names = Shape::ALL.map(label).join(", ");
         return Err(Error::Input(format!("--shape needs one of {names}")));
     };
+    let file = output::folder("solver_bench")?.join("solver_bench.csv");
     let dim = shape.dim();
     let sizes: Vec<usize> = args
         .iter()
@@ -246,6 +252,18 @@ fn main() -> Result<()> {
     println!(
         "speed-up column compares solve times only; the AMG setup is shared and reusable across solves"
     );
+    let mut csv = String::from(
+        "solver,setup_s,solve_s,iterations,device_solves,relative_residual,relative_difference\n",
+    );
+    for r in &rows {
+        csv += &format!(
+            "{},{},{},{},{},{:e},{:e}\n",
+            r.name, r.setup, r.solve, r.iterations, r.refinements, r.res, r.diff
+        );
+    }
+    std::fs::write(&file, csv)
+        .map_err(|e| Error::Input(format!("cannot write {}: {e}", file.display())))?;
+    println!("the table is in {}", file.display());
     if let Some(r) = gpu_report {
         println!("\n{r}");
     }

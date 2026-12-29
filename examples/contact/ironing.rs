@@ -146,7 +146,7 @@
 //!
 //! # Output
 //!
-//! Every step prints its Newton iterations. In `target/ironing`:
+//! Every step prints its Newton iterations. In `output/ironing`:
 //!
 //! * `ironing_*.vtk`: both bodies after every step with all fields, among them
 //!   `contact_pressure`, `contact_friction`, `contact_status` (1 stick, 2 slip),
@@ -311,7 +311,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         press: PRESS,
         slide: SLIDE,
         steps: [7, 10],
-        out: "target/ironing".into(),
+        out: "output/ironing".into(),
         cpu: false,
     };
     let mut args = std::env::args().skip(1);

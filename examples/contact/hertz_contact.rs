@@ -43,7 +43,7 @@
 //! A table compares each load step with the solution of Hertz for two half-spaces under
 //! the same force. The
 //! bodies here are finite and the strain is not infinitely small, so a difference of
-//! about `(a / 20 mm)^2` remains on any mesh. In `target/hertz_contact`:
+//! about `(a / 20 mm)^2` remains on any mesh. In `output/hertz_contact`:
 //!
 //! * `contact_*.vtk`: both bodies with all fields, among them `contact_pressure`,
 //!   `contact_gap` and `von_mises`, a series for ParaView;
@@ -95,7 +95,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         steps: 4,
         swap: false,
         line_search: true,
-        out: "target/hertz_contact".into(),
+        out: "output/hertz_contact".into(),
         cpu: false,
         f32: false,
     };

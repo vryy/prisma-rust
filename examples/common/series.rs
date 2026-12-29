@@ -1,5 +1,8 @@
 //! A VTK file for every step, as a series that ParaView opens as one.
 
+#[path = "output.rs"]
+mod output;
+
 use prisma::elements::pore_water::interpolate_pressure;
 use prisma::*;
 use std::path::PathBuf;
@@ -18,17 +21,10 @@ fn cannot_write(e: std::io::Error) -> Error {
 }
 
 impl Series {
-    /// Creates the folder of `--out <folder>`, by default `target/<name>`, and removes the
+    /// Creates the folder of `--out <folder>`, by default `output/<name>`, and removes the
     /// series of an earlier run from it.
     pub fn from_args(name: &str) -> Result<Self> {
-        let mut args = std::env::args().skip_while(|a| a != "--out");
-        let folder = match args.next() {
-            None => PathBuf::from("target").join(name),
-            Some(_) => (args.next().filter(|f| !f.starts_with("--")))
-                .ok_or_else(|| Error::Input("--out needs a folder".into()))?
-                .into(),
-        };
-        std::fs::create_dir_all(&folder).map_err(cannot_write)?;
+        let folder = output::folder(name)?;
         for file in std::fs::read_dir(&folder).map_err(cannot_write)? {
             let path = file.map_err(cannot_write)?.path();
             let name = path.file_name().unwrap_or_default().to_string_lossy();

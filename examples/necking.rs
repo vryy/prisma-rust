@@ -96,7 +96,7 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
+//! `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu] [--out <folder>]`
 //! and the options of the materials.
 //!
 //! `cells` along the radius, four times as many along half the length. The default is 5,
@@ -111,7 +111,8 @@
 //! iteration, and at the end the results, a summary of the solvers and the memory
 //! footprint; `--gtn` prints one line for each increment. Writes `necking.csv`, the force
 //! and the neck in every increment, and `necking.vtk`; with the other materials
-//! `necking_johnson_cook` and `necking_gtn`.
+//! `necking_johnson_cook` and `necking_gtn`. They go to `output/necking` or the folder of
+//! `--out`.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
@@ -121,6 +122,8 @@ mod cylinder;
 mod lagrangian;
 #[path = "common/newton_log.rs"]
 mod newton_log;
+#[path = "common/output.rs"]
+mod output;
 
 use amg_pcg::Solver;
 use cylinder::Element;
@@ -218,7 +221,7 @@ fn arguments() -> Result<(Material, Option<usize>)> {
         _ => return bad("choose one of --mises, --johnson-cook and --gtn".into()),
     };
     // options with a value, and those without
-    let mut values = vec!["--shape", "--elongation", "--steps", "--inp"];
+    let mut values = vec!["--shape", "--elongation", "--steps", "--inp", "--out"];
     let mut flags = vec!["--mises", "--johnson-cook", "--gtn", "--f32", "--cpu"];
     flags.extend(Strain::FLAGS);
     flags.extend(Strain::MEAN_DILATATION_FLAGS);
@@ -553,6 +556,7 @@ fn main() -> Result<()> {
         println!("wrote {file}: {} elements", model.elements.len());
         return Ok(());
     }
+    let folder = output::folder("necking")?;
     let [johnson_cook, gtn] = [Material::JohnsonCook, Material::Gtn].map(|m| m == material);
     let heat_fraction = if flag("--isothermal") {
         0.0
@@ -917,9 +921,10 @@ fn main() -> Result<()> {
         Material::JohnsonCook => "necking_johnson_cook",
         Material::Gtn => "necking_gtn",
     };
-    std::fs::write(format!("{name}.csv"), csv).map_err(write)?;
-    io::write_vtk(&data, format!("{name}.vtk")).map_err(write)?;
-    println!("output  : {name}.csv, {name}.vtk");
+    let [table, vtk] = ["csv", "vtk"].map(|e| folder.join(format!("{name}.{e}")));
+    std::fs::write(&table, csv).map_err(write)?;
+    io::write_vtk(&data, &vtk).map_err(write)?;
+    println!("output  : {}, {}", table.display(), vtk.display());
     solver.print_memory(&data, asm.as_ref());
     match stopped {
         // that is how the fracture can end

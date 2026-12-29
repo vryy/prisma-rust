@@ -3,6 +3,8 @@
 
 #[path = "lagrangian.rs"]
 mod lagrangian;
+#[path = "output.rs"]
+mod output;
 
 use lagrangian::Strain;
 use prisma::arc_length::{ArcLengthOptions, PathStep};
@@ -13,9 +15,8 @@ use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::statics::{self, LoadPath, PathSolver};
 use prisma::*;
 use std::io::Write;
-use std::path::PathBuf;
 
-/// `[--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--shape <name>] [--name <value>]... [cells]`
+/// `[--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>] [--shape <name>] [--name <value>]... [cells]`
 pub struct Args {
     /// 0 if not given.
     pub cells: usize,
@@ -70,6 +71,7 @@ impl Args {
                     s.vtk = true;
                     true
                 }
+                "--out" => args.next().is_some(), // read by `output::folder`
                 "--shape" => {
                     let name = args.next().unwrap_or_default().to_lowercase();
                     let names: Vec<&str> = shapes.iter().map(|s| s.name()).collect();
@@ -133,8 +135,8 @@ pub struct Point {
 
 /// Follow the path until the load factor is 1. The load is `λ unit`. Displacements in
 /// the output are those of `dofs`, with a name and a sign. Prints a table and the limit
-/// points, and writes `target/<name>/path.csv`, `path.vtk` for the last point, and with
-/// `--vtk` a file for every point.
+/// points, and writes `path.csv`, `path.vtk` for the last point, and with `--vtk` a file for
+/// every point, to `output/<name>` or the folder of `--out`.
 #[allow(clippy::too_many_arguments)] // only the examples call it
 pub fn follow(
     name: &str,
@@ -147,8 +149,7 @@ pub fn follow(
     opts: &ArcLengthOptions,
 ) -> Result<Vec<Point>> {
     let io_error = |e: std::io::Error| Error::Input(format!("cannot write the result: {e}"));
-    let folder = PathBuf::from("target").join(name);
-    std::fs::create_dir_all(&folder).map_err(io_error)?;
+    let folder = output::folder(name)?;
     let mut csv = std::fs::File::create(folder.join("path.csv")).map_err(io_error)?;
     let header: Vec<&str> = dofs.iter().map(|d| d.0).collect();
     writeln!(

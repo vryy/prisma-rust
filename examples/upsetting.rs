@@ -31,7 +31,7 @@
 //! The simulation is quasi-static. The speed enters through the yield stress
 //! only, there is no inertia. The heat stays where it is produced (adiabatic).
 //!
-//! Run: `cargo run --release --example upsetting [cells] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu]`
+//! Run: `cargo run --release --example upsetting [cells] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu] [--out <folder>]`
 //!
 //! `cells` along the radius, default 8, in 3-D 3, and twice that for linear elements.
 //! `--rate` is the nominal strain rate, plate speed over height; default 1000.
@@ -44,7 +44,8 @@
 //! `--no-line-search`) and SA-AMG-preconditioned CG, assembled and solved on the GPU,
 //! or with `--cpu` on the CPU. Prints the residual, the step length and the CG
 //! iterations of every Newton iteration, and at the end the results, a summary of the
-//! solvers and the memory footprint. Writes `upsetting.vtk`.
+//! solvers and the memory footprint. Writes `upsetting.vtk` to
+//! `output/upsetting` or the folder of `--out`.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
@@ -54,6 +55,8 @@ mod cylinder;
 mod lagrangian;
 #[path = "common/newton_log.rs"]
 mod newton_log;
+#[path = "common/output.rs"]
+mod output;
 
 use amg_pcg::Solver;
 use cylinder::Element;
@@ -118,6 +121,7 @@ fn main() -> Result<()> {
     if reduction >= 1.0 || n == 0 || steps == 0 {
         return Err(Error::Input("no cells or steps, or nothing left".into()));
     }
+    let file = output::folder("upsetting")?.join("upsetting.vtk");
 
     // material and element
     const POINTS: usize = 40;
@@ -313,8 +317,8 @@ fn main() -> Result<()> {
     println!("\nsolve   : {:.1} s", time.elapsed().as_secs_f64());
     newton.print_summary();
     solver.print_summary();
-    io::write_vtk(&data, "upsetting.vtk").map_err(|e| Error::Input(e.to_string()))?;
-    println!("output  : upsetting.vtk");
+    io::write_vtk(&data, &file).map_err(|e| Error::Input(e.to_string()))?;
+    println!("output  : {}", file.display());
     solver.print_memory(&data, asm.as_ref());
     Ok(())
 }

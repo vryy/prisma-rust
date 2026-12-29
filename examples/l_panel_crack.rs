@@ -113,7 +113,7 @@
 //!
 //! # Output
 //!
-//! In `target/l_panel_crack`, or `target/l_panel_crack_q4`:
+//! In `output/l_panel_crack`, or `output/l_panel_crack_q4`:
 //!
 //! * `load.csv`: the force over `u`;
 //! * `panel_*.vtk`: the panel with all fields, a series for ParaView;
@@ -218,8 +218,8 @@ fn parse_args() -> std::result::Result<Args, String> {
     }
     if a.out.as_os_str().is_empty() {
         a.out = match a.q4 {
-            true => "target/l_panel_crack_q4".into(),
-            false => "target/l_panel_crack".into(),
+            true => "output/l_panel_crack_q4".into(),
+            false => "output/l_panel_crack".into(),
         };
     }
     let n = 10.0 / a.h;

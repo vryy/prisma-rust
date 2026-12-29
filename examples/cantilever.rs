@@ -52,18 +52,20 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example cantilever -- [nx ny nz] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step]`
+//! `cargo run --release --example cantilever -- [nx ny nz] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>]`
 //!
 //! `--shape` is `hex8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
 //! `t3`, `q4`, `q8`, `q9`; `hex8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
 //! integration. `nx ny nz` are cells along the length, width and height; a cell
 //! has six tetrahedra or two triangles, and 2-D ignores `ny`. `t3` and `t4` are too stiff
-//! in bending. Writes `cantilever.vtk`.
+//! in bending. Writes `cantilever.vtk` to `output/cantilever` or the folder of `--out`.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
+#[path = "common/output.rs"]
+mod output;
 
 use amg_pcg::Solver;
 use lagrangian::Strain;
@@ -168,6 +170,7 @@ impl Args {
                     }
                 }
                 "--shape" => a.element = Element::parse(&args.next().unwrap_or_default())?,
+                "--out" => _ = args.next(), // read by `output::folder`
                 "--f64" => a.precision = Precision::F64,
                 "--jacobi" => a.jacobi = true,
                 "--cpu-solve" | "--gpu-solve" => {
@@ -637,6 +640,7 @@ impl Beam<'_> {
 // ------------------------------------------------------------------- main ---
 fn main() -> Result<()> {
     let args = Args::parse()?;
+    let folder = output::folder("cantilever")?;
     let (load, strain, element, precision) = (args.load, args.strain, args.element, args.precision);
     // of the Cauchy stress, which the total Lagrangian formulation does not have
     let von_mises = strain != Strain::Total;
@@ -808,9 +812,12 @@ fn main() -> Result<()> {
         println!("          max von Mises (element average) {vm:.3e} Pa");
     }
 
-    let file = "cantilever.vtk";
-    io::write_vtk(&data, file).map_err(|e| Error::Mesh(e.to_string()))?;
-    println!("wrote {file} (undeformed mesh; warp by `displacement` to see the shape)");
+    let file = folder.join("cantilever.vtk");
+    io::write_vtk(&data, &file).map_err(|e| Error::Mesh(e.to_string()))?;
+    println!(
+        "wrote {} (undeformed mesh; warp by `displacement` to see the shape)",
+        file.display()
+    );
     solver.print_memory(&data, Some(&asm));
     Ok(())
 }

@@ -37,12 +37,12 @@
 //!     jointed plane framework with finite deflections, (1964)
 //!
 //! Run: `cargo run --release --example snap_through [elements per bar] [--rise <in>]
-//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk]`
+//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
 //!
 //! Prints sideways and down as x (factor: 1) and y (factor: -1) displacement of the loading point
 //!
-//! Writes `target/snap_through/path.csv`, with the load and the deflection of the crown,
-//! and `path.vtk`, or with `--vtk` a file for every step.
+//! Writes `output/snap_through/path.csv`, with the load and the deflection of the crown,
+//! and `path.vtk`, or with `--vtk` a file for every step. `--out` sets another folder.
 
 #[path = "common/path.rs"]
 mod path;

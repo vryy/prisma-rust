@@ -39,10 +39,10 @@
 //!     shells, (2004)
 //!
 //! Run: `cargo run --release --example cylindrical_roof [elements per edge]
-//! [--shape <name>] [--thickness <mm>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk]`
+//! [--shape <name>] [--thickness <mm>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
 //!
-//! Writes `target/cylindrical_roof/path.csv`, with the load and the deflection of the centre,
-//! and `path.vtk`, or with `--vtk` a file for every step.
+//! Writes `output/cylindrical_roof/path.csv`, with the load and the deflection of the centre,
+//! and `path.vtk`, or with `--vtk` a file for every step. `--out` sets another folder.
 
 #[path = "common/path.rs"]
 mod path;

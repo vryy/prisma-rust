@@ -2,7 +2,7 @@
 #
 # Cross-compile an example for Android, push it to a USB-connected phone and
 # run it there. Output prints in this terminal; result files stay on the phone
-# in /data/local/tmp/prisma (fetch with `adb pull`).
+# in /data/local/tmp/prisma/output/<example> (fetch with `adb pull`).
 #
 # Needs: Android NDK ($env:ANDROID_NDK_HOME set), `cargo install cargo-ndk`,
 # `rustup target add aarch64-linux-android`, adb (Android SDK platform-tools)

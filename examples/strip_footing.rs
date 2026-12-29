@@ -165,7 +165,7 @@
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
 //! | `--inp <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; `--bbar`, `--fbar`: for `prisma` only; hardening soil: for `prisma` only, 2-D shapes | |
-//! | `--out <folder>` | for all results | `target/strip_footing` |
+//! | `--out <folder>` | for all results | `output/strip_footing` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
 //! `--shape` is `t3`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
@@ -180,7 +180,7 @@
 //! water by a complete one. Assembly
 //! runs on the GPU, or with `--cpu` on the CPU.
 //!
-//! All results are written to the folder of `--out`, `target/strip_footing` if not given:
+//! All results are written to the folder of `--out`, `output/strip_footing` if not given:
 //! `strip_footing.vtk`, the state at the end, `strip_footing.csv`, the curve, and `step_*.vtk`, the
 //! state after each increment. Open `steps.vtk.series` there in ParaView; its time is the
 //! settlement in mm (with `--unload` the path, down and up), with pore water the days since the
