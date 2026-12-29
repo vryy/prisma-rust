@@ -105,6 +105,7 @@ pub fn model(problem: Problem, degree: usize, mesh: &NurbsMesh) -> Result<Model>
         bc,
         ties,
         monitor: 3 * corner(at) + c,
+        monitors: vec![],
     })
 }
 

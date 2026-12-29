@@ -50,9 +50,9 @@
 //! | | |
 //! |---|---|
 //! | 3-D | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` |
-//! | plane strain | `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R` |
-//! | plane stress | `CPS4`, `CPS4I`, `CPS8`, `CPS8R`, `CPS9`, `CPS9R` |
-//! | axisymmetric | `CAX4`, `CAX4I`, `CAX8`, `CAX8R`, `CAX9`, `CAX9R` |
+//! | plane strain | `CPE3`, `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R` |
+//! | plane stress | `CPS3`, `CPS4`, `CPS4I`, `CPS8`, `CPS8R`, `CPS9`, `CPS9R` |
+//! | axisymmetric | `CAX3`, `CAX4`, `CAX4I`, `CAX8`, `CAX8R`, `CAX9`, `CAX9R` |
 //!
 //! Abaqus has no 2-D solid elements with 9 nodes. `CPE9`, `CPS9`, `CAX9` and
 //! their `R` versions are an extension: the nodes of `CPE8`, then the centre;
@@ -160,10 +160,10 @@ const OUTPUT: &[&str] = &[
 ];
 
 /// The names that [`element_type`] knows.
-const TYPES: [&str; 27] = [
+const TYPES: [&str; 30] = [
     "C3D4", "C3D8", "C3D8I", "C3D8R", "C3D10", "C3D20", "C3D20R", "C3D27", "C3D27R", "CPE4",
     "CPE4I", "CPE8", "CPE8R", "CPE9", "CPE9R", "CPS4", "CPS4I", "CPS8", "CPS8R", "CPS9", "CPS9R",
-    "CAX4", "CAX4I", "CAX8", "CAX8R", "CAX9", "CAX9R",
+    "CAX4", "CAX4I", "CAX8", "CAX8R", "CAX9", "CAX9R", "CPE3", "CPS3", "CAX3",
 ];
 
 /// The element for an Abaqus type, and how it differs from Abaqus' if it does.
@@ -200,6 +200,7 @@ fn element_type(ty: &str) -> Option<(ElementType, Option<&'static str>)> {
             (Shape::H27, Reduced, Some(difference))
         }
         ("C3D", _) => return None,
+        (_, "3") => (Shape::T3, Full, None),
         ("CPS", "4") => (Shape::Q4, Full, None),
         ("CPS", "4I") => (Shape::Q4, Incompatible, None),
         (_, "4") => (Shape::Q4, Full, Some(SELECTIVE)),
@@ -437,7 +438,7 @@ impl Parser {
             return b.err(format!(
                 "element type {ty} is not supported, only C3D4, C3D8, C3D8I, C3D8R, C3D10, C3D20, \
                  C3D20R, C3D27, C3D27R and, in plane strain (CPE), plane stress (CPS) and \
-                 axisymmetry (CAX), 4, 4I, 8, 8R, 9 and 9R, e.g. CPS8R"
+                 axisymmetry (CAX), 3, 4, 4I, 8, 8R, 9 and 9R, e.g. CPS8R"
             ));
         };
         if let Some(d) = difference {

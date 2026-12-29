@@ -33,7 +33,7 @@
 
 use super::Shape;
 use super::common::dot;
-use super::shape::gradients;
+use super::shape::{gradients, triangle_points};
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
@@ -125,7 +125,7 @@ pub struct CahnHilliard {
 }
 
 impl CahnHilliard {
-    /// Works for quadrilaterals and hexahedra. Fails for tetrahedra, whose
+    /// Works for triangles, quadrilaterals and hexahedra. Fails for tetrahedra, whose
     /// quadrature has too few points for a mass matrix.
     pub fn new(shape: Shape) -> Result<Self> {
         let name = format!("{}_cahn_hilliard", shape.name());
@@ -137,18 +137,38 @@ impl CahnHilliard {
         Ok(Self { name, shape })
     }
 
-    /// Shape functions, their derivatives and the weights. Name and layout are
-    /// those of the tables of [`Solid`](super::Solid), so both can share them.
+    /// Integration points. The triangle needs more than [`Shape::quadrature`] has, as the
+    /// residual is of order 4 in the shape functions.
+    fn points(&self) -> Vec<([f64; 3], f64)> {
+        match self.shape {
+            Shape::T3 => (triangle_points().into_iter())
+                .map(|([r, s], w)| ([r, s, 0.0], w))
+                .collect(),
+            shape => shape.quadrature(),
+        }
+    }
+
+    /// Start of the names of the tables.
+    fn prefix(&self) -> String {
+        match self.shape {
+            Shape::T3 => self.name.clone(),
+            shape => shape.name().into(),
+        }
+    }
+
+    /// Shape functions, their derivatives and the weights. Except for the triangle, name
+    /// and layout are those of the tables of [`Solid`](super::Solid), so both can share
+    /// them.
     fn tables(&self) -> [(String, Vec<f64>); 3] {
         let dim = self.shape.dim();
         let (mut n, mut dn, mut w) = (Vec::new(), Vec::new(), Vec::new());
-        for (x, weight) in self.shape.quadrature() {
+        for (x, weight) in self.points() {
             let (shape, dshape) = self.shape.eval(x);
             n.extend(shape);
             dn.extend(dshape.iter().flat_map(|d| d[..dim].to_vec()));
             w.push(weight);
         }
-        let s = self.shape.name();
+        let s = self.prefix();
         [
             (format!("{s}_shape"), n),
             (format!("{s}_dshape"), dn),
@@ -192,8 +212,8 @@ impl ElementKernel for CahnHilliard {
         format!(
             "const NEN: u32 = {}u;\nconst NQP: u32 = {}u;\n{}",
             self.shape.num_nodes(),
-            self.shape.quadrature().len(),
-            WGSL.replace("SHAPE", self.shape.name()),
+            self.points().len(),
+            WGSL.replace("SHAPE", &self.prefix()),
         )
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
@@ -230,7 +250,7 @@ impl CpuElementKernel for CahnHilliard {
         out.re = vec![0.0; nd];
         let (mut energy, mut content) = (0.0, 0.0);
         let mut g = vec![[0.0; 3]; nen];
-        for (xi, weight) in self.shape.quadrature() {
+        for (xi, weight) in self.points() {
             let (n, dn) = self.shape.eval(xi);
             let w = weight * gradients(dim, &x, &dn, &mut g);
             let value = |v: &[f64]| n.iter().zip(v).map(|(n, v)| n * v).sum::<f64>();

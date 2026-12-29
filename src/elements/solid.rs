@@ -1,5 +1,5 @@
 //! Solid elements of any [`Shape`] with any [`Kinematics`]
-//! and [`ConstitutiveLaw`]: Q4, Q8, Q9 (plane strain, plane stress or
+//! and [`ConstitutiveLaw`]: T3, Q4, Q8, Q9 (plane strain, plane stress or
 //! axisymmetric), T4, T10, H8, H20, H27, with full integration, reduced
 //! integration (Q8, Q9, T10, H8, H20, H27; [`Solid::reduced`]) or incompatible
 //! modes (Q4, H8; [`Solid::incompatible`]).
@@ -47,6 +47,12 @@
 //!   of revolution, and `h_zz = u_x / x` the hoop strain. Integrals extend over
 //!   the whole circumference, so nodal forces are totals for the ring. All
 //!   radii must be positive or zero. Nodes on the axis need `u_x = 0`.
+//!
+//! # Further dofs
+//!
+//! A node may have more dofs than displacements, which come first. The element leaves
+//! the others alone; they belong to another kernel on the same block, such as
+//! [`PoreWater`](super::PoreWater).
 //!
 //! # Incompatible modes
 //!
@@ -143,6 +149,9 @@ fn solid_dshape(q: u32, a: u32) -> vec3<real> {
     for (var c = 0u; c < DIM; c++) { d[c] = SHAPE_dshape_get(0u, i + c); }
     return d;
 }
+
+// element dof of displacement i; a node may have more dofs than displacements
+fn solid_dof(i: u32) -> u32 { return i / DIM * NDOF_PER_NODE + i % DIM; }
 
 SOLID_HOURGLASS
 
@@ -399,9 +408,11 @@ SOLID_ADD_AVERAGES                for (var c = 0u; c < 36u; c++) { wc[q][c] = w 
                     continue;
                 }
                 for (var k = 0u; k < DIM; k++) {
-                    add_k(e, DIM * a,      DIM * b + k, k0[k]);
-                    add_k(e, DIM * a + 1u, DIM * b + k, k1[k]);
-                    if (DIM == 3u) { add_k(e, DIM * a + 2u, DIM * b + k, k2[k]); }
+                    let row = NDOF_PER_NODE * a;
+                    let col = NDOF_PER_NODE * b + k;
+                    add_k(e, row,      col, k0[k]);
+                    add_k(e, row + 1u, col, k1[k]);
+                    if (DIM == 3u) { add_k(e, row + 2u, col, k2[k]); }
                 }
             }
         }
@@ -442,7 +453,7 @@ SOLID_ADD_AVERAGES                for (var c = 0u; c < 36u; c++) { wc[q][c] = w 
             for (var j = 0u; j < ND; j++) {
                 var s = real(0.0);
                 for (var m = 0u; m < NA; m++) { s += kua[i % ND_INC][m] * aug[m][(NA + j) % NAUG]; }
-                add_k(e, i, j, -s);
+                add_k(e, solid_dof(i), solid_dof(j), -s);
             }
             for (var m = 0u; m < NA; m++) {
                 fint[i / DIM][i % DIM] -= kua[i % ND_INC][m] * aug[m][NAUG - 1u];
@@ -450,7 +461,7 @@ SOLID_ADD_AVERAGES                for (var c = 0u; c < 36u; c++) { wc[q][c] = w 
         }
     }
     for (var a = 0u; a < NEN; a++) {
-        for (var i = 0u; i < DIM; i++) { add_r(e, DIM * a + i, fint[a][i]); }
+        for (var i = 0u; i < DIM; i++) { add_r(e, NDOF_PER_NODE * a + i, fint[a][i]); }
     }
     for (var c = 0u; c < 6u; c++) { stress_set(e, c, sig[c] / volume); }
 SOLID_STORE_AVERAGES}
@@ -585,7 +596,7 @@ const VOIGT: [[usize; 3]; 3] = [[0, 3, 5], [3, 1, 4], [5, 4, 2]];
 
 /// Kinematics and law of an element, known to be compatible.
 #[derive(Clone)]
-struct Formulation {
+pub(super) struct Formulation {
     pub kin: Arc<dyn Kinematics>,
     pub law: Arc<dyn ConstitutiveLaw>,
     /// Let the thickness strain adjust itself so that `stress_zz = 0`.
@@ -766,7 +777,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
     /// force, and the tangent is condensed. The maps of the kinematics must not
     /// mix the z direction with the others. If there is no solution the stress
     /// is not finite, like that of an inverted element.
-    fn evaluate(
+    pub fn evaluate(
         &self,
         name: &str,
         data: &GlobalData,
@@ -1561,6 +1572,7 @@ impl CpuElementKernel for Solid {
                     out.re.fill(f64::INFINITY); // no solution
                 }
             }
+            spread_dofs(nen, dim, data.ndof_per_node, out);
             let stress = sig.map(|s| s / volume).to_vec();
             out.field_writes.push(("stress".into(), stress));
             for ((name, _), a) in averages.iter().zip(avg) {
@@ -1573,6 +1585,24 @@ impl CpuElementKernel for Solid {
             return;
         }
     }
+}
+
+/// Leave room in the element matrix and residual for further dofs of the nodes, which follow
+/// the `dim` displacements.
+fn spread_dofs(nen: usize, dim: usize, ndof: usize, out: &mut ElementOutput) {
+    if ndof == dim {
+        return;
+    }
+    let (old, new) = (nen * dim, nen * ndof);
+    let at = |i: usize| i / dim * ndof + i % dim;
+    let (mut ke, mut re) = (vec![0.0; new * new], vec![0.0; new]);
+    for i in 0..old {
+        re[at(i)] = out.re[i];
+        for j in 0..old {
+            ke[at(i) * new + at(j)] = out.ke[i * old + j];
+        }
+    }
+    (out.ke, out.re) = (ke, re);
 }
 
 /// Geometry of the incompatible modes; see the [module docs](self).
@@ -1650,7 +1680,7 @@ fn condense(nd: usize, na: usize, n: usize, out: &mut ElementOutput) -> Vec<f64>
 }
 
 /// Accepts the current history: `state_old = state`.
-struct CommitState {
+pub(super) struct CommitState {
     pub name: String,
     pub state: String,
     pub state_old: String,

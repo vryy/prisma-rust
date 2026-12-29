@@ -577,7 +577,7 @@ fn vtk_export_of_a_deck() {
 /// for C3D8I the elements are parallelepipeds. Labels are `i + 1`.
 fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
     let n = match shape {
-        Shape::T4 | Shape::Q4 => [12, 2, 2],
+        Shape::T3 | Shape::T4 | Shape::Q4 => [12, 2, 2],
         Shape::H8 => [8, 2, 2],
         // the hourglass modes of a single row of C3D20R are nearly free
         Shape::H20 if ty.ends_with('R') => [4, 2, 2],
@@ -647,7 +647,13 @@ fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
 #[test]
 fn other_elements_match_calculix() {
     type Tip = [f64; 3];
-    let cases: [(&str, Shape, Tip, Tip); 7] = [
+    let cases: [(&str, Shape, Tip, Tip); 8] = [
+        (
+            "CPE3",
+            Shape::T3,
+            [6.961129e-2, -1.803159, 0.0],
+            [-1.353289e-1, -1.838082, 0.0],
+        ),
         (
             "CPE4",
             Shape::Q4,
@@ -1061,6 +1067,7 @@ fn errors_in_2d() {
 #[test]
 fn vtk_cell_types() {
     let types = [
+        (Shape::T3, 5),
         (Shape::Q4, 9),
         (Shape::Q8, 23),
         (Shape::Q9, 28),

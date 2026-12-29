@@ -24,10 +24,10 @@
 //!   0.04 (`--porosity` and `--nucleation` mean the same); `--no-coalescence` (voids do not
 //!   join), `--no-voids` (for comparison), `--amg` (instead of an incomplete LU).
 //!
-//! `--shape` is `q8r` (default), `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
+//! `--shape` is `q8r` (default), `t3`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
 //! or in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`,
 //! `h27r`, `t4`, `t10`, `t10r`. `r` is reduced integration and `i` incompatible modes.
-//! Fully integrated linear elements (`q4`, `hex8`, `t4`) and `t10r` are too stiff in
+//! Fully integrated linear elements (`t3`, `q4`, `hex8`, `t4`) and `t10r` are too stiff in
 //! plastic flow. `q4i` and `h8i` fail when the neck has formed (not in small strain),
 //! also with small increments: they solve for their modes from zero every time, which
 //! no longer converges where the strain concentrates.
@@ -644,6 +644,7 @@ fn main() -> Result<()> {
             max_iter: 12,
             max_iter_line_search: 25,
             criterion: Criterion::Residual, // K is unsymmetric, and there is no potential
+            ..Default::default()
         },
         false => StaticsOptions {
             tol: tol(1e-8),

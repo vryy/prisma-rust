@@ -3,7 +3,7 @@
 //!
 //! | | element | |
 //! |---|---|---|
-//! | `--reissner-mindlin` (default) | [`prisma::elements::Shell`], four nodes | transverse shear, six dofs per node |
+//! | `--reissner-mindlin` (default) | [`prisma::elements::Shell`], four nodes, or three with `--shape t3` | transverse shear, six dofs per node |
 //! | `--kirchhoff-love` | [`prisma::elements::KirchhoffLove`], NURBS | no transverse shear, no rotations, three dofs per node |
 //!
 //! | `--problem` | | model | deflection |
@@ -21,14 +21,34 @@
 //! It first prints the problem, the element, the mesh and the devices, and at the end a
 //! summary of the result, the solver and the memory.
 //!
-//! Run: `cargo run --release --example shell [n] [--reissner-mindlin | --kirchhoff-love] [--degree <p>] [--problem <name>] [--cpu] [--f32] [--jacobi] [--gpu-solve]`
+//! # Finite strain and plasticity
 //!
-//! `n` is the number of elements along each side, by default 64, or 32 with
-//! `--kirchhoff-love`. `--degree` is that of the NURBS, 2 to 4, by default 3; it needs
-//! `--kirchhoff-love`. `--cpu` assembles
-//! on the CPU, which also happens without a GPU or without f64 on it. `--f32` assembles
+//! With the Reissner-Mindlin element the same shells can be loaded far beyond the linear
+//! range:
+//!
+//! | | |
+//! |---|---|
+//! | `--small-strain` (default) | small displacement and rotation |
+//! | `--total-lagrangian` | finite strain and any rotation, output of the second Piola-Kirchhoff stress |
+//! | `--updated-lagrangian` | the same displacements and forces, output of the Cauchy stress |
+//! | `--yield <stress>` | von Mises plasticity, multiplicative in finite strain |
+//! | `--hardening <modulus>` | with linear hardening, by default none |
+//! | `--load <factor>` | on the loads of the linear problem; by default 10 for the roof, 5e5 for the cylinder and 100 for the hemisphere |
+//! | `--step <part>` | of the load in the first step, by default 0.02 |
+//! | `--minres` | MINRES with SA-AMG instead of the direct solver |
+//!
+//! The load is raised with the arc-length method. There are no reference values for these.
+//!
+//! Run: `cargo run --release --example shell [n] [--reissner-mindlin | --kirchhoff-love] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve]`
+//!
+//! `--shape` is `q4` (default) or `t3`, two triangles for each quadrilateral. On the same
+//! nodes they are a little stiffer.
+//!
+//! `n` is the number of elements along each side, by default 64, 32 with
+//! `--kirchhoff-love`, or 16 with finite strain or plasticity. `--degree` is that of the
+//! NURBS, 2 to 4, by default 3; it needs `--kirchhoff-love`. `--cpu` assembles on the CPU, which also happens without a GPU or without f64 on it. `--f32` assembles
 //! on the GPU in f32 to show why: the bending stiffness of a thin shell is a small
-//! difference of large numbers, and the hemisphere becomes far too soft.
+//! difference of large numbers, and the hemisphere is wrong by a factor of two.
 //! `--jacobi` replaces the SA-AMG preconditioner, and `--gpu-solve` runs the PCG
 //! iteration on the GPU.
 //!
@@ -37,6 +57,9 @@
 //! *Warp By Vector* in ParaView.
 
 mod kirchhoff_love;
+#[path = "../common/lagrangian.rs"]
+mod lagrangian;
+mod nonlinear;
 mod reissner_mindlin;
 mod solve;
 
@@ -48,7 +71,11 @@ fn main() -> Result<()> {
     let path = opts.theory.file();
     let written = match opts.theory {
         Theory::ReissnerMindlin => {
-            let data = run(&opts, reissner_mindlin::model(opts.problem, opts.n)?)?;
+            let model = reissner_mindlin::model(&opts)?;
+            let data = match opts.nonlinear() {
+                true => nonlinear::run(&opts, model)?,
+                false => run(&opts, model)?,
+            };
             reissner_mindlin::write(&data, path)
         }
         Theory::KirchhoffLove { degree } => {

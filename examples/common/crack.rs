@@ -10,7 +10,7 @@ use prisma::solver::{apply_dirichlet, gmres_with};
 use prisma::*;
 use std::time::Instant;
 
-/// Fields that change on the host. Not all elements have all of them.
+/// Fields that change on the host.
 const INPUT: [&str; 6] = [
     "displacement",
     "crack_normal",
@@ -126,9 +126,7 @@ impl NonlinearProblem for Problem<'_> {
         let res = match &self.gpu {
             Some(Device { assembler, .. }) => {
                 for name in INPUT {
-                    if self.data.field(name).is_ok() {
-                        assembler.upload_field(&self.data, name)?;
-                    }
+                    assembler.upload_field(&self.data, name)?;
                 }
                 assembler.assemble();
                 assembler.download_residual()?
@@ -305,9 +303,7 @@ impl<'a> Problem<'a> {
         result?;
         if let Some(gpu) = &self.gpu {
             for name in OUTPUT {
-                if self.data.field(name).is_ok() {
-                    gpu.assembler.download_field(&mut self.data, name)?;
-                }
+                gpu.assembler.download_field(&mut self.data, name)?;
             }
         }
         Ok(())

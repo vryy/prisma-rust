@@ -296,6 +296,7 @@ fn kovasznay(shape: Shape, n: usize) -> [f64; 2] {
 #[test]
 fn converges_with_the_order_of_the_shape() {
     for (shape, n, least, largest) in [
+        (Shape::T3, 16, [1.8, 1.5], 3e-3),
         (Shape::Q4, 16, [1.9, 1.8], 1e-3),
         (Shape::Q8, 8, [3.0, 3.0], 1.5e-4),
         (Shape::Q9, 8, [3.0, 3.0], 1.5e-4),
@@ -316,6 +317,7 @@ fn converges_with_the_order_of_the_shape() {
 #[test]
 fn cylinder_in_a_channel_matches_the_benchmark() {
     for (shape, n, tol) in [
+        (Shape::T3, [48, 8], 0.06),
         (Shape::Q4, [48, 8], 0.04),
         (Shape::Q8, [24, 4], 0.03),
         (Shape::Q9, [24, 4], 0.03),
@@ -922,6 +924,7 @@ fn gpu_multigrid_solves_with_few_iterations_on_any_mesh() {
     }
     for (precision, rtol) in precisions {
         for (shape, sizes) in [
+            (Shape::T3, [16, 32, 64]),
             (Shape::Q4, [16, 32, 64]),
             (Shape::Q8, [8, 16, 32]),
             (Shape::Q9, [8, 16, 32]),

@@ -12,7 +12,9 @@ use std::io::{BufWriter, Write};
 /// displacement, get a third one, zero: ParaView takes only fields with three
 /// components as vectors, to warp the mesh or to draw arrows. For the same reason,
 /// the six dofs of shells are written as `displacement` and `rotation`, and their
-/// loads as `external_force` and `external_moment`. `displacement` is the active vector
+/// loads as `external_force` and `external_moment`. With [pore
+/// water](crate::elements::pore_water) the last dof is written as `pressure` and its load
+/// as `external_flow`. `displacement` is the active vector
 /// of the file, so that *Warp By Vector* takes it by default.
 pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
     let mut w = BufWriter::new(std::fs::File::create(path)?);
@@ -27,6 +29,7 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
         writeln!(w, "{} {} {}", p[0], p.get(1).copied().unwrap_or(0.0), z)?;
     }
     let shell = data.dim == 3 && data.ndof_per_node == 6;
+    let porous = data.ndof_per_node == data.dim + 1;
     let ne = data.num_elements();
     writeln!(w, "CELLS {ne} {}", ne + data.connectivity.len())?;
     for e in 0..ne {
@@ -40,6 +43,7 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
     writeln!(w, "CELL_TYPES {ne}")?;
     for e in 0..ne {
         let t = match (data.dim, data.element_nodes(e).len()) {
+            (3, 3) => 5,          // triangle
             (3, 4) if shell => 9, // quad
             (3, 8) => 12,         // hexahedron
             (3, 4) => 10,         // tetra
@@ -77,6 +81,23 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
                         let v = &v[first..first + 3];
                         writeln!(w, "{:e} {:e} {:e}", v[0], v[1], v[2])?;
                     }
+                }
+                continue;
+            }
+            let scalar = match name {
+                names::DISPLACEMENT => "pressure",
+                names::EXTERNAL_FORCE => "external_flow",
+                _ => "",
+            };
+            if porous && !scalar.is_empty() {
+                write_header(&mut w, loc, name, 3, f.len_entities())?;
+                for v in f.data.chunks(data.dim + 1) {
+                    let z = if data.dim > 2 { v[2] } else { 0.0 };
+                    writeln!(w, "{:e} {:e} {z:e}", v[0], v[1])?;
+                }
+                write_header(&mut w, loc, scalar, 1, f.len_entities())?;
+                for v in f.data.chunks(data.dim + 1) {
+                    writeln!(w, "{:e}", v[data.dim])?;
                 }
                 continue;
             }
