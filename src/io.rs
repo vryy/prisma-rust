@@ -43,6 +43,7 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
     writeln!(w, "CELL_TYPES {ne}")?;
     for e in 0..ne {
         let t = match (data.dim, data.element_nodes(e).len()) {
+            (3, 3) => 5,          // triangle
             (3, 4) if shell => 9, // quad
             (3, 8) => 12,         // hexahedron
             (3, 4) => 10,         // tetra

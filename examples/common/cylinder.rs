@@ -29,7 +29,8 @@ pub struct Element {
 }
 
 impl Element {
-    const ALL: [(&'static str, Shape, Rule); 16] = [
+    const ALL: [(&'static str, Shape, Rule); 17] = [
+        ("t3", Shape::T3, Rule::Full),
         ("q4", Shape::Q4, Rule::Full),
         ("q4i", Shape::Q4, Rule::Incompatible),
         ("q8", Shape::Q8, Rule::Full),
@@ -71,7 +72,8 @@ impl Element {
     /// What to expect from an element that is not suited to plastic flow.
     pub fn note(self) -> Option<&'static str> {
         match (self.shape, self.rule) {
-            (Shape::Q4 | Shape::H8 | Shape::T4, Rule::Full) | (Shape::T10, Rule::Reduced) => {
+            (Shape::T3 | Shape::Q4 | Shape::H8 | Shape::T4, Rule::Full)
+            | (Shape::T10, Rule::Reduced) => {
                 Some("this element is too stiff in plastic flow; the force will be too large")
             }
             (_, Rule::Incompatible) => Some(

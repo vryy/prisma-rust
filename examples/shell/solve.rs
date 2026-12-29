@@ -111,6 +111,8 @@ impl Theory {
 
 pub struct Options {
     pub theory: Theory,
+    /// Triangles instead of quadrilaterals, with Reissner-Mindlin.
+    pub triangles: bool,
     pub problem: Problem,
     pub n: usize,
     pub strain: Strain,
@@ -130,6 +132,7 @@ impl Options {
     pub fn from_args() -> Result<Self> {
         let mut o = Self {
             theory: Theory::ReissnerMindlin,
+            triangles: false,
             problem: Roof,
             n: 0,
             strain: Strain::from_args(&[Strain::Small, Strain::Total, Strain::Updated])?,
@@ -143,7 +146,7 @@ impl Options {
             gpu_solve: false,
         };
         let (mut reissner_mindlin, mut kirchhoff_love) = (false, false);
-        let mut degree = None;
+        let (mut degree, mut shape) = (None, None);
         let (mut yield_stress, mut hardening) = (None, None);
         let mut args = std::env::args().skip(1);
         let error = |m: &str| Err(Error::Input(m.into()));
@@ -169,6 +172,11 @@ impl Options {
                     Some(p) => degree = Some(p),
                     None => return error("--degree needs a number"),
                 },
+                "--shape" => match args.next().unwrap_or_default().to_lowercase().as_str() {
+                    "q4" => shape = Some(false),
+                    "t3" => shape = Some(true),
+                    _ => return error("--shape needs q4 or t3"),
+                },
                 "--problem" => {
                     o.problem = match args.next().as_deref() {
                         Some("roof") => Roof,
@@ -192,6 +200,10 @@ impl Options {
         } else if degree.is_some() {
             return error("--degree needs --kirchhoff-love");
         }
+        if kirchhoff_love && shape.is_some() {
+            return error("--shape needs --reissner-mindlin; the other theory is on NURBS");
+        }
+        o.triangles = shape.unwrap_or(false);
         if yield_stress.is_none() && hardening.is_some() {
             return error("--hardening needs --yield");
         }
@@ -350,7 +362,7 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
         opts.problem.section()[2]
     );
     println!(
-        "mesh      : {0} x {0} = {1} elements, {2} nodes, {3} dofs",
+        "mesh      : {0} x {0} cells, {1} elements, {2} nodes, {3} dofs",
         opts.n,
         data.num_elements(),
         data.num_nodes(),

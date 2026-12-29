@@ -1,18 +1,24 @@
-//! Linear-solver benchmark on a steel cantilever (Hex8, clamped at x = 0,
+//! Linear-solver benchmark on a steel cantilever (Hex8 by default, clamped at x = 0,
 //! uniform nodal load): Jacobi-PCG and SA-AMG-PCG on the CPU and on the GPU.
 //!
 //! K is assembled on the GPU (f64 if the device supports it). Every solver
 //! solves the same K; GPU solves are timed as the median of `--reps` runs after
 //! one warm-up. Accuracy is reported as the true residual ‖b − K u‖/‖b‖ in f64.
 //!
-//! Run: `cargo run --release --example solver_bench -- [nx ny nz] [--rtol 1e-8] [--reps 3] [--skip-jacobi]`
+//! Run: `cargo run --release --example solver_bench -- [nx ny nz] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--shape hex8]`
+//!
+//! `--shape` is `hex8`, `h20`, `h27`, `t4`, `t10`, or in plane strain `t3`, `q4`, `q8`, `q9`,
+//! which ignore `ny`. The default is 120x12x12 cells, half as many in each direction with
+//! quadratic shapes. A cell has six tetrahedra or two triangles.
 //!
 //! Note: with a very tight `--rtol` on stiff problems the true residual has an
 //! f64 round-off floor (about 1e-10 on these beams); GPU solves then report
 //! `converged = false` at that floor.
 
 use prisma::amg::{Amg, AmgOptions};
+use prisma::elements::{Shape, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
+use prisma::materials::LinearElastic;
 use prisma::*;
 use std::time::Instant;
 
@@ -59,6 +65,14 @@ fn main() -> Result<()> {
     let rtol = opt("--rtol", 1e-8);
     let reps = opt("--reps", 3.0) as usize;
     let skip_jacobi = args.iter().any(|a| a == "--skip-jacobi");
+    let name = (args.iter().position(|a| a == "--shape"))
+        .map_or("hex8", |i| args.get(i + 1).map_or("", String::as_str));
+    let label = |s: Shape| if s == Shape::H8 { "hex8" } else { s.name() };
+    let Some(shape) = Shape::ALL.into_iter().find(|&s| label(s) == name) else {
+        let names = Shape::ALL.map(label).join(", ");
+        return Err(Error::Input(format!("--shape needs one of {names}")));
+    };
+    let dim = shape.dim();
     let sizes: Vec<usize> = args
         .iter()
         .take_while(|a| !a.starts_with("--"))
@@ -66,22 +80,26 @@ fn main() -> Result<()> {
         .collect();
     let (nx, ny, nz) = if sizes.len() == 3 {
         (sizes[0], sizes[1], sizes[2])
+    } else if shape.is_quadratic() {
+        (60, 6, 6)
     } else {
         (120, 12, 12)
     };
 
     // ---- model and GPU assembly ----
-    let (coords, conn) = mesh_gen::box_hex8(nx, ny, nz, 10.0, 1.0, 1.0);
-    let mut data = GlobalData::new(3, 3, coords)?;
-    data.add_block("beam", 8, &conn, &["hex8_elastic"])?;
+    let cells = if dim == 2 { [nx, nz, 0] } else { [nx, ny, nz] };
+    let (coords, conn) = mesh_gen::box_mesh(shape, cells, [10.0, 1.0, 1.0]);
+    let mut data = GlobalData::new(dim, dim, coords)?;
+    let solid = SolidPlugin::new(shape, LinearElastic);
+    data.add_block("beam", shape.num_nodes(), &conn, &[solid.name()])?;
     let mut plugins = PluginManager::new();
-    plugins.add(elements::ElasticityPlugin)?;
+    plugins.add(solid)?;
     plugins.setup(&mut data)?;
     data.field_mut("youngs_modulus")?.fill(210e9);
     data.field_mut("poisson_ratio")?.fill(0.3);
     let w = 7850.0 * 9.81 * 10.0 / data.num_nodes() as f64;
     for n in 0..data.num_nodes() {
-        data.field_mut(names::EXTERNAL_FORCE)?.entity_mut(n)[2] = -w;
+        data.field_mut(names::EXTERNAL_FORCE)?.entity_mut(n)[dim - 1] = -w;
     }
     let ctx = GpuContext::new()?;
     let asm_prec = if ctx.supports_f64() {
@@ -96,14 +114,19 @@ fn main() -> Result<()> {
     drop(asm);
     let bc: Vec<(usize, f64)> = (0..data.num_nodes())
         .filter(|&n| data.coords().get(n, 0) < 1e-12)
-        .flat_map(|n| (0..3).map(move |c| (3 * n + c, 0.0)))
+        .flat_map(|n| (0..dim).map(move |c| (dim * n + c, 0.0)))
         .collect();
     solver::apply_dirichlet(&mut k, &mut rhs, &bc);
     let n = k.nrows();
     println!("device : {}  (f64: {})", ctx.describe(), ctx.supports_f64());
     println!("host   : {} rayon threads", rayon::current_num_threads());
     println!(
-        "problem: {nx}×{ny}×{nz} Hex8 cantilever, {n} dofs, nnz(K) = {}, K assembled on GPU in {asm_prec:?}, rtol {rtol:e}\n",
+        "problem: {} {name} cantilever, {n} dofs, nnz(K) = {}, K assembled on GPU in {asm_prec:?}, rtol {rtol:e}\n",
+        cells[..dim]
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join("×"),
         k.pattern.nnz()
     );
 

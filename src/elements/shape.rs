@@ -3,6 +3,7 @@
 //!
 //! | | element | nodes | points | order integrated |
 //! |---|---|---|---|---|
+//! | [`T3`](Shape::T3) | linear triangle | 3 | 1 | 1 |
 //! | [`Q4`](Shape::Q4) | bilinear quadrilateral | 4 | 2x2 | 3 |
 //! | [`Q8`](Shape::Q8) | serendipity quadrilateral | 8 | 3x3 | 5 |
 //! | [`Q9`](Shape::Q9) | biquadratic quadrilateral | 9 | 3x3 | 5 |
@@ -17,6 +18,7 @@
 //! That of the corresponding VTK cell, which is also the Abaqus order except
 //! for the last seven nodes of the H27:
 //!
+//! * **T3:** corners counter-clockwise.
 //! * **Q4, Q8, Q9:** corners counter-clockwise; midside nodes of the edges
 //!   1-2, 2-3, 3-4, 4-1; centre.
 //! * **T4, T10:** corners, 4 on the side that 1-2-3 circle counter-clockwise;
@@ -49,6 +51,7 @@ use std::f64::consts::TAU;
 /// Element shape and interpolation; see the [module docs](self).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
+    T3,
     Q4,
     Q8,
     Q9,
@@ -114,7 +117,8 @@ const TET_GRAD: [[f64; 3]; 4] = [
 ];
 
 impl Shape {
-    pub const ALL: [Shape; 8] = [
+    pub const ALL: [Shape; 9] = [
+        Shape::T3,
         Shape::Q4,
         Shape::Q8,
         Shape::Q9,
@@ -128,6 +132,7 @@ impl Shape {
     /// Lower-case name, the start of the kernel names.
     pub fn name(self) -> &'static str {
         match self {
+            Shape::T3 => "t3",
             Shape::Q4 => "q4",
             Shape::Q8 => "q8",
             Shape::Q9 => "q9",
@@ -141,12 +146,13 @@ impl Shape {
     /// 2 or 3.
     pub fn dim(self) -> usize {
         match self {
-            Shape::Q4 | Shape::Q8 | Shape::Q9 => 2,
+            Shape::T3 | Shape::Q4 | Shape::Q8 | Shape::Q9 => 2,
             _ => 3,
         }
     }
     pub fn num_nodes(self) -> usize {
         match self {
+            Shape::T3 => 3,
             Shape::Q4 | Shape::T4 => 4,
             Shape::Q8 | Shape::H8 => 8,
             Shape::Q9 => 9,
@@ -157,11 +163,12 @@ impl Shape {
     }
     /// Whether the edges have midside nodes.
     pub fn is_quadratic(self) -> bool {
-        !matches!(self, Shape::Q4 | Shape::T4 | Shape::H8)
+        !matches!(self, Shape::T3 | Shape::Q4 | Shape::T4 | Shape::H8)
     }
     /// The linear shape with the same corners, which are its first nodes.
     pub fn corners(self) -> Shape {
         match self {
+            Shape::T3 => Shape::T3,
             Shape::Q4 | Shape::Q8 | Shape::Q9 => Shape::Q4,
             Shape::T4 | Shape::T10 => Shape::T4,
             Shape::H8 | Shape::H20 | Shape::H27 => Shape::H8,
@@ -172,9 +179,12 @@ impl Shape {
     }
 
     /// Natural coordinates of the nodes: `[-1, 1]` in each direction, or
-    /// `r, s, t >= 0, r + s + t <= 1` for tetrahedra. Unused ones are zero.
+    /// `r, s, t >= 0, r + s + t <= 1` for triangles and tetrahedra. Unused ones are zero.
     pub fn node_coords(self) -> Vec<[f64; 3]> {
         let n = self.num_nodes();
+        if self == Shape::T3 {
+            return vec![[0.0; 3], TET_GRAD[1], TET_GRAD[2]];
+        }
         if self.is_tet() {
             let corners = [[0.0; 3], TET_GRAD[1], TET_GRAD[2], TET_GRAD[3]];
             let mids =
@@ -189,6 +199,7 @@ impl Shape {
     /// to the volume of the reference element.
     pub fn quadrature(self) -> Vec<([f64; 3], f64)> {
         let line: &[(f64, f64)] = match self {
+            Shape::T3 => return vec![([1.0 / 3.0, 1.0 / 3.0, 0.0], 0.5)],
             Shape::T4 => return vec![([0.25; 3], 1.0 / 6.0)],
             Shape::T10 => {
                 let b = (5.0 - 5f64.sqrt()) / 20.0;
@@ -205,11 +216,45 @@ impl Shape {
         self.tensor_rule(line)
     }
 
-    /// Integration points of the reduced element, `None` for Q4 and T4, and for
+    /// Integration points for products of shape functions, such as a mass matrix:
+    /// [`quadrature`](Self::quadrature), but more points for triangles and tetrahedra.
+    /// Exact to order 2 for T3 and T4, and to order 5 for T10.
+    pub(crate) fn mass_quadrature(self) -> Vec<([f64; 3], f64)> {
+        match self {
+            Shape::T3 => [[1.0, 1.0], [4.0, 1.0], [1.0, 4.0]]
+                .map(|[r, s]| ([r / 6.0, s / 6.0, 0.0], 1.0 / 6.0))
+                .to_vec(),
+            Shape::T4 => Shape::T10.quadrature(),
+            Shape::T10 => {
+                // 14 points, Walkington (2000), in barycentric coordinates
+                let mut points = Vec::new();
+                for (a, w) in [
+                    (0.310_885_919_263_300_6, 0.112_687_925_718_015_85),
+                    (0.092_735_250_310_891_23, 0.073_493_043_116_361_95),
+                ] {
+                    points.extend((0..4).map(|q| {
+                        let x = |i: usize| if i + 1 == q { 1.0 - 3.0 * a } else { a };
+                        ([x(0), x(1), x(2)], w / 6.0)
+                    }));
+                }
+                let (a, w) = (0.045_503_704_125_649_65, 0.042_546_020_777_081_466);
+                for i in 0..4 {
+                    for j in 0..i {
+                        let x = |k: usize| if k + 1 == i + 1 || k == j { a } else { 0.5 - a };
+                        points.push(([x(1), x(2), x(3)], w / 6.0));
+                    }
+                }
+                points
+            }
+            _ => self.quadrature(),
+        }
+    }
+
+    /// Integration points of the reduced element, `None` for T3, Q4 and T4, and for
     /// H8, which averages over the element instead.
     pub fn reduced_quadrature(self) -> Option<Vec<([f64; 3], f64)>> {
         match self {
-            Shape::Q4 | Shape::T4 | Shape::H8 => None,
+            Shape::T3 | Shape::Q4 | Shape::T4 | Shape::H8 => None,
             Shape::T10 => Some(Shape::T4.quadrature()),
             _ => Some(self.tensor_rule(&GAUSS_2)),
         }
@@ -259,6 +304,10 @@ impl Shape {
     /// Shape functions and their derivatives in natural coordinates at `x`.
     pub fn eval(self, x: [f64; 3]) -> (Vec<f64>, Vec<[f64; 3]>) {
         let n = self.num_nodes();
+        if self == Shape::T3 {
+            let l = vec![1.0 - x[0] - x[1], x[0], x[1]];
+            return (l, vec![[-1.0, -1.0, 0.0], TET_GRAD[1], TET_GRAD[2]]);
+        }
         if self.is_tet() {
             let l = [1.0 - x[0] - x[1] - x[2], x[0], x[1], x[2]];
             if self == Shape::T4 {
@@ -311,7 +360,12 @@ impl Shape {
     /// or badly distorted at an integration point.
     pub(crate) fn nodal_volumes(self, x: &[[f64; 3]], axisymmetric: bool) -> Option<Vec<f64>> {
         let mut v = vec![0.0; self.num_nodes()];
-        for (xi, w) in self.quadrature() {
+        // the radius is linear, so N_a times the radius is one order higher
+        let points = match axisymmetric {
+            true => self.mass_quadrature(),
+            false => self.quadrature(),
+        };
+        for (xi, w) in points {
             let (n, dn) = self.eval(xi);
             let mut g = vec![[0.0; 3]; n.len()];
             let det = gradients(self.dim(), x, &dn, &mut g);
@@ -353,6 +407,19 @@ pub(crate) fn gradients(dim: usize, x: &[[f64; 3]], dn: &[[f64; 3]], g: &mut [[f
         *g = [0, 1, 2].map(|i| (0..dim).map(|j| cof[j][i] * d[j]).sum::<f64>() / det);
     }
     det
+}
+
+/// Six points on the triangle `r, s >= 0, r + s <= 1`, exact to order 4.
+pub(crate) fn triangle_points() -> Vec<([f64; 2], f64)> {
+    let mut points = Vec::new();
+    for (a, w) in [
+        (0.445_948_490_915_964_9, 0.223_381_589_678_011_47),
+        (0.091_576_213_509_770_74, 0.109_951_743_655_321_87),
+    ] {
+        let b = 1.0 - 2.0 * a;
+        points.extend([[a, a], [a, b], [b, a]].map(|x| (x, 0.5 * w)));
+    }
+    points
 }
 
 #[cfg(test)]
@@ -410,7 +477,7 @@ mod tests {
         for s in Shape::ALL {
             let order = match s {
                 Shape::Q4 | Shape::H8 => 3,
-                Shape::T4 => 1,
+                Shape::T3 | Shape::T4 => 1,
                 Shape::T10 => 2,
                 _ => 5,
             };
@@ -431,6 +498,9 @@ mod tests {
                             (true, _) => {
                                 factorial(i) * factorial(j) * factorial(k)
                                     / factorial(i + j + k + 3)
+                            }
+                            _ if s == Shape::T3 => {
+                                factorial(i) * factorial(j) / factorial(i + j + 2)
                             }
                             (_, 2) => line(i) * line(j),
                             _ => line(i) * line(j) * line(k),
