@@ -160,7 +160,7 @@ def plot(plt, triaxial, oedometer, failure, names, limits, path):
     # Pore pressure and volume, unless they are zero in all tests, and the void ratio
     used = lambda column: any(abs(v) > 1e-3 for t in triaxial.values() for v in t[column])
     water = kind == "Undrained" or used("u_kpa")
-    volume = kind == "Drained" or used("volume_percent")
+    volume = kind == "Drained" or used("ev_percent")
     oedometer_water = any(abs(v) > 0.1 for v in oedometer["u_kpa"])
     count = 3 + water + volume + oedometer_water
     rows = (count + 1) // 2
@@ -175,11 +175,11 @@ def plot(plt, triaxial, oedometer, failure, names, limits, path):
         over_strain.append((next(axes), "u", "kpa"))
         over_strain[-1][0].set(title=f"{kind} triaxial test: excess pore pressure", ylabel="u, kPa")
     if volume:
-        over_strain.append((next(axes), "volume", "percent"))
+        over_strain.append((next(axes), "ev", "percent"))
         over_strain[-1][0].set(title=f"{kind} triaxial test: volume", ylabel="volume lost, %")
     void = next(axes)
     for (name, t), colour in zip(triaxial.items(), COLOURS):
-        strain = t["strain_percent"]
+        strain = t["ea_percent"]
         every = max(1, len(strain) // 20)
         for ax, y, unit in over_strain:
             computed = t[f"{y}_{unit}"]
@@ -306,16 +306,16 @@ def plot_path(plt, t, failure, pc, names, limits, path):
                                      q_high + 0.12 * height))
     plane.legend(frameon=False, loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=2,
                  fontsize=9)
-    compare(strain, (t["strain_exact"], t["q_exact"]), (t["strain_percent"], t["q_kpa"]),
+    compare(strain, (t["ea_exact"], t["q_exact"]), (t["ea_percent"], t["q_kpa"]),
             COLOURS[0], every)
     strain.set(title="Deviatoric stress", xlabel="axial strain, %", ylabel="q, kPa")
-    compare(water, (t["strain_exact"], t["u_exact"]), (t["strain_percent"], t["u_kpa"]),
+    compare(water, (t["ea_exact"], t["u_exact"]), (t["ea_percent"], t["u_kpa"]),
             COLOURS[0], every)
     water.set(title="Excess pore pressure", xlabel="axial strain, %", ylabel="u, kPa")
-    compare(volume, (t["strain_exact"], t["volume_exact"]),
-            (t["strain_percent"], t["volume_percent"]), COLOURS[0], every)
+    compare(volume, (t["ea_exact"], t["ev_exact"]),
+            (t["ea_percent"], t["ev_percent"]), COLOURS[0], every)
     volume.set(title="Volume", xlabel="axial strain, %", ylabel="volume lost, %")
-    for ax, column in ((water, "u_kpa"), (volume, "volume_percent")):
+    for ax, column in ((water, "u_kpa"), (volume, "ev_percent")):
         if all(abs(v) < 1e-3 for v in t[column]):
             ax.set_ylim(-1, 1)  # do not show round-off
     finish(fig, limits, title, path)

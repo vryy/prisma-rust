@@ -755,6 +755,13 @@ strain, 20, 3, 60      # strain in percent, dq/dp, steps, days: by an axial stra
 * **A stress cannot go beyond the strength.** The run then stops there, tells where, and keeps the results. A line `strain` goes on, through a peak as well: the side pressure follows the axial one.
 * **Results** in `output/triaxial/path`: `path.csv` with the total and the effective stress, pore pressure, strains, and the solution of the equations of the law in very small steps; VTK files.
 
+**CSV files:** `triaxial.csv`, `oedometer.csv` and `path.csv` all have `p_kpa`, `q_kpa`, the axial strain `ea_percent` and the volume lost `ev_percent`, averages of the sample, each followed by its exact solution. `scripts/plot/triaxial_csv.py` plots one or several of them, without running anything:
+
+```
+python3 scripts/plot/triaxial_csv.py output/triaxial/triaxial/triaxial.csv            # triaxial.png beside it
+python3 scripts/plot/triaxial_csv.py a.csv b.csv --labels "OCR 1" "OCR 8" --m 1 --out compare.pdf
+```
+
 `scripts/plot/triaxial.py` runs the example several times, for three OCR or with `--mohr-coulomb` or `--hardening-soil` for three cell pressures, and plots stress, stress path, pore pressure, volume and void ratio against the exact solutions. A second figure, `triaxial_pq`, has the stress paths of both tests in the p-q plane with the critical state or failure line, and the yield surfaces of Cam Clay at the start. Clay with OCR below 2 stays below the critical state line and reaches it from there; with more it yields above the line, softens, and comes down to it. The script needs Python with matplotlib:
 
 ```

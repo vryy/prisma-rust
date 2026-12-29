@@ -221,6 +221,14 @@
 //! `preconsolidation_pressure`, the size `pc` of the yield surface, or of the cap, `plastic_shear_strain`, or
 //! `equivalent_plastic_strain`.
 //!
+//! All three CSV files, also `path.csv`, have these columns, each followed by its exact solution, `p_exact` and so on:
+//!
+//! | | |
+//! |---|---|
+//! | `p_kpa`, `q_kpa` | mean effective pressure, and axial minus radial pressure; averages of the sample |
+//! | `ea_percent`, `ev_percent` | axial strain, and volume lost; positive in compression |
+//!
+//! `python3 scripts/plot/triaxial_csv.py <files>` plots them against each other.
 //! `python3 scripts/plot/triaxial.py [--mcc | --mohr-coulomb | --hardening-soil]` runs both tests and plots them against the exact
 //! solutions.
 
@@ -1560,8 +1568,8 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
     let mut series = Series::in_subfolder("triaxial", "triaxial")?;
     series.write(&s.data, 0.0)?;
     let mut csv = format!(
-        "strain_percent,q_kpa,q_exact,p_kpa,p_exact,u_kpa,u_exact,volume_percent,volume_exact,time_days\n\
-         0,0,0,{p0},{p0},0,0,0,0,0\n"
+        "p_kpa,p_exact,q_kpa,q_exact,ea_percent,ea_exact,ev_percent,ev_exact,u_kpa,u_exact,time_days\n\
+         {p0},{p0},0,0,0,0,0,0,0,0,0\n"
     );
     let (mut undrained, mut full) = (
         soil.undrained(p0, ocr, water.storage()),
@@ -1597,7 +1605,7 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
             taken.newton.iterations, taken.newton.linear_iterations, taken.cuts
         );
         let time = strain(i) / end * days;
-        csv += &format!("{percent},{q},{qe},{p},{pe},{u},{ue},{volume},{ve},{time}\n");
+        csv += &format!("{p},{pe},{q},{qe},{percent},{percent},{volume},{ve},{u},{ue},{time}\n");
         series.write(&s.data, percent)?;
         peak = peak.max(q);
         last = q;
@@ -1726,7 +1734,7 @@ segment  step      P kPa      q kPa    exact      p kPa    exact      u kPa    e
     series.write(&s.data, 0.0)?;
     let mut csv = format!(
         "segment,p_total_kpa,p_total_exact,q_kpa,q_exact,p_kpa,p_exact,u_kpa,u_exact,\
-         strain_percent,strain_exact,volume_percent,volume_exact,time_days\n\
+         ea_percent,ea_exact,ev_percent,ev_exact,time_days\n\
          0,{p0},{p0},{q0},{q0},{p0},{p0},0,0,0,0,0,0,0\n"
     );
     let (law, history) = soil.law(path.start, ocr);
@@ -1950,8 +1958,11 @@ step      s kPa  settlement mm        e    exact       K0    exact     u kPa  Ne
     series.write(&s.data, 0.0)?;
     let e0 = option("--void-ratio", 1.0)?;
     let mut csv = format!(
-        "s_kpa,settlement_mm,void_ratio,void_ratio_exact,k0,k0_exact,u_kpa,time_days\n\
-         {first},0,{e0},{e0},{k0},{k0},0,0\n"
+        "s_kpa,settlement_mm,p_kpa,p_exact,q_kpa,q_exact,ea_percent,ea_exact,ev_percent,ev_exact,\
+         void_ratio,void_ratio_exact,k0,k0_exact,u_kpa,time_days\n\
+         {first},0,{p},{p},{q},{q},0,0,0,0,{e0},{e0},{k0},{k0},0,0\n",
+        p = (1.0 + 2.0 * k0) / 3.0 * first,
+        q = (1.0 - k0) * first
     );
     let clock = Instant::now();
     let (mut worst, mut step) = ([0.0f64; 2], 0);
@@ -1991,9 +2002,20 @@ step      s kPa  settlement mm        e    exact       K0    exact     u kPa  Ne
                 "{step:4}  {now:9.2}  {mm:13.4}  {e:7.4}  {ee:>7}  {k:7.4}  {ke:>7}  {u:8.3}  {:6}  {:5}  {:4}",
                 taken.newton.iterations, taken.newton.linear_iterations, taken.cuts
             );
-            let [ee, ke] = solution.map_or(["".into(), "".into()], |x| x.map(|x| x.to_string()));
+            // p, q, strain, void ratio and K0; without strain sideways both strains are the same
+            let strain = 100.0 * settlement / DISC[1];
+            let [pe, qe, ea, ee, ke] = match solution {
+                Some([e, k]) => {
+                    let strain = 100.0 * (e0 - e) / (1.0 + e0);
+                    [(1.0 + 2.0 * k) / 3.0 * now, (1.0 - k) * now, strain, e, k]
+                        .map(|x| x.to_string())
+                }
+                None => std::array::from_fn(|_| String::new()),
+            };
             let time = f64::from(step) / steps as f64 * days;
-            csv += &format!("{now},{mm},{e},{ee},{k},{ke},{u},{time}\n");
+            csv += &format!(
+                "{now},{mm},{p},{pe},{q},{qe},{strain},{ea},{strain},{ea},{e},{ee},{k},{ke},{u},{time}\n"
+            );
             series.write(&s.data, f64::from(step))?;
         }
     }
