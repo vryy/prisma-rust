@@ -23,8 +23,14 @@ fn cannot_write(e: std::io::Error) -> Error {
 impl Series {
     /// Creates the folder of `--out <folder>`, by default `output/<name>`, and removes the
     /// series of an earlier run from it.
+    #[allow(dead_code)] // not every example needs it
     pub fn from_args(name: &str) -> Result<Self> {
-        let folder = output::folder(name)?;
+        Self::in_subfolder(name, "")
+    }
+    /// The same in a folder within that one, for examples with several results.
+    pub fn in_subfolder(name: &str, sub: &str) -> Result<Self> {
+        let folder = output::folder(name)?.join(sub);
+        std::fs::create_dir_all(&folder).map_err(cannot_write)?;
         for file in std::fs::read_dir(&folder).map_err(cannot_write)? {
             let path = file.map_err(cannot_write)?.path();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
