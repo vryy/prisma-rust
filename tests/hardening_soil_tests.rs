@@ -956,3 +956,31 @@ fn gpu_matches_cpu() {
         }
     }
 }
+
+/// A wild iterate of Newton's method asks for the exponential of a huge number, for soil whose
+/// stiffness is proportional to the stress. The loop in the shader must stay short then.
+#[test]
+fn gpu_returns_for_huge_strains() {
+    let ctx = match GpuContext::new() {
+        Ok(c) if c.supports_f64() => c,
+        _ => return eprintln!("skipping GPU test"),
+    };
+    let soil = HardeningSoilParameters {
+        power: 1.0,
+        ..sand()
+    };
+    let element = Solid::new(Shape::Q8, HardeningSoil).reduced().unwrap();
+    let (mut data, plugins, _) = model(element.clone(), [2, 2, 1], 0.0, soil);
+    start(&mut data, &element, soil);
+    let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, Precision::F64).unwrap();
+    let begin = std::time::Instant::now();
+    for scale in [1.0, 1e2, 1e4] {
+        let x = data.coords().data.clone();
+        let u = &mut data.field_mut(names::DISPLACEMENT).unwrap().data;
+        (u.iter_mut().zip(&x)).for_each(|(u, x)| *u = -scale * x);
+        asm.upload_field(&data, names::DISPLACEMENT).unwrap();
+        asm.assemble();
+        asm.download_residual().unwrap();
+    }
+    assert!(begin.elapsed().as_secs() < 20);
+}
