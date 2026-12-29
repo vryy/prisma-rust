@@ -903,7 +903,7 @@ pub(super) struct Formulation {
 }
 
 /// Iterations for the thickness strain in plane stress.
-const MAX_THICKNESS_ITER: usize = 40;
+const MAX_THICKNESS_ITER: usize = 60;
 
 /// Safeguard of Newton's method for the strain through the thickness in plane stress.
 ///
@@ -983,7 +983,7 @@ fn PREFIX_safe_step(k: ptr<function, PREFIX_Search>, h: real, s: real, newton: r
 fn PREFIX_point(e: u32, q: u32, grad_u: mat3x3<real>,
                 kp: ptr<function, KinematicPoint>, mp: ptr<function, MaterialPoint>) {
     var h = grad_u;
-    var last = real(0.0);
+    var last = real(1e30);
     var search = PREFIX_Search();
     for (var iter = 0u; ; iter++) {
         *kp = kinematic_point(e, q, h);
@@ -1015,14 +1015,20 @@ fn PREFIX_point(e: u32, q: u32, grad_u: mat3x3<real>,
             for (var j = 0u; j < 3u; j++) { size = max(size, abs(h[i][j])); }
         }
         let safe = PREFIX_safe_step(&search, h[2][2], s, step, size);
-        if (safe != step) { step = safe; d = abs(safe); }
+        // steps that no longer become shorter are round-off, but only short ones of Newton's method
+        var newton = safe == step;
+        if (!newton) { step = safe; d = abs(safe); }
         if (d <= 64.0 * REAL_EPSILON * size
-            || (iter > 1u && d >= 0.5 * last && d <= 1e-3 * size)) { break; }
+            || (newton && iter > 1u && d >= 0.5 * last && d <= 3.0 * sqrt(max(REAL_EPSILON, 0.0 * size)) * size)) { break; }
         if (iter + 1u == MAX_THICKNESS_ITER || !(d <= 1e30)) {   // no solution: not finite
             for (var i = 0u; i < 6u; i++) { (*mp).stress[i] = 1.0 / max(-d, real(0.0)); }
             return;
         }
-        last = d;
+        if (newton && d >= 0.5 * last && search.has_lo && search.has_hi) {
+            step = 0.5 * (search.lo + search.hi) - h[2][2];     // too slow
+            newton = false;
+        }
+        last = select(real(1e30), d, newton);
         h[2][2] += step;
     }
     (*mp).stress[2] = 0.0;
@@ -1163,7 +1169,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
         let law = self.law.cpu().expect("checked in ElementKernel::cpu");
         let terms = self.kin.terms();
         let (kin_old, law_old) = state_old.split_at(self.kin.num_state());
-        let mut last = 0.0;
+        let mut last = f64::INFINITY;
         let mut search = ThicknessSearch::default();
         for iter in 0.. {
             let mut kp = KinematicPoint::new(e, q, h, kin_old.to_vec());
@@ -1205,10 +1211,14 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
             };
             let size = max_abs(h.as_flattened());
             let safe = search.step(h[2][2], s, step, size, terms.geometric);
-            if safe != step {
+            // steps that no longer become shorter are round-off, but only short ones of
+            // Newton's method: a nearly failed point is elastic in a tiny range only
+            let mut newton = safe == step;
+            if !newton {
                 (step, d) = (safe, safe.abs());
             }
-            if d <= 64.0 * f64::EPSILON * size || (iter > 1 && d >= 0.5 * last && d <= 1e-3 * size)
+            if d <= 64.0 * f64::EPSILON * size
+                || (newton && iter > 1 && d >= 0.5 * last && d <= 3.0 * f64::EPSILON.sqrt() * size)
             {
                 mp.stress[2] = 0.0;
                 let c = mp.tangent;
@@ -1221,7 +1231,14 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
                 mp.stress = [f64::NEG_INFINITY; 6];
                 return (kp, mp);
             }
-            last = d;
+            if newton
+                && d >= 0.5 * last
+                && let (Some(lo), Some(hi)) = (search.lo, search.hi)
+            {
+                step = 0.5 * (lo + hi) - h[2][2]; // too slow
+                newton = false;
+            }
+            last = if newton { d } else { f64::INFINITY };
             h[2][2] += step;
         }
         unreachable!()

@@ -511,6 +511,25 @@ GtnParameters { initial_porosity: 0.001, ..Default::default() }.apply(&mut data,
 * **Small strain** (`--small-strain`): the bar also necks, but only because of the voids, with the largest force of 91.2 kN at 10.6 mm, and it fails at 21.1 mm. During that fracture also tiny increments fail and the run stops. How far it gets, between a half and a fiftieth of the largest force in our runs, already changes with round-off.
 * **Input files:** `*POROUS METAL PLASTICITY`, `*VOID NUCLEATION` and `*POROUS FAILURE CRITERIA`, see [below](#abaqus-input-files). `necking --gtn --inp <file>` writes the bar as such a file. With `examples/decks/necking_gtn.inp`, up to 9.8 mm, the program `prisma` gives the forces of the table. `--mises` and `--johnson-cook --isothermal` work too.
 
+### Tearing of a sheet with a hole
+
+`examples/perforated_sheet.rs` is GTN in plane stress at large strain: a steel sheet of 40 × 80 × 2 mm with a hole of 10 mm is pulled until it tears from the hole to the edges. `--updated-lagrangian` (default) and `--total-lagrangian` give the same results; `--small-strain` is for comparison. With 180 `q8r` for a quarter of the sheet:
+
+| elongation | force | 3-D (`--shape h20r`) | without voids | largest porosity |
+|---|---|---|---|---|
+| 1.2 mm | 34.92 kN | 34.94 kN | 34.95 kN | 0.009 |
+| 1.4 mm | 35.40 kN, the largest | 35.55 kN | 35.57 kN | 0.024 |
+| 2.0 mm | 32.63 kN | 36.15 kN | 35.37 kN | 0.080 |
+| 3.0 mm | 20.30 kN | 27.51 kN | 29.73 kN | 0.228 |
+| 3.3 mm | 17.33 kN, first element fails | | | 0.25 |
+| 6.0 mm | 3.47 kN, torn | | | 0.360 |
+
+* **Where plane stress ends:** it agrees with the 3-D sheet to 0.1 % up to 1.2 mm. Then the sheet necks locally next to the hole. In 3-D that neck is about as wide as the sheet is thick; plane stress has no such length and makes it as narrow as one row of elements. The 3-D sheet therefore carries more (36.2 kN) and tears later.
+* **Mesh:** for the same reason the force after the maximum depends on the mesh. The largest force is 35.6, 35.4 and 35.4 kN with `--cells` 4, 6 (default) and 8, but the first element fails at 4.8, 3.3 and 2.7 mm.
+* **Increments:** with 180 instead of 90 the largest force is 35.55 kN, and the first element fails at 3.5 mm.
+* **Shapes:** `t3`, `q4`, `q8`, `q9` and `q9r` have a largest force of 35.5 to 35.7 kN.
+* **Small strain** gives 41.8 kN, because the equilibrium ignores that the sheet becomes thinner.
+
 ## Soils: Mohr–Coulomb
 
 `MohrCoulomb` is perfect plasticity with cohesion `c`, friction angle `φ` and dilation angle `ψ`, for small strain; `FiniteMohrCoulomb` is the same for [finite strain](#mohrcoulomb-in-finite-strain). With tension positive and `σ₁ ≥ σ₂ ≥ σ₃`:
@@ -794,7 +813,7 @@ plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;               
 
 `K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
 
-The examples with finite strain (`cantilever`, `necking`, `upsetting`, `ironing`, `self_contact`, `overload_stop`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`. `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing` also take `--fbar` with them, and `--bbar` with `--small-strain`; the others have incompatible modes, quadratic elements or shells.
+The examples with finite strain (`cantilever`, `necking`, `perforated_sheet`, `upsetting`, `ironing`, `self_contact`, `overload_stop`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`. `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing` also take `--fbar` with them, and `--bbar` with `--small-strain`; the others have incompatible modes, quadratic elements or shells.
 
 #### Notes
 
@@ -1236,6 +1255,7 @@ cargo run --release --example cantilever -- --load tip --updated-lagrangian  # l
 cargo run --release --example necking              # necking of a bar in tension, against CalculiX (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --no-coalescence, --no-voids, --amg)
+cargo run --release --example perforated_sheet     # a sheet with a hole tears, GTN in plane stress (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --elongation, --steps, --f0, --fN, --no-coalescence, --no-voids, --amg, --f32, --cpu)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
 cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --inp, --out, --f32, --cpu)
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
@@ -1285,7 +1305,7 @@ Every example takes `--shape`. `t3` is one of its values in all of them but `con
 |---|---|
 | `cantilever`, `solver_bench`, `strip_footing` | plane strain |
 | `necking`, `upsetting` | axisymmetric |
-| `snap_back`, `snap_through` | plane stress |
+| `snap_back`, `snap_through`, `perforated_sheet` | plane stress |
 | `hertz_contact`, `frictional_contact`, `ironing` | plane strain, in place of the problem in 3-D. `--shape` is for both bodies, `--shape-die` and `--shape-slab` for one; in the first two the round body and the block |
 | `cahn_hilliard`, `navier_stokes` | 2-D |
 | `beam_crack` (needs `--crack plane`), `l_panel_crack` (default) | plane stress |
@@ -1651,7 +1671,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |
 | Metal plasticity (`tests/plasticity_tests.rs`, `tests/inp_model_tests.rs`) | uniaxial tension, unloading and reversal along the hardening curve (1e-9), in finite strain up to twice the length; Johnson–Cook with rate, temperature and heating against the closed form; K matches finite differences of R for five kinds of elements, both laws, small and finite strain, from an existing history; finite strain is objective, keeps the plastic volume (1e-12) and reduces to small strain; GPU matches CPU including history (1e-12 in f64; in f32 1e-6, in plane stress 2e-4). `C3D20R` beam beyond yield: displacements within 2e-6 of CalculiX 2.21 in small strain, and within 2e-3 with `NLGEOM`, where its elastic law differs. Johnson–Cook has no counterpart in CalculiX 2.21; without rate and temperature it matches a `*PLASTIC` table there |
-| Metals with voids, GTN (`tests/gurson_tests.rs`) | 3,000 strains for each of five sets of parameters: yield condition, flow rule, plastic work, growth and nucleation checked independently of the solution; tangent against finite differences (2e-5); hydrostatic tension against the closed form (1e-10); equal to von Mises plasticity without voids; residual strength; finite strain: small strain limit, rotation, Cauchy stress on the yield surface, plastic volume `(1 − f₀)/(1 − f)`; K matches finite differences of R for five kinds of elements; plane stress up to 30 % strain: in uniaxial tension the same as a cube with free sides (1e-7), and a sheet between rigid plates; GPU matches CPU including history (1e-3 required, about 1e-6 found in f32; 1e-9 in f64) |
+| Metals with voids, GTN (`tests/gurson_tests.rs`) | 3,000 strains for each of five sets of parameters: yield condition, flow rule, plastic work, growth and nucleation checked independently of the solution; tangent against finite differences (2e-5); hydrostatic tension against the closed form (1e-10); equal to von Mises plasticity without voids; residual strength; finite strain: small strain limit, rotation, Cauchy stress on the yield surface, plastic volume `(1 − f₀)/(1 − f)`; K matches finite differences of R for five kinds of elements; plane stress up to 30 % strain: in uniaxial tension the same as a cube with free sides (1e-7), and a sheet between rigid plates; plane stress until failure on four paths, where every committed state is in equilibrium; GPU matches CPU including history (1e-3 required, about 1e-6 found in f32; 1e-9 in f64) |
 | Mohr–Coulomb (`tests/mohr_coulomb_tests.rs`) | 4,000 strains for each of four soils, in all parts of the yield surface: yield condition and flow rule; tangent against finite differences (1e-8), symmetric for associated flow only; stress continuous and isotropic; strength and dilation in triaxial compression and extension against the closed form; K matches finite differences of R for six kinds of elements; GPU matches CPU including history (1e-4 in f32, 1e-13 in f64). Force on the strip footing within 1e-5 of CalculiX 2.21 for a load in one increment (`tests/inp_model_tests.rs`); with several, CalculiX does not carry the plastic strain along. Finite strain: small strain limit; Cauchy stress on the yield surface and rotation from a history at large deformation; triaxial compression to 60 % of the height against the closed form; K for six kinds of elements and GPU against CPU as above |
 | Plasticity, total Lagrangian (`tests/pull_back_tests.rs`) | same K, R and history as updated Lagrangian (1e-9 required, at most 3e-14 found) for von Mises, Johnson–Cook, GTN and Mohr–Coulomb in six kinds of elements, from an existing history; stress is the second Piola–Kirchhoff stress; GPU matches CPU (1e-3 required, about 1e-6 found in f32; 1e-9 in f64) |
 | Hardening soil (`tests/hardening_soil_tests.rs`, `tests/inp_*.rs`) | triaxial test against the hyperbola and the Mohr–Coulomb strength (1e-6), at three cell pressures; oedometer test gives `Eoed` and `K0` (1 %); elastic unloading; yield conditions, plastic volume and tangent for 13,500 random steps from random states; stress continuous; first-order convergence with the increments; K matches finite differences of R; initial stress in equilibrium with the weight; GPU matches CPU including history; the program gives the force of the example for its deck; finite strain: K matches finite differences for strains of tens of percent with rotation, total and updated Lagrangian agree (1e-9), rotation turns the stress exactly, triaxial strength in true stress, same as small strain for small strain |
