@@ -19,13 +19,14 @@ const AX: StressState = StressState::Axisymmetric;
 const R0: f64 = 0.5;
 
 /// Every 2-D element.
-const KINDS: [(Shape, Integration); 6] = [
+const KINDS: [(Shape, Integration); 7] = [
     (Shape::Q4, Integration::Full),
     (Shape::Q4, Integration::Incompatible),
     (Shape::Q8, Integration::Full),
     (Shape::Q8, Integration::Reduced),
     (Shape::Q9, Integration::Full),
     (Shape::Q9, Integration::Reduced),
+    (Shape::T3, Integration::Full),
 ];
 type Kind = ((Shape, Integration), StressState);
 fn kinds() -> impl Iterator<Item = Kind> {
@@ -78,7 +79,12 @@ fn model(n: usize, distort: f64, element: Solid) -> (GlobalData, PluginManager) 
     let (mut coords, conn) = box_mesh(s, [n; 3], [1.0; 3]);
     coords.chunks_mut(2).for_each(|x| x[0] += R0);
     for c in conn.chunks(s.num_nodes()) {
-        for (i, x) in c[..4].iter().flat_map(|&a| [2 * a, 2 * a + 1]).enumerate() {
+        for (i, x) in c
+            .iter()
+            .take(4)
+            .flat_map(|&a| [2 * a, 2 * a + 1])
+            .enumerate()
+        {
             let k = x as usize;
             // corners are shared: move them from where the mesh had them
             if i < 8 && (coords[k] * (2 * n) as f64).fract().abs() < 1e-9 {
@@ -305,7 +311,7 @@ fn axisymmetric_patch_test() {
             let corners = Vec::from_iter(
                 d.connectivity
                     .chunks(kind.0.num_nodes())
-                    .flat_map(|c| c[..4].iter().map(|&n| n as usize).collect::<Vec<_>>()),
+                    .flat_map(|c| c.iter().take(4).map(|&n| n as usize).collect::<Vec<_>>()),
             );
             let conn = d.connectivity.clone();
             let x = &mut d.field_mut(names::COORDS).unwrap().data;
@@ -456,13 +462,15 @@ fn thick_cylinder() {
             // Q4 locks if nearly incompressible
             let ok = match (kind, nu > 0.4) {
                 ((Shape::Q4, Integration::Full), true) => ratio < 0.9,
-                ((Shape::Q4, _), _) => (ratio - 1.0).abs() < 6e-3,
+                ((Shape::Q4 | Shape::T3, _), _) => (ratio - 1.0).abs() < 6e-3,
                 (_, true) => (ratio - 1.0).abs() < 1e-2,
                 _ => (ratio - 1.0).abs() < 1e-3,
             };
             assert!(ok, "{kind:?} nu = {nu}: {ratio}");
             // sigma_rr + sigma_tt = 2 c in every element, sigma_zz = 2 nu c
-            if !(kind == KINDS[0] && nu > 0.4) {
+            // where these are nearly incompressible, the pressure oscillates
+            let oscillates = matches!(kind, (Shape::Q4 | Shape::T3, Integration::Full));
+            if !(oscillates && nu > 0.4) {
                 for s in stress(&d).chunks(6) {
                     assert!((s[0] + s[2] - 2.0 * c).abs() < 0.08 * pressure, "{s:?}");
                 }
@@ -635,7 +643,7 @@ fn gpu_matches_cpu() {
             for &(precision, tol) in &precisions {
                 let (mut d, p) = model(2, 0.03, element(k));
                 if let Ok(t) = d.field_mut("thickness") {
-                    t.data = (0..4).map(|i| 1.0 + 0.3 * rnd(i)).collect();
+                    t.data = (0..t.data.len()).map(|i| 1.0 + 0.3 * rnd(i)).collect();
                 }
                 deform(&mut d, STRETCH, 0.02);
                 let name = format!("{} {precision:?}", element(k).name());

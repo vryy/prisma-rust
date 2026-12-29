@@ -1,5 +1,5 @@
 //! Solid elements of any [`Shape`] with any [`Kinematics`]
-//! and [`ConstitutiveLaw`]: Q4, Q8, Q9 (plane strain, plane stress or
+//! and [`ConstitutiveLaw`]: T3, Q4, Q8, Q9 (plane strain, plane stress or
 //! axisymmetric), T4, T10, H8, H20, H27, with full integration, reduced
 //! integration (Q8, Q9, T10, H8, H20, H27; [`Solid::reduced`]) or incompatible
 //! modes (Q4, H8; [`Solid::incompatible`]).

@@ -147,7 +147,12 @@ fn check_conditions(c: &Contact, data: &GlobalData, scale: f64) {
 #[test]
 fn patch_test() {
     // the quadrature is not exact on distorted quadrilaterals
-    for (shape, tol) in [(Shape::Q4, 1e-9), (Shape::H8, 1e-5), (Shape::T4, 1e-9)] {
+    for (shape, tol) in [
+        (Shape::T3, 1e-9),
+        (Shape::Q4, 1e-9),
+        (Shape::H8, 1e-5),
+        (Shape::T4, 1e-9),
+    ] {
         for lower_is_slave in [true, false] {
             let d = shape.dim();
             // inner nodes of the upper mesh are moved within horizontal planes
@@ -238,6 +243,7 @@ fn gap_closes_and_opens() {
 #[test]
 fn forces_balance_with_partial_contact() {
     for (shape, n) in [
+        (Shape::T3, [7, 5]),
         (Shape::Q4, [7, 5]),
         (Shape::H8, [5, 3]),
         (Shape::T4, [5, 3]),
@@ -522,6 +528,7 @@ fn sticking_bodies_are_like_one() {
 fn sliding_there_and_back() {
     let mu = 0.4;
     for (shape, n) in [
+        (Shape::T3, [5, 7]),
         (Shape::Q4, [5, 7]),
         (Shape::H8, [3, 4]),
         (Shape::T4, [3, 4]),

@@ -1,8 +1,8 @@
-//! Four-node Reissner-Mindlin shell for thin and moderately thick shells, plates
+//! Reissner-Mindlin shell with four or three nodes for thin and moderately thick shells, plates
 //! and folded structures, in small strain or with large displacements and rotations.
 //!
-//! The element is the MITC4 of Dvorkin and Bathe (1984), a solid with the
-//! assumptions of Reissner and Mindlin. A material line through the thickness,
+//! The elements are the MITC4 of Dvorkin and Bathe (1984) and, with [`Shell::triangle`], the
+//! MITC3 of Lee and Bathe (2004). Both are solids with the assumptions of Reissner and Mindlin. A material line through the thickness,
 //! the director `d`, stays straight and keeps its length, but it need not stay
 //! normal to the surface, so there is transverse shear:
 //!
@@ -15,12 +15,16 @@
 //! * **Dofs.** Each node has six: the displacement `u`, then the rotation vector
 //!   `theta`, both in global axes. Use `GlobalData::new(3, 6, coords)`.
 //! * **Shear locking** is avoided by interpolating the transverse shear strains
-//!   from the midpoints of the edges.
+//!   from the midpoints of the edges. On the same nodes the triangle is a
+//!   little stiffer: 0.953 of the reference for the pinched cylinder on 32x32 cells, against
+//!   0.989.
 //! * **Rotation about the normal** has no stiffness in shell theory. A penalty
 //!   ties it to the rotation of the surface, with `drilling_stiffness` times the
 //!   shear modulus. Rigid body motions and constant strains are not affected.
 //!
 //! # Formulations
+//!
+//! With `shell3` in place of `shell4` for triangles:
 //!
 //! | | kernel | `stress_top`, `stress_bottom` |
 //! |---|---|---|
@@ -76,7 +80,7 @@
 //! Where no strain 33 makes the stress vanish, `R` is not finite, and the solvers try a
 //! shorter step; the laws for soils can do that under strong tension in both directions.
 //!
-//! There are 2x2 points in the surface. Through the thickness there are two, exact for
+//! There are 2x2 points in the surface, or 3 in a triangle. Through the thickness there are two, exact for
 //! a linear material, or five for a law with history, see [`Shell::thickness_points`].
 //! The faces have a point each at the centre of the element, for the output only. It
 //! has its own history. The commit kernel, `<name>_commit`, is needed on the block as
@@ -89,7 +93,7 @@
 //! | those of the law | | `youngs_modulus`, `poisson_ratio`, ... |
 //! | `thickness` | element | `h`, default 1 |
 //! | `drilling_stiffness` | element | default 1e-3 |
-//! | `director` | element, 4x3 | unit vectors at the nodes, see below |
+//! | `director` | element, nodes x 3 | unit vectors at the nodes, see below |
 //! | `stress_top`, `stress_bottom` | element, 6 | output: stress at the centre on both faces, global axes, order xx yy zz xy yz xz |
 //! | averages of the law | element | output: such as `equivalent_plastic_strain`, over the volume |
 //!
@@ -123,7 +127,8 @@ use std::sync::Arc;
 /// [`LinearElastic`](crate::materials::LinearElastic).
 pub const SHELL_KERNEL: &str = "shell4_elastic";
 
-/// Natural coordinates of the nodes.
+/// Natural coordinates of the nodes of the quadrilateral. Those of the triangle are
+/// `(0, 0)`, `(1, 0)`, `(0, 1)`.
 const CORNERS: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
 /// Cosine of the largest angle between normals that are averaged.
 const SMOOTH: f64 = 0.866_025_403_784_438_6;
@@ -133,34 +138,22 @@ const SHEAR: f64 = 0.912_870_929_175_276_9;
 /// Voigt index of the strains 11, 22, 12, 13, 23.
 const VOIGT: [usize; 5] = [0, 1, 3, 5, 4];
 
-const WGSL: &str = r#"
+/// Shape functions, integration points in the surface with the weight `WQ` each, and tying
+/// points for the shear strains at a point: of the quadrilateral.
+const QUAD_WGSL: &str = r#"
+const NQ: u32 = 4u;
+const WQ: real = 1.0;
+const NTIE: u32 = 4u;
+const CENTRE: real = 0.0;
 const GP: real = 0.57735026918962576;
-alias Vec3 = vec3<real>;
-
-struct Basis { n: array<real, 4>, dr: array<real, 4>, ds: array<real, 4> };
-// covariant base vectors, and their change with the deformation
-struct Frame { gr: Vec3, gs: Vec3, gt: Vec3, ur: Vec3, us: Vec3, ut: Vec3 };
-// local axes at a point, and components in them of the contravariant base vectors
-struct Axes { e1: Vec3, e2: Vec3, cr: Vec3, cs: Vec3, t3: real, det: real };
-
-var<private> x: array<Vec3, 4>;
-var<private> d: array<Vec3, 4>;       // directors times half the thickness
-var<private> u: array<Vec3, 4>;       // displacement relative to the first node
-var<private> du: array<Vec3, 4>;      // change of d
-var<private> rot: array<Rotation, 4>;
-var<private> dd: array<array<Vec3, 3>, 4>;    // derivatives of the current d by theta
-var<private> cov: array<array<real, 24>, 5>;  // covariant strains rr, ss, 2rs, 2rt, 2st
-var<private> ecov: array<real, 5>;
-var<private> b: array<array<real, 24>, 5>;    // 11, 22, 2 12, 2 13, 2 23
-var<private> ke: array<array<real, 24>, 24>;
-var<private> re: array<real, 24>;
-// geometric stiffness of a pair of nodes: u with u, u with d, d with d
-var<private> kuu: array<array<real, 4>, 4>;
-var<private> kud: array<array<real, 4>, 4>;
-var<private> kdd: array<array<real, 4>, 4>;
-// derivative of the energy by the rotation matrix of a node, by rows
-var<private> pr: array<array<vec3<real>, 3>, 4>;
-
+fn surface_point(q: u32) -> vec2<real> {
+    return vec2<real>(select(-GP, GP, (q & 1u) != 0u), select(-GP, GP, (q & 2u) != 0u));
+}
+fn tying_point(i: u32, r: real, s: real) -> Tie {
+    let side = select(real(1.0), real(-1.0), (i & 1u) == 1u);
+    if (i < 2u) { return Tie(3u, 3u, real(0.0), side, 0.5 * (1.0 + side * s)); }
+    return Tie(4u, 4u, side, real(0.0), 0.5 * (1.0 + side * r));
+}
 fn basis(r: real, s: real) -> Basis {
     var o: Basis;
     for (var a = 0u; a < 4u; a++) {
@@ -172,10 +165,75 @@ fn basis(r: real, s: real) -> Basis {
     }
     return o;
 }
+"#;
+
+/// The same of the triangle.
+const TRIANGLE_WGSL: &str = r#"
+const NQ: u32 = 3u;
+const WQ: real = 0.16666666666666666;
+const NTIE: u32 = 8u;
+const CENTRE: real = 0.33333333333333333;
+fn surface_point(q: u32) -> vec2<real> {
+    return vec2<real>(select(real(WQ), real(0.66666666666666667), q == 1u),
+                      select(real(WQ), real(0.66666666666666667), q == 2u));
+}
+fn tying_point(i: u32, r: real, s: real) -> Tie {
+    let h = real(0.5);
+    let z = real(0.0);
+    switch (i) {
+        case 0u: { return Tie(3u, 3u, h, z, 1.0 - s); }
+        case 1u: { return Tie(3u, 4u, z, h, s); }
+        case 2u: { return Tie(3u, 4u, h, h, -s); }
+        case 3u: { return Tie(3u, 3u, h, h, s); }
+        case 4u: { return Tie(4u, 4u, z, h, 1.0 - r); }
+        case 5u: { return Tie(4u, 3u, h, z, r); }
+        case 6u: { return Tie(4u, 4u, h, h, r); }
+        default: { return Tie(4u, 3u, h, h, -r); }
+    }
+}
+fn basis(r: real, s: real) -> Basis {
+    var o: Basis;
+    o.n[0] = 1.0 - r - s;  o.n[1] = r;  o.n[2] = s;
+    o.dr[0] = -1.0;  o.dr[1] = 1.0;
+    o.ds[0] = -1.0;  o.ds[2] = 1.0;
+    return o;
+}
+"#;
+
+const WGSL: &str = r#"
+alias Vec3 = vec3<real>;
+
+struct Basis { n: array<real, NEN>, dr: array<real, NEN>, ds: array<real, NEN> };
+// contribution to a transverse shear strain (row 3 or 4) of the strain between direction r (3)
+// or s (4) and the thickness at a tying point
+struct Tie { row: u32, dir: u32, r: real, s: real, weight: real };
+// covariant base vectors, and their change with the deformation
+struct Frame { gr: Vec3, gs: Vec3, gt: Vec3, ur: Vec3, us: Vec3, ut: Vec3 };
+// local axes at a point, and components in them of the contravariant base vectors
+struct Axes { e1: Vec3, e2: Vec3, cr: Vec3, cs: Vec3, t3: real, det: real };
+
+var<private> x: array<Vec3, NEN>;
+var<private> d: array<Vec3, NEN>;       // directors times half the thickness
+var<private> u: array<Vec3, NEN>;       // displacement relative to the first node
+var<private> du: array<Vec3, NEN>;      // change of d
+var<private> rot: array<Rotation, NEN>;
+var<private> dd: array<array<Vec3, 3>, NEN>;    // derivatives of the current d by theta
+var<private> cov: array<array<real, ND>, 5>;  // covariant strains rr, ss, 2rs, 2rt, 2st
+var<private> ecov: array<real, 5>;
+var<private> b: array<array<real, ND>, 5>;    // 11, 22, 2 12, 2 13, 2 23
+var<private> ke: array<array<real, ND>, ND>;
+var<private> re: array<real, ND>;
+// geometric stiffness of a pair of nodes: u with u, u with d, d with d
+var<private> kuu: array<array<real, NEN>, NEN>;
+var<private> kud: array<array<real, NEN>, NEN>;
+var<private> kdd: array<array<real, NEN>, NEN>;
+// derivative of the energy by the rotation matrix of a node, by rows
+var<private> pr: array<array<vec3<real>, 3>, NEN>;
+
 fn frame(f: Basis, t: real) -> Frame {
     var o: Frame;
     var n = f;
-    for (var a = 0u; a < 4u; a++) {
+    for (var a = 0u; a < NEN; a++) {
         o.gr += n.dr[a] * (x[a] + t * d[a]);
         o.gs += n.ds[a] * (x[a] + t * d[a]);
         o.gt += n.n[a] * d[a];
@@ -203,28 +261,32 @@ fn put(row: u32, a: u32, w: real, by_u: Vec3, by_d: Vec3) {
         cov[row][6u * a + 3u + i] += w * dot(by_d, dd[a][i]);
     }
 }
-// transverse shear strain of direction r (row 3) or s (row 4) at a tying point, times `weight`
-fn tie(row: u32, r: real, s: real, t: real, weight: real) {
-    var f = basis(r, s);
+fn tie(p: Tie, t: real) {
+    let row = p.row;
+    let along_s = p.dir == 4u;
+    let weight = p.weight;
+    var f = basis(p.r, p.s);
     let g = frame(f, t);
     let c = current(g);
-    ecov[row] += weight * strain2(select(g.gr, g.gs, row == 4u), select(g.ur, g.us, row == 4u), g.gt, g.ut);
-    let gi = select(c.gr, c.gs, row == 4u);
-    for (var a = 0u; a < 4u; a++) {
-        let dn = select(f.dr[a], f.ds[a], row == 4u);
+    ecov[row] += weight * strain2(select(g.gr, g.gs, along_s), select(g.ur, g.us, along_s), g.gt, g.ut);
+    let gi = select(c.gr, c.gs, along_s);
+    for (var a = 0u; a < NEN; a++) {
+        let dn = select(f.dr[a], f.ds[a], along_s);
         put(row, a, weight, dn * c.gt, f.n[a] * gi + t * dn * c.gt);
     }
 }
-// geometric stiffness of `tie` for the stress `sig`
-fn tie_geometric(row: u32, r: real, s: real, t: real, sig: real) {
-    var f = basis(r, s);
+// geometric stiffness of `tie` for the stress `stress`
+fn tie_geometric(p: Tie, t: real, stress: real) {
+    let along_s = p.dir == 4u;
+    let sig = p.weight * stress;
+    var f = basis(p.r, p.s);
     let c = current(frame(f, t));
-    let gi = select(c.gr, c.gs, row == 4u);
-    for (var a = 0u; a < 4u; a++) {
-        let da = select(f.dr[a], f.ds[a], row == 4u);
+    let gi = select(c.gr, c.gs, along_s);
+    for (var a = 0u; a < NEN; a++) {
+        let da = select(f.dr[a], f.ds[a], along_s);
         add_pr(a, sig * (f.n[a] * gi + t * da * c.gt), d[a]);
-        for (var c = 0u; c < 4u; c++) {
-            let dc = select(f.dr[c], f.ds[c], row == 4u);
+        for (var c = 0u; c < NEN; c++) {
+            let dc = select(f.dr[c], f.ds[c], along_s);
             kud[a][c] += sig * da * f.n[c];
             kdd[a][c] += sig * t * (da * f.n[c] + f.n[a] * dc);
         }
@@ -274,7 +336,7 @@ fn displacement_gradient(m: ptr<function, array<array<real, 5>, 5>>) -> mat3x3<r
 
 fn element_kernel(e: u32) {
     let half = 0.5 * thickness_get(e, 0u);
-    for (var a = 0u; a < 4u; a++) {
+    for (var a = 0u; a < NEN; a++) {
         let node = node_of(e, a);
         var theta: Vec3;
         for (var i = 0u; i < 3u; i++) {
@@ -293,12 +355,12 @@ fn element_kernel(e: u32) {
         }
         for (var k = 0u; k < 3u; k++) { dd[a][k] = rotation_derivative(rot[a], k, d[a]); }
     }
-    for (var i = 0u; i < 24u; i++) {
+    for (var i = 0u; i < ND; i++) {
         re[i] = 0.0;
-        for (var j = 0u; j < 24u; j++) { ke[i][j] = 0.0; }
+        for (var j = 0u; j < ND; j++) { ke[i][j] = 0.0; }
     }
-    for (var i = 0u; i < 4u; i++) {
-        for (var j = 0u; j < 4u; j++) { kuu[i][j] = 0.0;  kud[i][j] = 0.0;  kdd[i][j] = 0.0; }
+    for (var i = 0u; i < NEN; i++) {
+        for (var j = 0u; j < NEN; j++) { kuu[i][j] = 0.0;  kud[i][j] = 0.0;  kdd[i][j] = 0.0; }
         for (var j = 0u; j < 3u; j++) { pr[i][j] = Vec3(0.0); }
     }
     var tp = array<real, NT>(T_POINTS);
@@ -307,35 +369,33 @@ fn element_kernel(e: u32) {
     var avg: array<real, NAVG1>;   // integrals of history variables
     var volume = real(0.0);
 
-    for (var q = 0u; q < 4u * NT; q++) {
-        let r = select(-GP, GP, (q & 1u) != 0u);
-        let s = select(-GP, GP, (q & 2u) != 0u);
-        let t = tp[q / 4u];
+    for (var q = 0u; q < NQ * NT; q++) {
+        let at = surface_point(q % NQ);
+        let r = at.x;
+        let s = at.y;
+        let t = tp[q / NQ];
         var f = basis(r, s);
         let g = frame(f, t);
         let l = axes(g);
-        let w = l.det * tw[q / 4u];
+        let w = l.det * WQ * tw[q / NQ];
         var m = transformation(l);
 
         // covariant strains and their derivatives by the dofs
         for (var i = 0u; i < 5u; i++) {
             ecov[i] = 0.0;
-            for (var j = 0u; j < 24u; j++) { cov[i][j] = 0.0; }
+            for (var j = 0u; j < ND; j++) { cov[i][j] = 0.0; }
         }
         in_plane(g);
         let c = current(g);
-        for (var a = 0u; a < 4u; a++) {
+        for (var a = 0u; a < NEN; a++) {
             put(0u, a, f.dr[a], c.gr, t * c.gr);
             put(1u, a, f.ds[a], c.gs, t * c.gs);
             let v = f.dr[a] * c.gs + f.ds[a] * c.gr;
             put(2u, a, 1.0, v, t * v);
         }
-        tie(3u, 0.0, 1.0, t, 0.5 * (1.0 + s));
-        tie(3u, 0.0, -1.0, t, 0.5 * (1.0 - s));
-        tie(4u, 1.0, 0.0, t, 0.5 * (1.0 + r));
-        tie(4u, -1.0, 0.0, t, 0.5 * (1.0 - r));
+        for (var i = 0u; i < NTIE; i++) { tie(tying_point(i, r, s), t); }
         for (var i = 0u; i < 5u; i++) {
-            for (var j = 0u; j < 24u; j++) {
+            for (var j = 0u; j < ND; j++) {
                 var v = real(0.0);
                 for (var k = 0u; k < 5u; k++) { v += m[i][k] * cov[k][j]; }
                 b[i][j] = v;
@@ -348,7 +408,7 @@ fn element_kernel(e: u32) {
         shell_store_state(e, q, &kp, &mp);
 SHELL_ADD_AVERAGES        volume += w;
 
-        for (var j = 0u; j < 24u; j++) {
+        for (var j = 0u; j < ND; j++) {
             // column j of D B, times the volume
             var db: array<real, 5>;
             for (var i = 0u; i < 5u; i++) {
@@ -357,7 +417,7 @@ SHELL_ADD_AVERAGES        volume += w;
                 db[i] = w * v;
                 re[j] += w * b[i][j] * mp.stress[voigt[i]];
             }
-            for (var i = 0u; i < 24u; i++) {
+            for (var i = 0u; i < ND; i++) {
                 ke[i][j] += b[0][i] * db[0] + b[1][i] * db[1] + b[2][i] * db[2]
                           + b[3][i] * db[3] + b[4][i] * db[4];
             }
@@ -367,10 +427,10 @@ SHELL_ADD_AVERAGES        volume += w;
             for (var i = 0u; i < 5u; i++) {
                 for (var k = 0u; k < 5u; k++) { sc[i] += w * m[k][i] * mp.stress[voigt[k]]; }
             }
-            for (var a = 0u; a < 4u; a++) {
+            for (var a = 0u; a < NEN; a++) {
                 let v = (sc[0] * f.dr[a] + sc[2] * f.ds[a]) * c.gr + (sc[1] * f.ds[a] + sc[2] * f.dr[a]) * c.gs;
                 add_pr(a, t * v, d[a]);
-                for (var c = 0u; c < 4u; c++) {
+                for (var c = 0u; c < NEN; c++) {
                     let k = sc[0] * f.dr[a] * f.dr[c] + sc[1] * f.ds[a] * f.ds[c]
                           + sc[2] * (f.dr[a] * f.ds[c] + f.ds[a] * f.dr[c]);
                     kuu[a][c] += k;
@@ -378,29 +438,28 @@ SHELL_ADD_AVERAGES        volume += w;
                     kdd[a][c] += t * t * k;
                 }
             }
-            tie_geometric(3u, 0.0, 1.0, t, 0.5 * (1.0 + s) * sc[3]);
-            tie_geometric(3u, 0.0, -1.0, t, 0.5 * (1.0 - s) * sc[3]);
-            tie_geometric(4u, 1.0, 0.0, t, 0.5 * (1.0 + r) * sc[4]);
-            tie_geometric(4u, -1.0, 0.0, t, 0.5 * (1.0 - r) * sc[4]);
+            for (var i = 0u; i < NTIE; i++) {
+                let p = tying_point(i, r, s);
+                tie_geometric(p, t, sc[p.row]);
+            }
         }
     }
 
     // Rotation about the normal: (f1 . R e2 - f2 . R e1) / 2 with the current tangents
     // f1, f2 of the middle surface along e1, e2
     let gd = shell_shear_modulus(e) * drilling_stiffness_get(e, 0u);
-    for (var q = 0u; q < 4u; q++) {
-        let r = select(-GP, GP, (q & 1u) != 0u);
-        let s = select(-GP, GP, (q & 2u) != 0u);
-        var f = basis(r, s);
+    for (var q = 0u; q < NQ; q++) {
+        let at = surface_point(q);
+        var f = basis(at.x, at.y);
         let l = axes(frame(f, 0.0));
-        let w = 2.0 * l.det * gd;
-        var m1: array<real, 4>;
-        var m2: array<real, 4>;
+        let w = 2.0 * l.det * WQ * gd;
+        var m1: array<real, NEN>;
+        var m2: array<real, NEN>;
         var u1 = Vec3(0.0);
         var u2 = Vec3(0.0);
         var w1 = Vec3(0.0);   // change of e1 and e2 with the rotation
         var w2 = Vec3(0.0);
-        for (var a = 0u; a < 4u; a++) {
+        for (var a = 0u; a < NEN; a++) {
             m1[a] = f.dr[a] * l.cr.x + f.ds[a] * l.cs.x;
             m2[a] = f.dr[a] * l.cr.y + f.ds[a] * l.cs.y;
             u1 += m1[a] * u[a];
@@ -423,8 +482,8 @@ SHELL_ADD_AVERAGES        volume += w;
             f1 += u1;  f2 += u2;  r1 += w1;  r2 += w2;
         }
         let sig = w * drill;
-        var row: array<real, 24>;
-        for (var a = 0u; a < 4u; a++) {
+        var row: array<real, ND>;
+        for (var a = 0u; a < NEN; a++) {
             let v = 0.5 * (m1[a] * r2 - m2[a] * r1);
             for (var k = 0u; k < 3u; k++) {
                 let d1 = rotation_derivative(rot[a], k, l.e1);
@@ -432,7 +491,7 @@ SHELL_ADD_AVERAGES        volume += w;
                 row[6u * a + k] = v[k];
                 row[6u * a + 3u + k] = 0.5 * f.n[a] * (dot(f1, d2) - dot(f2, d1));
                 if (FINITE) {
-                    for (var c = 0u; c < 4u; c++) {
+                    for (var c = 0u; c < NEN; c++) {
                         let v = 0.5 * sig * f.n[a] * (m1[c] * d2 - m2[c] * d1);
                         for (var i = 0u; i < 3u; i++) {
                             ke[6u * c + i][6u * a + 3u + k] += v[i];
@@ -446,15 +505,15 @@ SHELL_ADD_AVERAGES        volume += w;
                 add_pr(a, -0.5 * sig * f.n[a] * f2, l.e1);
             }
         }
-        for (var j = 0u; j < 24u; j++) {
+        for (var j = 0u; j < ND; j++) {
             re[j] += sig * row[j];
-            for (var i = 0u; i < 24u; i++) { ke[i][j] += w * row[i] * row[j]; }
+            for (var i = 0u; i < ND; i++) { ke[i][j] += w * row[i] * row[j]; }
         }
     }
 
     if (FINITE) {
-        for (var a = 0u; a < 4u; a++) {
-            for (var c = 0u; c < 4u; c++) {
+        for (var a = 0u; a < NEN; a++) {
+            for (var c = 0u; c < NEN; c++) {
                 for (var i = 0u; i < 3u; i++) {
                     ke[6u * a + i][6u * c + i] += kuu[a][c];
                     for (var k = 0u; k < 3u; k++) {
@@ -471,14 +530,14 @@ SHELL_ADD_AVERAGES        volume += w;
             }
         }
     }
-    for (var i = 0u; i < 24u; i++) {
+    for (var i = 0u; i < ND; i++) {
         add_r(e, i, re[i]);
-        for (var j = 0u; j < 24u; j++) { add_k(e, i, j, ke[i][j]); }
+        for (var j = 0u; j < ND; j++) { add_k(e, i, j, ke[i][j]); }
     }
 SHELL_STORE_AVERAGES
     // stress at the centre of both faces, where there is no transverse shear
     for (var face = 0u; face < 2u; face++) {
-        let g = frame(basis(0.0, 0.0), select(real(-1.0), real(1.0), face == 0u));
+        let g = frame(basis(CENTRE, CENTRE), select(real(-1.0), real(1.0), face == 0u));
         let l = axes(g);
         var m = transformation(l);
         in_plane(g);
@@ -486,8 +545,8 @@ SHELL_STORE_AVERAGES
         let h = displacement_gradient(&m);
         var kp = KinematicPoint();
         var mp = MaterialPoint();
-        shell_point(e, 4u * NT + face, h, &kp, &mp);
-        shell_store_state(e, 4u * NT + face, &kp, &mp);
+        shell_point(e, NQ * NT + face, h, &kp, &mp);
+        shell_store_state(e, NQ * NT + face, &kp, &mp);
         var f1 = l.e1;
         var f2 = l.e2;
         var j = real(1.0);
@@ -518,8 +577,17 @@ fn unit(a: [f64; 3]) -> [f64; 3] {
     scale(1.0 / dot(a, a).sqrt(), a)
 }
 
-/// Shape functions with their derivatives by `r` and `s`, for each node.
-fn basis(r: f64, s: f64) -> [[f64; 3]; 4] {
+/// Shape functions with their derivatives by `r` and `s`, for each of `nen` nodes. On the
+/// host a triangle has a fourth node, which is all zero and has no effect.
+fn basis(nen: usize, r: f64, s: f64) -> [[f64; 3]; 4] {
+    if nen == 3 {
+        return [
+            [1.0 - r - s, -1.0, -1.0],
+            [r, 1.0, 0.0],
+            [s, 0.0, 1.0],
+            [0.0; 3],
+        ];
+    }
     CORNERS.map(|[ra, sa]| {
         [
             0.25 * (1.0 + ra * r) * (1.0 + sa * s),
@@ -609,6 +677,8 @@ impl Geometric {
 
 /// An element in its undeformed and its current position.
 struct Geometry {
+    /// 3 or 4 nodes.
+    nen: usize,
     finite: bool,
     x: Mat43,
     /// Directors times half the thickness.
@@ -624,15 +694,48 @@ struct Geometry {
 }
 type Mat43 = [[f64; 3]; 4];
 
-/// The tying points of a transverse shear strain: direction (0: r, 1: s), position and
-/// weight at the point `r`, `s`.
-fn ties(r: f64, s: f64) -> [(usize, f64, f64, f64); 4] {
+/// Contribution to a transverse shear strain (`row` 0: rt, 1: st) at some point: the strain
+/// of the direction `dir` (0: r, 1: s) at the tying point `at`, times `weight`.
+struct Tie {
+    row: usize,
+    dir: usize,
+    at: [f64; 2],
+    weight: f64,
+}
+
+/// The tying points for the shear strains at the point `r`, `s`.
+fn ties(nen: usize, r: f64, s: f64) -> Vec<Tie> {
+    let tie = |(row, dir, at, weight)| Tie {
+        row,
+        dir,
+        at,
+        weight,
+    };
+    if nen == 3 {
+        // rt = rt1 + c s and st = st2 - c r with c = st2 - rt1 - st3 + rt3 and the middles 1, 2
+        // and 3 of the edges
+        let [one, two, three] = [[0.5, 0.0], [0.0, 0.5], [0.5, 0.5]];
+        return [
+            (0, 0, one, 1.0 - s),
+            (0, 1, two, s),
+            (0, 1, three, -s),
+            (0, 0, three, s),
+            (1, 1, two, 1.0 - r),
+            (1, 0, one, r),
+            (1, 1, three, r),
+            (1, 0, three, -r),
+        ]
+        .map(tie)
+        .into();
+    }
     [
-        (0, 0.0, 1.0, 0.5 * (1.0 + s)),
-        (0, 0.0, -1.0, 0.5 * (1.0 - s)),
-        (1, 1.0, 0.0, 0.5 * (1.0 + r)),
-        (1, -1.0, 0.0, 0.5 * (1.0 - r)),
+        (0, 0, [0.0, 1.0], 0.5 * (1.0 + s)),
+        (0, 0, [0.0, -1.0], 0.5 * (1.0 - s)),
+        (1, 1, [1.0, 0.0], 0.5 * (1.0 + r)),
+        (1, 1, [-1.0, 0.0], 0.5 * (1.0 - r)),
     ]
+    .map(tie)
+    .into()
 }
 
 impl Geometry {
@@ -642,14 +745,25 @@ impl Geometry {
         let displacement = data.field(names::DISPLACEMENT).unwrap();
         let nodes = data.element_nodes(e);
         let vec = |v: &[f64]| [v[0], v[1], v[2]];
-        let at = |a: usize| displacement.entity(nodes[a] as usize);
+        let nen = nodes.len();
+        let at = |a: usize| match a < nen {
+            true => displacement.entity(nodes[a] as usize),
+            false => &[0.0; 6][..],
+        };
         let all = [0, 1, 2, 3];
-        let d = all.map(|a| scale(half, vec(&director[3 * a..])));
+        let d = all.map(|a| match a < nen {
+            true => scale(half, vec(&director[3 * a..])),
+            false => [0.0; 3],
+        });
         let theta = all.map(|a| vec(&at(a)[3..]));
         let rotation = theta.map(|t| Rotation::new(if finite { t } else { [0.0; 3] }));
         Self {
+            nen,
             finite,
-            x: all.map(|a| vec(data.coords().entity(nodes[a] as usize))),
+            x: all.map(|a| match a < nen {
+                true => vec(data.coords().entity(nodes[a] as usize)),
+                false => [0.0; 3],
+            }),
             u: all.map(|a| [0, 1, 2].map(|i| at(a)[i] - at(0)[i])),
             du: all.map(|a| match finite {
                 true => rotation[a].change(d[a]),
@@ -731,16 +845,17 @@ impl Geometry {
                 self.put(&mut b[row], a, 1.0, v, scale(t, v));
             }
         }
-        for (i, r, s, weight) in ties(r, s) {
-            let f = basis(r, s);
+        for tie in ties(self.nen, r, s) {
+            let (i, row, weight) = (tie.dir, 3 + tie.row, tie.weight);
+            let f = basis(self.nen, tie.at[0], tie.at[1]);
             let frame = self.frame(&f, t);
             let g = self.current(&frame);
-            e[3 + i] += weight * self.strain2(&frame, i, 2);
+            e[row] += weight * self.strain2(&frame, i, 2);
             for a in 0..4 {
                 let dn = f[a][1 + i];
                 let mut by_d = scale(f[a][0], g[i]);
                 add(&mut by_d, t * dn, g[2]);
-                self.put(&mut b[3 + i], a, weight, scale(dn, g[2]), by_d);
+                self.put(&mut b[row], a, weight, scale(dn, g[2]), by_d);
             }
         }
         Strain { e, b }
@@ -769,9 +884,9 @@ impl Geometry {
                 k.dd[a][b] += t * t * v;
             }
         }
-        for (i, r, s, weight) in ties(r, s) {
-            let sig = weight * sig[3 + i];
-            let f = basis(r, s);
+        for tie in ties(self.nen, r, s) {
+            let (i, sig) = (tie.dir, tie.weight * sig[3 + tie.row]);
+            let f = basis(self.nen, tie.at[0], tie.at[1]);
             let g = self.current(&self.frame(&f, t));
             for a in 0..4 {
                 let (n, dn) = (f[a][0], f[a][1 + i]);
@@ -789,12 +904,11 @@ impl Geometry {
     /// `(f1 . R e2 - f2 . R e1) / 2` with the current tangents `f1`, `f2` along `e1`, `e2`.
     /// It does not change in a rigid rotation.
     fn add_drilling(&self, stiffness: f64, k: &mut Geometric, out: &mut ElementOutput) {
-        for q in 0..4 {
-            let [r, s] = in_surface(q);
-            let f = basis(r, s);
+        for ([r, s], weight) in in_surface(self.nen) {
+            let f = basis(self.nen, r, s);
             let axes = Axes::new(&self.frame(&f, 0.0).g);
             let [e1, e2, _] = axes.e;
-            let w = 2.0 * axes.det * stiffness;
+            let w = 2.0 * axes.det * weight * stiffness;
             let along = |i: usize| f.map(|f| f[1] * axes.cr[i] + f[2] * axes.cs[i]);
             let m = [along(0), along(1)];
             let mut u = [[0.0; 3]; 2];
@@ -876,9 +990,16 @@ impl Geometry {
     }
 }
 
-/// Integration point `q` of 2x2 in the surface.
-fn in_surface(q: usize) -> [f64; 2] {
-    [1, 2].map(|bit| if q & bit != 0 { 1.0 } else { -1.0 } / 3f64.sqrt())
+/// Integration points in the surface with their weights: 2x2, or 3 in a triangle.
+fn in_surface(nen: usize) -> Vec<([f64; 2], f64)> {
+    if nen == 3 {
+        let (a, b) = (1.0 / 6.0, 2.0 / 3.0);
+        return [[a, a], [b, a], [a, b]].map(|x| (x, a)).into();
+    }
+    (0..4)
+        .map(|q| [1, 2].map(|bit| if q & bit != 0 { 1.0 } else { -1.0 } / 3f64.sqrt()))
+        .map(|x| (x, 1.0))
+        .collect()
 }
 
 /// Matrix times the covariant strains.
@@ -889,6 +1010,8 @@ fn local(m: &[[f64; 5]; 5], cov: &[f64; 5]) -> [f64; 5] {
 /// The element with a constitutive law; see the [module docs](self).
 pub struct Shell {
     name: String,
+    /// 3 or 4 nodes.
+    nen: usize,
     section: Section,
 }
 
@@ -907,21 +1030,38 @@ impl Shell {
         Ok(Self::with_section(Section::finite_strain(law)?))
     }
     fn with_section(section: Section) -> Self {
-        Self {
-            name: section.kernel_name("shell4"),
+        let mut shell = Self {
+            name: String::new(),
+            nen: 4,
             section,
-        }
+        };
+        shell.rename();
+        shell
+    }
+    fn rename(&mut self) {
+        self.name = self.section.kernel_name(&format!("shell{}", self.nen));
+    }
+    /// The triangle with three nodes instead, `shell3_...`.
+    pub fn triangle(mut self) -> Self {
+        self.nen = 3;
+        self.rename();
+        self
+    }
+    fn output(mut self, kinematics: Lagrangian) -> Self {
+        self.section = self.section.output(kinematics);
+        self.rename();
+        self
     }
     /// The same element for large displacements and rotations, with the second
     /// Piola-Kirchhoff stress in the output. The law does not change: with one for small
     /// strain, the element is `shell4_tl_small_<law>`, for strains of about 1 %.
     pub fn total_lagrangian(self) -> Self {
-        Self::with_section(self.section.output(Lagrangian::Total))
+        self.output(Lagrangian::Total)
     }
     /// Like [`total_lagrangian`](Self::total_lagrangian), with the Cauchy stress in the
     /// output: `shell4_ul_<law>`, or `shell4_ul_small_<law>`.
     pub fn updated_lagrangian(self) -> Self {
-        Self::with_section(self.section.output(Lagrangian::Updated))
+        self.output(Lagrangian::Updated)
     }
     /// Use `n` Gauss points through the thickness, 2 to 20. The default is 2, or 5 for a
     /// law with history. The memory for the history and the time for the assembly grow
@@ -932,7 +1072,8 @@ impl Shell {
     }
     /// The kernel that commits the history, if there is any.
     fn commit_kernel(&self) -> Option<CommitState> {
-        self.section.commit_kernel(&self.name, 4, 4)
+        // as many points in the surface as nodes
+        self.section.commit_kernel(&self.name, self.nen, self.nen)
     }
 }
 
@@ -941,7 +1082,7 @@ impl ElementKernel for Shell {
         &self.name
     }
     fn nodes_per_element(&self) -> Option<usize> {
-        Some(4)
+        Some(self.nen)
     }
     fn dim(&self) -> Option<usize> {
         Some(3)
@@ -952,7 +1093,7 @@ impl ElementKernel for Shell {
             // a conflict if the model does not have six dofs per node
             FieldSpec::node(names::DISPLACEMENT, 6),
             FieldSpec::element("drilling_stiffness", 1).with_default(1e-3),
-            FieldSpec::element("director", 12),
+            FieldSpec::element("director", 3 * self.nen),
         ]);
         if let Some(c) = self.commit_kernel() {
             f.extend(c.fields());
@@ -963,9 +1104,10 @@ impl ElementKernel for Shell {
         self.commit_kernel().map(|c| c.name).into_iter().collect()
     }
     fn init_fields(&self, data: &mut GlobalData) -> Result<()> {
+        let nen = self.nen;
         let blocks = data.blocks.iter();
         let elems: Vec<usize> = blocks
-            .filter(|b| b.nodes_per_element == 4 && b.kernels.contains(&self.name))
+            .filter(|b| b.nodes_per_element == nen && b.kernels.contains(&self.name))
             .flat_map(|b| b.elems.clone())
             .collect();
         // normals at the corners, and the corners at each node
@@ -973,10 +1115,10 @@ impl ElementKernel for Shell {
         let mut at_node = vec![Vec::new(); data.num_nodes()];
         for (i, &e) in elems.iter().enumerate() {
             let nodes = data.element_nodes(e);
-            let x = |a: usize| data.coords().entity(nodes[a % 4] as usize);
+            let x = |a: usize| data.coords().entity(nodes[a % nen] as usize);
             let edge = |a: usize, b: usize| [0, 1, 2].map(|c| x(b)[c] - x(a)[c]);
-            for a in 0..4 {
-                let n = unit(cross(edge(a, a + 1), edge(a, a + 3)));
+            for a in 0..nen {
+                let n = unit(cross(edge(a, a + 1), edge(a, a + nen - 1)));
                 if !n[0].is_finite() {
                     return Err(Error::Mesh(format!(
                         "shell element {e} has no area at node {}",
@@ -999,21 +1141,28 @@ impl ElementKernel for Shell {
                     }
                     unit(sum)
                 };
-                [0, 1, 2, 3].map(average)
+                (0..nen).map(average).collect::<Vec<_>>()
             })
             .flatten()
             .collect();
         let field = data.field_mut("director")?;
-        for (&e, d) in elems.iter().zip(directors.chunks(12)) {
+        for (&e, d) in elems.iter().zip(directors.chunks(3 * nen)) {
             field.entity_mut(e).copy_from_slice(d);
         }
         Ok(())
     }
     fn wgsl(&self) -> String {
         format!(
-            "const SHEAR: real = {SHEAR:?};\n{}{}{}",
+            "const NEN: u32 = {}u;\nconst ND: u32 = {}u;\nconst SHEAR: real = {SHEAR:?};\n{}{}{}{}",
+            self.nen,
+            6 * self.nen,
             self.section.wgsl(&self.name),
             rotation::WGSL,
+            if self.nen == 3 {
+                TRIANGLE_WGSL
+            } else {
+                QUAD_WGSL
+            },
             self.section.fill(WGSL),
         )
     }
@@ -1032,12 +1181,14 @@ impl CpuElementKernel for Shell {
         let mut geometric = Geometric::default();
         out.ke = vec![0.0; 24 * 24];
         out.re = vec![0.0; 24];
-        for q in 0..4 * section.thickness.len() {
-            let ([r, s], (t, weight)) = (in_surface(q), section.thickness[q / 4]);
-            let f = basis(r, s);
+        let in_plane = in_surface(self.nen);
+        for q in 0..self.nen * section.thickness.len() {
+            let ([r, s], area) = in_plane[q % self.nen];
+            let (t, weight) = section.thickness[q / self.nen];
+            let f = basis(self.nen, r, s);
             let frame = geometry.frame(&f, t);
             let axes = Axes::new(&frame.g);
-            let w = axes.det * weight;
+            let w = axes.det * area * weight;
             let m = axes.transformation();
             let strain = geometry.strain(&f, &frame, [r, s, t]);
             let (mp, _) = points.evaluate(q, local(&m, &strain.e));
@@ -1074,9 +1225,17 @@ impl CpuElementKernel for Shell {
         if section.finite() {
             geometry.finish(&geometric, out);
         }
+        if self.nen == 3 {
+            // without the fourth node
+            out.re.truncate(18);
+            out.ke = (out.ke.chunks(24).take(18))
+                .flat_map(|row| row[..18].to_vec())
+                .collect();
+        }
 
         // stress at the centre of both faces, where there is no transverse shear
-        let centre = basis(0.0, 0.0);
+        let middle = if self.nen == 3 { 1.0 / 3.0 } else { 0.0 };
+        let centre = basis(self.nen, middle, middle);
         for (face, (name, t)) in [("stress_top", 1.0), ("stress_bottom", -1.0)]
             .into_iter()
             .enumerate()
@@ -1087,7 +1246,7 @@ impl CpuElementKernel for Shell {
             (m[3], m[4]) = ([0.0; 5], [0.0; 5]);
             let [rr, ss, rs] = geometry.in_plane(&frame);
             let e = local(&m, &[rr, ss, rs, 0.0, 0.0]);
-            let (mp, normal_strain) = points.evaluate(4 * section.thickness.len() + face, e);
+            let (mp, normal_strain) = points.evaluate(self.nen * section.thickness.len() + face, e);
             let [mut f1, mut f2, _] = axes.e;
             let mut j = 1.0;
             if section.cauchy() {
@@ -1115,11 +1274,12 @@ pub fn add_area_load(data: &mut GlobalData, elems: Range<usize>, load: [f64; 3])
     let mut forces = Vec::with_capacity(4 * elems.len());
     for e in elems {
         let nodes = data.element_nodes(e);
-        if nodes.len() != 4 {
+        let nen = nodes.len();
+        if !(3..=4).contains(&nen) {
             return Err(Error::Mesh(format!("element {e} is not a shell")));
         }
-        for [r, s] in CORNERS {
-            let f = basis(r / 3f64.sqrt(), s / 3f64.sqrt());
+        for ([r, s], weight) in in_surface(nen) {
+            let f = basis(nen, r, s);
             let mut g = [[0.0; 3]; 2];
             for (f, &n) in f.iter().zip(nodes) {
                 let x = data.coords().entity(n as usize);
@@ -1127,7 +1287,7 @@ pub fn add_area_load(data: &mut GlobalData, elems: Range<usize>, load: [f64; 3])
                 add(&mut g[1], f[2], [x[0], x[1], x[2]]);
             }
             let normal = cross(g[0], g[1]);
-            let area = dot(normal, normal).sqrt();
+            let area = weight * dot(normal, normal).sqrt();
             forces.extend(f.iter().zip(nodes).map(|(f, &n)| (n as usize, f[0] * area)));
         }
     }

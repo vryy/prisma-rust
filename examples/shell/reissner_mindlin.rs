@@ -1,4 +1,4 @@
-//! The shells with the four-node Reissner-Mindlin element.
+//! The shells with the Reissner-Mindlin elements, four nodes or three.
 
 use crate::lagrangian::Strain;
 use crate::solve::{Model, Options, Problem, Surface};
@@ -17,13 +17,18 @@ fn element(opts: &Options) -> Result<Shell> {
         (false, false) => Shell::finite_strain(StVenantKirchhoff::Material)?,
         (false, true) => Shell::finite_strain(MetalPlasticity::finite_strain(hardening))?,
     };
+    let shell = if opts.triangles {
+        shell.triangle()
+    } else {
+        shell
+    };
     Ok(match opts.strain {
         Strain::Updated => shell.updated_lagrangian(),
         _ => shell,
     })
 }
 
-/// Mesh of `n x n` elements with its supports and loads.
+/// Mesh of `n x n` cells, each a quadrilateral or two triangles, with its supports and loads.
 pub fn model(opts: &Options) -> Result<Model> {
     let (problem, n) = (opts.problem, opts.n);
     let (radius, length, angle) = problem.geometry();
@@ -37,6 +42,10 @@ pub fn model(opts: &Options) -> Result<Model> {
             [u * length, radius * sin, radius * cos]
         }
     });
+    let (nodes, conn) = match opts.triangles {
+        true => (3, mesh_gen::triangles(&conn)),
+        false => (4, conn),
+    };
     // the exact normals instead of the averages from `setup`
     let directors = (conn.iter())
         .flat_map(|&a| {
@@ -53,7 +62,7 @@ pub fn model(opts: &Options) -> Result<Model> {
     let kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
     plugins.add(ShellPlugin::from(shell))?;
     let mut data = GlobalData::new(3, 6, coords)?;
-    let elems = data.add_block("shell", 4, &conn, &kernels)?;
+    let elems = data.add_block("shell", nodes, &conn, &kernels)?;
     plugins.setup(&mut data)?;
     let names = ["youngs_modulus", "poisson_ratio", "thickness"];
     for (name, value) in names.into_iter().zip(problem.section()) {
@@ -103,7 +112,7 @@ pub fn model(opts: &Options) -> Result<Model> {
     Ok(Model {
         data,
         plugins,
-        element: format!("{name}, Reissner-Mindlin, 4 nodes, 6 dofs per node"),
+        element: format!("{name}, Reissner-Mindlin, {nodes} nodes, 6 dofs per node"),
         bc,
         ties: vec![],
         monitor,

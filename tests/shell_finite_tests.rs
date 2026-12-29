@@ -8,22 +8,27 @@ use prisma::materials::{
     FiniteHardeningSoil, FiniteMohrCoulomb, Gtn, GtnParameters, IsotropicHardening, LinearElastic,
     MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean, PullBack, StVenantKirchhoff,
 };
-use prisma::mesh_gen::surface_q4;
+use prisma::mesh_gen::{surface_q4, triangles};
 use prisma::statics::{LoadPath, Statics, StaticsOptions};
 use prisma::*;
 
 type V3 = [f64; 3];
 type M3 = [V3; 3];
 
-/// Model with the element `shell` in all of the mesh.
+/// Model with the element `shell` in all of the mesh. If it is the triangle, two take the
+/// place of each quadrilateral.
 fn model(coords: Vec<f64>, conn: &[u32], shell: Shell) -> (GlobalData, PluginManager) {
+    let (nodes, conn) = match shell.nodes_per_element() {
+        Some(3) => (3, triangles(conn)),
+        _ => (4, conn.to_vec()),
+    };
     let mut kernels = vec![shell.name().to_string()];
     kernels.extend(shell.required_kernels());
     let kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
     let mut plugins = PluginManager::new();
     plugins.add(ShellPlugin::from(shell)).unwrap();
     let mut data = GlobalData::new(3, 6, coords).unwrap();
-    data.add_block("shell", 4, conn, &kernels).unwrap();
+    data.add_block("shell", nodes, &conn, &kernels).unwrap();
     plugins.setup(&mut data).unwrap();
     (data, plugins)
 }
@@ -137,6 +142,12 @@ fn stiffness_matches_finite_differences() {
         (
             "tl mises",
             Shell::new(mises()).total_lagrangian(),
+            vec![("yield_stress", 2.0), ("hardening_modulus", 20.0)],
+            true,
+        ),
+        (
+            "tl, triangle",
+            Shell::new(mises()).triangle().total_lagrangian(),
             vec![("yield_stress", 2.0), ("hardening_modulus", 20.0)],
             true,
         ),
@@ -260,11 +271,18 @@ fn starts_as_small_strain() {
 fn rigid_rotation_changes_nothing() {
     let turn = rotation(&[0.9, -1.1, 0.5]);
     let shift = [3.0, -2.0, 5.0];
-    for (updated, multiplicative) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (updated, multiplicative, triangle) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let shell = match multiplicative {
             false => Shell::new(mises()).total_lagrangian(),
             true => finite(finite_mises()),
         };
+        let shell = if triangle { shell.triangle() } else { shell };
         let shell = if updated {
             shell.updated_lagrangian()
         } else {
@@ -803,6 +821,7 @@ fn strip_bends_to_the_elastica() {
     for shell in [
         Shell::new(LinearElastic).total_lagrangian(),
         Shell::new(LinearElastic).updated_lagrangian(),
+        Shell::new(LinearElastic).triangle().total_lagrangian(),
     ] {
         let mut s = strip(20, l, 0.1, shell);
         fill(
@@ -1012,6 +1031,10 @@ fn gpu_matches_cpu() {
         ("ul", Shell::new(LinearElastic).updated_lagrangian()),
         ("small mises", Shell::new(mises())),
         (
+            "ul triangle",
+            finite(finite_mises()).triangle().updated_lagrangian(),
+        ),
+        (
             "ul mises",
             Shell::new(mises())
                 .updated_lagrangian()
@@ -1158,4 +1181,16 @@ fn thickness_points_are_limited() {
     });
     let b = k[1].split_off(0);
     close(&k[0], &b, 1e-5, "K");
+}
+
+#[test]
+fn order_of_the_options() {
+    let shell = || Shell::new(LinearElastic);
+    let name = |s: &Shell| s.name().to_string();
+    let total = shell().triangle().total_lagrangian();
+    assert_eq!(name(&total), "shell3_tl_small_elastic");
+    assert_eq!(name(&total), name(&shell().total_lagrangian().triangle()));
+    let updated = shell().triangle().updated_lagrangian();
+    assert_eq!(name(&updated), "shell3_ul_small_elastic");
+    assert_eq!(updated.nodes_per_element(), Some(3));
 }
