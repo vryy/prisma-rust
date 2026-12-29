@@ -1,8 +1,9 @@
 //! Solid elements of any [`Shape`] with any [`Kinematics`]
 //! and [`ConstitutiveLaw`]: T3, Q4, Q8, Q9 (plane strain, plane stress or
 //! axisymmetric), T4, T10, H8, H20, H27, with full integration, reduced
-//! integration (Q8, Q9, T10, H8, H20, H27; [`Solid::reduced`]) or incompatible
-//! modes (Q4, H8; [`Solid::incompatible`]).
+//! integration (Q8, Q9, T10, H8, H20, H27; [`Solid::reduced`]), incompatible
+//! modes (Q4, H8; [`Solid::incompatible`]) or mean dilatation, which is B-bar and F-bar
+//! (Q4, H8; [`Solid::mean_dilatation`]).
 //!
 //! Node order and quadrature are described in [`shape`](super::shape). For a
 //! law named `foo` the kernel is `h20_foo` in small strain, and
@@ -14,6 +15,7 @@
 //! | H8 | `hex8_foo`, reduced `hex8r_foo`, but `h8i_foo` |
 //! | reduced integration | `q8r_foo` |
 //! | incompatible modes | `q4i_foo` |
+//! | mean dilatation | `q4b_foo`, `h8b_foo` |
 //! | plane stress | `q8_ps_foo`, `q8r_ps_foo` |
 //! | axisymmetric | `q8_ax_foo`, `q8r_ax_foo` |
 //!
@@ -77,6 +79,58 @@
 //! `K` depend on the nodal displacement only. In strong compression elements of
 //! this kind can develop hourglass patterns that are not physical.
 //!
+//! # Mean dilatation: B-bar and F-bar
+//!
+//! Q4 and H8 lock near incompressibility and in plastic flow, because each of their points
+//! asks for a volume change of its own. [`Solid::mean_dilatation`] gives all points the
+//! average volume change of the element, and leaves the rest of the strain as it is:
+//!
+//! ```text
+//! small strain    eps_bar = eps + 1/3 (mean(div u) - div u) I         B-bar
+//! finite strain   F_bar   = (J_mean / J)^(1/3) F,  J_mean = v / V     F-bar
+//! ```
+//!
+//! with the undeformed and deformed volumes `V` and `v`. The first is the B-bar method of
+//! Hughes (IJNME 15, 1980), the second its extension to finite strain. Kinematics and law are
+//! evaluated with `eps_bar` or `F_bar`, so any of them can be used.
+//!
+//! The forces follow from the energy `integral(W(F_bar)) dV`. So `K` is symmetric if that of
+//! the law is, distorted meshes pass the patch test, and F-bar becomes B-bar for small
+//! strain. The F-bar element of de Souza Neto et al. (IJSS 33, 1996) is not the same: it
+//! takes `J` at the centre and leaves the forces as they are, which makes `K` unsymmetric.
+//!
+//! In plane strain `eps_bar_zz` is not zero at a point, but its average is. Plane stress does
+//! not lock and is not supported. Thin elements stay too stiff in bending (shear locking);
+//! that is what incompatible modes are for. The pressure can alternate between
+//! neighbouring elements, as with every element of constant pressure.
+//!
+//! The equations: with `t = 1/3 ln(J_mean / J)`, so that `F_bar = exp(t) F`, the element makes
+//! the energy `sum_q dV W(F_bar)` stationary. With the spatial gradients `z_a = F^-T G_a`,
+//! their average `m_a = sum_q J dV z_a / v`, and `y_a = (m_a - z_a) / 3`, the variations are
+//!
+//! ```text
+//! dt         = sum_a y_a . du_a
+//! dF_bar     = exp(t) (dF + dt F)
+//! d strain   = B(g_a) A^T du_a + D dt      g_a = exp(t) P G_a,  D = sym(A^T F_bar P^T)
+//! ```
+//!
+//! where `P`, `A` and `vol` are those of the [kinematics](crate::kinematics) at `F_bar`. `D` is
+//! the unit tensor for spatial kinematics and `F_bar^T F_bar` for the total Lagrangian one.
+//! With `w = vol dV`, `f_a = w A sigma g_a` and `p = w sigma : D`
+//!
+//! ```text
+//! R_a  = sum_q f_a + p y_a
+//! K_ab = sum_q w (d strain_a)^T C (d strain_b) + (g_a . w sigma g_b) I
+//!              + 2 y_a f_b^T + 2 f_a y_b^T + 2 p y_a y_b^T + p d2t_ab
+//! ```
+//!
+//! `d2t` is the second variation of `t`. It contains an average over the element, so its
+//! sum over the points needs `sum_q p` first. In small strain `F_bar` becomes
+//! `grad u + 1/3 (mean(div u) - div u) I` and only `C` is left in `K`: this is B-bar.
+//!
+//! An axisymmetric element has the further gradient `h_zz = sum_a n_a u_a[0]`, which adds
+//! `n_a / F_zz` to the first component of `z_a`.
+//!
 //! # Reduced integration
 //!
 //! Kinematics and law are evaluated at fewer points: 2x2 for Q8 and Q9, 2x2x2
@@ -135,13 +189,12 @@ use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
 use crate::kinematics::{IDENTITY, KinematicPoint, Kinematics, SmallStrain, kinematic_point_wgsl};
 use crate::materials::LinearElastic;
 use crate::plugin::Plugin;
-use crate::tensor::mat3;
+use crate::tensor::{cofactor, mat3, mul, transpose, voigt_strain};
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
-// Gradients are not stored but recomputed as gmap[q] * dN_a, which keeps the
-// function-local memory small: an H27 has 27 x 27 of them.
-const WGSL: &str = r#"
+/// Of every solid element.
+const DSHAPE_WGSL: &str = "
 // derivatives of shape function a in natural coordinates at integration point q
 fn solid_dshape(q: u32, a: u32) -> vec3<real> {
     let i = (q * NEN + a) * DIM;
@@ -149,7 +202,11 @@ fn solid_dshape(q: u32, a: u32) -> vec3<real> {
     for (var c = 0u; c < DIM; c++) { d[c] = SHAPE_dshape_get(0u, i + c); }
     return d;
 }
+";
 
+// Gradients are not stored but recomputed as gmap[q] * dN_a, which keeps the
+// function-local memory small: an H27 has 27 x 27 of them.
+const WGSL: &str = r#"
 // element dof of displacement i; a node may have more dofs than displacements
 fn solid_dof(i: u32) -> u32 { return i / DIM * NDOF_PER_NODE + i % DIM; }
 
@@ -587,6 +644,249 @@ fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
                    khg: ptr<function, array<real, NEN2_HG>>) {}
 ";
 
+/// The whole element with mean dilatation, WGSL twin of [`Solid::add_mean_dilatation`].
+const MEAN_DILATATION_WGSL: &str = r#"
+// c with (1 + c)^3 = 1 + s
+fn solid_cbrt_minus_one(s: real) -> real {
+    var c = s / 3.0;
+    for (var i = 0u; i < MAX_ROOT_ITER; i++) {
+        let d = (((c + 3.0) * c + 3.0) * c - s) / (3.0 * (1.0 + c) * (1.0 + c));
+        c -= d;
+        if (abs(d) <= REAL_EPSILON * abs(c)) { break; }
+    }
+    return c;
+}
+
+fn element_kernel(e: u32) {
+    let I3 = mat3x3<real>(vec3<real>(1.0, 0.0, 0.0), vec3<real>(0.0, 1.0, 0.0), vec3<real>(0.0, 0.0, 1.0));
+    var x: array<vec3<real>, NEN>;
+    var u: array<vec3<real>, NEN>;
+    for (var a = 0u; a < NEN; a++) {
+        let n = node_of(e, a);
+        for (var c = 0u; c < DIM; c++) {
+            x[a][c] = coords_get(n, c);
+            u[a][c] = displacement_get(n, c);
+        }
+    }
+
+    var grad: array<mat3x3<real>, NQP>;     // du/dX
+    var gmap: array<mat3x3<real>, NQP>;     // J^{-T}, then g_a = gmap * dN_a
+    var zmap: array<mat3x3<real>, NQP>;     // z_a = zmap * dN_a, without the hoop part
+    var rinv: array<real, NQP>;             // 1 / radius
+    var hz: array<real, NQP>;               // hoop part of z_a over N_a
+    var vol: array<real, NQP>;
+    var dil: array<real, NQP>;              // div u or J - 1
+    var volume = real(0.0);
+    var mean = real(0.0);
+    var inverted = false;
+    for (var q = 0u; q < NQP; q++) {
+        var c0 = vec3<real>(0.0);   // columns of J
+        var c1 = vec3<real>(0.0);
+        var c2 = vec3<real>(0.0);
+        if (DIM == 2u) { c2.z = 1.0; }
+        var d0 = vec3<real>(0.0);   // columns of du/dxi
+        var d1 = vec3<real>(0.0);
+        var d2 = vec3<real>(0.0);
+        var r = real(0.0);
+        var ur = real(0.0);
+        for (var a = 0u; a < NEN; a++) {
+            let d = solid_dshape(q, a);
+            c0 += x[a] * d.x;  c1 += x[a] * d.y;  c2 += x[a] * d.z;
+            d0 += u[a] * d.x;  d1 += u[a] * d.y;  d2 += u[a] * d.z;
+            if (AXISYMMETRIC) { r += solid_shape(q, a) * x[a].x;  ur += solid_shape(q, a) * u[a].x; }
+        }
+        let det = dot(c0, cross(c1, c2));
+        let jit = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * (1.0 / det);
+        vol[q] = det * SHAPE_weight_get(0u, q) * THICKNESS;
+        var h = mat3x3<real>(d0, d1, d2) * transpose(jit);
+        if (AXISYMMETRIC) {
+            vol[q] *= TAU * r;
+            rinv[q] = 1.0 / r;
+            h[2][2] = ur / r;
+        }
+        grad[q] = h;
+        gmap[q] = jit;
+        zmap[q] = jit;
+        hz[q] = rinv[q];
+        dil[q] = h[0][0] + h[1][1] + h[2][2];
+        if (USE_GEOMETRIC) {
+            // J - 1 = tr h + tr cof h + det h, without cancellation
+            let cof = mat3x3<real>(cross(h[1], h[2]), cross(h[2], h[0]), cross(h[0], h[1]));
+            dil[q] += cof[0][0] + cof[1][1] + cof[2][2] + dot(h[0], cof[0]);
+            let f = I3 + h;
+            let fit = mat3x3<real>(cross(f[1], f[2]), cross(f[2], f[0]), cross(f[0], f[1])) * (1.0 / (1.0 + dil[q]));
+            zmap[q] = fit * jit;
+            hz[q] = rinv[q] / f[2][2];
+            if (!(dil[q] > -1.0)) { inverted = true; }
+        }
+        volume += vol[q];
+        mean += vol[q] * dil[q];
+    }
+    mean *= 1.0 / volume;
+
+    // average of the spatial gradients over the deformed element
+    var share: array<real, NQP>;
+    var m: array<vec3<real>, NEN>;
+    for (var q = 0u; q < NQP; q++) {
+        share[q] = vol[q] / volume;
+        if (USE_GEOMETRIC) { share[q] *= (1.0 + dil[q]) / (1.0 + mean); }
+        for (var a = 0u; a < NEN; a++) {
+            m[a] += share[q] * (zmap[q] * solid_dshape(q, a));
+            if (AXISYMMETRIC) { m[a].x += share[q] * hz[q] * solid_shape(q, a); }
+        }
+    }
+
+    var wsig: array<mat3x3<real>, NQP>;     // w * stress
+    var amap: array<mat3x3<real>, NQP>;     // disp_map
+    var wc: array<array<real, 36>, NQP>;    // w * tangent
+    var hoop: array<real, NQP>;             // hoop part of g_a over N_a
+    var dt: array<array<real, 6>, NQP>;     // d strain / dt
+    var pres: array<real, NQP>;             // w stress : (d strain / dt)
+    var total = real(0.0);
+    var fint: array<vec3<real>, NEN>;
+    var sig: array<real, 6>;                // integral of the stress
+    var avg: array<real, NAVG1>;            // integrals of history variables
+    for (var q = 0u; q < NQP; q++) {
+        let dvol = vol[q];
+        var c = (mean - dil[q]) / 3.0;
+        var h = grad[q];
+        if (USE_GEOMETRIC) {
+            c = solid_cbrt_minus_one((mean - dil[q]) / (1.0 + dil[q]));
+            h += c * h;
+            gmap[q] = gmap[q] * (1.0 + c);
+            rinv[q] *= 1.0 + c;
+        }
+        h += c * I3;
+
+        var kp = KinematicPoint();
+        var mp = MaterialPoint();
+        solid_point(e, q, h, &kp, &mp);
+        solid_store_state(e, q, &kp, &mp);
+        let w = dvol * kp.vol;
+        wsig[q] = mat3x3<real>(
+            vec3<real>(mp.stress[0], mp.stress[3], mp.stress[5]),
+            vec3<real>(mp.stress[3], mp.stress[1], mp.stress[4]),
+            vec3<real>(mp.stress[5], mp.stress[4], mp.stress[2])) * w;
+        gmap[q] = kp.grad_map * gmap[q];
+        hoop[q] = rinv[q] * kp.grad_map[2][2];
+        amap[q] = kp.disp_map;
+        var d = I3;
+        if (USE_GEOMETRIC) { d = transpose(kp.disp_map) * (I3 + h) * transpose(kp.grad_map); }
+        dt[q] = array<real, 6>(d[0][0], d[1][1], d[2][2],
+            d[1][0] + d[0][1], d[2][1] + d[1][2], d[2][0] + d[0][2]);
+        for (var i = 0u; i < 6u; i++) {
+            pres[q] += w * mp.stress[i] * dt[q][i];
+            sig[i] += dvol * mp.stress[i];
+        }
+        total += pres[q] / 3.0;
+        for (var i = 0u; i < 36u; i++) { wc[q][i] = w * mp.tangent[i]; }
+SOLID_ADD_AVERAGES    }
+
+    // K_ab, whose terms are explained in the module docs of solid.rs; C may be unsymmetric
+    var cb: array<array<vec3<real>, 6>, NQP>;  // w C d strain_b
+    var cd: array<vec3<real>, NQP>;            // what y_a multiplies
+    var fb: array<vec3<real>, NQP>;            // force of the point on node b
+    var yb: array<vec3<real>, NQP>;
+    var sg: array<vec3<real>, NQP>;            // w stress g_b
+    for (var b = 0u; b < NEN; b++) {
+        for (var q = 0u; q < NQP; q++) {
+            let dn = solid_dshape(q, b);
+            let gb = gmap[q] * dn;
+            var z = zmap[q] * dn;
+            sg[q] = wsig[q] * gb;
+            var f = amap[q] * sg[q];
+            var hb = real(0.0);
+            if (AXISYMMETRIC) {
+                z.x += hz[q] * solid_shape(q, b);
+                hb = amap[q][2][2] * hoop[q] * solid_shape(q, b);
+                f.x += hb * wsig[q][2][2];
+            }
+            let y = (m[b] - z) * (real(1.0) / 3.0);
+            yb[q] = y;
+            fb[q] = f;
+            fint[b] += f + pres[q] * y;
+            var sum = vec3<real>(0.0);
+            for (var i = 0u; i < 6u; i++) {
+                let r = 6u * i;
+                let n = vec3<real>(wc[q][r], wc[q][r + 1u], wc[q][r + 2u]);
+                let s = vec3<real>(wc[q][r + 3u], wc[q][r + 4u], wc[q][r + 5u]);
+                var row = amap[q] * (n * gb + s.xxy * gb.yxy + s.zyz * gb.zzx);
+                row.x += n.z * hb;
+                let t = n.x * dt[q][0] + n.y * dt[q][1] + n.z * dt[q][2]
+                      + s.x * dt[q][3] + s.y * dt[q][4] + s.z * dt[q][5];
+                row += t * y;
+                cb[q][i] = row;
+                sum += dt[q][i] * row;
+            }
+            if (USE_GEOMETRIC) { sum += 2.0 * f + (2.0 * pres[q]) * y; }
+            cd[q] = sum;
+        }
+        for (var a = 0u; a < NEN; a++) {
+            var k0 = vec3<real>(0.0);   // ki = row i of K_ab
+            var k1 = vec3<real>(0.0);
+            var k2 = vec3<real>(0.0);
+            for (var q = 0u; q < NQP; q++) {
+                let dn = solid_dshape(q, a);
+                let ga = gmap[q] * dn;
+                let z0 = zmap[q] * dn;
+                var z = z0;
+                var ha = real(0.0);
+                if (AXISYMMETRIC) {
+                    z.x += hz[q] * solid_shape(q, a);
+                    ha = hoop[q] * solid_shape(q, a);
+                }
+                let y = (m[a] - z) * (real(1.0) / 3.0);
+                let r0 = ga.x * cb[q][0] + ga.y * cb[q][3] + ga.z * cb[q][5];
+                let r1 = ga.y * cb[q][1] + ga.x * cb[q][3] + ga.z * cb[q][4];
+                let r2 = ga.z * cb[q][2] + ga.y * cb[q][4] + ga.x * cb[q][5];
+                let am = amap[q];
+                k0 += am[0][0] * r0 + am[1][0] * r1 + am[2][0] * r2 + y.x * cd[q];
+                k1 += am[0][1] * r0 + am[1][1] * r1 + am[2][1] * r2 + y.y * cd[q];
+                k2 += am[0][2] * r0 + am[1][2] * r1 + am[2][2] * r2 + y.z * cd[q];
+                if (AXISYMMETRIC) { k0 += (am[2][2] * ha) * cb[q][2]; }
+                if (USE_GEOMETRIC) {
+                    var f = am * (wsig[q] * ga);
+                    if (AXISYMMETRIC) { f.x += am[2][2] * ha * wsig[q][2][2]; }
+                    let s = dot(ga, sg[q]);
+                    let on_mean = total * share[q];
+                    let on_point = pres[q] / 3.0 - on_mean;
+                    let zb0 = zmap[q] * solid_dshape(q, b);
+                    var zb = zb0;
+                    if (AXISYMMETRIC) { zb.x += hz[q] * solid_shape(q, b); }
+                    k0 += (2.0 * f.x) * yb[q] + (on_mean * z.x) * zb + (on_point * zb0.x) * z0;
+                    k1 += (2.0 * f.y) * yb[q] + (on_mean * z.y) * zb + (on_point * zb0.y) * z0;
+                    k2 += (2.0 * f.z) * yb[q] + (on_mean * z.z) * zb + (on_point * zb0.z) * z0;
+                    k0.x += s;  k1.y += s;  k2.z += s;
+                    if (AXISYMMETRIC) {
+                        let nn = solid_shape(q, a) * solid_shape(q, b);
+                        k0.x += nn * (hoop[q] * hoop[q] * wsig[q][2][2] + on_point * hz[q] * hz[q]);
+                    }
+                }
+            }
+            if (USE_GEOMETRIC) {
+                k0 -= (total * m[a].x) * m[b];
+                k1 -= (total * m[a].y) * m[b];
+                k2 -= (total * m[a].z) * m[b];
+            }
+            for (var k = 0u; k < DIM; k++) {
+                let row = NDOF_PER_NODE * a;
+                let col = NDOF_PER_NODE * b + k;
+                add_k(e, row,      col, k0[k]);
+                add_k(e, row + 1u, col, k1[k]);
+                if (DIM == 3u) { add_k(e, row + 2u, col, k2[k]); }
+            }
+        }
+    }
+    if (inverted) {   // the average would hide it: not finite
+        for (var a = 0u; a < NEN; a++) { fint[a] = vec3<real>(1.0 / max(-volume, real(0.0))); }
+    }
+    for (var a = 0u; a < NEN; a++) {
+        for (var i = 0u; i < DIM; i++) { add_r(e, NDOF_PER_NODE * a + i, fint[a][i]); }
+    }
+    for (var c = 0u; c < 6u; c++) { stress_set(e, c, sig[c] / volume); }
+SOLID_STORE_AVERAGES}
+"#;
+
 fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |m, x| m.max(x.abs()))
 }
@@ -1001,6 +1301,9 @@ pub enum Integration {
     Reduced,
     /// Full integration with incompatible modes, [`Solid::incompatible`].
     Incompatible,
+    /// Full integration with the average volume change, B-bar in small and F-bar in finite
+    /// strain, [`Solid::mean_dilatation`].
+    MeanDilatation,
 }
 
 /// Iterations for the amplitudes of the incompatible modes.
@@ -1166,6 +1469,7 @@ impl Solid {
             Integration::Full => "",
             Integration::Reduced => "r",
             Integration::Incompatible => "i",
+            Integration::MeanDilatation => "b",
         };
         let state = match self.state {
             StressState::PlaneStrain => "",
@@ -1234,13 +1538,31 @@ impl Solid {
         self.rename();
         Ok(self)
     }
-    /// The element with the given integration, [`Solid::reduced`] or
-    /// [`Solid::incompatible`].
+    /// The same element with the average volume change at all points: B-bar in small strain,
+    /// F-bar in finite strain; `q4b_...` instead of `q4_...`. See the [module docs](self).
+    /// Only for Q4 and H8, and not in plane stress. Replaces reduced integration and
+    /// incompatible modes.
+    pub fn mean_dilatation(mut self) -> Result<Self> {
+        if !matches!(self.shape, Shape::Q4 | Shape::H8) {
+            return self.invalid("B-bar and F-bar are only for Q4 and H8");
+        }
+        if self.state == StressState::PlaneStress {
+            return self.invalid("B-bar and F-bar do not apply to plane stress");
+        }
+        self.integration = Integration::MeanDilatation;
+        self.points = tabulate(self.shape, self.shape.quadrature());
+        (self.hourglass, self.mean) = (None, None);
+        self.rename();
+        Ok(self)
+    }
+    /// The element with the given integration, [`Solid::reduced`],
+    /// [`Solid::incompatible`] or [`Solid::mean_dilatation`].
     pub fn with_integration(self, integration: Integration) -> Result<Self> {
         match integration {
             Integration::Full => Ok(self),
             Integration::Reduced => self.reduced(),
             Integration::Incompatible => self.incompatible(),
+            Integration::MeanDilatation => self.mean_dilatation(),
         }
     }
     /// The same element in plane stress; `q4_ps_...` instead of `q4_...`. See the
@@ -1254,10 +1576,13 @@ impl Solid {
         self.with_stress_state(StressState::Axisymmetric)
     }
     /// The element in the given stress state. Fails for 3-D shapes, except with
-    /// the default.
+    /// the default, and for plane stress with mean dilatation.
     pub fn with_stress_state(mut self, state: StressState) -> Result<Self> {
         if self.shape.dim() != 2 && state != StressState::default() {
             return self.invalid("plane stress and axisymmetry need a 2-D shape");
+        }
+        if self.integration == Integration::MeanDilatation && state == StressState::PlaneStress {
+            return self.invalid("B-bar and F-bar do not apply to plane stress");
         }
         self.state = state;
         self.form.plane_stress = state == StressState::PlaneStress;
@@ -1401,6 +1726,9 @@ impl ElementKernel for Solid {
             add_averages += &format!("                avg[{i}] += dvol * mp.state[{var}];\n");
             store_averages += &format!("    {name}_set(e, 0u, avg[{i}] / volume);\n");
         }
+        if self.integration == Integration::MeanDilatation {
+            return self.mean_dilatation_wgsl(thickness, &add_averages, &store_averages);
+        }
         let mut helpers = format!(
             "const NAVG1: u32 = {}u;\nconst MEAN: bool = {mean};\nconst NEN_MEAN: u32 = {}u;\n\
              const INCOMPATIBLE: bool = {modes};\nconst AXISYMMETRIC: bool = {axisymmetric};\n\
@@ -1442,7 +1770,9 @@ impl ElementKernel for Solid {
             size(on),
             if on { nen * nen } else { 1 },
             self.form.wgsl(&self.name, "solid"),
-            WGSL.replace("SOLID_HOURGLASS", hourglass)
+            [DSHAPE_WGSL, WGSL]
+                .concat()
+                .replace("SOLID_HOURGLASS", hourglass)
                 .replace("SOLID_MEAN", mean_wgsl)
                 .replace("SOLID_ADD_AVERAGES", &add_averages)
                 .replace("SOLID_STORE_AVERAGES", &store_averages)
@@ -1500,7 +1830,29 @@ impl CpuElementKernel for Solid {
             avg = vec![0.0; averages.len()];
             let mut g = vec![[0.0; 3]; nt];
             let mut reduced = Vec::new(); // gradients at the reduced points
-            for (q, point) in self.points.iter().enumerate() {
+            let averaged = match self.integration {
+                Integration::MeanDilatation => self.add_mean_dilatation(
+                    data,
+                    e,
+                    (&x, &u),
+                    thickness,
+                    state_old,
+                    &mut state,
+                    out,
+                ),
+                _ => Vec::new(),
+            };
+            for (q, (stress, vol)) in averaged.iter().enumerate() {
+                for c in 0..6 {
+                    sig[c] += vol * stress[c];
+                }
+                for (a, (_, var)) in avg.iter_mut().zip(&averages) {
+                    *a += vol * state[q * ns + first + var];
+                }
+                volume += vol;
+            }
+            // the loop above has done all of them with mean dilatation
+            for (q, point) in self.points.iter().enumerate().skip(averaged.len()) {
                 let (det, weight) = match &mean {
                     Some((mean, volume)) => {
                         g.copy_from_slice(mean);
@@ -1677,6 +2029,285 @@ fn condense(nd: usize, na: usize, n: usize, out: &mut ElementOutput) -> Vec<f64>
     }
     (out.ke, out.re) = (k, r);
     m.iter().map(|row| row[na + nd]).collect()
+}
+
+/// `exp(t) - 1` from `s = J_mean / J - 1`: the root of `(1 + c)^3 = 1 + s`, without
+/// cancellation for small `s`. Newton's method converges from above for every `s > -1`.
+const MAX_ROOT_ITER: usize = 60;
+fn cbrt_minus_one(s: f64) -> f64 {
+    let mut c = s / 3.0;
+    for _ in 0..MAX_ROOT_ITER {
+        let d = (((c + 3.0) * c + 3.0) * c - s) / (3.0 * (1.0 + c) * (1.0 + c));
+        c -= d;
+        if d.abs() <= f64::EPSILON * c.abs() {
+            break;
+        }
+    }
+    c
+}
+
+/// `det(I + h) - 1` without cancellation.
+fn det_minus_one(h: &[[f64; 3]; 3]) -> f64 {
+    let c = cofactor(h);
+    h[0][0] + h[1][1] + h[2][2] + c[0][0] + c[1][1] + c[2][2] + dot(h[0], c[0])
+}
+
+/// What the averages need of an integration point.
+struct DilatationPoint {
+    /// `dN_a/dX`
+    g: Vec<[f64; 3]>,
+    /// `n_a = N_a / r` if axisymmetric, else empty.
+    hoop: Vec<f64>,
+    vol: f64,
+    h: [[f64; 3]; 3],
+    /// Spatial gradients in the plane or space, without the hoop part.
+    z: Vec<[f64; 3]>,
+    /// Hoop part, `n_a / F_zz`.
+    zh: Vec<f64>,
+    /// `div u` or `J - 1`.
+    dilatation: f64,
+}
+
+impl DilatationPoint {
+    /// `z_a` with the hoop part.
+    fn gradient(&self, a: usize) -> [f64; 3] {
+        let z = self.z[a];
+        [z[0] + self.zh.get(a).unwrap_or(&0.0), z[1], z[2]]
+    }
+}
+
+impl Solid {
+    /// Force, stiffness, stress and history of element `e` with the nodes `x`, `u`. Returns
+    /// the stress of every integration point and its volume.
+    #[allow(clippy::too_many_arguments)]
+    fn add_mean_dilatation(
+        &self,
+        data: &GlobalData,
+        e: usize,
+        (x, u): (&[[f64; 3]], &[[f64; 3]]),
+        thickness: f64,
+        state_old: &[f64],
+        state: &mut Vec<f64>,
+        out: &mut ElementOutput,
+    ) -> Vec<([f64; 6], f64)> {
+        let (dim, nen) = (self.shape.dim(), x.len());
+        let (nd, ns) = (nen * dim, self.form.num_state());
+        // the kinematics of finite strain are those with a geometric stiffness
+        let finite = self.form.kin.terms().geometric;
+
+        let points: Vec<DilatationPoint> = (self.points.iter())
+            .map(|p| {
+                let mut g = vec![[0.0; 3]; nen];
+                let mut vol = gradients(dim, x, &p.dn, &mut g) * p.weight * thickness;
+                let mut h = mat3(|i, j| (0..nen).map(|a| u[a][i] * g[a][j]).sum());
+                let mut hoop = Vec::new();
+                if self.is_axisymmetric() {
+                    let r = radius(&p.n, x);
+                    vol *= TAU * r;
+                    hoop.extend(p.n.iter().map(|n| n / r));
+                    h[2][2] = hoop.iter().zip(u).map(|(n, u)| n * u[0]).sum();
+                }
+                let (mut z, mut zh) = (g.clone(), hoop.clone());
+                let mut dilatation = h[0][0] + h[1][1] + h[2][2];
+                if finite {
+                    dilatation = det_minus_one(&h);
+                    let f = mat3(|i, j| h[i][j] + IDENTITY[i][j]);
+                    let fit = cofactor(&f).map(|r| r.map(|v| v / (1.0 + dilatation)));
+                    z.iter_mut().for_each(|z| *z = mat_vec(&fit, *z));
+                    zh.iter_mut().for_each(|n| *n /= f[2][2]);
+                }
+                DilatationPoint {
+                    g,
+                    hoop,
+                    vol,
+                    h,
+                    z,
+                    zh,
+                    dilatation,
+                }
+            })
+            .collect();
+
+        // averages over the undeformed element, and of the gradients over the deformed one
+        let volume: f64 = points.iter().map(|p| p.vol).sum();
+        let mean = points.iter().map(|p| p.vol * p.dilatation).sum::<f64>() / volume;
+        let weight = |p: &DilatationPoint| match finite {
+            true => p.vol * (1.0 + p.dilatation) / (volume * (1.0 + mean)),
+            false => p.vol / volume,
+        };
+        let m: Vec<[f64; 3]> = (0..nen)
+            .map(|a| [0, 1, 2].map(|i| points.iter().map(|p| weight(p) * p.gradient(a)[i]).sum()))
+            .collect();
+        // the average would hide an inverted point
+        let inverted = finite && !points.iter().all(|p| p.dilatation > -1.0);
+
+        let mut stresses = Vec::with_capacity(points.len());
+        let mut pressures = Vec::with_capacity(points.len());
+        for (q, pt) in points.iter().enumerate() {
+            let c = match finite {
+                true => cbrt_minus_one((mean - pt.dilatation) / (1.0 + pt.dilatation)),
+                false => (mean - pt.dilatation) / 3.0,
+            };
+            let scale = if finite { 1.0 + c } else { 1.0 };
+            let h = mat3(|i, j| {
+                let more = if finite { c * pt.h[i][j] } else { 0.0 };
+                pt.h[i][j] + more + c * IDENTITY[i][j]
+            });
+            let old = &state_old[q * ns..(q + 1) * ns];
+            let (kp, mp) = self.form.evaluate(&self.name, data, (e, q), h, old);
+            state.extend_from_slice(&kp.state);
+            state.extend_from_slice(&mp.state);
+            assert_eq!(state.len(), (q + 1) * ns, "{}: state resized", self.name);
+
+            let (a_map, p_map, w) = (&kp.disp_map, &kp.grad_map, pt.vol * kp.vol);
+            let d = match finite {
+                true => {
+                    let f = mat3(|i, j| h[i][j] + IDENTITY[i][j]);
+                    voigt_strain(&mul(&mul(&transpose(a_map), &f), &transpose(p_map)))
+                }
+                false => voigt_strain(&IDENTITY),
+            };
+            // stress : D, as D has engineering shear
+            let p = w * (0..6).map(|i| mp.stress[i] * d[i]).sum::<f64>();
+            let ws = mat3(|i, j| w * mp.stress[VOIGT[i][j]]);
+            let y: Vec<[f64; 3]> = (0..nen)
+                .map(|a| {
+                    let z = pt.gradient(a);
+                    [0, 1, 2].map(|i| (m[a][i] - z[i]) / 3.0)
+                })
+                .collect();
+            let g: Vec<[f64; 3]> = (pt.g.iter())
+                .map(|g| mat_vec(p_map, *g).map(|v| scale * v))
+                .collect();
+            let hoop = |a: usize| scale * p_map[2][2] * pt.hoop.get(a).unwrap_or(&0.0);
+
+            // force without the part of y, and strain[i][k] for a unit displacement k
+            let f: Vec<[f64; 3]> = (0..nen)
+                .map(|a| {
+                    let mut f = mat_vec(a_map, mat_vec(&ws, g[a]));
+                    f[0] += a_map[2][2] * hoop(a) * ws[2][2];
+                    f
+                })
+                .collect();
+            let strain: Vec<[[f64; 3]; 6]> = (0..nen)
+                .map(|a| {
+                    let mut s = [[0.0; 3]; 6];
+                    for k in 0..dim {
+                        let mut v = voigt_strain(&mat3(|i, j| a_map[k][i] * g[a][j]));
+                        if k == 0 {
+                            v[2] += a_map[2][2] * hoop(a);
+                        }
+                        for i in 0..6 {
+                            s[i][k] = v[i] + d[i] * y[a][k];
+                        }
+                    }
+                    s
+                })
+                .collect();
+            for a in 0..nen {
+                for i in 0..dim {
+                    out.re[dim * a + i] += f[a][i] + p * y[a][i];
+                }
+            }
+            for b in 0..nen {
+                let cb: [[f64; 3]; 6] = std::array::from_fn(|i| {
+                    [0, 1, 2].map(|k| {
+                        let c = &mp.tangent[i];
+                        w * (0..6).map(|j| c[j] * strain[b][j][k]).sum::<f64>()
+                    })
+                });
+                let sg = mat_vec(&ws, g[b]);
+                for a in 0..nen {
+                    for i in 0..dim {
+                        for k in 0..dim {
+                            let mut v = (0..6).map(|s| strain[a][s][i] * cb[s][k]).sum::<f64>();
+                            if finite {
+                                v += 2.0 * (y[a][i] * f[b][k] + f[a][i] * y[b][k])
+                                    + 2.0 * p * y[a][i] * y[b][k];
+                                if i == k {
+                                    v += dot(g[a], sg);
+                                }
+                                if i == 0 && k == 0 {
+                                    v += hoop(a) * hoop(b) * ws[2][2];
+                                }
+                            }
+                            out.ke[(dim * a + i) * nd + dim * b + k] += v;
+                        }
+                    }
+                }
+            }
+            stresses.push((mp.stress, pt.vol));
+            pressures.push(p);
+        }
+
+        if finite {
+            // p d2t = p/3 (mean(z_a z_b^T - T_ab) - m_a m_b^T + T_ab), T_ab = tr(dl_a dl_b)
+            let total: f64 = pressures.iter().sum::<f64>() / 3.0;
+            for (pt, p) in points.iter().zip(&pressures) {
+                let on_mean = total * weight(pt);
+                let on_point = p / 3.0 - on_mean;
+                for a in 0..nen {
+                    for b in 0..nen {
+                        let (za, zb) = (pt.gradient(a), pt.gradient(b));
+                        for i in 0..dim {
+                            for k in 0..dim {
+                                let mut t = pt.z[a][k] * pt.z[b][i];
+                                if i == 0 && k == 0 && !pt.zh.is_empty() {
+                                    t += pt.zh[a] * pt.zh[b];
+                                }
+                                out.ke[(dim * a + i) * nd + dim * b + k] +=
+                                    on_mean * za[i] * zb[k] + on_point * t;
+                            }
+                        }
+                    }
+                }
+            }
+            for a in 0..nen {
+                for b in 0..nen {
+                    for i in 0..dim {
+                        for k in 0..dim {
+                            out.ke[(dim * a + i) * nd + dim * b + k] -= total * m[a][i] * m[b][k];
+                        }
+                    }
+                }
+            }
+        }
+        if inverted {
+            out.re.fill(f64::INFINITY);
+        }
+        stresses
+    }
+
+    /// WGSL twin of [`Solid::add_mean_dilatation`], the whole element.
+    fn mean_dilatation_wgsl(
+        &self,
+        thickness: &str,
+        add_averages: &str,
+        store_averages: &str,
+    ) -> String {
+        let axisymmetric = self.is_axisymmetric();
+        let shape = match axisymmetric {
+            true => format!("{}_shape_get(0u, q * NEN + a)", self.prefix(false)),
+            false => "real(0.0)".into(),
+        };
+        format!(
+            "const NEN: u32 = {}u;\nconst NQP: u32 = {}u;\nconst NAVG1: u32 = {}u;\n\
+             const AXISYMMETRIC: bool = {axisymmetric};\nconst TAU: real = {TAU:?};\n\
+             const MAX_ROOT_ITER: u32 = {MAX_ROOT_ITER}u;\n\
+             {}// ---- element ----\n\
+             fn solid_shape(q: u32, a: u32) -> real {{ return {shape}; }}\n{}",
+            self.shape.num_nodes(),
+            self.points.len(),
+            self.form.law.averages().len().max(1),
+            self.form.wgsl(&self.name, "solid"),
+            [DSHAPE_WGSL, MEAN_DILATATION_WGSL]
+                .concat()
+                .replace("SOLID_ADD_AVERAGES", add_averages)
+                .replace("SOLID_STORE_AVERAGES", store_averages)
+                .replace("SHAPE", &self.prefix(false))
+                .replace("THICKNESS", thickness),
+        )
+    }
 }
 
 /// Accepts the current history: `state_old = state`.

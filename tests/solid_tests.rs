@@ -1,5 +1,6 @@
 //! The `Solid` elements (T3, Q4, Q8, Q9, T4, T10, H8, H20, H27), with full and
-//! reduced integration and incompatible modes, at element level. Plane stress
+//! reduced integration, incompatible modes and mean dilatation (B-bar and F-bar), at element
+//! level. Plane stress
 //! and axisymmetry are in `stress_state_tests.rs`.
 //! Comparisons with CalculiX are in `inp_model_tests.rs`.
 
@@ -49,6 +50,7 @@ const REDUCED: [Shape; 5] = [Shape::Q8, Shape::Q9, Shape::T10, Shape::H20, Shape
 const FULL: Integration = Integration::Full;
 const RED: Integration = Integration::Reduced;
 const INC: Integration = Integration::Incompatible;
+const BAR: Integration = Integration::MeanDilatation;
 fn full(s: Shape) -> Kind {
     Kind(s, FULL)
 }
@@ -56,6 +58,7 @@ fn kinds() -> Vec<Kind> {
     let mut k = Shape::ALL.map(full).to_vec();
     k.extend(REDUCED.map(|s| Kind(s, RED)));
     k.extend([Shape::Q4, Shape::H8].map(|s| Kind(s, INC)));
+    k.extend([Shape::Q4, Shape::H8].map(|s| Kind(s, BAR)));
     k
 }
 fn finish(e: Solid, s: Kind) -> Solid {
@@ -169,7 +172,10 @@ fn names_and_generated_meshes() {
     assert_eq!(neo_ul(Kind(Shape::H8, INC)).name(), "h8i_ul_neo_hooke");
     for s in [Shape::T3, Shape::Q8, Shape::T4, Shape::H20] {
         assert!(Solid::new(s, LinearElastic).incompatible().is_err());
+        assert!(Solid::new(s, LinearElastic).mean_dilatation().is_err());
     }
+    assert_eq!(small(Kind(Shape::Q4, BAR)).name(), "q4b_elastic");
+    assert_eq!(neo_tl(Kind(Shape::H8, BAR)).name(), "h8b_tl_neo_hooke");
     let nodes = |s: Shape| box_mesh(s, [2, 3, 4], [1.0; 3]).0.len() / s.dim();
     assert_eq!(nodes(Shape::T3), 3 * 4);
     assert_eq!(nodes(Shape::Q4), 3 * 4);
@@ -470,6 +476,141 @@ fn integration_of_h8_can_be_changed() {
     let modes = || neo_ul(Kind(Shape::H8, INC));
     assert!(assemble(reduced().incompatible().unwrap()) == assemble(modes()));
     assert!(assemble(modes().reduced().unwrap()) == assemble(reduced()));
+    let bar = || neo_ul(Kind(Shape::H8, BAR));
+    assert!(assemble(reduced().mean_dilatation().unwrap()) == assemble(bar()));
+    assert!(assemble(bar().incompatible().unwrap()) == assemble(modes()));
+}
+
+/// Keeps `tr strain` and `det F` of every point.
+struct Volume;
+impl ConstitutiveLaw for Volume {
+    fn name(&self) -> &str {
+        "volume"
+    }
+    fn accepts(&self, _: StrainMeasure) -> bool {
+        true
+    }
+    fn fields(&self) -> Vec<FieldSpec> {
+        Vec::new()
+    }
+    fn num_state(&self) -> usize {
+        2
+    }
+    fn wgsl(&self) -> String {
+        String::new() // only on the CPU
+    }
+    fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
+        Some(self)
+    }
+}
+impl CpuConstitutiveLaw for Volume {
+    fn evaluate(&self, _: &GlobalData, mp: &mut MaterialPoint) {
+        let f = &mp.def_grad;
+        let minor = |i: usize, j: usize| f[1][i] * f[2][j] - f[1][j] * f[2][i];
+        mp.state[0] = mp.strain[..3].iter().sum();
+        mp.state[1] = f[0][0] * minor(1, 2) - f[0][1] * minor(0, 2) + f[0][2] * minor(0, 1);
+    }
+}
+
+/// B-bar and F-bar: the law sees the change of the volume of the whole element, which is
+/// also that computed from the positions of the nodes.
+#[test]
+fn mean_dilatation_is_that_of_the_element() {
+    for s in [Shape::Q4, Shape::H8] {
+        for finite in [false, true] {
+            let e = match finite {
+                false => Solid::new(s, Volume),
+                true => Solid::with_kinematics(s, UpdatedLagrangian, Volume).unwrap(),
+            };
+            let e = e.mean_dilatation().unwrap();
+            let state = format!("{}_state", e.name());
+            let (mut d, p) = model(2, 0.05, e);
+            // B-bar is linear, so compare it with a small change of the volume
+            let scale = if finite { 1.0 } else { 1e-7 };
+            deform(&mut d, &STRETCH, scale, 0.03 * scale);
+            cpu::assemble(&mut d, &p).unwrap();
+            let u = &d.field(names::DISPLACEMENT).unwrap().data;
+            for e in 0..d.num_elements() {
+                let volume = |t: f64| -> f64 {
+                    let x: Vec<[f64; 3]> = (d.element_nodes(e).iter())
+                        .map(|&n| {
+                            [0, 1, 2].map(|c| match c < s.dim() {
+                                true => {
+                                    let i = n as usize * s.dim() + c;
+                                    d.coords().data[i] + t * u[i]
+                                }
+                                false => 0.0,
+                            })
+                        })
+                        .collect();
+                    (s.quadrature().iter())
+                        .map(|(xi, w)| {
+                            let dn = s.eval(*xi).1;
+                            let mut j = [[0.0; 3]; 3];
+                            for i in 0..s.dim() {
+                                for k in 0..s.dim() {
+                                    j[i][k] = x.iter().zip(&dn).map(|(x, d)| x[i] * d[k]).sum();
+                                }
+                            }
+                            if s.dim() == 2 {
+                                j[2][2] = 1.0;
+                            }
+                            let minor = |a: usize, b: usize| j[1][a] * j[2][b] - j[1][b] * j[2][a];
+                            w * (j[0][0] * minor(1, 2) - j[0][1] * minor(0, 2)
+                                + j[0][2] * minor(0, 1))
+                        })
+                        .sum()
+                };
+                let ratio = volume(1.0) / volume(0.0);
+                for point in d.field(&state).unwrap().entity(e).chunks(2) {
+                    match finite {
+                        true => close(&point[1..], &[ratio], 1e-13, "det F"),
+                        false => close(&point[..1], &[ratio - 1.0], 1e-5, "tr strain"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// F-bar is B-bar if the strain is small.
+#[test]
+fn fbar_becomes_bbar() {
+    for s in [Shape::Q4, Shape::H8].map(|s| Kind(s, BAR)) {
+        let [a, b, c] = [small(s), neo_ul(s), neo_tl(s)].map(|e| {
+            let (mut d, p) = model(2, 0.05, e);
+            deform(&mut d, &STRETCH, 1e-7, 1e-8);
+            let (k, r) = cpu::assemble(&mut d, &p).unwrap();
+            (k.values, r)
+        });
+        for f in [b, c] {
+            close(&f.0, &a.0, 1e-6, "K");
+            close(&f.1, &a.1, 1e-6, "R");
+        }
+    }
+}
+
+/// The average volume can be positive although a point is inverted.
+#[test]
+fn inverted_point_is_not_finite_with_fbar() {
+    let on_gpu = GpuContext::new().ok();
+    if on_gpu.is_none() {
+        eprintln!("skipping GPU test: no adapter");
+    }
+    for element in [neo_ul as fn(Kind) -> Solid, neo_tl] {
+        let (mut d, p) = model(1, 0.0, element(Kind(Shape::Q4, BAR)));
+        // the last corner is pushed through the diagonal
+        let u = &mut d.field_mut(names::DISPLACEMENT).unwrap().data;
+        (u[6], u[7]) = (-0.9, -0.9);
+        let (_, r) = cpu::assemble(&mut d, &p).unwrap();
+        assert!(r.iter().any(|v| !v.is_finite()));
+        if let Some(ctx) = &on_gpu {
+            let asm = GpuAssembler::new(ctx, &d, &p).unwrap();
+            asm.assemble();
+            let r = asm.download_residual().unwrap();
+            assert!(r.iter().any(|v| !v.is_finite()));
+        }
+    }
 }
 
 /// Stress grows with a history variable that counts committed steps.
@@ -668,6 +809,7 @@ fn cantilever_with_amg() {
         let expected = match *s {
             Shape::T4 => 0.3..0.95,
             Shape::H8 if s.1 == FULL => 0.8..0.95,
+            Shape::H8 if s.1 == BAR => 0.96..0.98,
             _ => 0.98..1.011,
         };
         assert!(expected.contains(&ratio), "{s:?}: {ratio}");

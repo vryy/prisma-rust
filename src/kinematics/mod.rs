@@ -36,8 +36,10 @@
 //! history (`num_state()`), which is committed together with the law's; see
 //! [`crate::constitutive`]. Its strain can then be an increment.
 //!
-//! The interface is local to one quadrature point, so formulations that
-//! average over the element (B-bar, F-bar) do not fit it.
+//! The interface is local to one quadrature point. B-bar and F-bar average over
+//! the element, so they are an option of the element and work with any kinematics: it
+//! changes the `grad_u` that the kinematics gets. See
+//! [`Solid::mean_dilatation`](crate::elements::Solid::mean_dilatation).
 //!
 //! # WGSL
 //!

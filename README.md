@@ -153,12 +153,12 @@ The version in `examples/cantilever.rs` (used with `--load weight`) works for ev
 |---|---|---|---|---|---|
 | `Hex8` | 8 | 2×2×2, or 1 with [hourglass control](#reduced-integration) | trilinear hexahedron | `C3D8`, `C3D8R` | `hex8_elastic`, `hex8r_elastic` |
 | `Shape::T3` | 3 | 1 | linear triangle | `CPE3` | `t3_elastic` |
-| `Shape::Q4` | 4 | 2×2, also with [incompatible modes](#incompatible-modes) | bilinear quadrilateral | `CPE4`, `CPE4I` | `q4_elastic`, `q4i_elastic` |
+| `Shape::Q4` | 4 | 2×2, also with [incompatible modes](#incompatible-modes) or [B-bar/F-bar](#b-bar-and-f-bar) | bilinear quadrilateral | `CPE4`, `CPE4I` | `q4_elastic`, `q4i_elastic`, `q4b_elastic` |
 | `Shape::Q8` | 8 | 3×3 | serendipity quadrilateral | `CPE8`, `CPE8R` | `q8_elastic` |
 | `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9`, `CPE9R` in input files) | `q9_elastic` |
 | `Shape::T4` | 4 | 1 | linear tetrahedron | `C3D4` | `t4_elastic` |
 | `Shape::T10` | 10 | 4 | quadratic tetrahedron | `C3D10` | `t10_elastic` |
-| `Shape::H8` | 8 | 2×2×2, also with [incompatible modes](#incompatible-modes) | trilinear hexahedron; `Hex8` is a short form of it | `C3D8I` | `hex8_elastic`, `h8i_elastic` |
+| `Shape::H8` | 8 | 2×2×2, also with [incompatible modes](#incompatible-modes) or [B-bar/F-bar](#b-bar-and-f-bar) | trilinear hexahedron; `Hex8` is a short form of it | `C3D8I` | `hex8_elastic`, `h8i_elastic`, `h8b_elastic` |
 | `Shape::H20` | 20 | 3×3×3 | serendipity hexahedron | `C3D20` | `h20_elastic` |
 | `Shape::H27` | 27 | 3×3×3 | triquadratic hexahedron | `C3D27` | `h27_elastic` |
 
@@ -182,7 +182,7 @@ plugins.add(SolidPlugin::with_kinematics(Shape::T10, UpdatedLagrangian, NeoHooke
 
 ### Plane stress and axisymmetry
 
-Every 2-D element, with any integration, exists in three versions. They differ in the out-of-plane displacement gradient `h_zz`, so every kinematics and law works in all of them unchanged:
+Every 2-D element, with any integration, exists in three versions (B-bar and F-bar not in plane stress). They differ in the out-of-plane displacement gradient `h_zz`, so every kinematics and law works in all of them unchanged:
 
 ```rust
 plugins.add(SolidPlugin::new(Shape::Q8, LinearElastic))?;                                            // plane strain, "q8_elastic"
@@ -213,6 +213,23 @@ plugins.add(SolidPlugin::from(Solid::new(Shape::Q4, LinearElastic).incompatible(
 * **Condensed.** The amplitudes are solved for within the element, always from zero. Nothing is stored, and `R` and `K` depend on the nodal displacement only.
 * **Accuracy.** A 16×2×2 cantilever reaches 0.98 × beam theory, against 0.87 for the plain hexahedron; with ν = 0.4999 and 32×4×4 elements 0.91 against 0.30. On rectangular meshes pure bending is exact. The gain shrinks with distortion.
 * **Strong compression** can trigger hourglass patterns that are not physical, a known weakness of these elements.
+
+### B-bar and F-bar
+
+`Solid::mean_dilatation()` cures Q4 and H8 of volumetric locking, near incompressibility and in plastic flow. All points of an element get its average volume change, and keep their own change of shape. In small strain this is the B-bar method, in finite strain F-bar, with any kinematics and law:
+
+```rust
+plugins.add(SolidPlugin::from(Solid::new(Shape::H8, LinearElastic).mean_dilatation()?))?;          // B-bar, "h8b_elastic"
+let e = Solid::with_kinematics(Shape::Q4, UpdatedLagrangian, NeoHookean::Spatial)?;
+plugins.add(SolidPlugin::from(e.mean_dilatation()?))?;                                             // F-bar, "q4b_ul_neo_hooke"
+```
+
+* **Formulation:** `ε̄ = ε + ⅓ (mean(div u) − div u) I`, and `F̄ = (J̄ / J)^⅓ F` with `J̄ = v / V`, the volume of the deformed over that of the undeformed element. Forces and `K` are the derivatives of the energy of `F̄`, so `K` stays symmetric if that of the law is, and CG works. The F-bar element of de Souza Neto et al. is a different one: it takes `J` at the centre and has an unsymmetric `K`.
+* **Accuracy.** With ν = 0.4999 a 32×4×4 cantilever reaches 0.96 × beam theory, against 0.30 with full integration; with Q4 0.997 against 0.03. `necking --fbar` has the same largest force as the default `q8r`; at 14 mm the force is 23.9 kN, against 22.5 kN with `q8r` and 54.8 kN with `q4`.
+* **No local iteration**, unlike incompatible modes.
+* **Not for** plane stress, which does not lock, or other shapes.
+* **Soil failure:** `strip_footing --bbar` is better than `q4`, but remains less accurate than `q8r` on the same cells: 1.19 × the exact pressure with 4 cells, against 1.33 and 1.03.
+* **In the examples:** `--bbar` with small strain, `--fbar` with `--updated-lagrangian` or `--total-lagrangian`, in `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing`. Input files have no element type for it.
 
 ### Shells
 
@@ -751,7 +768,7 @@ K_ab = Σ w [ A B(g_a)ᵀ C B(g_b) Aᵀ + (g_a·σ g_b) I ]
 
 * **Matching law.** Each kinematics declares its `StrainMeasure`, and a law lists the ones it is written for in `accepts()` (default: small strain only). A mismatch is an error when the element is built. Laws also receive the deformation gradient, `(*mp).def_grad`.
 * **Incremental formulations**, for rate-form laws, are not built in. They keep the last converged `grad_u` in the kinematics' own history (`num_state()`), committed together with the law's. `tests/kinematics_tests.rs` has a working example.
-* **Not covered:** formulations that average over the element, such as B-bar and F-bar. Expect volumetric locking near incompressibility.
+* **Volumetric locking** near incompressibility is a matter of the element, not of the kinematics: see [B-bar and F-bar](#b-bar-and-f-bar), which work with all of them.
 
 ### Finite strain
 
@@ -774,7 +791,7 @@ plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;               
 
 `K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
 
-The examples with finite strain (`cantilever`, `necking`, `upsetting`, `ironing`, `self_contact`, `overload_stop`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`.
+The examples with finite strain (`cantilever`, `necking`, `upsetting`, `ironing`, `self_contact`, `overload_stop`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`. `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing` also take `--fbar` with them, and `--bbar` with `--small-strain`; the others have incompatible modes, quadratic elements or shells.
 
 #### Notes
 
@@ -1210,12 +1227,12 @@ cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever -- --total-lagrangian  # finite strain, or --updated-lagrangian; the same here, because it hardly bends
-cargo run --release --example cantilever -- --load tip --updated-lagrangian  # large bending of a soft beam, Newton with adaptive load steps and AMG-PCG on the GPU (or --total-lagrangian, --small-strain; --cpu-solve, --no-line-search, --one-step)
-cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
+cargo run --release --example cantilever -- --load tip --updated-lagrangian  # large bending of a soft beam, Newton with adaptive load steps and AMG-PCG on the GPU (or --total-lagrangian, --small-strain; --fbar, or --bbar with small strain; --cpu-solve, --no-line-search, --one-step)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --no-coalescence, --no-voids, --amg)
-cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--updated-lagrangian, --total-lagrangian or --small-strain, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
-cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --rough, --amg, --inp, --out, --f32, --cpu)
+cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
+cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --inp, --out, --f32, --cpu)
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
 cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32, --cpu)
 cargo run --release --example strip_footing -- --hardening-soil  # the same on hardening soil with initial stress (instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio, --surcharge, --weight, --ocr)
@@ -1234,7 +1251,7 @@ cargo run --release --example hertz_contact        # cylinder on a block, mortar
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, --shape, or --shape-die and --shape-slab, ...)
 cargo run --release --example self_contact         # a long beam rolls up into a spiral until its turns lie on each other (--friction, --unwind, --turns, --length, --steps, --creep, --line-search, --swap, --log, --total-lagrangian, 2 for a finer mesh, --cpu)
 cargo run --release --example overload_stop        # an arm bends until it touches the block it belongs to, compared with the theory of beams (--force, --steps, --friction, --swap, --total-lagrangian or --small-strain, 2 for a finer mesh, --cpu)
-cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --press, --slide, --steps 7 10, --shape, or --shape-die and --shape-slab, --cpu)
+cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --press, --slide, --steps 7 10, --shape, or --shape-die and --shape-slab, --cpu)
 cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --shape t3, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
 cargo run --release --example shell -- --problem hemisphere --total-lagrangian  # finite strain, 16x16 (--updated-lagrangian, --yield and --hardening for plasticity, --load, --step, --minres)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above, also --total-lagrangian and --yield)
@@ -1596,6 +1613,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | T3, Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE3`, `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
 | Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
+| B-bar and F-bar (same files) | patch test on distorted meshes, no spurious modes, little locking at ν = 0.4999; the law sees the volume change of the element; F-bar becomes B-bar at small strain; total and updated Lagrangian agree; K matches finite differences of R, also in plastic flow; GPU matches CPU |
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (T3, Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
 | Embedded crack in T3, Q4, T4, H8 (`tests/embedded_crack_tests.rs`) | without a crack equal to the elastic element; separation under uniform stress exact on distorted meshes, mode I and mixed mode, loading and unloading; the traction balances the stress; Q4 and H8 open like a hinge without stress; an H8 slab with ν = 0 equals Q4 in plane stress; K, unsymmetric, matches finite differences of R; GPU matches CPU (1e-3 in f32, 1e-9 in f64) |
 | Reissner–Mindlin shell (`tests/shell_tests.rs`) | patch tests for membrane, bending and transverse shear on distorted meshes in an inclined plane; exactly 6 modes without energy; no force under rigid motion of a curved, warped mesh; clamped plate within 0.3 % of Kirchhoff for thickness / length from 1e-2 to 1e-4 on the same mesh, and of the shear-flexible solution for 0.1 within 1 %; pinched cylinder 0.988 of the reference on 32×32; GPU matches CPU (1e-6 in f32, 1e-15 in f64) |
@@ -1643,4 +1661,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) take these materials, in plane stress, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) take these materials, in plane stress, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration, incompatible modes, B-bar and F-bar, and kinematic hardening.

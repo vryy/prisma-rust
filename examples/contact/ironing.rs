@@ -31,6 +31,7 @@
 //!
 //! Run: `cargo run --release --example ironing [refinement] [--die <material>]
 //! [--block <material>] [--updated-lagrangian | --total-lagrangian | --small-strain]
+//! [--fbar | --bbar]
 //! [--friction <mu>]
 //! [--press <distance>] [--slide <distance>] [--steps <pressing> <sliding>]
 //! [--speed <speed>] [--shape <element>] [--shape-die <element>] [--shape-slab <element>]
@@ -128,6 +129,10 @@
 //! That is only right for a small `--press`: with the default one the die turns and the slab
 //! is squeezed much too far for it.
 //!
+//! `--fbar`, or `--bbar` with `--small-strain`, gives all points of an `h8` or `q4` of the slab
+//! the average volume change of the element, so that it is not too stiff in plastic flow. The
+//! slab then has no other choice, and `h8` as the default. The die is not affected.
+//!
 //! # What to expect
 //!
 //! * **Without friction and plastic flow** the way there and back is the same, and the slab
@@ -188,10 +193,14 @@ enum Element {
     H8,
     H8Reduced,
     H8Incompatible,
+    /// `h8` with `--bbar` or `--fbar`
+    H8MeanDilatation,
     T4,
     T3,
     Q4,
     Q4Incompatible,
+    /// `q4` with `--bbar` or `--fbar`
+    Q4MeanDilatation,
 }
 
 impl Element {
@@ -211,8 +220,15 @@ impl Element {
         let flat = dims.contains(&Some(2));
         let slab = match args.slab.plastic() {
             _ if flat => Self::Q4,
-            true => Self::H8Reduced,
-            false => Self::H8,
+            true if !args.mean_dilatation => Self::H8Reduced,
+            _ => Self::H8,
+        };
+        let slab = given[0].unwrap_or(slab);
+        let slab = match (args.mean_dilatation, slab) {
+            (false, _) => slab,
+            (true, Self::H8) => Self::H8MeanDilatation,
+            (true, Self::Q4) => Self::Q4MeanDilatation,
+            _ => return Err("--bbar and --fbar need a slab of h8 or q4".into()),
         };
         let die = match (flat, args.die.plastic()) {
             (true, true) => Self::Q4, // there is no reduced one
@@ -220,7 +236,7 @@ impl Element {
             (false, true) => Self::H8Reduced,
             (false, false) => Self::H8Incompatible,
         };
-        Ok([given[0].unwrap_or(slab), given[1].unwrap_or(die)])
+        Ok([slab, given[1].unwrap_or(die)])
     }
     fn parse(option: &str, name: &str) -> std::result::Result<Self, String> {
         Ok(match name.to_lowercase().as_str() {
@@ -242,8 +258,8 @@ impl Element {
         match self {
             Self::T4 => Shape::T4,
             Self::T3 => Shape::T3,
-            Self::Q4 | Self::Q4Incompatible => Shape::Q4,
-            Self::H8 | Self::H8Reduced | Self::H8Incompatible => Shape::H8,
+            Self::Q4 | Self::Q4Incompatible | Self::Q4MeanDilatation => Shape::Q4,
+            Self::H8 | Self::H8Reduced | Self::H8Incompatible | Self::H8MeanDilatation => Shape::H8,
         }
     }
     fn is_incompatible(self) -> bool {
@@ -253,6 +269,7 @@ impl Element {
         let solid = material.element(self.shape(), strain)?;
         match self {
             Self::H8Reduced => solid.reduced(),
+            Self::H8MeanDilatation | Self::Q4MeanDilatation => solid.mean_dilatation(),
             _ if self.is_incompatible() => solid.incompatible(),
             _ => Ok(solid),
         }
@@ -263,6 +280,8 @@ struct Args {
     refinement: f64,
     /// Those not given depend on the material.
     shapes: PerBody<Element>,
+    /// `--bbar` or `--fbar`, for the slab.
+    mean_dilatation: bool,
     die: Material,
     slab: Material,
     strain: Strain,
@@ -282,6 +301,7 @@ fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         refinement: 1.0,
         shapes: PerBody::new(),
+        mean_dilatation: false,
         die: Material::linear(DIE_E),
         slab: Material::linear(SLAB_E),
         strain: Strain::from_args(&[Strain::Updated, Strain::Total, Strain::Small])
@@ -326,6 +346,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--die" => a.die = Material::parse(&value()?, DIE_E)?,
             "--block" | "--slab" => a.slab = Material::parse(&value()?, SLAB_E)?,
             flag if Strain::FLAGS.contains(&flag) => {} // read above
+            flag if Strain::MEAN_DILATATION_FLAGS.contains(&flag) => {}
             "--speed" => a.speed = number(value()?)?,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
@@ -333,6 +354,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             _ => a.refinement = number(arg)?,
         }
     }
+    a.mean_dilatation = a.strain.mean_dilatation().map_err(|e| e.to_string())?;
     if a.press > 0.6 * SLAB_SIZE[2] {
         return Err(format!("--press: at most {}", 0.6 * SLAB_SIZE[2]));
     }

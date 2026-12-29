@@ -32,6 +32,9 @@
 //! also with small increments: they solve for their modes from zero every time, which
 //! no longer converges where the strain concentrates.
 //!
+//! `--fbar`, or `--bbar` with `--small-strain`, cures `q4` (then the default) and `hex8` of
+//! being too stiff in plastic flow: all points get the average volume change of the element.
+//!
 //! Finite strain is the default, as `--updated-lagrangian`. `--total-lagrangian` gives the
 //! same results, but the output `stress` is then the second Piola-Kirchhoff stress, so
 //! `von_mises` is left out.
@@ -93,7 +96,7 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
+//! `cargo run --release --example necking -- [cells] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu]`
 //! and the options of the materials.
 //!
 //! `cells` along the radius, four times as many along half the length. The default is 5,
@@ -217,6 +220,7 @@ fn arguments() -> Result<(Material, Option<usize>)> {
     let mut values = vec!["--shape", "--elongation", "--steps", "--inp"];
     let mut flags = vec!["--mises", "--johnson-cook", "--gtn", "--f32", "--cpu"];
     flags.extend(Strain::FLAGS);
+    flags.extend(Strain::MEAN_DILATATION_FLAGS);
     match material {
         Material::Mises => flags.push("--no-line-search"),
         Material::JohnsonCook => {
@@ -396,6 +400,10 @@ fn model(
     [elongation, rate]: [f64; 2],
     steps: usize,
 ) -> Result<Model> {
+    if shape.strain.mean_dilatation()? {
+        let m = "--inp: input files have no elements for --bbar and --fbar";
+        return Err(Error::Input(m.into()));
+    }
     let johnson_cook = material == Material::JohnsonCook;
     if johnson_cook && !flag("--isothermal") {
         let m = "--inp: input files have no heating; add --isothermal";

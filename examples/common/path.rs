@@ -36,6 +36,14 @@ impl Args {
     /// returns false if it does not know it. Ends the program for wrong arguments.
     pub fn parse(shapes: &[Shape], mut extra: impl FnMut(&str, f64) -> bool) -> Self {
         let strain = Strain::from_args(&[Strain::Total, Strain::Updated]);
+        let strain = strain.and_then(|s| match s.mean_dilatation()? {
+            true => Err(Error::Input(
+                "--fbar is for q4 in plane strain and hex8; this example has quadratic \
+                 elements, plane stress or shells, which do not need it"
+                    .into(),
+            )),
+            false => Ok(s),
+        });
         let mut s = Self {
             cells: 0,
             shape: shapes[0],

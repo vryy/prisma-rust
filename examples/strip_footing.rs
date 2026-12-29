@@ -160,6 +160,7 @@
 //! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60; with pore water 40, 80; hardening soil 200, 100 |
 //! | `--unload` | unload to a fifth of the pressure at half the settlement, then go on | |
 //! | `--small-strain`, `--updated-lagrangian`, `--total-lagrangian` | the last two are for large deformation, `NLGEOM` in Abaqus, and give the same pressure; `stress` is the Cauchy or the second Piola-Kirchhoff stress | small strain |
+//! | `--bbar`, `--fbar` | with small and with finite strain: average the volume change over the element, for `--shape` `q4` (then the default) and `h8` | |
 //! | `--shape <name>` | shape functions, see below | `q8r` |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
@@ -170,7 +171,8 @@
 //! `--shape` is `t3`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
 //! one cell without strain across it, which is the same problem. Append `r` for reduced
 //! integration (not `t3`, `q4`, `t4`). `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
-//! linear elements are too stiff by far. Incompatible modes do not work with these laws.
+//! linear elements are too stiff by far, with `--bbar` or `--fbar` less so. Incompatible modes
+//! do not work with these laws.
 //!
 //! Newton's method takes full steps, and if that fails starts again with line search. `K`
 //! is unsymmetric, so the linear systems are solved with GMRES on the CPU, preconditioned
@@ -464,7 +466,10 @@ fn arguments() -> Result<(bool, usize)> {
                 return bad(format!("{a} is an option of {other}"));
             }
             args.next();
-        } else if !flags.contains(&a) && !Strain::FLAGS.contains(&a) {
+        } else if !flags.contains(&a)
+            && !Strain::FLAGS.contains(&a)
+            && !Strain::MEAN_DILATATION_FLAGS.contains(&a)
+        {
             match a.parse() {
                 Ok(n) if n > 0 && cells.is_none() => cells = Some(n),
                 _ => return bad(format!("unknown argument '{a}'")),
@@ -487,8 +492,9 @@ fn option(name: &str, default: f64) -> Result<f64> {
 }
 fn element(soil: &Soil, strain: Strain) -> Result<(Solid, Shape)> {
     let mut args = std::env::args().skip_while(|a| a != "--shape");
+    let mean = strain.mean_dilatation()?;
     let name = match args.next() {
-        None => "q8r".to_string(),
+        None => if mean { "q4" } else { "q8r" }.to_string(),
         Some(_) => args.next().unwrap_or_default().to_lowercase(),
     };
     let base = name.trim_end_matches('r');
@@ -506,6 +512,8 @@ fn element(soil: &Soil, strain: Strain) -> Result<(Solid, Shape)> {
     };
     let e = soil.solid(shape, strain)?;
     let e = match &name[base.len()..] {
+        "" if mean && matches!(shape, Shape::Q4 | Shape::H8) => e.mean_dilatation()?,
+        _ if mean => return Strain::no_mean_dilatation(&name, "q4 or h8"),
         "" => e,
         "r" => e.reduced()?,
         _ => return Err(Error::Input(format!("--shape: unknown element '{name}'"))),
@@ -542,7 +550,12 @@ fn bearing_capacity(tan_phi: f64) -> (f64, f64) {
 
 /// The element for an input file.
 fn element_type(kernel: &str, shape: Shape, soil: &Soil) -> Result<ElementType> {
-    let reduced = kernel.split('_').next().is_some_and(|e| e.ends_with('r'));
+    let ends = |c| kernel.split('_').next().is_some_and(|e| e.ends_with(c));
+    if ends('b') {
+        let e = "--inp: input files have no elements for --bbar and --fbar";
+        return Err(Error::Input(e.into()));
+    }
+    let reduced = ends('r');
     if shape.dim() == 3 && matches!(soil, Soil::Hardening { .. }) {
         let e = "--inp needs a 2-D --shape for hardening soil";
         return Err(Error::Input(e.into()));
