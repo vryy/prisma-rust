@@ -57,6 +57,59 @@ fn close(a: f64, b: f64, tol: f64) {
     assert!((a - b).abs() <= tol * b.abs(), "{a:e} != {b:e}");
 }
 
+/// The stress is there without displacement, on the CPU and the GPU, and soil fails at the
+/// strength that belongs to it.
+#[test]
+fn initial_stress() {
+    let element = Solid::new(Shape::H8, MohrCoulomb);
+    let (mut data, plugins, _) = cube(SOIL);
+    // not in the axes of the model
+    let s = [-30.0, -50.0, -40.0, 10.0, 5.0, -5.0];
+    SOIL.set_initial_stress(&mut data, &element, 0..1, |_| s)
+        .unwrap();
+    let (_, r) = cpu::assemble(&mut data, &plugins).unwrap();
+    assert!(rel_err(&data.field("stress").unwrap().data, &s) < 1e-12);
+    assert!(max_abs(&r) > 1.0);
+    commit(&mut data, &plugins);
+    let p = &data.field("equivalent_plastic_strain").unwrap().data;
+    assert!(max_abs(p) < 1e-15, "{p:?}");
+    if let Ok(ctx) = GpuContext::new() {
+        let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, Precision::F32).unwrap();
+        asm.assemble();
+        assert!(rel_err(&asm.download_residual().unwrap(), &r) < 1e-4);
+    }
+
+    // sheared at constant volume from 100 kPa without dilation: q = M p + 6 c cos / (3 - sin)
+    let start = [-100.0, -100.0, -100.0, 0.0, 0.0, 0.0];
+    let (mut data, plugins, _) = cube(NO_DILATION);
+    (NO_DILATION.set_initial_stress(&mut data, &element, 0..1, |_| start)).unwrap();
+    let x = data.coords().data.clone();
+    let u = &mut data.field_mut(names::DISPLACEMENT).unwrap().data;
+    (u.iter_mut().enumerate()).for_each(|(i, u)| *u = x[i] * if i % 3 == 2 { -0.02 } else { 0.01 });
+    cpu::assemble(&mut data, &plugins).unwrap();
+    let s = data.field("stress").unwrap().entity(0);
+    let (sin, cos) = 30f64.to_radians().sin_cos();
+    close(
+        s[0] - s[2],
+        (6.0 * sin * 100.0 + 60.0 * cos) / (3.0 - sin),
+        1e-10,
+    );
+    close(s[0] + s[1] + s[2], -300.0, 1e-10);
+
+    let mut fails = |s| {
+        SOIL.set_initial_stress(&mut data, &element, 0..1, |_| s)
+            .is_err()
+    };
+    assert!(fails([-10.0, -10.0, -100.0, 0.0, 0.0, 0.0]));
+    assert!(fails([20.0, 20.0, 20.0, 0.0, 0.0, 0.0]));
+    assert!(fails([f64::NAN; 6]));
+    let ul = finite(Shape::H8);
+    assert!(
+        SOIL.set_initial_stress(&mut data, &ul, 0..1, |_| start)
+            .is_err()
+    );
+}
+
 type Variant = fn(Solid) -> Solid;
 
 /// The element for finite strain, for a [`Variant`] to start from.

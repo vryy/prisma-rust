@@ -130,9 +130,10 @@ impl LogStrain {
 /// `pl_exp`, `pl_log` and `pl_pow`.
 pub(super) const MATH_WGSL: &str = r#"
 // log, exp and pow for `real`; the built-in functions have no f64 version
-fn pl_exp(x: real) -> real {
-    if (REAL_EPSILON > 1e-10) { return real(exp(f32(x))); }
-    if (x < -700.0) { return real(0.0); }
+fn pl_exp(value: real) -> real {
+    if (REAL_EPSILON > 1e-10) { return real(exp(f32(value))); }
+    if (value < -700.0) { return real(0.0); }
+    let x = min(value, real(710.0));    // infinite from there; the loop below stays short
     let n = round(f32(x * 1.4426950408889634));
     let r = x - real(n) * 0.6931471805599453;
     var s = real(1.0);

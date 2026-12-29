@@ -1,0 +1,9 @@
+# Loading path for the example triaxial, for --undrained; see drained.csv for the format:
+#   cargo run --release --example triaxial -- --path examples/paths/undrained.csv
+# p is the total pressure. That of the soil follows from the test.
+100, 0
+150, 0, 10          # raises only the pressure of the water
+160, 40, 20         # shear
+150, 0, 20          # unload
+160, 40, 20         # and back
+strain, 10, inf, 50 # shear to failure at constant total p

@@ -1,0 +1,13 @@
+# Loading path for the example triaxial, for --drained:
+#   cargo run --release --example triaxial -- --drained --path examples/paths/drained.csv
+#
+# The first line is the stress at the start. Then each line is a segment:
+#   p_kpa, q_kpa, steps, days                    to this total stress, on a straight line
+#   strain, percent, dq/dp, steps, days          by this axial strain, in this direction
+# Steps are 20 and days 1 if not given; the days count only with --permeability.
+100, 0
+200, 0, 20          # isotropic consolidation
+200, 100, 40        # shear at constant p
+150, 50, 20         # unload
+200, 100, 20        # and back
+strain, 20, 3, 60   # shear to failure at constant cell pressure
