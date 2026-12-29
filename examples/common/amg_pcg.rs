@@ -104,6 +104,14 @@ impl<'a> Solver<'a> {
         }
         self
     }
+    /// The next systems are those of another mesh.
+    #[allow(dead_code)]
+    pub fn new_mesh(&mut self, num_bc: usize) {
+        self.num_bc = num_bc;
+        if let Some(ilu) = &mut self.ilu {
+            ilu.pattern = None;
+        }
+    }
     fn method(&self) -> &'static str {
         if self.gmres { "GMRES" } else { "CG" }
     }
