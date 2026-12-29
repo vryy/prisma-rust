@@ -13,6 +13,7 @@
 //! [`LoadPath`] follows the equilibrium beyond limit points, where the load that a
 //! structure carries falls, with the [arc-length method](crate::arc_length).
 
+use crate::amg::sparse::dot;
 use crate::amg::{Amg, AmgOptions};
 use crate::arc_length::{ArcLength, ArcLengthOptions, PathProblem, PathStep, Solved};
 use crate::cpu;
@@ -24,7 +25,7 @@ use crate::ldl::SparseLdl;
 use crate::memory::{MemSpace, MemoryReport};
 use crate::newton::{self, Criterion, NewtonOptions, NewtonStats, NonlinearProblem};
 use crate::plugin::PluginManager;
-use crate::solver;
+use crate::solver::{self, Equilibration};
 use crate::sparsity::CsrMatrix;
 
 /// Solves `K du = rhs`, with the boundary conditions already applied, and
@@ -48,6 +49,11 @@ pub struct StaticsOptions {
     /// Converged when the last correction is at most this, relative to the
     /// displacement. About 1e-4 for assembly in f32.
     pub tol: f64,
+    /// Also converged when the norm of the forces out of balance is at most this, whatever the
+    /// correction. For soil at failure, where `K` is almost singular and tiny forces go with large
+    /// corrections. An absolute value, so choose it relative to the load; 0, the default, turns
+    /// it off.
+    pub residual_tol: f64,
     /// Linear solves without line search before giving up.
     pub max_iter: usize,
     /// The same with line search, which needs more in large steps.
@@ -63,6 +69,7 @@ impl Default for StaticsOptions {
     fn default() -> Self {
         Self {
             tol: 1e-8,
+            residual_tol: 0.0,
             max_iter: 20,
             max_iter_line_search: 50,
             line_search: LineSearch::WhenNeeded,
@@ -108,7 +115,9 @@ pub fn solve_ilu_gmres(
     Ok(solver::gmres_with(k, rhs, du, &mut ilu, 1e-10, 2000)?.iterations)
 }
 
-/// One load increment. Dead loads in `external_force` and any kinematics and
+/// One load increment, or time step if there is [pore water](crate::elements::pore_water): the
+/// last of `dim + 1` dofs of a node is then its pressure. Such a system is scaled before the
+/// linear solver gets it, and needs one for indefinite matrices. Dead loads in `external_force` and any kinematics and
 /// material; history is not committed.
 pub struct Statics<'a> {
     data: &'a mut GlobalData,
@@ -153,6 +162,10 @@ impl<'a> Statics<'a> {
             asm.upload_field(self.data, names::EXTERNAL_FORCE)?;
         }
         let start = self.data.field(names::DISPLACEMENT)?.data.clone();
+        let x = &self.data.coords().data;
+        let (lo, hi) = (x.iter()).fold((f64::MAX, f64::MIN), |(l, h), &x| (l.min(x), h.max(x)));
+        let dim = self.data.dim;
+        let pressure = (self.data.ndof_per_node == dim + 1).then_some((dim, hi - lo));
         let mut problem = Equilibrium {
             data: self.data,
             plugins: self.plugins,
@@ -160,6 +173,8 @@ impl<'a> Statics<'a> {
             linear_solver: self.linear_solver,
             fixed: self.prescribed.iter().map(|&(d, _)| (d, 0.0)).collect(),
             k: None,
+            pressure,
+            volume_weight: None,
         };
         let mut stats = StaticsStats::default();
         let mut result = Ok(());
@@ -196,6 +211,12 @@ struct Equilibrium<'a> {
     fixed: Vec<(usize, f64)>,
     /// `K` at the last residual, if it was assembled on the CPU.
     k: Option<CsrMatrix>,
+    /// If the last dof of each node is a pore pressure: displacements per node and the size of
+    /// the model.
+    pressure: Option<(usize, f64)>,
+    /// With pore pressure: force per volume, to measure the balance of the water in the same
+    /// unit as the forces.
+    volume_weight: Option<f64>,
 }
 
 impl Equilibrium<'_> {
@@ -226,7 +247,7 @@ impl Equilibrium<'_> {
             first = Some((its, norm));
         }
         let options = NewtonOptions {
-            tol: 0.0,
+            tol: opts.residual_tol,
             dx_tol: opts.tol,
             min_iter: 0,
             max_iter: match search {
@@ -258,10 +279,19 @@ impl Equilibrium<'_> {
             (k, _) => k.expect("assembled with the residual"),
         };
         solver::apply_dirichlet(&mut k, rhs, prescribed);
-        match &mut self.linear_solver {
-            Some(solve) => solve(&k, self.data, rhs, dx),
-            None => Ok(solver::amg_pcg(&k, self.data, rhs, dx, 1e-10, 2000)?.iterations),
+        // forces and volumes of water differ by many orders of magnitude
+        let scaling = self.pressure.map(|_| Equilibration::new(&mut k));
+        if let Some(s) = &scaling {
+            s.apply(rhs);
         }
+        let iterations = match &mut self.linear_solver {
+            Some(solve) => solve(&k, self.data, rhs, dx)?,
+            None => solver::amg_pcg(&k, self.data, rhs, dx, 1e-10, 2000)?.iterations,
+        };
+        if let Some(s) = &scaling {
+            s.apply(dx);
+        }
+        Ok(iterations)
     }
 }
 
@@ -274,6 +304,7 @@ impl NonlinearProblem for Equilibrium<'_> {
             Some(asm) => {
                 asm.upload_field(self.data, names::DISPLACEMENT)?;
                 asm.assemble();
+                self.k = None;
                 asm.download_residual()?
             }
             None => {
@@ -283,8 +314,36 @@ impl NonlinearProblem for Equilibrium<'_> {
             }
         };
         r.copy_from_slice(&values);
+        if let (Some((dim, _)), None) = (self.pressure, self.volume_weight) {
+            if let (None, Some(asm)) = (&self.k, self.gpu) {
+                self.k = Some(asm.download_stiffness()?);
+            }
+            self.volume_weight = self.k.as_ref().map(|k| volume_weight(k, dim));
+        }
         self.fixed.iter().for_each(|&(d, _)| r[d] = 0.0);
         Ok(())
+    }
+    fn norm(&self, r: &[f64]) -> f64 {
+        let (Some((dim, _)), Some(w)) = (self.pressure, self.volume_weight) else {
+            return dot(r, r).sqrt();
+        };
+        let nodes = r.chunks(dim + 1);
+        let sum = nodes.map(|r| dot(&r[..dim], &r[..dim]) + (w * r[dim]).powi(2));
+        sum.sum::<f64>().sqrt()
+    }
+    /// With pore pressure the displacements decide. The equations are linear in the pressure, so
+    /// after a full step only the displacement leaves an error. Its size can be zero in undrained
+    /// soil; steps far below the size of the model are then round-off.
+    fn is_last_step(&self, dx: &[f64], x: &[f64], tol: f64) -> bool {
+        let Some((dim, size)) = self.pressure else {
+            return dot(dx, dx).sqrt() <= tol * dot(x, x).sqrt();
+        };
+        let norm = |v: &[f64]| {
+            let u = v.chunks(dim + 1).flat_map(|v| &v[..dim]);
+            u.map(|v| v * v).sum::<f64>().sqrt()
+        };
+        let nodes = (x.len() / (dim + 1)) as f64;
+        norm(dx) <= tol * norm(x).max(1e-6 * size * nodes.sqrt())
     }
     fn solve_linear(&mut self, rhs: &[f64], dx: &mut [f64]) -> Result<usize> {
         let fixed = std::mem::take(&mut self.fixed);
@@ -292,6 +351,24 @@ impl NonlinearProblem for Equilibrium<'_> {
         self.fixed = fixed;
         result
     }
+}
+
+/// Largest stiffness over the largest coupling of forces and pressure, an area: the force that
+/// goes with a volume.
+fn volume_weight(k: &CsrMatrix, dim: usize) -> f64 {
+    let p = &k.pattern;
+    let (mut stiffness, mut area) = (0.0f64, 0.0f64);
+    for i in (0..k.nrows()).filter(|i| i % (dim + 1) != dim) {
+        for s in p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize {
+            let largest = match p.col_idx[s] as usize % (dim + 1) == dim {
+                true => &mut area,
+                false => &mut stiffness,
+            };
+            *largest = largest.max(k.values[s].abs());
+        }
+    }
+    let w = stiffness / area;
+    if w.is_finite() && w > 0.0 { w } else { 1.0 }
 }
 
 /// Solves `K x_i = rhs_i` for every `i`, with the boundary conditions already applied.

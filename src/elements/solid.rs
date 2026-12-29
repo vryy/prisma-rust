@@ -48,6 +48,12 @@
 //!   the whole circumference, so nodal forces are totals for the ring. All
 //!   radii must be positive or zero. Nodes on the axis need `u_x = 0`.
 //!
+//! # Further dofs
+//!
+//! A node may have more dofs than displacements, which come first. The element leaves
+//! the others alone; they belong to another kernel on the same block, such as
+//! [`PoreWater`](super::PoreWater).
+//!
 //! # Incompatible modes
 //!
 //! Q4 and H8 are too stiff in bending, because their edges stay straight, and
@@ -143,6 +149,9 @@ fn solid_dshape(q: u32, a: u32) -> vec3<real> {
     for (var c = 0u; c < DIM; c++) { d[c] = SHAPE_dshape_get(0u, i + c); }
     return d;
 }
+
+// element dof of displacement i; a node may have more dofs than displacements
+fn solid_dof(i: u32) -> u32 { return i / DIM * NDOF_PER_NODE + i % DIM; }
 
 SOLID_HOURGLASS
 
@@ -399,9 +408,11 @@ SOLID_ADD_AVERAGES                for (var c = 0u; c < 36u; c++) { wc[q][c] = w 
                     continue;
                 }
                 for (var k = 0u; k < DIM; k++) {
-                    add_k(e, DIM * a,      DIM * b + k, k0[k]);
-                    add_k(e, DIM * a + 1u, DIM * b + k, k1[k]);
-                    if (DIM == 3u) { add_k(e, DIM * a + 2u, DIM * b + k, k2[k]); }
+                    let row = NDOF_PER_NODE * a;
+                    let col = NDOF_PER_NODE * b + k;
+                    add_k(e, row,      col, k0[k]);
+                    add_k(e, row + 1u, col, k1[k]);
+                    if (DIM == 3u) { add_k(e, row + 2u, col, k2[k]); }
                 }
             }
         }
@@ -442,7 +453,7 @@ SOLID_ADD_AVERAGES                for (var c = 0u; c < 36u; c++) { wc[q][c] = w 
             for (var j = 0u; j < ND; j++) {
                 var s = real(0.0);
                 for (var m = 0u; m < NA; m++) { s += kua[i % ND_INC][m] * aug[m][(NA + j) % NAUG]; }
-                add_k(e, i, j, -s);
+                add_k(e, solid_dof(i), solid_dof(j), -s);
             }
             for (var m = 0u; m < NA; m++) {
                 fint[i / DIM][i % DIM] -= kua[i % ND_INC][m] * aug[m][NAUG - 1u];
@@ -450,7 +461,7 @@ SOLID_ADD_AVERAGES                for (var c = 0u; c < 36u; c++) { wc[q][c] = w 
         }
     }
     for (var a = 0u; a < NEN; a++) {
-        for (var i = 0u; i < DIM; i++) { add_r(e, DIM * a + i, fint[a][i]); }
+        for (var i = 0u; i < DIM; i++) { add_r(e, NDOF_PER_NODE * a + i, fint[a][i]); }
     }
     for (var c = 0u; c < 6u; c++) { stress_set(e, c, sig[c] / volume); }
 SOLID_STORE_AVERAGES}
@@ -1561,6 +1572,7 @@ impl CpuElementKernel for Solid {
                     out.re.fill(f64::INFINITY); // no solution
                 }
             }
+            spread_dofs(nen, dim, data.ndof_per_node, out);
             let stress = sig.map(|s| s / volume).to_vec();
             out.field_writes.push(("stress".into(), stress));
             for ((name, _), a) in averages.iter().zip(avg) {
@@ -1573,6 +1585,24 @@ impl CpuElementKernel for Solid {
             return;
         }
     }
+}
+
+/// Leave room in the element matrix and residual for further dofs of the nodes, which follow
+/// the `dim` displacements.
+fn spread_dofs(nen: usize, dim: usize, ndof: usize, out: &mut ElementOutput) {
+    if ndof == dim {
+        return;
+    }
+    let (old, new) = (nen * dim, nen * ndof);
+    let at = |i: usize| i / dim * ndof + i % dim;
+    let (mut ke, mut re) = (vec![0.0; new * new], vec![0.0; new]);
+    for i in 0..old {
+        re[at(i)] = out.re[i];
+        for j in 0..old {
+            ke[at(i) * new + at(j)] = out.ke[i * old + j];
+        }
+    }
+    (out.ke, out.re) = (ke, re);
 }
 
 /// Geometry of the incompatible modes; see the [module docs](self).
