@@ -137,7 +137,9 @@ pub mod plugins {
 
 pub use constitutive::{COMMIT_STATE, ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
 pub use data::{ElementBlock, GlobalData, names};
-pub use dynamics::{Dynamics, DynamicsMethod, DynamicsOptions, DynamicsStats, Newmark};
+pub use dynamics::{
+    Dynamics, DynamicsMethod, DynamicsOptions, DynamicsState, DynamicsStats, Newmark,
+};
 pub use error::{Error, Result};
 pub use field::{Field, FieldId, FieldSpec, Location};
 pub use kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};

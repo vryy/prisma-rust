@@ -531,3 +531,59 @@ fn round_off_in_f32_rejects_no_steps() {
         largest(&error) / largest(&cpu)
     );
 }
+
+/// The stress that a monitor gets belongs to the displacement of the same step.
+#[test]
+fn results_of_each_step_are_up_to_date() {
+    use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+    let ctx = match GpuContext::new() {
+        Ok(ctx) => ctx,
+        Err(e) => return eprintln!("skipping GPU test: {e}"),
+    };
+    let mut model = io::abaqus::parse(DECK).unwrap().build().unwrap();
+    Dynamics::register_fields(&mut model.data).unwrap();
+    let asm =
+        GpuAssembler::with_precision(&ctx, &model.data, &model.plugins, Precision::F32).unwrap();
+    for method in [DynamicsMethod::Implicit, DynamicsMethod::Explicit] {
+        for gpu in [None, Some(&asm)] {
+            let mut data = model.data.clone();
+            let mut dynamics =
+                Dynamics::new(&mut data, &model.plugins, &model.mass, &model.prescribed).unwrap();
+            if let Some(gpu) = gpu {
+                dynamics = dynamics.gpu(gpu);
+            }
+            let options = DynamicsOptions {
+                method,
+                increments: equal_steps(1e-3, 10),
+                newton: NewtonOptions {
+                    tol: 1e-4,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut last = 0.0;
+            dynamics
+                .solve_with_state(&options, |state| {
+                    let time = state.stats.time;
+                    assert!(state.results(&["no such field"]).is_err());
+                    let data = state.results(&["stress", "von_mises"])?;
+                    assert_eq!(data.field("time")?.data, [time]);
+                    let load: f64 = data.field(names::EXTERNAL_FORCE)?.data.iter().sum();
+                    assert!((load - 100.0 * time / 1e-3).abs() < 1e-9);
+                    // the same from scratch
+                    let mut check = data.clone();
+                    cpu::assemble(&mut check, &model.plugins)?;
+                    cpu::run_stage(&mut check, &model.plugins, prisma::Stage::PostProcess)?;
+                    for name in ["stress", "von_mises"] {
+                        let (a, b) = (&data.field(name)?.data, &check.field(name)?.data);
+                        let error: Vec<f64> = a.iter().zip(b).map(|(a, b)| a - b).collect();
+                        assert!(largest(&error) <= 1e-4 * largest(b), "{method:?} {name}");
+                        last = largest(a);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(last > 0.0);
+        }
+    }
+}

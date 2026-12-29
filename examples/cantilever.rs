@@ -69,6 +69,11 @@
 //! mesh is coarser than in statics, 40 x 4 x 4 cells or 10 x 1 x 1 quadratic ones. The
 //! quadratic ones are more accurate and faster: use `--shape h20`.
 //!
+//! * `--vtk`: a file for every step, `step_000.vtk` (the start) and so on, with displacement,
+//!   velocity, acceleration, load and stress. Open `steps.vtk.series` in ParaView, which knows
+//!   the times. With `--explicit` about 100 files at equal distances in time.
+//! * `--vtk-every <n>`: the same, only for every n-th step and the last one.
+//!
 //! Also writes `cantilever.csv` with the tip over time, which
 //! `python3 scripts/plot/cantilever.py` plots for both methods.
 //!
@@ -83,7 +88,7 @@
 //!
 //! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>]`
 //!
-//! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--t <s>] [--dt <s>] [...]`
+//! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--t <s>] [--dt <s>] [--vtk | --vtk-every <n>] [...]`
 //!
 //! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
 //! `t3`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
@@ -99,6 +104,8 @@ mod lagrangian;
 mod mesh_args;
 #[path = "common/output.rs"]
 mod output;
+#[path = "common/series.rs"]
+mod series;
 
 use amg_pcg::Solver;
 use lagrangian::Strain;
@@ -111,6 +118,7 @@ use prisma::model::Increments;
 use prisma::newton::NewtonOptions;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
+use series::Series;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -191,11 +199,21 @@ struct TimeStepping {
     /// `--t` and `--dt`, if given
     end: Option<f64>,
     dt: Option<f64>,
+    vtk: Option<Frames>,
+}
+
+/// Which steps get a VTK file.
+#[derive(Clone, Copy, Debug)]
+enum Frames {
+    /// Every n-th step
+    Steps(usize),
+    /// So many files at equal distances in time
+    Count(usize),
 }
 
 impl TimeStepping {
-    const FLAGS: [&'static str; 2] = ["--newmark", "--explicit"];
-    const VALUES: [&'static str; 4] = ["--beta", "--gamma", "--t", "--dt"];
+    const FLAGS: [&'static str; 3] = ["--newmark", "--explicit", "--vtk"];
+    const VALUES: [&'static str; 5] = ["--beta", "--gamma", "--t", "--dt", "--vtk-every"];
 
     /// From the options given, with their values.
     fn new(given: &[(String, f64)]) -> Result<Self> {
@@ -216,7 +234,15 @@ impl TimeStepping {
         if [end, dt].iter().flatten().any(|t| *t <= 0.0) {
             return bad("--t and --dt need a positive number");
         }
+        let vtk = match value("--vtk-every") {
+            Some(n) if n >= 1.0 && n.fract() == 0.0 => Some(Frames::Steps(n as usize)),
+            Some(_) => return bad("--vtk-every needs a whole number of steps, at least 1"),
+            None if value("--vtk").is_none() => None,
+            None if explicit => Some(Frames::Count(100)),
+            None => Some(Frames::Steps(1)),
+        };
         Ok(Self {
+            vtk,
             method: match explicit {
                 true => DynamicsMethod::Explicit,
                 false => DynamicsMethod::Implicit,
@@ -874,6 +900,21 @@ impl Beam<'_> {
 
         let mass = lumped_mass(data, element)?;
         self.full_load_at_nodes(data)?;
+        let mut series = match stepping.vtk {
+            None => None,
+            Some(frames) => {
+                let mut series = Series::from_args("cantilever")?;
+                // at rest, without load
+                let mut start = data.clone();
+                start.field_mut(names::EXTERNAL_FORCE)?.fill(0.0);
+                series.write(&start, 0.0)?;
+                Some((series, frames))
+            }
+        };
+        let mut results = vec!["stress"];
+        if data.field("von_mises").is_ok() {
+            results.push("von_mises");
+        }
         println!(
             "\nstart   : at rest in the undeformed shape, displacement and velocity 0. No load at \
              t = 0,\n          so the acceleration is 0 too. The load grows in proportion to time \
@@ -941,6 +982,7 @@ impl Beam<'_> {
             .collect();
         let mean = |v: &[f64]| 0.0 - tip.iter().map(|&(d, share)| share * v[d]).sum::<f64>();
         let (mut difference, mut largest, mut printed) = (0.0f64, 0.0f64, 0.0);
+        let mut frame = 1;
 
         let options = DynamicsOptions {
             method: stepping.method,
@@ -960,8 +1002,23 @@ impl Beam<'_> {
         let clock = Instant::now();
         let stats = Dynamics::new(data, plugins, &mass, &self.bc)?
             .gpu(self.asm)
-            .solve_with_step_stats(&options, |step, u, v| {
-                let (w, v, t) = (mean(u), mean(v), step.time);
+            .solve_with_state(&options, |state| {
+                let step = state.stats;
+                let t = step.time;
+                if let Some((series, frames)) = &mut series {
+                    let due = match *frames {
+                        Frames::Steps(n) => step.step % n == 0,
+                        Frames::Count(n) => t >= end * frame as f64 / n as f64,
+                    };
+                    if due || t == end {
+                        series.write(state.results(&results)?, t)?;
+                        if let Frames::Count(n) = *frames {
+                            frame = (t / end * n as f64) as usize + 1;
+                        }
+                    }
+                }
+                let field = |name| state.data().field(name).map(|f| mean(&f.data));
+                let (w, v) = (field(names::DISPLACEMENT)?, field("velocity")?);
                 let (beam_w, beam_v) = vibration.tip(t, end);
                 difference = difference.max((w - beam_w).abs());
                 largest = largest.max(beam_w.abs());
@@ -1023,6 +1080,9 @@ impl Beam<'_> {
             );
         }
         println!("wrote {} (the tip over time)", csv.display());
+        if let Some((series, _)) = &series {
+            series.print("in s");
+        }
 
         println!("\n================ memory footprint ================\n");
         let (host, gpu) = (data.memory_report(), self.asm.memory_report());

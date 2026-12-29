@@ -19,6 +19,7 @@ use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::gpu::{GpuAssembler, Precision};
+use crate::kernel::Stage;
 use crate::model::Increments;
 use crate::newton::{self, NewtonOptions, NewtonStats, NonlinearProblem};
 use crate::plugin::PluginManager;
@@ -196,6 +197,42 @@ pub struct DynamicsStepStats {
     pub linear_iterations: usize,
 }
 
+/// The body after an accepted step, see [`Dynamics::solve_with_state`].
+pub struct DynamicsState<'a> {
+    /// Time, size and solver work of the step.
+    pub stats: DynamicsStepStats,
+    data: &'a mut GlobalData,
+    plugins: &'a PluginManager,
+    gpu: Option<&'a GpuAssembler<'a>>,
+}
+
+impl DynamicsState<'_> {
+    /// Displacement, velocity, acceleration and external force are those of this time. With
+    /// assembly on the GPU, results of the elements are not: see [`results`](Self::results).
+    pub fn data(&self) -> &GlobalData {
+        self.data
+    }
+    /// The data after running [`Stage::PostProcess`], with these fields of this time, such as
+    /// `stress`, copied back from the GPU.
+    pub fn results(&mut self, fields: &[&str]) -> Result<&GlobalData> {
+        match self.gpu {
+            Some(assembler) => {
+                assembler.run_stage(Stage::PostProcess);
+                for name in fields {
+                    assembler.download_field(self.data, name)?;
+                }
+            }
+            None => {
+                for name in fields {
+                    self.data.field(name)?;
+                }
+                cpu::run_stage(self.data, self.plugins, Stage::PostProcess)?;
+            }
+        }
+        Ok(self.data)
+    }
+}
+
 /// A solid dynamics solve. The model supplies its HRZ-lumped mass and the
 /// prescribed displacements at the end of the step.
 pub struct Dynamics<'a, 'g> {
@@ -290,6 +327,34 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         options: &DynamicsOptions,
         mut monitor: impl FnMut(DynamicsStepStats, &[f64], &[f64]) -> Result<()>,
     ) -> Result<DynamicsStats> {
+        self.solve_with_state(options, |state| {
+            let data = state.data();
+            monitor(
+                state.stats,
+                &data.field(names::DISPLACEMENT)?.data,
+                &data.field("velocity")?.data,
+            )
+        })
+    }
+
+    /// As [`solve`](Self::solve), calling `monitor` after each accepted step with all global
+    /// data of this time, for example to write a file:
+    ///
+    /// ```no_run
+    /// # use prisma::*;
+    /// # fn f(mut dynamics: Dynamics, options: &DynamicsOptions) -> Result<()> {
+    /// dynamics.solve_with_state(options, |state| {
+    ///     let file = format!("step_{:03}.vtk", state.stats.step);
+    ///     let data = state.results(&["stress", "von_mises"])?;
+    ///     io::write_vtk(data, file).map_err(|e| Error::Input(e.to_string()))
+    /// })?;
+    /// # Ok(()) }
+    /// ```
+    pub fn solve_with_state(
+        &mut self,
+        options: &DynamicsOptions,
+        mut monitor: impl FnMut(&mut DynamicsState) -> Result<()>,
+    ) -> Result<DynamicsStats> {
         validate_options(options)?;
         let force = self.data.field(names::EXTERNAL_FORCE)?.data.clone();
         if force.iter().any(|v| !v.is_finite()) {
@@ -307,7 +372,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         &mut self,
         options: &DynamicsOptions,
         force: &[f64],
-        monitor: &mut dyn FnMut(DynamicsStepStats, &[f64], &[f64]) -> Result<()>,
+        monitor: &mut dyn FnMut(&mut DynamicsState) -> Result<()>,
     ) -> Result<DynamicsStats> {
         let inc = options.increments;
         let Newmark { beta, gamma } = options.newmark;
@@ -498,7 +563,7 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         &mut self,
         options: &DynamicsOptions,
         force: &[f64],
-        monitor: &mut dyn FnMut(DynamicsStepStats, &[f64], &[f64]) -> Result<()>,
+        monitor: &mut dyn FnMut(&mut DynamicsState) -> Result<()>,
     ) -> Result<DynamicsStats> {
         let inc = options.increments;
         let mut stats = DynamicsStats::default();
@@ -681,15 +746,16 @@ impl<'a, 'g> Dynamics<'a, 'g> {
     }
 
     fn monitor(
-        &self,
-        step: DynamicsStepStats,
-        monitor: &mut dyn FnMut(DynamicsStepStats, &[f64], &[f64]) -> Result<()>,
+        &mut self,
+        stats: DynamicsStepStats,
+        monitor: &mut dyn FnMut(&mut DynamicsState) -> Result<()>,
     ) -> Result<()> {
-        monitor(
-            step,
-            &self.data.field(names::DISPLACEMENT)?.data,
-            &self.data.field("velocity")?.data,
-        )
+        monitor(&mut DynamicsState {
+            stats,
+            data: self.data,
+            plugins: self.plugins,
+            gpu: self.gpu,
+        })
     }
 }
 

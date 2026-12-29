@@ -1,5 +1,7 @@
 //! A VTK file for every step, as a series that ParaView opens as one.
 
+#![allow(dead_code)] // no example uses all of it
+
 #[path = "output.rs"]
 mod output;
 

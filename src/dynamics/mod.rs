@@ -4,5 +4,6 @@
 pub mod solid;
 
 pub use solid::{
-    Dynamics, DynamicsMethod, DynamicsOptions, DynamicsStats, DynamicsStepStats, Newmark,
+    Dynamics, DynamicsMethod, DynamicsOptions, DynamicsState, DynamicsStats, DynamicsStepStats,
+    Newmark,
 };
