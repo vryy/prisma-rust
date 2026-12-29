@@ -23,8 +23,11 @@
 //! * **Clamped edges and symmetry** need no rotation of the edge. The tangent across
 //!   the edge goes to the next row of control points, so fix that row, too, or let it
 //!   move with the first; see [`solver::tie_dofs`](crate::solver::tie_dofs) and
-//!   [`LoadPath::ties`](crate::statics::LoadPath::ties). This holds for large
+//!   [`Statics::ties`](crate::statics::Statics::ties). This holds for large
 //!   displacements too.
+//!
+//! In input files these elements are `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE`, see
+//! [`io::abaqus::shell`](crate::io::abaqus::shell).
 //!
 //! # Formulations and materials
 //!
@@ -523,13 +526,25 @@ impl KirchhoffLove {
         }
         let weights = &mut data.field_mut("nurbs_weight")?.data;
         weights[..mesh.weights.len()].copy_from_slice(&mesh.weights);
-        let field = data.field_mut(&self.field("extraction"))?;
-        let (c, half) = (&mesh.extraction, (self.degree + 1).pow(2));
         for (i, e) in elems.enumerate() {
-            let (first, second) = field.entity_mut(e).split_at_mut(half);
-            first.copy_from_slice(&c[0][i % mesh.n[0]]);
-            second.copy_from_slice(&c[1][i / mesh.n[0]]);
+            self.init_element(data, e, mesh, i)?;
         }
+        Ok(())
+    }
+    /// Store the shape functions of element `i` of `mesh` for element `e`, without the
+    /// weights.
+    pub(crate) fn init_element(
+        &self,
+        data: &mut GlobalData,
+        e: usize,
+        mesh: &NurbsMesh,
+        i: usize,
+    ) -> Result<()> {
+        self.check(mesh)?;
+        let field = data.field_mut(&self.field("extraction"))?;
+        let (first, second) = field.entity_mut(e).split_at_mut((self.degree + 1).pow(2));
+        first.copy_from_slice(&mesh.extraction[0][i % mesh.n[0]]);
+        second.copy_from_slice(&mesh.extraction[1][i / mesh.n[0]]);
         Ok(())
     }
 
@@ -687,6 +702,26 @@ impl KirchhoffLove {
         }
     }
 
+    /// Integrals of the shape functions over the middle surface of element `e`.
+    pub(crate) fn nodal_areas(&self, data: &GlobalData, e: usize) -> Vec<f64> {
+        let points = gauss(self.degree + 1);
+        let mut areas = vec![0.0; (self.degree + 1).pow(2)];
+        for &(s, ws) in &points {
+            for &(r, wr) in &points {
+                let n = self.shape(data, e, r, s);
+                let mut a = [[0.0; 3]; 2];
+                for (n, &node) in n.iter().zip(data.element_nodes(e)) {
+                    let x = data.coords().entity(node as usize);
+                    (0..3).for_each(|i| (0..2).for_each(|k| a[k][i] += n[1 + k] * x[i]));
+                }
+                let normal = cross(a[0], a[1]);
+                let area = dot(normal, normal).sqrt() * wr * ws;
+                (areas.iter_mut().zip(n)).for_each(|(sum, n)| *sum += n[0] * area);
+            }
+        }
+        areas
+    }
+
     /// Add a load per area of the middle surface, such as self-weight or snow, on
     /// `elems` to `external_force`, consistently integrated.
     pub fn add_area_load(
@@ -695,23 +730,10 @@ impl KirchhoffLove {
         elems: Range<usize>,
         load: [f64; 3],
     ) -> Result<()> {
-        let points = gauss(self.degree + 1);
         let mut forces = Vec::new();
         for e in elems {
-            for &(s, ws) in &points {
-                for &(r, wr) in &points {
-                    let n = self.shape(data, e, r, s);
-                    let mut a = [[0.0; 3]; 2];
-                    for (n, &node) in n.iter().zip(data.element_nodes(e)) {
-                        let x = data.coords().entity(node as usize);
-                        (0..3).for_each(|i| (0..2).for_each(|k| a[k][i] += n[1 + k] * x[i]));
-                    }
-                    let normal = cross(a[0], a[1]);
-                    let area = dot(normal, normal).sqrt() * wr * ws;
-                    let nodes = data.element_nodes(e).iter();
-                    forces.extend(nodes.zip(n).map(|(&a, n)| (a as usize, n[0] * area)));
-                }
-            }
+            let nodes = data.element_nodes(e).iter().map(|&a| a as usize);
+            forces.extend(nodes.zip(self.nodal_areas(data, e)));
         }
         let field = data.field_mut(names::EXTERNAL_FORCE)?;
         for (a, area) in forces {

@@ -456,3 +456,36 @@ fn geostatic_loads_stay() {
     });
     assert!((a / b - 1.0).abs() < 1e-6, "{a} {b}");
 }
+
+/// The values are those of `examples/shell` for the same meshes.
+#[test]
+fn shells() {
+    let dir = folder("shells");
+    let deck = |name: &str| {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/decks/");
+        std::fs::read_to_string(format!("{folder}{name}.inp")).unwrap()
+    };
+    std::fs::write(dir.join("roof.inp"), deck("scordelis_lo_roof")).unwrap();
+    // one linear step, with 100 times the loads of the linear problem
+    let hemisphere = deck("hemisphere_kirchhoff_love");
+    let linear = hemisphere.replace("NLGEOM=YES", "NLGEOM=NO");
+    assert_ne!(linear, hemisphere);
+    let linear = linear.replace("*STATIC\n0.05, 1.", "*STATIC\n1., 1.");
+    std::fs::write(dir.join("hemisphere.inp"), linear).unwrap();
+
+    for device in [&["--cpu"][..], &[]] {
+        let run = |name: &str| succeeds(&dir, &[&["-i", name], device].concat());
+        let u = max_u(&run("roof.inp"));
+        assert!((u / 0.299159 - 1.0).abs() < 1e-4, "{u}");
+        let u = max_u(&run("hemisphere.inp"));
+        assert!((u / 9.34315 - 1.0).abs() < 1e-4, "{u}");
+    }
+    let vtk = std::fs::read_to_string(dir.join("roof.vtk")).unwrap();
+    for part in ["POINTS 289", "stress_top 6 256", "von_mises 1 256"] {
+        assert!(vtk.contains(part), "{part}");
+    }
+    let vtk = std::fs::read_to_string(dir.join("hemisphere.vtk")).unwrap();
+    for part in ["POINTS", "VECTORS displacement double", "stress_bottom 6"] {
+        assert!(vtk.contains(part), "{part}");
+    }
+}

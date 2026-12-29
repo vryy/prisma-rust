@@ -123,8 +123,10 @@ const POROSITY: &str = "porosity";
 const SHEAR_STRAIN: &str = "plastic_shear_strain";
 const PRECONSOLIDATION: &str = "preconsolidation_pressure";
 /// Element fields to fetch from the GPU at the end.
-const RESULTS: [&str; 7] = [
+const RESULTS: [&str; 9] = [
     "stress",
+    "stress_top",
+    "stress_bottom",
     "von_mises",
     PLASTIC_STRAIN,
     POROSITY,
@@ -194,6 +196,21 @@ impl<'c> Assembler<'c> {
     }
 }
 
+/// The field `von_mises` of shells: the larger value of the two faces.
+fn shell_von_mises(data: &mut GlobalData) -> Result<()> {
+    let face = |name: &str| -> Result<Vec<f64>> {
+        let mises = |s: &[f64]| {
+            let d = (s[0] - s[1]).powi(2) + (s[1] - s[2]).powi(2) + (s[2] - s[0]).powi(2);
+            (0.5 * d + 3.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).sqrt()
+        };
+        Ok(data.field(name)?.data.chunks(6).map(mises).collect())
+    };
+    let (top, bottom) = (face("stress_top")?, face("stress_bottom")?);
+    data.register_field(FieldSpec::element("von_mises", 1))?;
+    data.field_mut("von_mises")?.data = top.iter().zip(&bottom).map(|(a, b)| a.max(*b)).collect();
+    Ok(())
+}
+
 fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |m, x| m.max(x.abs()))
 }
@@ -204,6 +221,8 @@ fn run(args: &Args) -> Result<()> {
         mut data,
         plugins,
         prescribed,
+        ties,
+        surfaces,
         geostatic,
         warnings,
         ..
@@ -224,12 +243,17 @@ fn run(args: &Args) -> Result<()> {
         |e: std::io::Error| Error::Input(format!("cannot write {}: {e}", args.output.display()));
     check_writable(&args.output).map_err(cannot_write)?;
 
-    let gpu = match args.cpu {
+    let mut gpu = match args.cpu {
         true => None,
         false => GpuContext::new()
             .inspect_err(|e| println!("warning : {e}; using the CPU"))
             .ok(),
     };
+    let shells = model.elem_types.first().is_some_and(|t| t.is_shell());
+    if shells && gpu.as_ref().is_some_and(|c| !c.supports_f64()) {
+        println!("warning : the GPU has no f64, which thin shells need; using the CPU");
+        gpu = None;
+    }
     let (asm, tol): (_, f64) = match &gpu {
         None => {
             println!("device  : CPU [F64]");
@@ -246,6 +270,8 @@ fn run(args: &Args) -> Result<()> {
         }
     };
 
+    // round-off limits the displacement of thin shells
+    let tol = if shells { tol.max(1e-7) } else { tol };
     let unsymmetric = model.is_unsymmetric();
     let plastic = data.fields.contains(PLASTIC_STRAIN) || unsymmetric;
     let mut solver = match unsymmetric {
@@ -272,9 +298,9 @@ fn run(args: &Args) -> Result<()> {
     let increments = step.map_or(1, |s| s.count());
     let period = step.map_or(1.0, |s| s.period);
     let smallest = step.map_or(1.0, |s| s.min / s.period);
-    let dim = data.ndof_per_node;
+    let (dim, ndof) = (data.dim, data.ndof_per_node);
     let moved: Vec<usize> = (prescribed.iter())
-        .filter(|(_, v)| *v != 0.0)
+        .filter(|(d, v)| *v != 0.0 && d % ndof < dim)
         .map(|p| p.0)
         .collect();
     if !moved.is_empty() {
@@ -306,6 +332,7 @@ fn run(args: &Args) -> Result<()> {
                 solver.solve(k, d, rhs, du)
             };
             let stats = Statics::new(&mut data, &plugins, &bc)
+                .ties(&ties)
                 .gpu(asm.gpu())
                 .linear_solver(&mut linear)
                 .solve(&options)
@@ -372,6 +399,7 @@ fn run(args: &Args) -> Result<()> {
                     solver.solve(k, d, rhs, du)
                 };
                 let result = Statics::new(&mut data, &plugins, &bc)
+                    .ties(&ties)
                     .gpu(asm.gpu())
                     .linear_solver(&mut linear)
                     .solve(&options);
@@ -420,7 +448,7 @@ fn run(args: &Args) -> Result<()> {
         if !moved.is_empty() {
             let r = asm.residual(&mut data, &plugins)?;
             let mut force = vec![0.0; dim];
-            moved.iter().for_each(|&d| force[d % dim] += r[d]);
+            moved.iter().for_each(|&d| force[d % ndof] += r[d]);
             let force: Vec<String> = force.iter().map(|f| format!("{f:.4e}")).collect();
             print!(", force {}", force.join(" "));
         }
@@ -428,9 +456,17 @@ fn run(args: &Args) -> Result<()> {
     }
 
     asm.post_process(&mut data, &plugins)?;
+    if shells {
+        shell_von_mises(&mut data)?;
+    }
+    let u = &data.field(names::DISPLACEMENT)?.data;
+    let largest = u
+        .chunks(ndof)
+        .fold(0.0, |m: f64, u| m.max(max_abs(&u[..dim])));
     println!(
-        "result  : max |u_i| = {:.6e}, max von Mises (element average) = {:.4e}",
-        max_abs(&data.field(names::DISPLACEMENT)?.data),
+        "result  : max |u_i| = {:.6e}, max von Mises ({}) = {:.4e}",
+        largest,
+        if shells { "faces" } else { "element average" },
         max_abs(&data.field("von_mises")?.data)
     );
     if let Ok(p) = data.field(PLASTIC_STRAIN) {
@@ -448,10 +484,15 @@ fn run(args: &Args) -> Result<()> {
         );
     }
     let r = asm.residual(&mut data, &plugins)?;
-    data.register_field(FieldSpec::node("reaction_force", dim))?;
+    data.register_field(FieldSpec::node("reaction_force", ndof))?;
     let reaction = &mut data.field_mut("reaction_force")?.data;
     prescribed.iter().for_each(|&(d, _)| reaction[d] = r[d]);
-    io::write_vtk(&data, &args.output).map_err(cannot_write)?;
+    match surfaces.is_empty() {
+        true => io::write_vtk(&data, &args.output),
+        // instead of the control points
+        false => io::write_vtk_nurbs(&data, &surfaces, &args.output),
+    }
+    .map_err(cannot_write)?;
     println!("output  : {}", args.output.display());
     solver.print_summary();
     solver.print_memory(&data, asm.gpu());

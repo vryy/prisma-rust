@@ -251,7 +251,7 @@ fn element() {
 
     for ty in [
         "C3D8H", "C3D8RH", "C3D6", "C3D10R", "C3D9", "CPE6", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
-        "CPE9I", "SC8R", "S4",
+        "CPE9I", "SC8R", "S3",
     ] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
     }

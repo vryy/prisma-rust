@@ -1,5 +1,6 @@
 //! Writes a [`Model`] as an input file, with the keywords that the reader knows.
 
+use super::shell::KIRCHHOFF_LOVE;
 use super::{TYPES, element_type};
 use crate::error::{Error, Result};
 use crate::materials::{GtnParameters, JohnsonCookParameters};
@@ -33,6 +34,17 @@ pub fn to_text(model: &Model) -> Result<String> {
     w.mesh()?;
     for s in &model.sections {
         let (set, material) = (name(&s.elem_set)?, name(&s.material)?);
+        if model.elem_types.first().is_some_and(|t| t.is_shell()) {
+            w.line("** thickness, points through it");
+            w.line(format!(
+                "*SHELL SECTION, ELSET={set}, MATERIAL={material}, SECTION INTEGRATION=GAUSS"
+            ));
+            let points = model
+                .shell_points
+                .map_or(String::new(), |n| format!(" {n}"));
+            w.line(format!("{},{points}", number(s.thickness)));
+            continue;
+        }
         w.line(format!("*SOLID SECTION, ELSET={set}, MATERIAL={material}"));
         if s.thickness != 1.0 {
             w.line(format!("{},", number(s.thickness)));
@@ -43,6 +55,7 @@ pub fn to_text(model: &Model) -> Result<String> {
         w.material(m)
             .map_err(|e| Error::Input(format!("material '{n}': {e}")))?;
     }
+    w.equations();
     w.initial_stress()?;
     let (fixed, moved): (Vec<_>, Vec<_>) = model.constraints.iter().partition(|c| c.2 == 0.0);
     // dofs that only the step holds belong there
@@ -135,7 +148,11 @@ impl Writer<'_> {
         }
         self.line("*NODE");
         let flat = self.dim() == 2 && m.coords.iter().all(|x| x[2] == 0.0);
-        for (x, label) in m.coords.iter().zip(&m.node_labels) {
+        for (n, (x, label)) in m.coords.iter().zip(&m.node_labels).enumerate() {
+            if let Some(normal) = m.normals.get(&(n as u32)) {
+                self.line(format!("{label}, {}, {}", numbers(*x), numbers(*normal)));
+                continue;
+            }
             let x = match flat {
                 true => numbers([x[0], x[1]]),
                 false => numbers(*x),
@@ -146,15 +163,53 @@ impl Writer<'_> {
         // one block for neighbours of the same type, which are often a set
         let mut written = BTreeSet::new();
         let mut start = 0;
+        for s in &m.nurbs {
+            let elems = s.first_element..s.first_element + s.num_elements() as u32;
+            let labels_follow = (elems.clone().zip(self.elem(s.first_element)..))
+                .all(|(e, label)| self.elem(e) == label);
+            if !labels_follow {
+                return err("the labels of the elements of a NURBS surface are not in sequence");
+            }
+            let mut keyword = format!(
+                "*NURBS SURFACE, TYPE={KIRCHHOFF_LOVE}, DEGREE={}, POINTS={}, FIRST ELEMENT={}",
+                s.degree,
+                s.size[0],
+                self.elem(s.first_element)
+            );
+            let is_set = |n: &&String| m.elem_sets[*n].iter().copied().eq(elems.clone());
+            if let Some(set) = m.elem_sets.keys().find(is_set) {
+                keyword += &format!(", ELSET={}", name(set)?);
+                written.insert(set);
+            }
+            self.line("** an extension of Prisma: control points, row by row");
+            self.line(keyword);
+            self.line(labels(s.nodes.iter().map(|&n| self.node(n)), "\n"));
+        }
+        if !m.nurbs_weights.is_empty() {
+            self.line("** of the control points, 1 for all others\n*NURBS WEIGHT");
+            for (&n, &w) in &m.nurbs_weights {
+                self.line(format!("{}, {}", self.node(n), number(w)));
+            }
+        }
         for block in m.elem_types.chunk_by(|a, b| a == b) {
             let elems = start as u32..(start + block.len()) as u32;
             start += block.len();
+            if let ElementType::KirchhoffLove { .. } = block[0] {
+                let on_surfaces: usize = m.nurbs.iter().map(|s| s.num_elements()).sum();
+                match on_surfaces == m.elements.len() {
+                    true => break, // written above
+                    false => return err("a Kirchhoff-Love element belongs to no NURBS surface"),
+                }
+            }
             let nlgeom = m.step.as_ref().is_some_and(|s| s.nlgeom);
             let mut keyword = format!("*ELEMENT, TYPE={}", type_name(block[0], nlgeom)?);
             let is_set = |s: &&String| m.elem_sets[*s].iter().copied().eq(elems.clone());
             if let Some(s) = m.elem_sets.keys().find(is_set) {
                 keyword += &format!(", ELSET={}", name(s)?);
                 written.insert(s);
+            }
+            if block[0] == ElementType::Shell {
+                self.line("** Reissner-Mindlin shell");
             }
             self.line(keyword);
             for e in elems {
@@ -188,6 +243,17 @@ impl Writer<'_> {
             self.line(labels(members, "\n"));
         }
         Ok(())
+    }
+
+    fn equations(&mut self) {
+        if self.model.ties.is_empty() {
+            return;
+        }
+        self.line("** equal degrees of freedom\n*EQUATION");
+        for &((a, i), (b, j)) in &self.model.ties {
+            let (a, b) = (self.node(a), self.node(b));
+            self.line(format!("2\n{a}, {}, 1.0, {b}, {}, -1.0", i + 1, j + 1));
+        }
     }
 
     fn material(&mut self, m: &Material) -> Result<()> {

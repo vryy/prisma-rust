@@ -123,8 +123,33 @@ pub struct Statics<'a> {
     data: &'a mut GlobalData,
     plugins: &'a PluginManager,
     prescribed: &'a [(usize, f64)],
+    ties: &'a [(usize, usize)],
     gpu: Option<&'a GpuAssembler<'a>>,
     linear_solver: Option<&'a mut LinearSolver<'a>>,
+}
+
+/// The dof that decides over each dof. Fails if tied dofs are not equal in `x`.
+fn check_ties(x: &[f64], ties: &[(usize, usize)]) -> Result<Vec<usize>> {
+    if ties.is_empty() {
+        return Ok(Vec::new());
+    }
+    let masters = solver::resolve_ties(x.len(), ties)?;
+    match (0..x.len()).find(|&i| x[i] != x[masters[i]]) {
+        None => Ok(masters),
+        Some(i) => Err(Error::Solver(format!(
+            "tied dofs {i} and {} have different displacements at the start",
+            masters[i]
+        ))),
+    }
+}
+
+/// Move the residual of tied dofs to those that decide over them.
+fn gather_ties(r: &mut [f64], masters: &[usize]) {
+    for (i, &m) in masters.iter().enumerate() {
+        if m != i {
+            r[m] += std::mem::take(&mut r[i]);
+        }
+    }
 }
 
 impl<'a> Statics<'a> {
@@ -138,9 +163,16 @@ impl<'a> Statics<'a> {
             data,
             plugins,
             prescribed,
+            ties: &[],
             gpu: None,
             linear_solver: None,
         }
+    }
+    /// Keep dofs equal to others, given as `(slave, master)`, see [`solver::tie_dofs`]. They
+    /// must be equal at the start. If one of them is prescribed, so must the other be.
+    pub fn ties(mut self, ties: &'a [(usize, usize)]) -> Self {
+        self.ties = ties;
+        self
     }
     /// Assemble on the GPU instead of the CPU.
     pub fn gpu(mut self, asm: Option<&'a GpuAssembler<'a>>) -> Self {
@@ -162,6 +194,7 @@ impl<'a> Statics<'a> {
             asm.upload_field(self.data, names::EXTERNAL_FORCE)?;
         }
         let start = self.data.field(names::DISPLACEMENT)?.data.clone();
+        let masters = check_ties(&start, self.ties)?;
         let x = &self.data.coords().data;
         let (lo, hi) = (x.iter()).fold((f64::MAX, f64::MIN), |(l, h), &x| (l.min(x), h.max(x)));
         let dim = self.data.dim;
@@ -172,6 +205,8 @@ impl<'a> Statics<'a> {
             gpu: self.gpu,
             linear_solver: self.linear_solver,
             fixed: self.prescribed.iter().map(|&(d, _)| (d, 0.0)).collect(),
+            ties: self.ties,
+            masters,
             k: None,
             pressure,
             volume_weight: None,
@@ -209,6 +244,9 @@ struct Equilibrium<'a> {
     linear_solver: Option<&'a mut LinearSolver<'a>>,
     /// Prescribed dofs with their increment, zero.
     fixed: Vec<(usize, f64)>,
+    /// `(slave, master)`, and the dof that decides over each dof.
+    ties: &'a [(usize, usize)],
+    masters: Vec<usize>,
     /// `K` at the last residual, if it was assembled on the CPU.
     k: Option<CsrMatrix>,
     /// If the last dof of each node is a pore pressure: displacements per node and the size of
@@ -278,6 +316,9 @@ impl Equilibrium<'_> {
             (None, Some(asm)) => asm.download_stiffness()?,
             (k, _) => k.expect("assembled with the residual"),
         };
+        if !self.ties.is_empty() {
+            solver::tie_dofs(&mut k, rhs, self.ties)?;
+        }
         solver::apply_dirichlet(&mut k, rhs, prescribed);
         // forces and volumes of water differ by many orders of magnitude
         let scaling = self.pressure.map(|_| Equilibration::new(&mut k));
@@ -290,6 +331,9 @@ impl Equilibrium<'_> {
         };
         if let Some(s) = &scaling {
             s.apply(dx);
+        }
+        if !self.ties.is_empty() {
+            solver::copy_tied(dx, self.ties)?;
         }
         Ok(iterations)
     }
@@ -320,6 +364,7 @@ impl NonlinearProblem for Equilibrium<'_> {
             }
             self.volume_weight = self.k.as_ref().map(|k| volume_weight(k, dim));
         }
+        gather_ties(r, &self.masters);
         self.fixed.iter().for_each(|&(d, _)| r[d] = 0.0);
         Ok(())
     }
@@ -573,14 +618,7 @@ impl<'a> LoadPath<'a> {
     /// Keep dofs equal to others, given as `(slave, master)`, see [`solver::tie_dofs`].
     /// Fails if they are not equal at the start, or if one dof is tied twice.
     pub fn ties(mut self, ties: &'a [(usize, usize)]) -> Result<Self> {
-        let x = self.path.x();
-        let masters = solver::resolve_ties(x.len(), ties)?;
-        if let Some(i) = (0..x.len()).find(|&i| x[i] != x[masters[i]]) {
-            return Err(Error::Solver(format!(
-                "tied dofs {i} and {} have different displacements at the start",
-                masters[i]
-            )));
-        }
+        let masters = check_ties(self.path.x(), ties)?;
         self.problem.ties = ties;
         self.problem.masters = masters;
         Ok(self)
@@ -697,11 +735,7 @@ impl PathProblem for PathEquilibrium<'_> {
             }
         };
         r.copy_from_slice(&values);
-        for (i, &m) in self.masters.iter().enumerate() {
-            if m != i {
-                r[m] += std::mem::take(&mut r[i]);
-            }
-        }
+        gather_ties(r, &self.masters);
         for &(d, v) in self.prescribed {
             r[d] = x[d] - load * v;
         }
