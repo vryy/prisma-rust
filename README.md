@@ -1283,6 +1283,8 @@ cargo run --release --example shell -- --problem hemisphere --total-lagrangian  
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above, also --total-lagrangian and --yield)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--size, --crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
+cargo run --release --example cantilever_dynamics -- --shape h20  # beam that swings under a tip load, against beam theory (--implicit, --cells, --t, --dt, --f64)
+python3 scripts/plot/cantilever_dynamics.py         # runs it with both methods and plots them
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release -- -i examples/decks/dynamics.inp -o dynamics.vtk  # the same with a dynamic step
 cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi)
@@ -1293,7 +1295,7 @@ All arguments of the examples are named and come after `--`, which separates the
 
 | option | examples |
 |---|---|
-| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell` |
+| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `cantilever_dynamics`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell` |
 | `--refinement`, factor on the number of elements in each direction | `hertz_contact`, `frictional_contact`, `ironing`, `self_contact`, `overload_stop` |
 | `--size`, of the elements in mm | `beam_crack`, `l_panel_crack` |
 
@@ -1305,7 +1307,7 @@ Every example takes `--shape`. `t3` is one of its values in all of them but `con
 
 | example | with `t3` |
 |---|---|
-| `cantilever`, `solver_bench`, `strip_footing` | plane strain |
+| `cantilever`, `cantilever_dynamics`, `solver_bench`, `strip_footing` | plane strain |
 | `necking`, `upsetting` | axisymmetric |
 | `snap_back`, `snap_through`, `perforated_sheet` | plane stress |
 | `hertz_contact`, `frictional_contact`, `ironing` | plane strain, in place of the problem in 3-D. `--shape` is for both bodies, `--shape-die` and `--shape-slab` for one; in the first two the round body and the block |
@@ -1313,7 +1315,7 @@ Every example takes `--shape`. `t3` is one of its values in all of them but `con
 | `beam_crack` (needs `--crack plane`), `l_panel_crack` (default) | plane stress |
 | `shell` (not with `--kirchhoff-love`, which is on NURBS), `cylindrical_roof` | Reissner–Mindlin shell |
 
-`cantilever` takes `--shape` with `h8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `q4`, `q8`, `q9`, and `h8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `--cells <nx> <ny> <nz>` are those along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
+`cantilever` and `cantilever_dynamics` take `--shape` with `h8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `q4`, `q8`, `q9`, and `h8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `--cells <nx> <ny> <nz>` are those along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense; `cantilever_dynamics` has a coarse mesh by default.
 
 Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %, and by much more on finer meshes, because the example does not use `restore_translations` (see [GPU assembly](#gpu-assembly)). With `--updated-lagrangian` or `--total-lagrangian` Newton's method removes that error: 0.989 for Hex8 also in f32.
 
@@ -1365,14 +1367,22 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*GEOSTATIC` | the procedure of a first step before that with `*STATIC` | `Analysis::geostatic`: loads and constraints that act in full from the start |
 | `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
 | `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
-| `*STEP`, `*DYNAMIC` | one implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time only | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density; not after `*GEOSTATIC` |
+| `*STEP`, `*DYNAMIC` | one implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time as second and the largest increment as fourth value, as in Abaqus: `, 0.1, , 1e-5` | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density; not after `*GEOSTATIC` |
 | `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |
 | `*HEADING`, `*INCLUDE` | | |
 
-The Rust API is `Dynamics::new(&mut analysis.data, &analysis.plugins, &analysis.mass, &analysis.prescribed)?.solve(&options)?`. It adds `velocity`, `acceleration` and `time` fields to `GlobalData`; `Analysis::mass` is the HRZ-lumped diagonal mass of the solids (zero for shells). Dynamic force and displacement inputs are ramped linearly from zero over the step. Explicit time steps obey a conservative Gershgorin bound on the assembled tangent; implicit steps cut back on Newton failure and grow after easy convergence. Dynamic assembly currently runs on the CPU. `examples/decks/dynamics.inp` runs in the main CLI.
+The Rust API is `Dynamics::new(&mut analysis.data, &analysis.plugins, &analysis.mass, &analysis.prescribed)?.solve(&options)?`. It adds `velocity`, `acceleration` and `time` fields to `GlobalData`; `Analysis::mass` is the HRZ-lumped diagonal mass of the solids (zero for shells). Dynamic force and displacement inputs are ramped linearly from zero over the step. The tolerance of Newton's method is relative to the largest of the applied, internal and inertia forces. Explicit time steps obey a conservative Gershgorin bound on the assembled tangent; implicit steps cut back on Newton failure and grow after easy convergence. The program assembles dynamic steps on the CPU (`examples/decks/dynamics.inp`) and prints accepted and rejected steps, Newton and PCG iterations, the last AMG hierarchy and the memory. In your own code, `.gpu(&assembler)` assembles on the GPU after `Dynamics::register_fields`, and `solve_with_step_stats` calls a function after each step; `examples/cantilever_dynamics.rs` does both.
+
+`scripts/plot/cantilever_dynamics.py` runs this example with both methods and plots displacement and velocity of the tip against the exact solution of beam theory. The displacement follows it within 1.5 % of the largest deflection. It needs matplotlib:
+
+```
+python3 scripts/plot/cantilever_dynamics.py               # output/cantilever_dynamics_plot/cantilever_dynamics.png
+python3 scripts/plot/cantilever_dynamics.py --implicit --format pdf -- --shape q8r --t 0.5   # options after -- go to the example
+python3 scripts/plot/cantilever_dynamics.py --no-run      # plot the last run again
+```
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
-* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does so only with `BBAR` or `FBAR`, which Abaqus does not know; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; `S4` and `S4R` are both the MITC4 [`Shell`](#shells), where Abaqus has other elements; and the two neo-Hookean energies differ at large volume change.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does so only with `BBAR` or `FBAR`, which Abaqus does not know; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; `S4` and `S4R` are both the MITC4 [`Shell`](#shells), where Abaqus has other elements; the loads of `*DYNAMIC` grow linearly over the step, which Abaqus does only with `AMPLITUDE=RAMP`; and the two neo-Hookean energies differ at large volume change.
 * **Temperature** is not read. It is zero everywhere and stays so, also with `HARDENING=JOHNSON COOK`.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **After `*GEOSTATIC`** loads and constraints stay in the static step. There, a `*CLOAD` on the same degree of freedom and `GRAV` on the same element replace them, `OP=NEW` removes all loads, and the change is linear in time.
