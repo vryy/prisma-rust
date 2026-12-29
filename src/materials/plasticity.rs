@@ -6,8 +6,8 @@
 //!
 //! | flow stress | | kernel |
 //! |---|---|---|
-//! | [`IsotropicHardening`] | classical von Mises plasticity: linear, or a table `sigma_y(p)` | `hex8_mises`, `hex8_ul_mises` |
-//! | [`JohnsonCook`] | `(A + B p^n) (1 + C ln(p' / rate0)) (1 - T*^m)` | `hex8_johnson_cook`, `hex8_ul_johnson_cook` |
+//! | [`IsotropicHardening`] | classical von Mises plasticity: linear, or a table `sigma_y(p)` | `h8_mises`, `h8_ul_mises` |
+//! | [`JohnsonCook`] | `(A + B p^n) (1 + C ln(p' / rate0)) (1 - T*^m)` | `h8_johnson_cook`, `h8_ul_johnson_cook` |
 //!
 //! `p` is the equivalent plastic strain and `p'` its rate.
 //!
@@ -68,7 +68,7 @@ use std::ops::Range;
 /// Yield stress as a function of the plastic strain, its rate and the
 /// temperature.
 pub trait FlowStress: Send + Sync {
-    /// End of the kernel name, e.g. `hex8_<name>`.
+    /// End of the kernel name, e.g. `h8_<name>`.
     fn name(&self) -> &str;
     /// Fields that the law reads; registered with the element.
     fn fields(&self) -> Vec<FieldSpec>;
@@ -503,9 +503,9 @@ const MAX_RETURN_ITER: usize = 100;
 /// # use prisma::{*, elements::*, materials::*};
 /// # fn f(plugins: &mut PluginManager) -> Result<()> {
 /// let law = MetalPlasticity::small_strain(IsotropicHardening::linear());
-/// plugins.add(Hex8Plugin::from(Hex8::new(law).reduced()))?;                  // "hex8r_mises"
+/// plugins.add(Hex8Plugin::from(Hex8::new(law).reduced()))?;                  // "h8r_mises"
 /// let law = MetalPlasticity::finite_strain(JohnsonCook);
-/// plugins.add(Hex8Plugin::with_kinematics(UpdatedLagrangian, law)?)?;        // "hex8_ul_johnson_cook"
+/// plugins.add(Hex8Plugin::with_kinematics(UpdatedLagrangian, law)?)?;        // "h8_ul_johnson_cook"
 /// # Ok(()) }
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

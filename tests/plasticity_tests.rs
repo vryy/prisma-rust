@@ -190,7 +190,7 @@ fn plastic_strain(data: &GlobalData) -> f64 {
 #[test]
 fn uniaxial_tension_follows_the_hardening_curve() {
     let (mut data, plugins, name) = cube(Flow::Mises, false);
-    assert_eq!(name, "hex8_mises");
+    assert_eq!(name, "h8_mises");
     data.field_mut("hardening_modulus").unwrap().fill(1000.0);
     let points = [
         (200.0, 0.0),
@@ -221,7 +221,7 @@ fn uniaxial_tension_follows_the_hardening_curve() {
 #[test]
 fn finite_uniaxial_tension_follows_the_hardening_curve() {
     let (mut data, plugins, name) = cube(Flow::Mises, true);
-    assert_eq!(name, "hex8_ul_mises");
+    assert_eq!(name, "h8_ul_mises");
     for (tau, p) in [
         (200.0f64, 0.0),
         (275.0, 0.005),
@@ -337,8 +337,8 @@ fn melted_material_has_no_strength() {
 fn tangent_is_consistent() {
     let full: Variant = |e| e;
     let variants: [(&str, Shape, Variant); 7] = [
-        ("hex8", Shape::H8, full),
-        ("hex8r", Shape::H8, |e| e.reduced().unwrap()),
+        ("h8", Shape::H8, full),
+        ("h8r", Shape::H8, |e| e.reduced().unwrap()),
         ("h8i", Shape::H8, |e| e.incompatible().unwrap()),
         ("h8b", Shape::H8, |e| e.mean_dilatation().unwrap()),
         ("q4b_ax", Shape::Q4, |e| {

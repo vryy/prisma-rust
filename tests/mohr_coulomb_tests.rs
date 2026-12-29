@@ -660,8 +660,8 @@ fn tangent_error(data: &GlobalData, plugins: &PluginManager, h: f64) -> f64 {
 #[test]
 fn stiffness_is_consistent() {
     let variants: [(&str, Shape, Variant); 14] = [
-        ("hex8", Shape::H8, |e| e),
-        ("hex8r", Shape::H8, |e| e.reduced().unwrap()),
+        ("h8", Shape::H8, |e| e),
+        ("h8r", Shape::H8, |e| e.reduced().unwrap()),
         ("h8i", Shape::H8, |e| e.incompatible().unwrap()),
         ("h8b", Shape::H8, |e| e.mean_dilatation().unwrap()),
         ("q4b_ul", Shape::Q4, |_| {
@@ -672,8 +672,8 @@ fn stiffness_is_consistent() {
         ("q8r_ax", Shape::Q8, |e| {
             e.reduced().unwrap().axisymmetric().unwrap()
         }),
-        ("hex8_ul", Shape::H8, |_| finite(Shape::H8)),
-        ("hex8r_ul", Shape::H8, |_| {
+        ("h8_ul", Shape::H8, |_| finite(Shape::H8)),
+        ("h8r_ul", Shape::H8, |_| {
             finite(Shape::H8).reduced().unwrap()
         }),
         ("h8i_ul", Shape::H8, |_| {

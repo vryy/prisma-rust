@@ -201,7 +201,7 @@ fn mesh(n: [usize; 3], distort: f64, kernels: &[&str]) -> GlobalData {
 }
 
 fn anisotropic_model() -> (GlobalData, PluginManager) {
-    let mut data = mesh([3, 2, 2], 0.05, &["hex8_anisotropic"]);
+    let mut data = mesh([3, 2, 2], 0.05, &["h8_anisotropic"]);
     let mut p = PluginManager::new();
     p.add(Hex8Plugin::new(Anisotropic)).unwrap();
     p.setup(&mut data).unwrap();
@@ -218,7 +218,7 @@ fn anisotropic_model() -> (GlobalData, PluginManager) {
 }
 
 fn j2_model(n: [usize; 3], distort: f64) -> (GlobalData, PluginManager) {
-    let mut data = mesh(n, distort, &["hex8_j2", "hex8_j2_commit"]);
+    let mut data = mesh(n, distort, &["h8_j2", "h8_j2_commit"]);
     let mut p = PluginManager::new();
     p.add(Hex8Plugin::new(J2)).unwrap();
     p.setup(&mut data).unwrap();
@@ -284,15 +284,15 @@ fn j2_tangent_is_consistent_and_state_is_not_accumulated() {
     let (mut data, plugins) = j2_model([2, 2, 2], 0.05);
     set_random_displacement(&mut data, 5e-3, 1);
     cpu::assemble(&mut data, &plugins).unwrap();
-    let first = data.field("hex8_j2_state").unwrap().data.clone();
+    let first = data.field("h8_j2_state").unwrap().data.clone();
     assert!(first.chunks(7).any(|s| s[6] > 0.0), "nothing yields");
     // assembling again without a commit starts from the same history
     cpu::assemble(&mut data, &plugins).unwrap();
-    assert_eq!(first, data.field("hex8_j2_state").unwrap().data);
+    assert_eq!(first, data.field("h8_j2_state").unwrap().data);
 
     // second step, from a non-trivial history
     cpu::run_stage(&mut data, &plugins, COMMIT_STATE).unwrap();
-    assert_eq!(first, data.field("hex8_j2_state_old").unwrap().data);
+    assert_eq!(first, data.field("h8_j2_state_old").unwrap().data);
     set_random_displacement(&mut data, 7e-3, 500);
     let e = tangent_error(&data, &plugins, 1e-8);
     assert!(e < 1e-5, "{e:e}");
@@ -378,17 +378,17 @@ fn j2_newton_converges_quadratically() {
         assert!(history.len() <= 7, "slow convergence: {history:?}");
         cpu::run_stage(&mut data, &plugins, COMMIT_STATE).unwrap();
     }
-    let s = &data.field("hex8_j2_state_old").unwrap().data;
+    let s = &data.field("h8_j2_state_old").unwrap().data;
     assert!(s.chunks(7).all(|s| s[6] > 0.0), "expected full yielding");
 }
 
 #[test]
 fn law_with_history_requires_its_commit_kernel() {
-    let mut data = mesh([1, 1, 1], 0.0, &["hex8_j2"]);
+    let mut data = mesh([1, 1, 1], 0.0, &["h8_j2"]);
     let mut p = PluginManager::new();
     p.add(Hex8Plugin::new(J2)).unwrap();
     let e = p.setup(&mut data).unwrap_err().to_string();
-    assert!(e.contains("hex8_j2_commit"), "{e}");
+    assert!(e.contains("h8_j2_commit"), "{e}");
 }
 
 /// One Gauss point per element: history has its size, and in a uniform strain
@@ -396,7 +396,7 @@ fn law_with_history_requires_its_commit_kernel() {
 #[test]
 fn j2_history_with_reduced_integration() {
     let (mut full, pf) = j2_model([2, 2, 2], 0.0);
-    let mut red = mesh([2, 2, 2], 0.0, &["hex8r_j2", "hex8r_j2_commit"]);
+    let mut red = mesh([2, 2, 2], 0.0, &["h8r_j2", "h8r_j2_commit"]);
     let mut pr = PluginManager::new();
     let j2r = prisma::elements::Hex8::new(J2).reduced();
     pr.add(Hex8Plugin::from(j2r)).unwrap();
@@ -415,7 +415,7 @@ fn j2_history_with_reduced_integration() {
         assert!(rel_err(&s(&red), &s(&full)) < 1e-12);
     }
     let state = |d: &GlobalData, n: &str| d.field(n).unwrap().entity(0).to_vec();
-    let (sf, sr) = (state(&full, "hex8_j2_state_old"), state(&red, "hex8r_j2_state_old"));
+    let (sf, sr) = (state(&full, "h8_j2_state_old"), state(&red, "h8r_j2_state_old"));
     assert_eq!(sf.len(), 8 * sr.len());
     assert!(max_abs(&sr) > 0.0);
     assert!(rel_err(&sr, &sf[..sr.len()]) < 1e-12);
@@ -462,10 +462,10 @@ fn gpu_matches_cpu_for_custom_laws() {
             set_random_displacement(&mut data, scale, seed);
             check(&mut data, &plugins, &asm);
             same_field(&data, &asm, "stress");
-            same_field(&data, &asm, "hex8_j2_state");
+            same_field(&data, &asm, "h8_j2_state");
             asm.run_stage(COMMIT_STATE);
             cpu::run_stage(&mut data, &plugins, COMMIT_STATE).unwrap();
-            same_field(&data, &asm, "hex8_j2_state_old");
+            same_field(&data, &asm, "h8_j2_state_old");
         }
     }
 }

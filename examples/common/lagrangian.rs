@@ -6,7 +6,7 @@
 //! the latter.
 //!
 //! `--bbar` with small strain and `--fbar` with finite strain give all points of a linear
-//! element (`q4`, `hex8`) its average volume change, so that it does not lock near
+//! element (`q4`, `h8`) its average volume change, so that it does not lock near
 //! incompressibility and in plastic flow; see `Solid::mean_dilatation`.
 
 #![allow(dead_code)] // no example uses all of it

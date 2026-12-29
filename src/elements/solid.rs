@@ -12,7 +12,6 @@
 //!
 //! | | |
 //! |---|---|
-//! | H8 | `hex8_foo`, reduced `hex8r_foo`, but `h8i_foo` |
 //! | reduced integration | `q8r_foo` |
 //! | incompatible modes | `q4i_foo` |
 //! | mean dilatation | `q4b_foo`, `h8b_foo` |
@@ -1476,11 +1475,7 @@ impl Solid {
             StressState::PlaneStress => "_ps",
             StressState::Axisymmetric => "_ax",
         };
-        let shape = match (self.shape, self.integration) {
-            // the names of `Hex8`, which users refer to
-            (Shape::H8, Integration::Full | Integration::Reduced) => "hex8",
-            _ => self.shape.name(),
-        };
+        let shape = self.shape.name();
         let suffix = &self.suffix;
         self.name = format!("{shape}{integration}{state}_{suffix}");
     }
@@ -2403,11 +2398,11 @@ impl Plugin for SolidPlugin {
 pub struct Hex8(Solid);
 
 impl Hex8 {
-    /// Small-strain element `hex8_<law>`; see [`Solid::new`].
+    /// Small-strain element `h8_<law>`; see [`Solid::new`].
     pub fn new(law: impl ConstitutiveLaw + 'static) -> Self {
         Self(Solid::new(Shape::H8, law))
     }
-    /// Element `hex8_<kinematics>_<law>`; see [`Solid::with_kinematics`].
+    /// Element `h8_<kinematics>_<law>`; see [`Solid::with_kinematics`].
     pub fn with_kinematics(
         kin: impl Kinematics + 'static,
         law: impl ConstitutiveLaw + 'static,
@@ -2415,7 +2410,7 @@ impl Hex8 {
         Ok(Self(Solid::with_kinematics(Shape::H8, kin, law)?))
     }
     /// The same element with reduced integration and the default hourglass
-    /// coefficient; `hex8r_...` instead of `hex8_...`. See the
+    /// coefficient; `h8r_...` instead of `h8_...`. See the
     /// [module docs](self).
     pub fn reduced(self) -> Self {
         self.reduced_with(Shape::H8.hourglass())
@@ -2469,7 +2464,7 @@ impl Plugin for Hex8Plugin {
     }
 }
 
-/// Plugin providing `hex8_elastic`.
+/// Plugin providing `h8_elastic`.
 pub struct ElasticityPlugin;
 
 impl Plugin for ElasticityPlugin {

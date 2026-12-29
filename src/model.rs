@@ -392,8 +392,8 @@ impl Model {
     ///   ([`Analysis::elem_map`]).
     /// * Nodes that no element uses (reference points, construction nodes) are
     ///   left out, as they would make `K` singular ([`Analysis::node_map`]).
-    /// * Kernels are `hex8_elastic` in small strain, `hex8_ul_svk` or
-    ///   `hex8_ul_neo_hooke` with `nlgeom`, and `hex8r_...` for reduced
+    /// * Kernels are `h8_elastic` in small strain, `h8_ul_svk` or
+    ///   `h8_ul_neo_hooke` with `nlgeom`, and `h8r_...` for reduced
     ///   integration; `h20_...`, `h20r_...`, `q4i_ps_...` etc. for the other
     ///   elements, see [`solid`](crate::elements::solid). With plasticity they end
     ///   in `_mises`, `_gtn`, `_johnson_cook` or `_mohr_coulomb`, on hardening soil in

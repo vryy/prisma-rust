@@ -39,7 +39,7 @@ fn system(nx: usize, ny: usize, nz: usize) -> (GlobalData, CsrMatrix, Vec<f64>) 
         }
     }
     let mut data = GlobalData::new(3, 3, coords).unwrap();
-    data.add_block("beam", 8, &conn, &["hex8_elastic"]).unwrap();
+    data.add_block("beam", 8, &conn, &["h8_elastic"]).unwrap();
     let mut plugins = PluginManager::new();
     plugins.add(elements::ElasticityPlugin).unwrap();
     plugins.setup(&mut data).unwrap();

@@ -25,14 +25,14 @@
 //!   join), `--no-voids` (for comparison), `--amg` (instead of an incomplete LU).
 //!
 //! `--shape` is `q8r` (default), `t3`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
-//! or in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`,
+//! or in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`,
 //! `h27r`, `t4`, `t10`, `t10r`. `r` is reduced integration and `i` incompatible modes.
-//! Fully integrated linear elements (`t3`, `q4`, `hex8`, `t4`) and `t10r` are too stiff in
+//! Fully integrated linear elements (`t3`, `q4`, `h8`, `t4`) and `t10r` are too stiff in
 //! plastic flow. `q4i` and `h8i` fail when the neck has formed (not in small strain),
 //! also with small increments: they solve for their modes from zero every time, which
 //! no longer converges where the strain concentrates.
 //!
-//! `--fbar`, or `--bbar` with `--small-strain`, cures `q4` (then the default) and `hex8` of
+//! `--fbar`, or `--bbar` with `--small-strain`, cures `q4` (then the default) and `h8` of
 //! being too stiff in plastic flow: all points get the average volume change of the element.
 //!
 //! Finite strain is the default, as `--updated-lagrangian`. `--total-lagrangian` gives the

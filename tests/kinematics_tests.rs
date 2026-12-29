@@ -403,9 +403,9 @@ fn gpu_matches_cpu_for_finite_strain() {
                 let r = rel_err(&asm.download_residual().unwrap(), &rc);
                 eprintln!("{prec:?} {:?}: K {k:.1e} R {r:.1e}", plugins.plugin_names());
                 assert!(k < tol && r < tol, "K {k:e} R {r:e}");
-                if data.fields.contains("hex8_inc_neo_hooke_state_old") {
+                if data.fields.contains("h8_inc_neo_hooke_state_old") {
                     let mut g = data.clone();
-                    let name = "hex8_inc_neo_hooke_state_old";
+                    let name = "h8_inc_neo_hooke_state_old";
                     asm.download_field(&mut g, name).unwrap();
                     let (a, b) = (g.field(name).unwrap(), data.field(name).unwrap());
                     assert!(rel_err(&a.data, &b.data) < tol);

@@ -20,7 +20,7 @@
 //! * `--total-lagrangian`: the same model with the same results, but the output `stress` is
 //!   the second Piola-Kirchhoff stress, so `von_mises` is left out.
 //!
-//! `--bbar` with small strain, `--fbar` with finite strain: all points of a `hex8` or `q4` get
+//! `--bbar` with small strain, `--fbar` with finite strain: all points of an `h8` or `q4` get
 //! the average volume change of the element, which cures locking near incompressibility.
 //!
 //! The result is compared with beam theory: Euler-Bernoulli, which is linear, and in finite
@@ -54,8 +54,8 @@
 //!
 //! `cargo run --release --example cantilever -- [nx ny nz] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>]`
 //!
-//! `--shape` is `hex8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
-//! `t3`, `q4`, `q8`, `q9`; `hex8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
+//! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
+//! `t3`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
 //! integration. `nx ny nz` are cells along the length, width and height; a cell
 //! has six tetrahedra or two triangles, and 2-D ignores `ny`. `t3` and `t4` are too stiff
 //! in bending. Writes `cantilever.vtk` to `output/cantilever` or the folder of `--out`.
@@ -150,7 +150,7 @@ impl Args {
         let mut a = Self {
             load: Load::Weight,
             strain,
-            element: Element::parse("hex8")?,
+            element: Element::parse("h8")?,
             cells: [0; 3],
             precision: Precision::F32,
             gpu_solve: !strain.is_small(),
@@ -196,7 +196,7 @@ impl Args {
         }
         if strain.mean_dilatation()? {
             if a.element.reduced || !matches!(a.element.shape, Shape::H8 | Shape::Q4) {
-                return Strain::no_mean_dilatation(&a.element.name(), "hex8 or q4");
+                return Strain::no_mean_dilatation(&a.element.name(), "h8 or q4");
             }
             a.element.mean_dilatation = true;
         }
@@ -221,7 +221,7 @@ struct Element {
 }
 
 impl Element {
-    /// `hex8`, `h20`, `h20r`, ...
+    /// `h8`, `h20`, `h20r`, ...
     fn parse(name: &str) -> Result<Self> {
         use Shape::*;
         let full = [H8, H20, H27, T4, T10, T3, Q4, Q8, Q9].map(|s| (s, false));
@@ -235,13 +235,13 @@ impl Element {
         let message = format!("--shape needs one of {}; got '{name}'", names());
         (all.find(|e| e.name() == name.to_lowercase())).ok_or(Error::Input(message))
     }
-    /// The start of the kernel name.
+    /// The value of `--shape`.
     fn name(self) -> String {
-        let name = match self.shape {
-            Shape::H8 => "hex8",
-            s => s.name(),
-        };
-        format!("{name}{}", if self.reduced { "r" } else { "" })
+        format!(
+            "{}{}",
+            self.shape.name(),
+            if self.reduced { "r" } else { "" }
+        )
     }
     fn build(self, strain: Strain) -> Result<Solid> {
         let s = self.shape;

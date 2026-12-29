@@ -122,9 +122,9 @@ fn zero_modes(k: &CsrMatrix) -> usize {
 #[test]
 fn names() {
     let name = |e: Hex8| e.name().to_string();
-    assert_eq!(name(small().reduced()), "hex8r_elastic");
-    assert_eq!(name(svk_ul()), "hex8_ul_svk");
-    assert_eq!(name(svk_ul().reduced().reduced_with(0.1)), "hex8r_ul_svk");
+    assert_eq!(name(small().reduced()), "h8r_elastic");
+    assert_eq!(name(svk_ul()), "h8_ul_svk");
+    assert_eq!(name(svk_ul().reduced().reduced_with(0.1)), "h8r_ul_svk");
 }
 
 #[test]

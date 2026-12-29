@@ -277,7 +277,7 @@ fn plastic_deck_keeps_its_history() {
             assert!(out.contains("max equivalent plastic strain"), "{out}");
             let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();
             // the history in the file is that of the last increment too
-            let state = vtk.split("hex8r_").nth(2).unwrap().lines().nth(1).unwrap();
+            let state = vtk.split("h8r_").nth(2).unwrap().lines().nth(1).unwrap();
             assert!(
                 state.split(' ').any(|v| v.parse::<f64>().unwrap() > 0.015),
                 "{state}"

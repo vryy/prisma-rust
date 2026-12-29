@@ -430,7 +430,7 @@ fn finite_strain_is_objective() {
     for voids in [POROUS, ALL] {
         let run = |rotation: Option<M>| {
             let (mut data, plugins, name) = cube(voids, true);
-            assert_eq!(name, "hex8_ul_gtn");
+            assert_eq!(name, "h8_ul_gtn");
             for i in 1..=20 {
                 let f = step(i as f64 / 20.0);
                 // rotates in the course of the deformation
@@ -527,8 +527,8 @@ fn tangent_error(data: &GlobalData, plugins: &PluginManager, h: f64) -> f64 {
 fn tangent_is_consistent() {
     let full: Variant = |e| e;
     let variants: [(&str, Shape, Variant); 5] = [
-        ("hex8", Shape::H8, full),
-        ("hex8r", Shape::H8, |e| e.reduced().unwrap()),
+        ("h8", Shape::H8, full),
+        ("h8r", Shape::H8, |e| e.reduced().unwrap()),
         ("h8i", Shape::H8, |e| e.incompatible().unwrap()),
         ("q4_ps", Shape::Q4, |e| e.plane_stress().unwrap()),
         ("q8r_ax", Shape::Q8, |e| {

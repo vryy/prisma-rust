@@ -167,8 +167,8 @@ fn names_and_generated_meshes() {
     for s in [Shape::T3, Shape::Q4, Shape::T4] {
         assert!(Solid::new(s, LinearElastic).reduced().is_err());
     }
-    assert_eq!(small(Kind(Shape::H8, FULL)).name(), "hex8_elastic");
-    assert_eq!(small(Kind(Shape::H8, RED)).name(), "hex8r_elastic");
+    assert_eq!(small(Kind(Shape::H8, FULL)).name(), "h8_elastic");
+    assert_eq!(small(Kind(Shape::H8, RED)).name(), "h8r_elastic");
     assert_eq!(neo_ul(Kind(Shape::H8, INC)).name(), "h8i_ul_neo_hooke");
     for s in [Shape::T3, Shape::Q8, Shape::T4, Shape::H20] {
         assert!(Solid::new(s, LinearElastic).incompatible().is_err());
