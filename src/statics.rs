@@ -448,6 +448,9 @@ struct PathEquilibrium<'a> {
     /// Loads and prescribed displacements at the load factor 1.
     force: Vec<f64>,
     prescribed: &'a [(usize, f64)],
+    /// `(slave, master)`, and the dof that decides over each dof.
+    ties: &'a [(usize, usize)],
+    masters: Vec<usize>,
     cpu: Option<cpu::CpuAssembler>,
     gpu: Option<&'a GpuAssembler<'a>>,
     linear_solver: Option<&'a mut PathSolver<'a>>,
@@ -473,6 +476,8 @@ impl<'a> LoadPath<'a> {
                 data,
                 plugins,
                 prescribed,
+                ties: &[],
+                masters: Vec::new(),
                 cpu: None,
                 gpu: None,
                 linear_solver: None,
@@ -487,6 +492,21 @@ impl<'a> LoadPath<'a> {
     pub fn start_at(mut self, load: f64) -> Self {
         self.path = ArcLength::new(self.path.x().to_vec(), load);
         self
+    }
+    /// Keep dofs equal to others, given as `(slave, master)`, see [`solver::tie_dofs`].
+    /// Fails if they are not equal at the start, or if one dof is tied twice.
+    pub fn ties(mut self, ties: &'a [(usize, usize)]) -> Result<Self> {
+        let x = self.path.x();
+        let masters = solver::resolve_ties(x.len(), ties)?;
+        if let Some(i) = (0..x.len()).find(|&i| x[i] != x[masters[i]]) {
+            return Err(Error::Solver(format!(
+                "tied dofs {i} and {} have different displacements at the start",
+                masters[i]
+            )));
+        }
+        self.problem.ties = ties;
+        self.problem.masters = masters;
+        Ok(self)
     }
     /// Assemble on the GPU instead of the CPU.
     pub fn gpu(mut self, asm: Option<&'a GpuAssembler<'a>>) -> Self {
@@ -600,6 +620,11 @@ impl PathProblem for PathEquilibrium<'_> {
             }
         };
         r.copy_from_slice(&values);
+        for (i, &m) in self.masters.iter().enumerate() {
+            if m != i {
+                r[m] += std::mem::take(&mut r[i]);
+            }
+        }
         for &(d, v) in self.prescribed {
             r[d] = x[d] - load * v;
         }
@@ -618,6 +643,8 @@ impl PathProblem for PathEquilibrium<'_> {
                 .expect("assembled with the residual")
                 .stiffness(),
         };
+        let mut load = self.force.clone();
+        solver::tie_dofs(&mut k, &mut load, self.ties)?;
         // The elimination of the prescribed dofs changes K, so their part of the second
         // right-hand side comes first.
         let mut rhs = Vec::new();
@@ -633,7 +660,6 @@ impl PathProblem for PathEquilibrium<'_> {
             self.prescribed.iter().for_each(|&(d, _)| b[d] = fixed[d]);
             rhs.push(b);
         }
-        let mut load = self.force.clone();
         solver::apply_dirichlet(&mut k, &mut load, self.prescribed);
         rhs.push(load);
         let mut x = vec![vec![0.0; tangent.len()]; rhs.len()];
@@ -641,6 +667,9 @@ impl PathProblem for PathEquilibrium<'_> {
             Some(solve) => solve(&k, self.data, &rhs, &mut x)?,
             None => solve_direct(&k, self.data, &rhs, &mut x)?,
         };
+        for x in &mut x {
+            solver::copy_tied(x, self.ties)?;
+        }
         let used = [matrix_bytes(&k), solved.host_bytes, solved.device_bytes];
         for (largest, used) in self.memory.iter_mut().zip(used) {
             *largest = used.max(*largest);

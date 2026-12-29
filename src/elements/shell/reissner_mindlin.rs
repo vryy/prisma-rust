@@ -59,7 +59,7 @@
 //! | | laws | strain |
 //! |---|---|---|
 //! | [`Shell::new`] | for small strain: [`LinearElastic`](crate::materials::LinearElastic), [`MetalPlasticity::small_strain`](crate::materials::MetalPlasticity::small_strain), ... | small |
-//! | [`Shell::finite_strain`] | for [`TotalLagrangian`] or [`UpdatedLagrangian`](crate::UpdatedLagrangian): [`StVenantKirchhoff`](crate::materials::StVenantKirchhoff), [`NeoHookean`](crate::materials::NeoHookean), [`MetalPlasticity::finite_strain`](crate::materials::MetalPlasticity::finite_strain), ... | large |
+//! | [`Shell::finite_strain`] | for [`TotalLagrangian`](crate::TotalLagrangian) or [`UpdatedLagrangian`](crate::UpdatedLagrangian): [`StVenantKirchhoff`](crate::materials::StVenantKirchhoff), [`NeoHookean`](crate::materials::NeoHookean), [`MetalPlasticity::finite_strain`](crate::materials::MetalPlasticity::finite_strain), ... | large |
 //! | [`Shell::new`] with [`Shell::total_lagrangian`] or [`Shell::updated_lagrangian`] | those for small strain | about 1 %, but any rotation |
 //!
 //! **Laws for finite strain** need a deformation gradient, but the shell has only its strain
@@ -67,7 +67,7 @@
 //! the true one by a rotation, which changes nothing in the second Piola-Kirchhoff stress
 //! of an isotropic law. Plasticity is thus multiplicative, `F = F_e F_p`, as in solids,
 //! and holds for large shear too. Laws for the updated formulation are wrapped in
-//! [`PullBack`].
+//! [`PullBack`](crate::materials::PullBack).
 //!
 //! **Laws for small strain** with large rotation take `E` for the strain and return `S`. In
 //! tension with the stretch `l`, the yield stress is then wrong by the factor `l^2`: 2 %
@@ -106,15 +106,14 @@
 //! as a plane of symmetry, the average is only as good as the normal of a facet.
 
 use super::rotation::{self, Rotation};
+use super::section::{Lagrangian, Section};
 use crate::constitutive::ConstitutiveLaw;
 use crate::data::{GlobalData, names};
 use crate::elements::common::{cross, dot};
-use crate::elements::solid::{CommitState, Formulation};
+use crate::elements::solid::CommitState;
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput};
-use crate::kinematics::{SmallStrain, StrainMeasure, TotalLagrangian};
-use crate::materials::PullBack;
 use crate::plugin::Plugin;
 use crate::tensor::Mat3;
 use std::ops::Range;
@@ -267,23 +266,10 @@ fn in_plane(g: Frame) {
     ecov[1] = 0.5 * strain2(g.gs, g.us, g.gs, g.us);
     ecov[2] = strain2(g.gr, g.ur, g.gs, g.us);
 }
-// sqrt(1 + x) - 1
-fn root_change(x: real) -> real { return x / (1.0 + sqrt(1.0 + x)); }
 fn displacement_gradient(m: ptr<function, array<array<real, 5>, 5>>) -> mat3x3<real> {
     var e: array<real, 5>;
     for (var i = 0u; i < 5u; i++) { for (var j = 0u; j < 5u; j++) { e[i] += (*m)[i][j] * ecov[j]; } }
-    if (FINITE_LAW) {   // F - I for the upper triangular F with F^T F = I + 2 E
-        let h11 = root_change(2.0 * e[0]);
-        let f12 = e[2] / (1.0 + h11);
-        let f13 = e[3] / (1.0 + h11);
-        let h22 = root_change(2.0 * e[1] - f12 * f12);
-        let f23 = (e[4] - f12 * f13) / (1.0 + h22);
-        let area = h11 + h22 + h11 * h22;
-        // the first guess for the thickness keeps the volume
-        return mat3x3<real>(Vec3(h11, 0.0, 0.0), Vec3(f12, h22, 0.0), Vec3(f13, f23, -area / (1.0 + area)));
-    }
-    // upper triangle, so that its symmetric part has the strains
-    return mat3x3<real>(Vec3(e[0], 0.0, 0.0), Vec3(e[2], e[1], 0.0), Vec3(e[3], e[4], 0.0));
+    return law_gradient(e);
 }
 
 fn element_kernel(e: u32) {
@@ -541,35 +527,6 @@ fn basis(r: f64, s: f64) -> [[f64; 3]; 4] {
             0.25 * sa * (1.0 + ra * r),
         ]
     })
-}
-
-/// `n` points and weights of Gauss on -1 to 1.
-fn gauss(n: usize) -> Vec<(f64, f64)> {
-    let mut points: Vec<_> = (0..n)
-        .map(|i| {
-            // Newton's method for the zeros of the Legendre polynomial
-            let mut x = -(std::f64::consts::PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
-            let mut slope = 1.0;
-            for _ in 0..20 {
-                let (mut p, mut last) = (1.0, 0.0);
-                for k in 0..n {
-                    let k = k as f64;
-                    (p, last) = (((2.0 * k + 1.0) * x * p - k * last) / (k + 1.0), p);
-                }
-                slope = n as f64 * (x * p - last) / (x * x - 1.0);
-                x -= p / slope;
-            }
-            (x, 2.0 / ((1.0 - x * x) * slope * slope))
-        })
-        .collect();
-    // exactly symmetric, so that bending does not stretch the surface by round-off
-    for i in 0..n / 2 {
-        points[n - 1 - i] = (-points[i].0, points[i].1);
-    }
-    if n % 2 == 1 {
-        points[n / 2].0 = 0.0;
-    }
-    points
 }
 
 type Row = [f64; 24];
@@ -924,49 +881,22 @@ fn in_surface(q: usize) -> [f64; 2] {
     [1, 2].map(|bit| if q & bit != 0 { 1.0 } else { -1.0 } / 3f64.sqrt())
 }
 
-/// Displacement gradient for the law, upper triangular. Its symmetric part has the local
-/// strains, or for a law for finite strain its `F^T F` is `I + 2 E`.
-fn gradient(m: &[[f64; 5]; 5], cov: &[f64; 5], finite: bool) -> Mat3 {
-    let e = m.map(|m| m.iter().zip(cov).map(|(m, e)| m * e).sum::<f64>());
-    if finite {
-        let root_change = |x: f64| x / (1.0 + (1.0 + x).sqrt()); // sqrt(1 + x) - 1
-        let h11 = root_change(2.0 * e[0]);
-        let (f12, f13) = (e[2] / (1.0 + h11), e[3] / (1.0 + h11));
-        let h22 = root_change(2.0 * e[1] - f12 * f12);
-        let f23 = (e[4] - f12 * f13) / (1.0 + h22);
-        let area = h11 + h22 + h11 * h22;
-        // the first guess for the thickness keeps the volume
-        return [
-            [h11, f12, f13],
-            [0.0, h22, f23],
-            [0.0, 0.0, -area / (1.0 + area)],
-        ];
-    }
-    [[e[0], e[2], e[3]], [0.0, e[1], e[4]], [0.0; 3]]
-}
-
-/// Large rotation, and the stress in the output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lagrangian {
-    Total,
-    Updated,
+/// Matrix times the covariant strains.
+fn local(m: &[[f64; 5]; 5], cov: &[f64; 5]) -> [f64; 5] {
+    m.map(|m| m.iter().zip(cov).map(|(m, e)| m * e).sum())
 }
 
 /// The element with a constitutive law; see the [module docs](self).
 pub struct Shell {
     name: String,
-    form: Formulation,
-    finite: Option<Lagrangian>,
-    /// Points through the thickness, with weights.
-    thickness: Vec<(f64, f64)>,
+    section: Section,
 }
 
 impl Shell {
     /// Element `shell4_<law>` for small displacements and rotations. Panics if the law
-    /// does not accept [`StrainMeasure::Small`].
+    /// does not accept [`StrainMeasure::Small`](crate::StrainMeasure::Small).
     pub fn new(law: impl ConstitutiveLaw + 'static) -> Self {
-        let form = Formulation::new(Arc::new(SmallStrain), Arc::new(law));
-        Self::with_formulation(form.unwrap_or_else(|e| panic!("{e}")), None)
+        Self::with_section(Section::small_strain(law).unwrap_or_else(|e| panic!("{e}")))
     }
     /// Element `shell4_tl_<law>` for large displacements, rotations and strains, with the
     /// second Piola-Kirchhoff stress in the output;
@@ -974,75 +904,35 @@ impl Shell {
     /// The law may be one for the total or for the updated Lagrangian formulation, and must
     /// be isotropic. Fails for a law for small strain.
     pub fn finite_strain(law: impl ConstitutiveLaw + 'static) -> Result<Self> {
-        let spatial = law.accepts(StrainMeasure::Almansi);
-        let law: Arc<dyn ConstitutiveLaw> = match law.accepts(StrainMeasure::GreenLagrange) {
-            false if spatial => Arc::new(PullBack(law)),
-            _ => Arc::new(law),
-        };
-        let form = Formulation::new(Arc::new(TotalLagrangian), law)?;
-        Ok(Self::with_formulation(form, Some(Lagrangian::Total)))
+        Ok(Self::with_section(Section::finite_strain(law)?))
     }
-    fn with_formulation(mut form: Formulation, finite: Option<Lagrangian>) -> Self {
-        form.plane_stress = true;
-        let points = if form.num_state() > 0 { 5 } else { 2 };
-        let mut shell = Self {
-            name: String::new(),
-            form,
-            finite,
-            thickness: gauss(points),
-        };
-        shell.rename();
-        shell
-    }
-    /// Whether the law is one for finite strain.
-    fn finite_law(&self) -> bool {
-        self.form.kin.strain_measure() == StrainMeasure::GreenLagrange
-    }
-    fn rename(&mut self) {
-        let kinematics = match self.finite {
-            None => "",
-            Some(Lagrangian::Total) => "tl_",
-            Some(Lagrangian::Updated) => "ul_",
-        };
-        // the same material has the same name for small and for finite strain
-        let law = match self.finite.is_some() && !self.finite_law() {
-            true => "small_",
-            false => "",
-        };
-        self.name = format!("shell4_{kinematics}{law}{}", self.form.law.name());
+    fn with_section(section: Section) -> Self {
+        Self {
+            name: section.kernel_name("shell4"),
+            section,
+        }
     }
     /// The same element for large displacements and rotations, with the second
     /// Piola-Kirchhoff stress in the output. The law does not change: with one for small
     /// strain, the element is `shell4_tl_small_<law>`, for strains of about 1 %.
-    pub fn total_lagrangian(mut self) -> Self {
-        self.finite = Some(Lagrangian::Total);
-        self.rename();
-        self
+    pub fn total_lagrangian(self) -> Self {
+        Self::with_section(self.section.output(Lagrangian::Total))
     }
     /// Like [`total_lagrangian`](Self::total_lagrangian), with the Cauchy stress in the
     /// output: `shell4_ul_<law>`, or `shell4_ul_small_<law>`.
-    pub fn updated_lagrangian(mut self) -> Self {
-        self.finite = Some(Lagrangian::Updated);
-        self.rename();
-        self
+    pub fn updated_lagrangian(self) -> Self {
+        Self::with_section(self.section.output(Lagrangian::Updated))
     }
     /// Use `n` Gauss points through the thickness, 2 to 20. The default is 2, or 5 for a
     /// law with history. The memory for the history and the time for the assembly grow
     /// with it.
     pub fn thickness_points(mut self, n: usize) -> Result<Self> {
-        if !(2..=20).contains(&n) {
-            return Err(Error::Mesh(format!(
-                "{}: {n} points through the thickness, not 2 to 20",
-                self.name
-            )));
-        }
-        self.thickness = gauss(n);
+        self.section.set_points(n)?;
         Ok(self)
     }
     /// The kernel that commits the history, if there is any.
     fn commit_kernel(&self) -> Option<CommitState> {
-        let points = 4 * self.thickness.len() + 2;
-        self.form.commit_kernel(&self.name, 3, 4, points)
+        self.section.commit_kernel(&self.name, 4, 4)
     }
 }
 
@@ -1057,15 +947,12 @@ impl ElementKernel for Shell {
         Some(3)
     }
     fn fields(&self) -> Vec<FieldSpec> {
-        let mut f = self.form.fields();
+        let mut f = self.section.fields();
         f.extend([
             // a conflict if the model does not have six dofs per node
             FieldSpec::node(names::DISPLACEMENT, 6),
-            FieldSpec::element("thickness", 1).with_default(1.0),
             FieldSpec::element("drilling_stiffness", 1).with_default(1e-3),
             FieldSpec::element("director", 12),
-            FieldSpec::element("stress_top", 6),
-            FieldSpec::element("stress_bottom", 6),
         ]);
         if let Some(c) = self.commit_kernel() {
             f.extend(c.fields());
@@ -1123,72 +1010,37 @@ impl ElementKernel for Shell {
         Ok(())
     }
     fn wgsl(&self) -> String {
-        let averages = self.form.law.averages();
-        let (mut add, mut store) = (String::new(), String::new());
-        for (i, (name, var)) in averages.iter().enumerate() {
-            add += &format!("        avg[{i}] += w * mp.state[{var}];\n");
-            store += &format!("    {name}_set(e, 0u, avg[{i}] / volume);\n");
-        }
-        let list = |f: fn(&(f64, f64)) -> f64| {
-            let values = self.thickness.iter().map(|p| format!("{:?}", f(p)));
-            values.collect::<Vec<_>>().join(", ")
-        };
         format!(
-            "const FINITE_LAW: bool = {};\nconst FINITE: bool = {};\nconst CAUCHY: bool = {};\nconst NT: u32 = {}u;\n\
-             const NAVG1: u32 = {}u;\nconst SHEAR: real = {SHEAR:?};\n{}\n{}{}",
-            self.finite_law(),
-            self.finite.is_some(),
-            self.finite == Some(Lagrangian::Updated),
-            self.thickness.len(),
-            averages.len().max(1),
-            self.form.wgsl(&self.name, "shell"),
+            "const SHEAR: real = {SHEAR:?};\n{}{}{}",
+            self.section.wgsl(&self.name),
             rotation::WGSL,
-            WGSL.replace("T_POINTS", &list(|p| p.0))
-                .replace("T_WEIGHTS", &list(|p| p.1))
-                .replace("SHELL_ADD_AVERAGES", &add)
-                .replace("SHELL_STORE_AVERAGES", &store),
+            self.section.fill(WGSL),
         )
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
-        self.form.has_cpu().then_some(self as &dyn CpuElementKernel)
+        self.section
+            .has_cpu()
+            .then_some(self as &dyn CpuElementKernel)
     }
 }
 
 impl CpuElementKernel for Shell {
     fn compute(&self, data: &GlobalData, e: usize, out: &mut ElementOutput) {
-        let ns = self.form.num_state();
-        let state_old = match ns {
-            0 => &[][..],
-            _ => {
-                let name = format!("{}_state_old", self.name);
-                data.field(&name).unwrap().entity(e)
-            }
-        };
-        let mut state = Vec::with_capacity(state_old.len());
-        let mut evaluate = |q: usize, h: Mat3| {
-            let old = &state_old[q * ns..(q + 1) * ns];
-            let (kp, mp) = self.form.evaluate(&self.name, data, (e, q), h, old);
-            state.extend_from_slice(&mp.state);
-            assert_eq!(state.len(), (q + 1) * ns, "{}: state resized", self.name);
-            (mp, kp.strain[2])
-        };
-        let averages = self.form.law.averages();
-        let mut avg = vec![0.0; averages.len()];
-        let mut volume = 0.0;
-
-        let geometry = Geometry::new(data, e, self.finite.is_some());
+        let section = &self.section;
+        let mut points = section.points(&self.name, data, e);
+        let geometry = Geometry::new(data, e, section.finite());
         let mut geometric = Geometric::default();
         out.ke = vec![0.0; 24 * 24];
         out.re = vec![0.0; 24];
-        for q in 0..4 * self.thickness.len() {
-            let ([r, s], (t, weight)) = (in_surface(q), self.thickness[q / 4]);
+        for q in 0..4 * section.thickness.len() {
+            let ([r, s], (t, weight)) = (in_surface(q), section.thickness[q / 4]);
             let f = basis(r, s);
             let frame = geometry.frame(&f, t);
             let axes = Axes::new(&frame.g);
             let w = axes.det * weight;
             let m = axes.transformation();
             let strain = geometry.strain(&f, &frame, [r, s, t]);
-            let (mp, _) = evaluate(q, gradient(&m, &strain.e, self.finite_law()));
+            let (mp, _) = points.evaluate(q, local(&m, &strain.e));
             let b: [Row; 5] = m.map(|m| {
                 std::array::from_fn(|j| (0..5).map(|k| m[k] * strain.b[k][j]).sum::<f64>())
             });
@@ -1206,7 +1058,7 @@ impl CpuElementKernel for Shell {
                     row.iter_mut().zip(&db).for_each(|(k, d)| *k += b[i][j] * d);
                 }
             }
-            if self.finite.is_some() {
+            if section.finite() {
                 let sig = [0, 1, 2, 3, 4].map(|i| {
                     (0..5)
                         .map(|k| w * m[k][i] * mp.stress[VOIGT[k]])
@@ -1214,15 +1066,12 @@ impl CpuElementKernel for Shell {
                 });
                 geometry.add_geometric(&f, &frame, [r, s, t], sig, &mut geometric);
             }
-            for (a, (_, var)) in avg.iter_mut().zip(&averages) {
-                *a += w * mp.state[*var];
-            }
-            volume += w;
+            points.average(w, &mp);
         }
         let drilling = data.field("drilling_stiffness").unwrap().get(e, 0);
-        let stiffness = drilling * self.form.shear_modulus(data, e);
+        let stiffness = drilling * section.shear_modulus(data, e);
         geometry.add_drilling(stiffness, &mut geometric, out);
-        if self.finite.is_some() {
+        if section.finite() {
             geometry.finish(&geometric, out);
         }
 
@@ -1237,11 +1086,11 @@ impl CpuElementKernel for Shell {
             let mut m = axes.transformation();
             (m[3], m[4]) = ([0.0; 5], [0.0; 5]);
             let [rr, ss, rs] = geometry.in_plane(&frame);
-            let h = gradient(&m, &[rr, ss, rs, 0.0, 0.0], self.finite_law());
-            let (mp, normal_strain) = evaluate(4 * self.thickness.len() + face, h);
+            let e = local(&m, &[rr, ss, rs, 0.0, 0.0]);
+            let (mp, normal_strain) = points.evaluate(4 * section.thickness.len() + face, e);
             let [mut f1, mut f2, _] = axes.e;
             let mut j = 1.0;
-            if self.finite == Some(Lagrangian::Updated) {
+            if section.cauchy() {
                 // F S F^T / J
                 for (i, f) in [&mut f1, &mut f2].into_iter().enumerate() {
                     add(f, axes.cr[i], frame.u[0]);
@@ -1256,13 +1105,7 @@ impl CpuElementKernel for Shell {
             });
             out.field_writes.push((name.into(), stress.to_vec()));
         }
-        for ((name, _), a) in averages.iter().zip(avg) {
-            out.field_writes.push((name.to_string(), vec![a / volume]));
-        }
-        if ns > 0 {
-            out.field_writes
-                .push((format!("{}_state", self.name), state));
-        }
+        points.finish(out);
     }
 }
 

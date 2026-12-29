@@ -23,8 +23,7 @@
 //!
 //! # Finite strain and plasticity
 //!
-//! With the Reissner-Mindlin element the same shells can be loaded far beyond the linear
-//! range:
+//! With both elements the same shells can be loaded far beyond the linear range:
 //!
 //! | | |
 //! |---|---|
@@ -66,19 +65,18 @@ use solve::{Options, Theory, run};
 fn main() -> Result<()> {
     let opts = Options::from_args()?;
     let path = opts.theory.file();
+    let solve = |model| match opts.nonlinear() {
+        true => nonlinear::run(&opts, model),
+        false => run(&opts, model),
+    };
     let written = match opts.theory {
         Theory::ReissnerMindlin => {
-            let model = reissner_mindlin::model(&opts)?;
-            let data = match opts.nonlinear() {
-                true => nonlinear::run(&opts, model)?,
-                false => run(&opts, model)?,
-            };
+            let data = solve(reissner_mindlin::model(&opts)?)?;
             reissner_mindlin::write(&data, path)
         }
         Theory::KirchhoffLove { degree } => {
             let mesh = kirchhoff_love::mesh(opts.problem, degree, opts.n)?;
-            let model = kirchhoff_love::model(opts.problem, degree, &mesh)?;
-            let data = run(&opts, model)?;
+            let data = solve(kirchhoff_love::model(&opts, degree, &mesh)?)?;
             kirchhoff_love::write(&mesh, &data, path)
         }
     };
