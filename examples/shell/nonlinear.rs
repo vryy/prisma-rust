@@ -18,6 +18,7 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
         plugins,
         element,
         bc,
+        ties,
         monitors,
         ..
     } = model;
@@ -110,6 +111,7 @@ corrects displacement and load together.
         (false, _) => Box::new(statics::solve_direct),
     };
     let mut path = LoadPath::new(&mut data, &plugins, &bc)?
+        .ties(&ties)?
         .gpu(asm.as_ref())
         .linear_solver(&mut *solver);
     let mut steps: Vec<PathStep> = Vec::new();

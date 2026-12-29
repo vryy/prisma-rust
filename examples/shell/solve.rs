@@ -66,6 +66,30 @@ impl Problem {
             Hemisphere => ([0, 0], 0, 0.094),
         }
     }
+    /// Displacements in the output of nonlinear problems: name, dof, sign, explanation.
+    /// `dof` gives that of a component at a corner.
+    pub fn monitors(self, dof: impl Fn([usize; 2], usize) -> usize) -> Vec<Monitor> {
+        let (at, c, _) = self.deflection();
+        let first = dof(at, c);
+        match self {
+            Roof => vec![(
+                "down",
+                first,
+                -1.0,
+                "deflection in the middle of the free edge",
+            )],
+            Cylinder => vec![("down", first, -1.0, "deflection under the force")],
+            Hemisphere => vec![
+                ("outward", first, 1.0, "deflection under the outward force"),
+                (
+                    "inward",
+                    dof([1, 0], 1),
+                    -1.0,
+                    "deflection under the inward force",
+                ),
+            ],
+        }
+    }
     /// Factor on the loads that turns parts of the shell by a large angle.
     pub fn large_load(self) -> f64 {
         match self {
@@ -209,9 +233,6 @@ impl Options {
         }
         o.plasticity = yield_stress.map(|y| [y, hardening.unwrap_or(0.0)]);
         if o.nonlinear() {
-            if kirchhoff_love {
-                return error("finite strain and plasticity need --reissner-mindlin");
-            }
             if o.f32 || o.jacobi || o.gpu_solve {
                 return error("--f32, --jacobi and --gpu-solve are for the linear problem");
             }
@@ -261,6 +282,9 @@ impl Surface {
     }
 }
 
+/// Name, dof, sign, explanation.
+pub type Monitor = (&'static str, usize, f64, &'static str);
+
 /// A problem on a mesh, with its loads in `data`.
 pub struct Model {
     pub data: GlobalData,
@@ -272,8 +296,8 @@ pub struct Model {
     pub ties: Vec<(usize, usize)>,
     /// Dof whose value is compared with the reference.
     pub monitor: usize,
-    /// Displacements in the output of nonlinear problems: name, dof, sign, explanation.
-    pub monitors: Vec<(&'static str, usize, f64, &'static str)>,
+    /// See [`Problem::monitors`].
+    pub monitors: Vec<Monitor>,
 }
 
 enum Assembler<'a> {

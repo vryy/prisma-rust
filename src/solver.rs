@@ -133,7 +133,7 @@ pub fn copy_tied(x: &mut [f64], ties: &[(usize, usize)]) -> Result<()> {
 }
 
 /// The dof that decides over each dof, itself if it is not tied.
-fn resolve_ties(n: usize, ties: &[(usize, usize)]) -> Result<Vec<usize>> {
+pub(crate) fn resolve_ties(n: usize, ties: &[(usize, usize)]) -> Result<Vec<usize>> {
     let mut masters: Vec<usize> = (0..n).collect();
     for &(slave, master) in ties {
         if masters[slave] != slave && masters[slave] != master {

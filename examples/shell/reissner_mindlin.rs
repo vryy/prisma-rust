@@ -109,29 +109,6 @@ pub fn model(opts: &Options) -> Result<Model> {
 
     let (at, c, _) = problem.deflection();
     let monitor = 6 * corner(at) + c;
-    let monitors = match problem {
-        Problem::Hemisphere => vec![
-            (
-                "outward",
-                monitor,
-                1.0,
-                "deflection under the outward force",
-            ),
-            (
-                "inward",
-                6 * corner([1, 0]) + 1,
-                -1.0,
-                "deflection under the inward force",
-            ),
-        ],
-        Problem::Roof => vec![(
-            "down",
-            monitor,
-            -1.0,
-            "deflection in the middle of the free edge",
-        )],
-        Problem::Cylinder => vec![("down", monitor, -1.0, "deflection under the force")],
-    };
     Ok(Model {
         data,
         plugins,
@@ -139,7 +116,7 @@ pub fn model(opts: &Options) -> Result<Model> {
         bc,
         ties: vec![],
         monitor,
-        monitors,
+        monitors: problem.monitors(|at, c| 6 * corner(at) + c),
     })
 }
 

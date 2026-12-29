@@ -5,8 +5,10 @@
 //! normal to the plane, which ties two components of the first row of control points
 //! to the second row.
 
-use crate::solve::{Model, Problem, Surface};
+use crate::lagrangian::Strain;
+use crate::solve::{Model, Options, Problem, Surface};
 use prisma::elements::{KirchhoffLove, KirchhoffLovePlugin};
+use prisma::materials::{IsotropicHardening, LinearElastic, MetalPlasticity, StVenantKirchhoff};
 use prisma::nurbs::{NurbsMesh, Patch, arc};
 use prisma::*;
 use std::f64::consts::FRAC_PI_2;
@@ -32,10 +34,28 @@ pub fn mesh(problem: Problem, degree: usize, n: usize) -> Result<NurbsMesh> {
     patch.refine(degree, [n, n])
 }
 
-pub fn model(problem: Problem, degree: usize, mesh: &NurbsMesh) -> Result<Model> {
-    let shell = KirchhoffLove::new(degree)?;
+/// Element for the strain and the material of the options.
+fn element(opts: &Options, degree: usize) -> Result<KirchhoffLove> {
+    let hardening = IsotropicHardening::linear();
+    let shell = match (opts.strain.is_small(), opts.plasticity.is_some()) {
+        (true, false) => KirchhoffLove::with_law(degree, LinearElastic),
+        (true, true) => KirchhoffLove::with_law(degree, MetalPlasticity::small_strain(hardening)),
+        (false, false) => KirchhoffLove::finite_strain(degree, StVenantKirchhoff::Material),
+        (false, true) => {
+            KirchhoffLove::finite_strain(degree, MetalPlasticity::finite_strain(hardening))
+        }
+    }?;
+    Ok(match opts.strain {
+        Strain::Updated => shell.updated_lagrangian(),
+        _ => shell,
+    })
+}
+
+pub fn model(opts: &Options, degree: usize, mesh: &NurbsMesh) -> Result<Model> {
+    let problem = opts.problem;
+    let shell = element(opts, degree)?;
     let mut plugins = PluginManager::new();
-    plugins.add(KirchhoffLovePlugin::new(degree)?)?;
+    plugins.add(KirchhoffLovePlugin::from(shell.clone()))?;
     let mut data = GlobalData::new(3, 3, mesh.coords.clone())?;
     let elems = shell.add_block(&mut data, "shell", mesh)?;
     plugins.setup(&mut data)?;
@@ -43,6 +63,10 @@ pub fn model(problem: Problem, degree: usize, mesh: &NurbsMesh) -> Result<Model>
     let names = ["youngs_modulus", "poisson_ratio", "thickness"];
     for (name, value) in names.into_iter().zip(problem.section()) {
         data.field_mut(name)?.fill(value);
+    }
+    if let Some([yield_stress, hardening]) = opts.plasticity {
+        data.field_mut("yield_stress")?.fill(yield_stress);
+        data.field_mut("hardening_modulus")?.fill(hardening);
     }
     if problem.area_load() != [0.0; 3] {
         shell.add_area_load(&mut data, elems, problem.area_load())?;
@@ -99,13 +123,14 @@ pub fn model(problem: Problem, degree: usize, mesh: &NurbsMesh) -> Result<Model>
         data,
         plugins,
         element: format!(
-            "kl{degree}_elastic, Kirchhoff-Love, NURBS of degree {degree}, {} nodes, 3 dofs per node",
+            "{}, Kirchhoff-Love, NURBS of degree {degree}, {} nodes, 3 dofs per node",
+            shell.name(),
             mesh.nodes_per_element()
         ),
         bc,
         ties,
         monitor: 3 * corner(at) + c,
-        monitors: vec![],
+        monitors: problem.monitors(|at, c| 3 * corner(at) + c),
     })
 }
 

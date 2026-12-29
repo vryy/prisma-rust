@@ -1182,3 +1182,15 @@ fn thickness_points_are_limited() {
     let b = k[1].split_off(0);
     close(&k[0], &b, 1e-5, "K");
 }
+
+#[test]
+fn order_of_the_options() {
+    let shell = || Shell::new(LinearElastic);
+    let name = |s: &Shell| s.name().to_string();
+    let total = shell().triangle().total_lagrangian();
+    assert_eq!(name(&total), "shell3_tl_small_elastic");
+    assert_eq!(name(&total), name(&shell().total_lagrangian().triangle()));
+    let updated = shell().triangle().updated_lagrangian();
+    assert_eq!(name(&updated), "shell3_ul_small_elastic");
+    assert_eq!(updated.nodes_per_element(), Some(3));
+}
