@@ -1,13 +1,31 @@
 //! The shells with the four-node Reissner-Mindlin element.
 
-use crate::solve::{Model, Problem, Surface};
-use prisma::elements::ShellPlugin;
-use prisma::elements::shell::reissner_mindlin::{SHELL_KERNEL, add_area_load};
+use crate::lagrangian::Strain;
+use crate::solve::{Model, Options, Problem, Surface};
+use prisma::elements::shell::reissner_mindlin::add_area_load;
+use prisma::elements::{Shell, ShellPlugin};
+use prisma::materials::{IsotropicHardening, LinearElastic, MetalPlasticity, StVenantKirchhoff};
 use prisma::*;
 use std::f64::consts::FRAC_PI_2;
 
+/// Element for the strain and the material of the options.
+fn element(opts: &Options) -> Result<Shell> {
+    let hardening = IsotropicHardening::linear();
+    let shell = match (opts.strain.is_small(), opts.plasticity.is_some()) {
+        (true, false) => Shell::new(LinearElastic),
+        (true, true) => Shell::new(MetalPlasticity::small_strain(hardening)),
+        (false, false) => Shell::finite_strain(StVenantKirchhoff::Material)?,
+        (false, true) => Shell::finite_strain(MetalPlasticity::finite_strain(hardening))?,
+    };
+    Ok(match opts.strain {
+        Strain::Updated => shell.updated_lagrangian(),
+        _ => shell,
+    })
+}
+
 /// Mesh of `n x n` elements with its supports and loads.
-pub fn model(problem: Problem, n: usize) -> Result<Model> {
+pub fn model(opts: &Options) -> Result<Model> {
+    let (problem, n) = (opts.problem, opts.n);
     let (radius, length, angle) = problem.geometry();
     let sphere = problem == Problem::Hemisphere;
     let (coords, conn) = mesh_gen::surface_q4([n, n], |u, v| {
@@ -28,13 +46,22 @@ pub fn model(problem: Problem, n: usize) -> Result<Model> {
         .collect();
 
     let mut plugins = PluginManager::new();
-    plugins.add(ShellPlugin)?;
+    let shell = element(opts)?;
+    let name = shell.name().to_string();
+    // the second one commits the history of the material
+    let kernels = [vec![name.clone()], shell.required_kernels()].concat();
+    let kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
+    plugins.add(ShellPlugin::from(shell))?;
     let mut data = GlobalData::new(3, 6, coords)?;
-    let elems = data.add_block("shell", 4, &conn, &[SHELL_KERNEL])?;
+    let elems = data.add_block("shell", 4, &conn, &kernels)?;
     plugins.setup(&mut data)?;
     let names = ["youngs_modulus", "poisson_ratio", "thickness"];
     for (name, value) in names.into_iter().zip(problem.section()) {
         data.field_mut(name)?.fill(value);
+    }
+    if let Some([yield_stress, hardening]) = opts.plasticity {
+        data.field_mut("yield_stress")?.fill(yield_stress);
+        data.field_mut("hardening_modulus")?.fill(hardening);
     }
     data.field_mut("director")?.data = directors;
     add_area_load(&mut data, elems, problem.area_load())?;
@@ -72,13 +99,38 @@ pub fn model(problem: Problem, n: usize) -> Result<Model> {
     bc.dedup_by_key(|b| b.0);
 
     let (at, c, _) = problem.deflection();
+    let monitor = 6 * corner(at) + c;
+    let monitors = match problem {
+        Problem::Hemisphere => vec![
+            (
+                "outward",
+                monitor,
+                1.0,
+                "deflection under the outward force",
+            ),
+            (
+                "inward",
+                6 * corner([1, 0]) + 1,
+                -1.0,
+                "deflection under the inward force",
+            ),
+        ],
+        Problem::Roof => vec![(
+            "down",
+            monitor,
+            -1.0,
+            "deflection in the middle of the free edge",
+        )],
+        Problem::Cylinder => vec![("down", monitor, -1.0, "deflection under the force")],
+    };
     Ok(Model {
         data,
         plugins,
-        element: format!("{SHELL_KERNEL}, Reissner-Mindlin, 4 nodes, 6 dofs per node"),
+        element: format!("{name}, Reissner-Mindlin, 4 nodes, 6 dofs per node"),
         bc,
         ties: vec![],
-        monitor: 6 * corner(at) + c,
+        monitor,
+        monitors,
     })
 }
 

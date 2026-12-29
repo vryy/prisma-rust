@@ -5,6 +5,7 @@ use prisma::amg::{Amg, AmgOptions, NearNullspace};
 use prisma::elements::ShellPlugin;
 use prisma::elements::shell::reissner_mindlin::{SHELL_KERNEL, add_area_load};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::materials::LinearElastic;
 use prisma::mesh_gen::surface_q4;
 use prisma::*;
 
@@ -15,7 +16,7 @@ type V3 = [f64; 3];
 
 fn model(coords: Vec<f64>, conn: &[u32], [e, nu, h]: V3) -> (GlobalData, PluginManager) {
     let mut plugins = PluginManager::new();
-    plugins.add(ShellPlugin).unwrap();
+    plugins.add(ShellPlugin::new(LinearElastic)).unwrap();
     let mut data = GlobalData::new(3, 6, coords).unwrap();
     data.add_block("shell", 4, conn, &[SHELL_KERNEL]).unwrap();
     plugins.setup(&mut data).unwrap();
@@ -313,7 +314,7 @@ fn directors() {
     assert!(d(0, 1)[0] < -0.05 && d(0, 1)[2] > 0.9);
 
     let mut plugins = PluginManager::new();
-    plugins.add(ShellPlugin).unwrap();
+    plugins.add(ShellPlugin::new(LinearElastic)).unwrap();
     let mut flat = GlobalData::new(3, 6, vec![0.0; 12]).unwrap();
     flat.add_block("shell", 4, &[0, 1, 2, 3], &[SHELL_KERNEL])
         .unwrap();

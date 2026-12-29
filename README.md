@@ -38,7 +38,7 @@ src/
                                  incompatible modes; any kinematics and constitutive law)
                   cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
                   embedded_crack (T3 and Q4 in plane stress, T4, H8; cohesive crack inside the element, SKON)
-                  shell/        reissner_mindlin (4-node shell, MITC4, six dofs per node),
+                  shell/        reissner_mindlin (4-node shell, MITC4, six dofs per node, finite strain),
                                 kirchhoff_love (thin shell on NURBS of degree 2 to 4, three dofs per node)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
                   pore_water    (water in the pores of soil, on top of a quadratic solid; consolidation)
@@ -217,11 +217,11 @@ plugins.add(SolidPlugin::from(Solid::new(Shape::Q4, LinearElastic).incompatible(
 `Shell` is a four-node Reissner–Mindlin shell for thin and moderately thick shells, plates and folded structures: the MITC4 of Dvorkin and Bathe, which does not lock in shear. Each node has six dofs, the displacement and then the rotation vector, both in global axes:
 
 ```rust
-use prisma::elements::{ShellPlugin, shell::reissner_mindlin::add_area_load};
+use prisma::{elements::{ShellPlugin, shell::reissner_mindlin::add_area_load}, materials::LinearElastic};
 let (coords, conn) = mesh_gen::surface_q4([32, 32], |u, v| [u, v, 0.1 * u * u]);   // any surface
 let mut data = GlobalData::new(3, 6, coords)?;
 let elems = data.add_block("roof", 4, &conn, &["shell4_elastic"])?;
-plugins.add(ShellPlugin)?;
+plugins.add(ShellPlugin::new(LinearElastic))?;
 plugins.setup(&mut data)?;                                  // also computes the normals at the nodes
 data.field_mut("thickness")?.fill(0.01);
 add_area_load(&mut data, elems, [0.0, 0.0, -90.0])?;        // force per area
@@ -235,12 +235,37 @@ add_area_load(&mut data, elems, [0.0, 0.0, -90.0])?;        // force per area
 | pinched cylinder | 1.8248e-5 | 0.380 | 0.748 | 0.930 | 0.989 | 1.007 |
 | hemisphere with a hole | 0.094 | 1.030 | 0.997 | 0.991 | 0.993 | 0.995 |
 
-* **Assemble in f64**, on the CPU if the GPU has none. The bending stiffness of a thin shell is a small difference of large numbers: with `K` in f32 the hemisphere (radius / thickness = 250, 32×32) deflects 2.3 times too much, and nothing warns of it.
+* **Assemble in f64**, on the CPU if the GPU has none. The bending stiffness of a thin shell is a small difference of large numbers: with `K` in f32 the hemisphere (radius / thickness = 250, 32×32) is wrong by a factor of two, and nothing warns of it.
 * **Solver.** SA-AMG-PCG with the rigid body modes of shells, which `Amg::for_model` chooses for six dofs per node in 3-D. The three shells take 160 to 330 iterations to 1e-8, many more than solids, but no more on finer meshes. Jacobi needs 2400 to 4000 on 32×32.
-* **Material:** isotropic linear elasticity in plane stress, small strain. `stress_top` and `stress_bottom` hold the stress on both faces at the centre of the element; the top is on the side of the normal.
+* **Material:** any law for small strain, in plane stress, see below. `stress_top` and `stress_bottom` hold the stress on both faces at the centre of the element; the top is on the side of the normal.
 * **Folds.** Normals are averaged between elements that meet at less than 30°. Neighbours must be numbered in the same sense.
 * **Rotation about the normal** has a small artificial stiffness, `drilling_stiffness` (default 1e-3 of the shear modulus). Without it `K` would be singular on flat parts. Smaller values cost iterations, and 1 instead of 1e-3 makes the hemisphere 3 % stiffer on 16×16 elements.
-* **Not covered:** large rotations, layers, other materials, shells in Abaqus input files, and shells and solids in one model.
+* **Not covered:** a thickness that changes in bending, layers, shells in Abaqus input files, and shells and solids in one model.
+
+#### Finite strain and other materials
+
+```rust
+use prisma::{elements::{Shell, ShellPlugin}, materials::*};
+let law = MetalPlasticity::finite_strain(IsotropicHardening::linear());
+let shell = Shell::finite_strain(law)?;                    // or Shell::finite_strain(law)?.updated_lagrangian()
+plugins.add(ShellPlugin::from(shell))?;                    // "shell4_tl_mises" and "shell4_tl_mises_commit"
+```
+
+| | kernel | strain | `stress_top`, `stress_bottom` |
+|---|---|---|---|
+| `Shell::new(law)` | `shell4_<law>` | small, small rotation | Cauchy |
+| `Shell::finite_strain(law)?` | `shell4_tl_<law>` | large | second Piola–Kirchhoff |
+| `Shell::finite_strain(law)?.updated_lagrangian()` | `shell4_ul_<law>` | large | Cauchy |
+| `Shell::new(law).total_lagrangian()`, `.updated_lagrangian()` | `shell4_tl_small_<law>`, `shell4_ul_small_<law>` | about 1 %, any rotation | as above |
+
+* **Total or updated?** Both give the same `R`, `K` and history, to the last bit: they are one element, integrated over the undeformed shell, and differ in the stress of the output only.
+* **Laws for finite strain** are those of the solids, for the total or the updated formulation: `StVenantKirchhoff`, `NeoHookean`, `MetalPlasticity::finite_strain`, `Gtn::finite_strain`, `FiniteMohrCoulomb`, `FiniteHardeningSoil`, or your own if it is isotropic. Plasticity is multiplicative, `F = F_e F_p`, and holds for large shear. In its plane the shell equals the Q4 element in plane stress with the same law.
+* **Laws for small strain** can be used with large rotation, but only for strains of about 1 %. They take the Green–Lagrange strain for the strain, so in tension the yield stress is 2 % too high at 1 % strain and 22 % at 10 %.
+* **Thickness.** The sheet gets thinner as it is stretched, and the forces in it follow. The directors keep their length, so the lever arm in bending stays that of the undeformed shell.
+* **History.** Put the commit kernel on the block and run `COMMIT_STATE` after every step, as for solids. There are five points through the thickness then, instead of two; change that with `thickness_points(n)`.
+* **Solving.** The rotation vector in `displacement` is the total rotation and is added up like a displacement, so `Statics` and `LoadPath` work as for solids. A node must not turn by a full 360° or more. Moments in `external_force` belong to the rotation vector; about a fixed axis they are ordinary moments. For very thin shells, tolerances below about 1e-7 can be out of reach of f64.
+
+`cargo run --release --example shell -- --problem hemisphere --total-lagrangian` raises the forces to 100 times those of the linear problem. Deflections under the outward and inward force at the factor 100, interpolated between the steps: 3.33 and 5.67 on 16×16 elements, 3.40 and 5.83 on 32×32, 3.41 and 5.86 on 64×64 (radius 10, thickness 0.04). The linear theory gives 9.3 for both. With `--minres` the iterations hardly change along the path: on 16×16 elements 290 at the start and 320 at the end for one linear system.
 
 ### Kirchhoff–Love shells
 
@@ -1117,6 +1142,7 @@ cargo run --release --example hertz_contact        # cylinder on a block, mortar
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
 cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --press, --slide, --steps 7 10, --shape, --cpu)
 cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
+cargo run --release --example shell -- --problem hemisphere --total-lagrangian  # finite strain, 16x16 (--updated-lagrangian, --yield and --hardening for plasticity, --load, --step, --minres)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
@@ -1467,6 +1493,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
 | Embedded crack in T3, Q4, T4, H8 (`tests/embedded_crack_tests.rs`) | without a crack equal to the elastic element; separation under uniform stress exact on distorted meshes, mode I and mixed mode, loading and unloading; the traction balances the stress; Q4 and H8 open like a hinge without stress; an H8 slab with ν = 0 equals Q4 in plane stress; K, unsymmetric, matches finite differences of R; GPU matches CPU (1e-3 in f32, 1e-9 in f64) |
 | Reissner–Mindlin shell (`tests/shell_tests.rs`) | patch tests for membrane, bending and transverse shear on distorted meshes in an inclined plane; exactly 6 modes without energy; no force under rigid motion of a curved, warped mesh; clamped plate within 0.3 % of Kirchhoff for thickness / length from 1e-2 to 1e-4 on the same mesh, and of the shear-flexible solution for 0.1 within 1 %; pinched cylinder 0.988 of the reference on 32×32; GPU matches CPU (1e-6 in f32, 1e-15 in f64) |
+| Reissner–Mindlin shell, finite strain and other laws (`tests/shell_finite_tests.rs`) | K matches finite differences of R for elasticity, von Mises, GTN and Mohr–Coulomb, with laws for small and for finite strain; in its plane the same R, K and plastic strain as the Q4 in plane stress, for shear up to 2 (1e-10); constant shear stress in perfect plasticity for shear up to 4 (1e-3); strip clamped at both ends, bent and stretched by up to 17 %, within 2.5 % of Q8 solids once the middle has moved by two thicknesses, before that within 6 %; at zero displacement it is that of small strain (1e-14); a rigid rotation gives no force, and one on top of a deformation turns the forces and the Cauchy stress and leaves the second Piola–Kirchhoff stress and the history (1e-13); strip rolled up to 0.9 of a circle by an end moment, within 0.6 % of the length on 32 elements, second order; elastica within 2e-4 on 20 elements; elastic-plastic strip within 1 % of beam theory; clamped roof within 2.5 % of 27-node solids up to a deflection of five thicknesses on 12×12; limit loads of the hinged roof within 2 % (of the first) of solids; GPU matches CPU including history (1e-4 in f32, 1e-14 in f64) |
 | Kirchhoff–Love shell (`tests/kirchhoff_love_tests.rs`) | refinement keeps a sphere exact (1e-14); patch tests for membrane and bending on a skewed mesh in an inclined plane, degrees 2 to 4; no force under rigid motion of a doubly curved, rational surface; energy equals that from finite differences of metric and curvature (1e-3); simply supported and clamped plates within 5e-5 of the series solutions on 16×16 for degree 3, second order for degree 2; a quarter with tied dofs equals the whole plate (1e-7); pinched cylinder 0.989 of the reference on 16×16; GPU matches CPU (1e-6 in f32, 2e-15 in f64) |
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
@@ -1509,4 +1536,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) have their own linear elastic material, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [Reissner–Mindlin shell](#shells) takes these materials, in plane stress, the Kirchhoff–Love shell has its own linear elastic material, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.
