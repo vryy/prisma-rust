@@ -607,6 +607,145 @@ fn newton_converges_quadratically() {
     }
 }
 
+/// Pull the box between rigid plates, or with sides that are free to contract, in steps of
+/// 0.5 % to `end`, each starting from the motion of the last one. With a GPU assembler on the GPU. The host has the history as well.
+fn pull(
+    data: &mut GlobalData,
+    plugins: &PluginManager,
+    asm: Option<&GpuAssembler>,
+    rigid: bool,
+    end: f64,
+) {
+    let dim = data.dim;
+    let steps = (end / 0.005).round() as usize;
+    let mut last = vec![0.0; data.num_dofs()];
+    for step in 1..=steps {
+        let u = &mut data.field_mut(names::DISPLACEMENT).unwrap().data;
+        let start = u.clone();
+        u.iter_mut().zip(&last).for_each(|(u, d)| *u += d);
+        let mut bc = Vec::new();
+        for n in 0..data.num_nodes() {
+            for c in 0..dim {
+                let x = data.coords().get(n, c);
+                let plate = data.coords().get(n, 0) == 0.0 || data.coords().get(n, 0) == 1.0;
+                if c == 0 && plate {
+                    bc.push((data.dof(n, c), end * x * step as f64 / steps as f64));
+                } else if c > 0 && (if rigid { plate } else { x == 0.0 }) {
+                    bc.push((data.dof(n, c), 0.0));
+                }
+            }
+        }
+        let options = StaticsOptions {
+            tol: 1e-9,
+            criterion: Criterion::Residual,
+            ..Default::default()
+        };
+        Statics::new(data, plugins, &bc)
+            .gpu(asm)
+            .linear_solver(&mut solve_ilu_gmres)
+            .solve(&options)
+            .unwrap_or_else(|e| panic!("step {step} of {steps}: {e}"));
+        let u = &data.field(names::DISPLACEMENT).unwrap().data;
+        last = u.iter().zip(&start).map(|(u, s)| u - s).collect();
+        cpu::assemble(data, plugins).unwrap();
+        commit(data, plugins);
+        if let Some(asm) = asm {
+            asm.assemble();
+            asm.run_stage(COMMIT_STATE);
+        }
+    }
+}
+
+/// The strain through the thickness is solved for locally, from zero every time, where this
+/// law softens. Newton's method alone fails soon after yield.
+#[test]
+fn plane_stress_at_large_strain() {
+    let sheet: Variant = |e| e.reduced().unwrap().plane_stress().unwrap();
+    for finite in [false, true] {
+        // uniaxial tension: the same as a cube with free sides
+        let (mut thin, plugins, name) = model(Shape::Q8, sheet, [1, 1, 1], 0.0, POROUS, finite);
+        pull(&mut thin, &plugins, None, false, 0.3);
+        let (mut cube, plugins, _) = cube(POROUS, finite);
+        pull(&mut cube, &plugins, None, false, 0.3);
+        for field in ["stress", "equivalent_plastic_strain", "porosity"] {
+            close(first(&thin, field), first(&cube, field), 1e-7);
+        }
+        assert!(first(&thin, "equivalent_plastic_strain") > 0.2, "{name}");
+
+        // not homogeneous
+        let (mut data, plugins, _) = model(Shape::Q8, sheet, [2, 2, 1], 0.0, POROUS, finite);
+        pull(&mut data, &plugins, None, true, 0.3);
+        // under further load, as the committed state is where loading and unloading meet
+        let mut further = data.clone();
+        let u = &mut further.field_mut(names::DISPLACEMENT).unwrap().data;
+        u.iter_mut().for_each(|u| *u *= 1.01);
+        let e = tangent_error(&further, &plugins, 1e-7);
+        assert!(e < 1e-5, "{name}: {e:e}");
+
+        let ctx = match GpuContext::new() {
+            Ok(c) if c.supports_f64() => c,
+            _ => {
+                eprintln!("skipping the GPU");
+                continue;
+            }
+        };
+        let (mut gpu, plugins, _) = model(Shape::Q8, sheet, [2, 2, 1], 0.0, POROUS, finite);
+        let asm = GpuAssembler::with_precision(&ctx, &gpu, &plugins, Precision::F64).unwrap();
+        pull(&mut gpu, &plugins, Some(&asm), true, 0.3);
+        for field in ["stress", "equivalent_plastic_strain", "porosity"] {
+            asm.download_field(&mut gpu, field).unwrap();
+            let e = rel_err(
+                &gpu.field(field).unwrap().data,
+                &data.field(field).unwrap().data,
+            );
+            eprintln!("{name} {field}: GPU and CPU differ by {e:.1e}");
+            assert!(e < 1e-6, "{name} {field}: {e:e}");
+        }
+    }
+}
+
+/// Until the voids have joined and only the residual strength is left. The committed state
+/// must be in equilibrium: evaluated again without a new displacement it gives the same
+/// stress, also where the point is elastic only in a tiny range.
+#[test]
+fn plane_stress_until_failure() {
+    let sheet: Variant = |e| e.reduced().unwrap().plane_stress().unwrap();
+    let voids = GtnParameters {
+        initial_porosity: 0.01,
+        ..Default::default()
+    };
+    for finite in [false, true] {
+        // stretch in y for some of that in x, and shear
+        for [side, shear] in [[0.0, 0.0], [0.5, 0.0], [-0.3, 0.2], [0.1, 0.4]] {
+            let (mut data, plugins, name) = model(Shape::Q8, sheet, [1, 1, 1], 0.0, voids, finite);
+            let x = data.coords().data.clone();
+            for step in 1..=250 {
+                let stretch = 0.01 * step as f64;
+                let u = &mut data.field_mut(names::DISPLACEMENT).unwrap().data;
+                for (u, x) in u.chunks_mut(2).zip(x.chunks(2)) {
+                    u[0] = stretch * (side * x[0] + shear * x[1]);
+                    u[1] = stretch * x[1];
+                }
+                cpu::assemble(&mut data, &plugins).unwrap();
+                let stress = data.field("stress").unwrap().data.clone();
+                commit(&mut data, &plugins);
+                cpu::assemble(&mut data, &plugins).unwrap();
+                let again = &data.field("stress").unwrap().data;
+                for (a, b) in stress.iter().zip(again) {
+                    assert!(
+                        (a - b).abs() < 1e-3, // MPa
+                        "{name} at {stretch:.2}, {side} {shear}: {stress:?} {again:?}"
+                    );
+                }
+            }
+            let f = first(&data, "porosity");
+            eprintln!("{name}, {side} {shear}: porosity {f:.3}");
+            // with shear or contraction the voids hardly grow
+            assert!(f > 0.25 || side < 0.0 || shear > 0.0, "{name}: {f}");
+        }
+    }
+}
+
 #[test]
 fn bad_parameters_are_rejected() {
     let (mut data, plugins, _) = cube(ALL, false);

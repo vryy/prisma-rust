@@ -74,8 +74,8 @@
 //! # Locking
 //!
 //! Prefer reduced integration, as for [metals](crate::materials::plasticity). Incompatible
-//! modes and plane stress solve for some strains locally, from zero every time. With this
-//! law that fails already at a few percent of strain.
+//! modes solve for some strains locally, from zero every time. With this law that fails
+//! already at a few percent of strain. Plane stress does not have this limit.
 //!
 //! # Literature
 //!
