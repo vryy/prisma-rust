@@ -18,10 +18,13 @@
 //! | Keyword | Supported |
 //! |---|---|
 //! | `*HEADING`, `*INCLUDE` | include paths are relative to the main file |
-//! | `*NODE` | `NSET` |
+//! | `*NODE` | `NSET`; coordinates, and for shells the direction of the normal |
 //! | `*ELEMENT` | `TYPE`, `ELSET`; see [below](#element-types). `BBAR` and `FBAR` are an extension, see [below](#b-bar-and-f-bar) |
 //! | `*NSET`, `*ELSET` | labels, names of earlier sets, `GENERATE`; `*NSET, ELSET=` |
 //! | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (used in plane strain and plane stress) |
+//! | `*SHELL SECTION` | `ELSET`, `MATERIAL`, `SECTION INTEGRATION`; thickness, number of points, see [`shell`] |
+//! | `*EQUATION` | two terms with opposite factors: two equal degrees of freedom, see [`shell`] |
+//! | `*NURBS SURFACE`, `*NURBS WEIGHT` | an extension: elements on a surface of NURBS, in place of `*ELEMENT`; `TYPE=KIRCHHOFF-LOVE`, see [`shell`] |
 //! | `*MATERIAL` | `NAME` |
 //! | `*ELASTIC` | isotropic, one temperature |
 //! | `*HYPERELASTIC` | `NEO HOOKE`, one temperature, `D1 > 0` |
@@ -34,11 +37,11 @@
 //! | `*POROUS FAILURE CRITERIA` | porosity at failure, critical porosity, after `*POROUS METAL PLASTICITY` |
 //! | `*HARDENING SOIL` | an extension, see [below](#hardening-soil) |
 //! | `*DENSITY` | one temperature |
-//! | `*BOUNDARY` | displacements and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
+//! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
 //! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil only |
 //! | `*GEOSTATIC` | the procedure of a first step, before that with `*STATIC`: its loads act in full from the start and hold the initial stress |
 //! | `*STEP`, `*STATIC`, `*END STEP` | one general static step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM` |
-//! | `*CLOAD` | forces, `OP` |
+//! | `*CLOAD` | forces, and moments on shells, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
 //! Output requests (`*OUTPUT`, `*NODE PRINT`, `*RESTART`, ...) do not affect
@@ -52,6 +55,8 @@
 //! | 3-D | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` |
 //! | plane strain | `CPE3`, `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R` |
 //! | plane stress | `CPS3`, `CPS4`, `CPS4I`, `CPS8`, `CPS8R`, `CPS9`, `CPS9R` |
+//! | Reissner-Mindlin shells | `S4`, `S4R`, see [`shell`] |
+//! | Kirchhoff-Love shells | `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE` in place of `*ELEMENT`, see [`shell`] |
 //! | axisymmetric | `CAX3`, `CAX4`, `CAX4I`, `CAX8`, `CAX8R`, `CAX9`, `CAX9R` |
 //!
 //! Abaqus has no 2-D solid elements with 9 nodes. `CPE9`, `CPS9`, `CAX9` and
@@ -77,6 +82,12 @@
 //! The parameters are an extension and have no value. Without them these elements are fully
 //! integrated. Abaqus does not know them and averages the volumetric strain of these
 //! elements in any case, so leave them out there.
+//!
+//! # Shells
+//!
+//! Reissner-Mindlin shells are elements of the type `S4`. Kirchhoff-Love shells are
+//! the type `KIRCHHOFF-LOVE` of the extension `*NURBS SURFACE`, which makes elements on a grid of
+//! control points. See [`shell`] for both, with a small deck for each.
 //!
 //! # Hardening soil
 //!
@@ -128,6 +139,7 @@
 //! * Units are the user's responsibility, as in Abaqus.
 
 mod reader;
+pub mod shell;
 mod writer;
 
 pub use writer::{to_text, write};
@@ -175,10 +187,10 @@ const OUTPUT: &[&str] = &[
 ];
 
 /// The names that [`element_type`] knows.
-const TYPES: [&str; 30] = [
+const TYPES: [&str; 32] = [
     "C3D4", "C3D8", "C3D8I", "C3D8R", "C3D10", "C3D20", "C3D20R", "C3D27", "C3D27R", "CPE4",
     "CPE4I", "CPE8", "CPE8R", "CPE9", "CPE9R", "CPS4", "CPS4I", "CPS8", "CPS8R", "CPS9", "CPS9R",
-    "CAX4", "CAX4I", "CAX8", "CAX8R", "CAX9", "CAX9R", "CPE3", "CPS3", "CAX3",
+    "CAX4", "CAX4I", "CAX8", "CAX8R", "CAX9", "CAX9R", "CPE3", "CPS3", "CAX3", "S4", "S4R",
 ];
 
 /// The element for an Abaqus type, and how it differs from Abaqus' if it does.
@@ -190,6 +202,15 @@ fn element_type(ty: &str) -> Option<(ElementType, Option<&'static str>)> {
     const MODES: &str = "the internal degrees of freedom are not identical to Abaqus', which adds \
          modes for the volumetric strain. Results on coarse or distorted meshes will differ \
          slightly";
+    match ty {
+        "S4" => return Some((ElementType::Shell, None)),
+        "S4R" => {
+            let difference = "Prisma has no shell with reduced integration and uses S4, the fully \
+                 integrated element (MITC4). Results on coarse meshes will differ";
+            return Some((ElementType::Shell, Some(difference)));
+        }
+        _ => {}
+    }
     use Integration::{Full, Incompatible, Reduced};
     let state = match ty.get(..3)? {
         "C3D" | "CPE" => StressState::PlaneStrain, // the default, which 3-D shapes need
@@ -251,6 +272,8 @@ enum Target {
 struct Constraint {
     target: Target,
     comps: Vec<usize>,
+    /// Name of a type such as `XSYMM`.
+    named: Option<String>,
     value: f64,
     /// 0 for the initial conditions, then the number of the step.
     step: usize,
@@ -283,6 +306,13 @@ struct Parser {
     node_sets: LabelSets,
     elem_sets: LabelSets,
     section_locs: Vec<Loc>,
+    /// Whether each of them is a `*SHELL SECTION`.
+    shell_sections: Vec<bool>,
+    /// Labels of the control points of each NURBS surface, with their location.
+    nurbs: Vec<(Vec<u32>, Loc)>,
+    nurbs_weights: Vec<(Target, f64, Loc)>,
+    /// Degrees of freedom that are equal.
+    equations: Vec<([(Target, usize); 2], Loc)>,
     /// `BBAR` and `FBAR` as written, which must fit `NLGEOM`.
     averaged: Vec<(&'static str, Loc)>,
     /// Material that `*ELASTIC` etc. belong to.
@@ -341,6 +371,10 @@ impl Parser {
             | "NODE"
             | "ELEMENT"
             | "SOLID SECTION"
+            | "SHELL SECTION"
+            | "NURBS SURFACE"
+            | "NURBS WEIGHT"
+            | "EQUATION"
             | "MATERIAL"
             | "ELASTIC"
             | "HYPERELASTIC"
@@ -381,6 +415,10 @@ impl Parser {
                 read_set(b, "ELSET", &mut self.elem_sets)
             }
             "SOLID SECTION" => self.solid_section(b),
+            "SHELL SECTION" => self.shell_section(b),
+            "NURBS SURFACE" => self.nurbs_surface(b),
+            "NURBS WEIGHT" => self.nurbs_weight(b),
+            "EQUATION" => self.equation(b),
             "MATERIAL" => self.new_material(b),
             "ELASTIC" => self.elastic(b),
             "HYPERELASTIC" => self.hyperelastic(b),
@@ -428,7 +466,8 @@ impl Parser {
         b.allow(&["NSET"])?;
         let mut labels = Vec::with_capacity(b.data.len());
         for l in &b.data {
-            let f = l.fields(4)?;
+            // three more values are the normal of shells, less are a mistake
+            let f = l.fields(if l.text.split(',').count() == 7 { 7 } else { 4 })?;
             let label = l.label(f[0])?;
             let index = self.model.coords.len() as u32;
             if self.node_index.insert(label, index).is_some() {
@@ -439,6 +478,16 @@ impl Parser {
                 l.real(&f, 2, 0.0)?,
                 l.real(&f, 3, 0.0)?,
             ];
+            if f.len() > 4 {
+                let normal = [
+                    l.real(&f, 4, 0.0)?,
+                    l.real(&f, 5, 0.0)?,
+                    l.real(&f, 6, 0.0)?,
+                ];
+                if normal != [0.0; 3] {
+                    self.model.normals.insert(index, normal);
+                }
+            }
             self.model.coords.push(x);
             self.model.node_labels.push(label);
             labels.push(label);
@@ -456,7 +505,8 @@ impl Parser {
             return b.err(format!(
                 "element type {ty} is not supported, only C3D4, C3D8, C3D8I, C3D8R, C3D10, C3D20, \
                  C3D20R, C3D27, C3D27R and, in plane strain (CPE), plane stress (CPS) and \
-                 axisymmetry (CAX), 3, 4, 4I, 8, 8R, 9 and 9R, e.g. CPS8R"
+                 axisymmetry (CAX), 3, 4, 4I, 8, 8R, 9 and 9R, e.g. CPS8R, and the shells S4 and \
+                 S4R. Kirchhoff-Love shells are given by *NURBS SURFACE, TYPE=KIRCHHOFF-LOVE"
             ));
         };
         let given: Vec<_> = ["BBAR", "FBAR"].into_iter().filter(|p| b.has(p)).collect();
@@ -564,6 +614,7 @@ impl Parser {
             thickness,
         });
         self.section_locs.push(b.loc.clone());
+        self.shell_sections.push(false);
         Ok(())
     }
 
@@ -1013,15 +1064,17 @@ impl Parser {
             let f = l.fields(4)?;
             let target = target(l, f[0])?;
             let kind = f.get(1).copied().unwrap_or("");
-            // names constrain displacements 1-3 and rotations 4-6; solids have no rotations
+            // names constrain displacements 1-3 and rotations 4-6; `finish` drops the latter
+            // for solids
             let named: Option<&[usize]> = match name(kind).as_str() {
-                "ENCASTRE" | "PINNED" => Some(&[0, 1, 2]),
-                "XSYMM" => Some(&[0]),
-                "YSYMM" => Some(&[1]),
-                "ZSYMM" => Some(&[2]),
-                "XASYMM" => Some(&[1, 2]),
-                "YASYMM" => Some(&[0, 2]),
-                "ZASYMM" => Some(&[0, 1]),
+                "ENCASTRE" => Some(&[0, 1, 2, 3, 4, 5]),
+                "PINNED" => Some(&[0, 1, 2]),
+                "XSYMM" => Some(&[0, 4, 5]),
+                "YSYMM" => Some(&[1, 3, 5]),
+                "ZSYMM" => Some(&[2, 3, 4]),
+                "XASYMM" => Some(&[1, 2, 3]),
+                "YASYMM" => Some(&[0, 2, 4]),
+                "ZASYMM" => Some(&[0, 1, 5]),
                 _ => None,
             };
             let (comps, value) = match named {
@@ -1040,12 +1093,7 @@ impl Parser {
                             .loc
                             .err(format!("bad range of degrees of freedom {first}-{last}"));
                     }
-                    if last > 3 {
-                        self.warn(
-                            "*BOUNDARY: rotations (4-6) do not exist on solids and are ignored",
-                        );
-                    }
-                    let comps = (first..=last.min(3)).map(|d| d as usize - 1).collect();
+                    let comps = (first..=last).map(|d| d as usize - 1).collect();
                     (comps, l.real(&f, 3, 0.0)?)
                 }
             };
@@ -1057,6 +1105,7 @@ impl Parser {
             self.constraints.push(Constraint {
                 target,
                 comps,
+                named: named.map(|_| name(kind)),
                 value,
                 step,
                 loc: l.loc.clone(),
@@ -1164,8 +1213,8 @@ impl Parser {
             let f = l.fields(3)?;
             let target = target(l, f[0])?;
             let dof = l.label(f.get(1).unwrap_or(&""))? as usize;
-            if dof > 3 {
-                return l.loc.err(format!("solids have no degree of freedom {dof}"));
+            if dof > 6 {
+                return l.loc.err(format!("bad degree of freedom {dof}"));
             }
             let value = l.real(&f, 2, 0.0)?;
             self.loads[step]
@@ -1210,6 +1259,40 @@ impl Parser {
 
     // ---------------------------------------------------------- resolution ---
 
+    /// Rotations exist on `S4` only. Solids ignore constraints of them, as in Abaqus, but not
+    /// loads. Where they would clamp or tilt a NURBS shell, they are an error.
+    fn check_rotations(&mut self) -> Result<()> {
+        let types = &self.model.elem_types;
+        if types.contains(&ElementType::Shell) {
+            return Ok(());
+        }
+        for (_, comp, _, loc) in self.loads.iter().flat_map(|l| &l.points) {
+            if *comp > 2 {
+                return loc.err(format!("solids have no degree of freedom {}", comp + 1));
+            }
+        }
+        let nurbs = types.iter().any(|t| t.is_shell());
+        let mut ignored = false;
+        for c in &mut self.constraints {
+            if c.comps.iter().all(|&i| i < 3) {
+                continue;
+            }
+            if nurbs {
+                return c.loc.err(
+                    "shells on NURBS have no rotations (4-6), which this constrains. Fix the \
+                     displacements 1-3, for a clamped edge also of the second row of control \
+                     points; for symmetry tie the first row to the second with *EQUATION",
+                );
+            }
+            ignored |= c.named.is_none();
+            c.comps.retain(|&i| i < 3);
+        }
+        if ignored {
+            self.warn("*BOUNDARY: rotations (4-6) do not exist on solids and are ignored");
+        }
+        Ok(())
+    }
+
     fn finish(mut self) -> Result<Model> {
         if let Some(loc) = &self.open_step {
             return loc.err("*STEP has no *END STEP");
@@ -1228,6 +1311,28 @@ impl Parser {
                 };
             }
             self.model.elements.push(idx);
+        }
+        for (surface, (labels, loc)) in self.model.nurbs.iter_mut().zip(&self.nurbs) {
+            for n in labels {
+                match self.node_index.get(n) {
+                    Some(&i) => surface.nodes.push(i),
+                    None => return loc.err(format!("node {n} is not defined")),
+                };
+            }
+        }
+        self.check_rotations()?;
+        for (s, (&shell, loc)) in
+            (self.model.sections.iter()).zip(self.shell_sections.iter().zip(&self.section_locs))
+        {
+            let elems = self.elem_sets.get(&s.elem_set).map(|set| &set.labels);
+            let types = (elems.into_iter().flatten())
+                .filter_map(|e| Some(self.model.elem_types[*self.elem_index.get(e)? as usize]));
+            if types.into_iter().any(|t| t.is_shell() != shell) {
+                return loc.err(match shell {
+                    true => "*SHELL SECTION is only for shells, solids need *SOLID SECTION",
+                    false => "*SOLID SECTION is only for solids, shells need *SHELL SECTION",
+                });
+            }
         }
         let nlgeom = self.model.step.as_ref().is_some_and(|s| s.nlgeom);
         for (parameter, loc) in &self.averaged {
@@ -1282,6 +1387,26 @@ impl Parser {
             }
         }
         let nodes = |t: &Target, loc: &Loc| resolve("node", t, &self.node_index, &node_sets, loc);
+
+        for (t, w, loc) in &self.nurbs_weights {
+            let weights = nodes(t, loc)?.into_iter().map(|n| (n, *w));
+            self.model.nurbs_weights.extend(weights);
+        }
+        for ([(a, i), (b, j)], loc) in &self.equations {
+            let (a, mut b) = (nodes(a, loc)?, nodes(b, loc)?);
+            if b.len() == 1 {
+                b.resize(a.len(), b[0]);
+            }
+            if a.len() != b.len() {
+                return loc.err(format!(
+                    "the sets of an equation have {} and {} nodes",
+                    a.len(),
+                    b.len()
+                ));
+            }
+            let ties = a.into_iter().zip(b).map(|(a, b)| ((a, *i), (b, *j)));
+            self.model.ties.extend(ties);
+        }
 
         // a step overrides the initial conditions; otherwise values must agree
         let mut fixed: BTreeMap<(u32, usize), (f64, usize)> = BTreeMap::new();
@@ -1375,6 +1500,21 @@ impl Parser {
     }
 }
 
+/// First, last and increment of `GENERATE`.
+fn generate(l: &Line, v: &[u32]) -> Result<impl Iterator<Item = u32> + use<>> {
+    let (first, last, inc) = match v[..] {
+        [a, b] => (a, b, 1),
+        [a, b, c] => (a, b, c),
+        _ => return l.loc.err("GENERATE needs first, last and increment"),
+    };
+    if last < first || !(last - first).is_multiple_of(inc) {
+        return l.loc.err(format!(
+            "cannot get from {first} to {last} in steps of {inc}"
+        ));
+    }
+    Ok((first..=last).step_by(inc as usize))
+}
+
 /// `OP=NEW`; `OP=MOD` is the default.
 fn op_is_new(b: &Block) -> Result<bool> {
     match b.get("OP")?.as_deref() {
@@ -1413,17 +1553,7 @@ fn read_set(b: &Block, key: &str, sets: &mut LabelSets) -> Result<()> {
         if b.has("GENERATE") {
             let f = l.fields(3)?;
             let v = f.iter().map(|s| l.label(s)).collect::<Result<Vec<_>>>()?;
-            let (first, last, inc) = match v[..] {
-                [a, b] => (a, b, 1),
-                [a, b, c] => (a, b, c),
-                _ => return l.loc.err("GENERATE needs first, last and increment"),
-            };
-            if last < first || !(last - first).is_multiple_of(inc) {
-                return l.loc.err(format!(
-                    "cannot get from {first} to {last} in steps of {inc}"
-                ));
-            }
-            labels.extend((first..=last).step_by(inc as usize));
+            labels.extend(generate(l, &v)?);
             continue;
         }
         for s in l.fields(16)? {

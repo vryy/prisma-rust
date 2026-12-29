@@ -1,0 +1,28 @@
+** Reissner-Mindlin shell: a strip of 10 x 1 with thickness 0.1, clamped at x = 0, with a
+** moment of 0.1 at the other end. It moves down by M L^2 / (2 EI) = 0.3.
+*NODE
+1,  0., 0.
+2,  5., 0.
+3, 10., 0.
+4,  0., 1.
+5,  5., 1.
+6, 10., 1.
+*ELEMENT, TYPE=S4, ELSET=STRIP
+1, 1, 2, 5, 4
+2, 2, 3, 6, 5
+*NSET, NSET=LEFT
+1, 4
+*NSET, NSET=RIGHT
+3, 6
+*SHELL SECTION, ELSET=STRIP, MATERIAL=STEEL
+0.1
+*MATERIAL, NAME=STEEL
+*ELASTIC
+200000., 0.
+*BOUNDARY
+LEFT, ENCASTRE
+*STEP
+*STATIC
+*CLOAD
+RIGHT, 5, 0.05
+*END STEP

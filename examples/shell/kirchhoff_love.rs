@@ -9,12 +9,9 @@ use crate::lagrangian::Strain;
 use crate::solve::{Model, Options, Problem, Surface};
 use prisma::elements::{KirchhoffLove, KirchhoffLovePlugin};
 use prisma::materials::{IsotropicHardening, LinearElastic, MetalPlasticity, StVenantKirchhoff};
-use prisma::nurbs::{NurbsMesh, Patch, arc};
+use prisma::nurbs::{NurbsMesh, NurbsPart, Patch, arc};
 use prisma::*;
 use std::f64::consts::FRAC_PI_2;
-
-/// Quadrilaterals along the side of an element in the output.
-const SPLIT: usize = 2;
 
 pub fn mesh(problem: Problem, degree: usize, n: usize) -> Result<NurbsMesh> {
     let (radius, length, angle) = problem.geometry();
@@ -134,35 +131,20 @@ pub fn model(opts: &Options, degree: usize, mesh: &NurbsMesh) -> Result<Model> {
     })
 }
 
-/// Points on the surface, with the displacement at them and the stresses of the
-/// elements.
 pub fn write(
     mesh: &NurbsMesh,
     data: &GlobalData,
     path: &std::path::Path,
 ) -> std::io::Result<Surface> {
-    let n = mesh.n.map(|n| n * SPLIT);
-    let mut u = Vec::new();
-    let displacement = &data.field(names::DISPLACEMENT).unwrap().data;
-    let (points, quads) = mesh_gen::surface_q4(n, |r, s| mesh.eval(&mesh.coords, r, s));
-    for j in 0..=n[1] {
-        for i in 0..=n[0] {
-            let (r, s) = (i as f64 / n[0] as f64, j as f64 / n[1] as f64);
-            u.extend(mesh.eval::<3>(displacement, r, s));
-        }
-    }
-    let mut cells = Vec::new();
-    for name in ["stress_top", "stress_bottom"] {
-        let stress = data.field(name).unwrap();
-        let element = |q: usize| q % n[0] / SPLIT + q / n[0] / SPLIT * mesh.n[0];
-        let values = (0..n[0] * n[1]).flat_map(|q| stress.entity(element(q)).to_vec());
-        cells.push((name, 6, values.collect()));
-    }
-    let fields = [("displacement", 3, u)];
-    io::write_vtk_surface(&points, &quads, &fields, &cells, path)?;
-    let [(_, _, displacement)] = fields;
+    let part = NurbsPart {
+        mesh: mesh.clone(),
+        nodes: (0..data.num_nodes() as u32).collect(),
+        elements: (0..data.num_elements() as u32).collect(),
+    };
+    io::write_vtk_nurbs(data, &[part], path)?;
+    // for the scale only, the control points are close enough to the surface
     Ok(Surface {
-        points,
-        displacement,
+        points: mesh.coords.clone(),
+        displacement: data.field(names::DISPLACEMENT).unwrap().data.clone(),
     })
 }

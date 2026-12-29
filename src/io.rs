@@ -6,6 +6,8 @@ pub mod abaqus;
 
 use crate::data::{GlobalData, names};
 use crate::field::Location;
+use crate::mesh_gen::surface_q4;
+use crate::nurbs::NurbsPart;
 use std::io::{BufWriter, Write};
 
 /// Mesh and fields. In 2-D, nodal fields with two components, such as the
@@ -194,6 +196,60 @@ pub fn write_vtk_surface(
     }
     write_fields(&mut w, &parts)?;
     w.flush()
+}
+
+/// Legacy-VTK export of shells on NURBS: points on the surfaces with their displacement, and
+/// the results of the elements, each of which is drawn as 2x2 quadrilaterals. [`write_vtk`]
+/// would show the control points instead.
+pub fn write_vtk_nurbs(
+    data: &GlobalData,
+    parts: &[NurbsPart],
+    path: impl AsRef<std::path::Path>,
+) -> std::io::Result<()> {
+    const SPLIT: usize = 2;
+    let displacement = data
+        .field(names::DISPLACEMENT)
+        .map_err(std::io::Error::other)?;
+    let (mut points, mut quads) = (Vec::new(), Vec::new());
+    let (mut u, mut owner) = (Vec::new(), Vec::new());
+    for p in parts {
+        let (mesh, n) = (&p.mesh, p.mesh.n.map(|n| n * SPLIT));
+        let first = (points.len() / 3) as u32;
+        let (x, q) = surface_q4(n, |r, s| mesh.eval(&mesh.coords, r, s));
+        points.extend(x);
+        quads.extend(q.iter().map(|i| first + i));
+        let nodal = p
+            .nodes
+            .iter()
+            .flat_map(|&a| displacement.entity(a as usize));
+        let nodal: Vec<f64> = nodal.copied().collect();
+        for j in 0..=n[1] {
+            for i in 0..=n[0] {
+                let (r, s) = (i as f64 / n[0] as f64, j as f64 / n[1] as f64);
+                u.extend(mesh.eval::<3>(&nodal, r, s));
+            }
+        }
+        let element = |q: usize| q % n[0] / SPLIT + q / n[0] / SPLIT * mesh.n[0];
+        owner.extend((0..n[0] * n[1]).map(|q| p.elements[element(q)] as usize));
+    }
+    let results = data.fields.iter().map(|(_, f)| f).filter(|f| {
+        let name = &f.spec.name;
+        let internal = ["_extraction", "_state", "_state_old"];
+        f.spec.location == Location::Element && !internal.iter().any(|i| name.ends_with(i))
+    });
+    let cells: Vec<LineField> = results
+        .map(|f| {
+            let values = owner.iter().flat_map(|&e| f.entity(e)).copied().collect();
+            (f.spec.name.as_str(), f.spec.ncomp, values)
+        })
+        .collect();
+    write_vtk_surface(
+        &points,
+        &quads,
+        &[(names::DISPLACEMENT, 3, u)],
+        &cells,
+        path,
+    )
 }
 
 type Part<'a> = (&'a str, usize, &'a [LineField<'a>]);

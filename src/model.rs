@@ -6,8 +6,13 @@
 //! All references between entities are 0-based indices into the model's arrays;
 //! the numbers used in the input file are kept as labels.
 
+use crate::constitutive::ConstitutiveLaw;
 use crate::data::{GlobalData, names};
-use crate::elements::{Integration, Shape, Solid, SolidPlugin, StressState};
+use crate::elements::shell::reissner_mindlin::nodal_areas;
+use crate::elements::{
+    Integration, KirchhoffLove, KirchhoffLovePlugin, Shape, Shell, ShellPlugin, Solid, SolidPlugin,
+    StressState,
+};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
@@ -16,9 +21,11 @@ use crate::materials::{
     HardeningSoilParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic,
     MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean, StVenantKirchhoff,
 };
+use crate::nurbs::{NurbsMesh, NurbsPart};
 use crate::plugin::{Plugin, PluginManager};
 use crate::plugins::VonMisesPlugin;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 /// Element formulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,6 +41,11 @@ pub enum ElementType {
         integration: Integration,
         state: StressState,
     },
+    /// The Reissner-Mindlin shell [`Shell`], four nodes with displacement and rotation.
+    Shell,
+    /// The Kirchhoff-Love shell [`KirchhoffLove`] on NURBS of this degree, for the elements
+    /// of a [`NurbsSurface`].
+    KirchhoffLove { degree: usize },
 }
 
 impl ElementType {
@@ -54,11 +66,11 @@ impl ElementType {
     }
     /// The same shape and stress state with the average volume change at all points, B-bar or
     /// F-bar: [`Solid::mean_dilatation`]. Also for [`Hex8`](Self::Hex8), which becomes a
-    /// [`Solid`](Self::Solid).
+    /// [`Solid`](Self::Solid). Shells are left as they are.
     pub fn mean_dilatation(self) -> Self {
         match self {
             Self::Hex8 | Self::Hex8Reduced => Self::solid(Shape::H8),
-            Self::Solid { .. } => self,
+            Self::Solid { .. } | Self::Shell | Self::KirchhoffLove { .. } => self,
         }
         .with_integration(Integration::MeanDilatation)
     }
@@ -78,30 +90,47 @@ impl ElementType {
             }
         )
     }
-    pub fn shape(self) -> Shape {
+    pub fn is_shell(self) -> bool {
+        matches!(self, Self::Shell | Self::KirchhoffLove { .. })
+    }
+    /// `None` for shells.
+    pub fn shape(self) -> Option<Shape> {
         match self {
-            Self::Hex8 | Self::Hex8Reduced => Shape::H8,
-            Self::Solid { shape, .. } => shape,
+            Self::Hex8 | Self::Hex8Reduced => Some(Shape::H8),
+            Self::Solid { shape, .. } => Some(shape),
+            Self::Shell | Self::KirchhoffLove { .. } => None,
         }
     }
     /// Spatial dimension, 2 or 3.
     pub fn dim(self) -> usize {
         match self {
-            Self::Hex8 | Self::Hex8Reduced => 3,
             Self::Solid { shape, .. } => shape.dim(),
+            _ => 3,
+        }
+    }
+    /// Degrees of freedom of each node: displacements, and rotations of [`Self::Shell`].
+    pub fn dofs_per_node(self) -> usize {
+        match self {
+            Self::Shell => 6,
+            _ => self.dim(),
         }
     }
     pub fn num_nodes(self) -> usize {
         match self {
             Self::Hex8 | Self::Hex8Reduced => 8,
             Self::Solid { shape, .. } => shape.num_nodes(),
+            Self::Shell => 4,
+            Self::KirchhoffLove { degree } => (degree + 1) * (degree + 1),
         }
     }
-    /// `integral(N_a) dV` (area in plane strain and stress); `None` if the element is inverted.
+    /// `integral(N_a) dV` (area in plane strain and stress, and of the middle surface of
+    /// shells); `None` if the element is inverted. Not for [`Self::KirchhoffLove`].
     fn nodal_volumes(self, x: &[[f64; 3]]) -> Option<Vec<f64>> {
         match self {
             Self::Hex8 | Self::Hex8Reduced => Shape::H8.nodal_volumes(x, false),
             Self::Solid { shape, .. } => shape.nodal_volumes(x, self.is_axisymmetric()),
+            Self::Shell => Some(nodal_areas(x).to_vec()).filter(|a| a.iter().all(|a| *a > 0.0)),
+            Self::KirchhoffLove { .. } => None,
         }
     }
 }
@@ -146,8 +175,33 @@ pub struct Material {
 pub struct Section {
     pub elem_set: String,
     pub material: String,
-    /// Used in plane strain and plane stress only.
+    /// Used in plane strain, in plane stress and for shells.
     pub thickness: f64,
+}
+
+/// Surface of [`ElementType::KirchhoffLove`] elements, see [`Model::add_nurbs_surface`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct NurbsSurface {
+    pub degree: usize,
+    /// Control points in both directions.
+    pub size: [usize; 2],
+    /// The control points, first direction fastest.
+    pub nodes: Vec<u32>,
+    /// Its first element. The others follow, first direction fastest.
+    pub first_element: u32,
+}
+
+impl NurbsSurface {
+    /// Number of elements, whose knots are at equal distances.
+    pub fn num_elements(&self) -> usize {
+        (self.size.iter().map(|s| s - self.degree)).product()
+    }
+    fn mesh(&self, model: &Model) -> Result<NurbsMesh> {
+        let coords = self.nodes.iter().flat_map(|&n| model.coords[n as usize]);
+        let weight = |n: &u32| model.nurbs_weights.get(n).copied().unwrap_or(1.0);
+        let weights = self.nodes.iter().map(weight).collect();
+        NurbsMesh::new(self.degree, self.size, coords.collect(), weights)
+    }
 }
 
 /// Time incrementation of a static step.
@@ -258,7 +312,20 @@ pub struct Model {
     pub elem_sets: BTreeMap<String, Vec<u32>>,
     pub materials: BTreeMap<String, Material>,
     pub sections: Vec<Section>,
-    /// `(node, component, value)`, at most one entry per node and component.
+    /// Gauss points through the thickness of all shells, see [`Shell::thickness_points`];
+    /// `None` for the default of the element.
+    pub shell_points: Option<usize>,
+    /// Normal of [`ElementType::Shell`] elements at a node, of any length and sign, instead of
+    /// the average of the elements there.
+    pub normals: BTreeMap<u32, [f64; 3]>,
+    pub nurbs: Vec<NurbsSurface>,
+    /// Weights of control points other than 1.
+    pub nurbs_weights: BTreeMap<u32, f64>,
+    /// `(node, component)` that moves like another `(node, component)`. The first may appear
+    /// only once as such. If one of them is constrained, so is the other.
+    pub ties: Vec<((u32, usize), (u32, usize))>,
+    /// `(node, component, value)`, at most one entry per node and component. Components 3 to 5
+    /// are the rotations of [`ElementType::Shell`].
     pub constraints: Vec<(u32, usize, f64)>,
     /// A later entry replaces an earlier one for the same element.
     pub initial_stress: Vec<InitialStress>,
@@ -278,6 +345,12 @@ pub struct Analysis {
     /// Prescribed `(dof, displacement)`, for
     /// [`solver::apply_dirichlet`](crate::solver::apply_dirichlet).
     pub prescribed: Vec<(usize, f64)>,
+    /// `(slave, master)` dofs from [`Model::ties`], for
+    /// [`Statics::ties`](crate::statics::Statics::ties).
+    pub ties: Vec<(usize, usize)>,
+    /// The surfaces of Kirchhoff-Love shells, for
+    /// [`io::write_vtk_nurbs`](crate::io::write_vtk_nurbs).
+    pub surfaces: Vec<NurbsPart>,
     /// What acts before the step, from [`Model::geostatic`].
     pub geostatic: Option<Preload>,
     /// Node in `data` of each model node; `None` if no element uses it.
@@ -301,52 +374,105 @@ fn err<T>(m: String) -> Result<T> {
     Err(Error::Mesh(m))
 }
 
+/// Makes an element with a law for small strain, or with one for the updated Lagrangian
+/// formulation.
+trait Build {
+    type Element;
+    fn small(&self, law: impl ConstitutiveLaw + 'static) -> Result<Self::Element>;
+    fn finite(&self, law: impl ConstitutiveLaw + 'static) -> Result<Self::Element>;
+}
+
+impl Build for Shape {
+    type Element = Solid;
+    fn small(&self, law: impl ConstitutiveLaw + 'static) -> Result<Solid> {
+        Ok(Solid::new(*self, law))
+    }
+    fn finite(&self, law: impl ConstitutiveLaw + 'static) -> Result<Solid> {
+        Solid::with_kinematics(*self, UpdatedLagrangian, law)
+    }
+}
+
+/// Reissner-Mindlin shells, with the points through the thickness.
+struct ShellWith(Option<usize>);
+
+impl Build for ShellWith {
+    type Element = Shell;
+    fn small(&self, law: impl ConstitutiveLaw + 'static) -> Result<Shell> {
+        let shell = Shell::new(law);
+        match self.0 {
+            None => Ok(shell),
+            Some(n) => shell.thickness_points(n),
+        }
+    }
+    fn finite(&self, law: impl ConstitutiveLaw + 'static) -> Result<Shell> {
+        let shell = Shell::finite_strain(law)?.updated_lagrangian();
+        match self.0 {
+            None => Ok(shell),
+            Some(n) => shell.thickness_points(n),
+        }
+    }
+}
+
+/// Kirchhoff-Love shells, with the degree and the points through the thickness.
+struct KirchhoffLoveWith(usize, Option<usize>);
+
+impl Build for KirchhoffLoveWith {
+    type Element = KirchhoffLove;
+    fn small(&self, law: impl ConstitutiveLaw + 'static) -> Result<KirchhoffLove> {
+        self.with_points(KirchhoffLove::with_law(self.0, law)?)
+    }
+    fn finite(&self, law: impl ConstitutiveLaw + 'static) -> Result<KirchhoffLove> {
+        self.with_points(KirchhoffLove::finite_strain(self.0, law)?.updated_lagrangian())
+    }
+}
+impl KirchhoffLoveWith {
+    fn with_points(&self, shell: KirchhoffLove) -> Result<KirchhoffLove> {
+        match self.1 {
+            None => Ok(shell),
+            Some(n) => shell.thickness_points(n),
+        }
+    }
+}
+
 /// The element for a material and formulation. Neo-Hooke is always finite
 /// strain. `points` is the length of the hardening curves.
-fn solid(
-    shape: Shape,
+fn element<B: Build>(
+    build: B,
     law: Law,
     plasticity: Option<&Plasticity>,
     voids: bool,
     nlgeom: bool,
     points: usize,
-) -> Result<Solid> {
-    fn plastic(shape: Shape, flow: impl FlowStress + 'static, nlgeom: bool) -> Result<Solid> {
+) -> Result<B::Element> {
+    fn plastic<B: Build>(
+        build: B,
+        flow: impl FlowStress + 'static,
+        nlgeom: bool,
+    ) -> Result<B::Element> {
         match nlgeom {
-            false => Ok(Solid::new(shape, MetalPlasticity::small_strain(flow))),
-            true => {
-                let law = MetalPlasticity::finite_strain(flow);
-                Solid::with_kinematics(shape, UpdatedLagrangian, law)
-            }
+            false => build.small(MetalPlasticity::small_strain(flow)),
+            true => build.finite(MetalPlasticity::finite_strain(flow)),
         }
     }
     if voids {
         let matrix = IsotropicHardening::table(points);
         return match nlgeom {
-            false => Ok(Solid::new(shape, Gtn::small_strain(matrix))),
-            true => Solid::with_kinematics(shape, UpdatedLagrangian, Gtn::finite_strain(matrix)),
+            false => build.small(Gtn::small_strain(matrix)),
+            true => build.finite(Gtn::finite_strain(matrix)),
         };
     }
     match (law, plasticity, nlgeom) {
         (_, Some(Plasticity::Mises(_)), _) => {
-            plastic(shape, IsotropicHardening::table(points), nlgeom)
+            plastic(build, IsotropicHardening::table(points), nlgeom)
         }
-        (_, Some(Plasticity::JohnsonCook(_)), _) => plastic(shape, JohnsonCook, nlgeom),
-        (_, Some(Plasticity::MohrCoulomb(_)), false) => Ok(Solid::new(shape, MohrCoulomb)),
-        (_, Some(Plasticity::MohrCoulomb(_)), true) => {
-            Solid::with_kinematics(shape, UpdatedLagrangian, FiniteMohrCoulomb)
-        }
-        (Law::Elastic { .. }, None, false) => Ok(Solid::new(shape, LinearElastic)),
-        (Law::Elastic { .. }, None, true) => {
-            Solid::with_kinematics(shape, UpdatedLagrangian, StVenantKirchhoff::Spatial)
-        }
-        (Law::HardeningSoil { .. }, None, _) => match nlgeom {
-            false => Ok(Solid::new(shape, HardeningSoil)),
-            true => Solid::with_kinematics(shape, UpdatedLagrangian, FiniteHardeningSoil),
-        },
-        (Law::NeoHooke { .. }, None, _) => {
-            Solid::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)
-        }
+        (_, Some(Plasticity::JohnsonCook(_)), _) => plastic(build, JohnsonCook, nlgeom),
+        (_, Some(Plasticity::MohrCoulomb(_)), false) => build.small(MohrCoulomb),
+        (_, Some(Plasticity::MohrCoulomb(_)), true) => build.finite(FiniteMohrCoulomb),
+        (Law::Elastic { .. }, None, false) => build.small(LinearElastic),
+        (Law::Elastic { .. }, None, true) => build.finite(StVenantKirchhoff::Spatial),
+        (Law::HardeningSoil { .. }, None, false) => build.small(HardeningSoil),
+        (Law::HardeningSoil { .. }, None, true) => build.finite(FiniteHardeningSoil),
+        (Law::NeoHooke { .. }, None, _) => build.finite(NeoHookean::Spatial),
     }
 }
 
@@ -358,12 +484,12 @@ fn finish_element(element: Solid, ty: ElementType) -> Result<Solid> {
         ElementType::Solid {
             integration, state, ..
         } => (element.with_integration(integration)?).with_stress_state(state),
+        ElementType::Shell | ElementType::KirchhoffLove { .. } => unreachable!("not a solid"),
     }
 }
 
 /// Add an element, unless it is there already, and return the kernels it needs.
-fn add_element(plugins: &mut PluginManager, element: Solid) -> Result<Vec<String>> {
-    let plugin = SolidPlugin::from(element);
+fn add_element(plugins: &mut PluginManager, plugin: impl Plugin + 'static) -> Result<Vec<String>> {
     let name = plugin.name().to_string();
     if plugins.kernel(&name).is_err() {
         plugins.add(plugin)?;
@@ -374,6 +500,33 @@ fn add_element(plugins: &mut PluginManager, element: Solid) -> Result<Vec<String
 }
 
 impl Model {
+    /// Add a surface of Kirchhoff-Love elements: `nodes` are the `size[0] x size[1]` control
+    /// points, first direction fastest. The knots are uniform, with `degree + 1` equal ones at
+    /// both ends. The elements get the labels from `first_label` on.
+    pub fn add_nurbs_surface(
+        &mut self,
+        degree: usize,
+        size: [usize; 2],
+        nodes: Vec<u32>,
+        first_label: u32,
+    ) -> Result<()> {
+        let surface = NurbsSurface {
+            degree,
+            size,
+            nodes,
+            first_element: self.elements.len() as u32,
+        };
+        for c in surface.mesh(self)?.conn.chunks((degree + 1).pow(2)) {
+            let label = first_label + self.elements.len() as u32 - surface.first_element;
+            let nodes = c.iter().map(|&i| surface.nodes[i as usize]).collect();
+            self.elements.push(nodes);
+            self.elem_types.push(ElementType::KirchhoffLove { degree });
+            self.elem_labels.push(label);
+        }
+        self.nurbs.push(surface);
+        Ok(())
+    }
+
     /// Whether `K` is unsymmetric, so that conjugate gradients cannot be used. See
     /// [`solve_ilu_gmres`](crate::statics::solve_ilu_gmres).
     pub fn is_unsymmetric(&self) -> bool {
@@ -401,6 +554,8 @@ impl Model {
     ///   caller must run [`COMMIT_STATE`](crate::COMMIT_STATE) between increments.
     ///   `time_increment` is that of [`Increments::count`] increments. `stress` is the Cauchy stress in all of them, and
     ///   `von_mises` runs in the post-processing stage.
+    /// * Shells have `shell4_...` or `kl<p>_...` kernels, a node of the former six dofs, and
+    ///   the fields `stress_top` and `stress_bottom` instead of `stress` and `von_mises`.
     /// * Gravity becomes consistent nodal forces in `external_force`. It is a
     ///   dead load on the reference mass, so this is exact for finite strain.
     /// * The initial stress is in the history of the elements. The loads that hold it are in
@@ -414,6 +569,18 @@ impl Model {
         let axisymmetric = self.elem_types.first().is_some_and(|t| t.is_axisymmetric());
         if (self.elem_types.iter()).any(|t| t.is_axisymmetric() != axisymmetric) {
             return err("axisymmetric and plane elements cannot be used in the same model".into());
+        }
+        let shells = self.elem_types.first().is_some_and(|t| t.is_shell());
+        let ndof = self.elem_types.first().map_or(3, |t| t.dofs_per_node());
+        if (self.elem_types.iter()).any(|t| t.is_shell() != shells || t.dofs_per_node() != ndof) {
+            return err(
+                "shells cannot be used in the same model with solids, nor shells with \
+                 rotations together with NURBS shells"
+                    .into(),
+            );
+        }
+        if shells && self.shell_points.is_some_and(|n| !(2..=20).contains(&n)) {
+            return err("shells need 2 to 20 points through the thickness".into());
         }
         let mut warnings = self.warnings.clone();
 
@@ -470,16 +637,19 @@ impl Model {
             .filter(|(_, u)| **u)
             .flat_map(|(x, _)| x[..dim].to_vec())
             .collect();
-        let mut data = GlobalData::new(dim, dim, coords)?;
+        let mut data = GlobalData::new(dim, ndof, coords)?;
 
         // one block per section and element type
         let mut plugins = PluginManager::new();
-        plugins.add(VonMisesPlugin)?;
+        if !shells {
+            plugins.add(VonMisesPlugin)?;
+        }
         let mut elem_map = vec![u32::MAX; self.elements.len()];
         let mut props = Vec::with_capacity(self.elements.len()); // E, nu, density, thickness
         let mut plastic = Vec::new(); // elements and their plasticity
         let mut porous = Vec::new(); // elements and their voids
         let mut soils = Vec::new(); // elements, their formulation and parameters
+        let mut nurbs = Vec::new(); // elements with their Kirchhoff-Love formulation
         let points = (self.sections.iter())
             .filter_map(|s| match &self.materials.get(&s.material)?.plasticity {
                 Some(Plasticity::Mises(curve)) => Some(curve.len()),
@@ -536,7 +706,24 @@ impl Model {
                     types.push(ty);
                 }
             }
+            if shells && matches!(law, Law::HardeningSoil { .. }) {
+                return err(format!(
+                    "material '{name}': hardening soil is not supported for shells"
+                ));
+            }
+            if shells && (s.thickness.is_nan() || s.thickness <= 0.0) {
+                return err(format!(
+                    "the section of element set '{}' needs a thickness",
+                    s.elem_set
+                ));
+            }
             for ty in types {
+                if shells && matches!(plasticity, Some(Plasticity::MohrCoulomb(_))) {
+                    warnings.push(format!(
+                        "material '{name}': Mohr-Coulomb plasticity in shells fails where the \
+                         soil reaches its limit in tension"
+                    ));
+                }
                 if let (
                     Some(Plasticity::MohrCoulomb(_)),
                     ElementType::Solid {
@@ -606,22 +793,36 @@ impl Model {
                     let nodes = self.elements[e].iter();
                     conn.extend(nodes.map(|&n| node_map[n as usize].expect("node is used")));
                 }
-                let element = solid(
-                    ty.shape(),
-                    law,
-                    plasticity,
-                    mat.voids.is_some(),
-                    nlgeom,
-                    points,
-                )?;
-                let element = finish_element(element, ty)?;
-                let kernels = add_element(&mut plugins, element.clone())?;
-                let mut kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
-                kernels.push("von_mises");
+                let voids = mat.voids.is_some();
+                let mut solid = None;
+                let kernels = match (ty, ty.shape()) {
+                    (_, Some(shape)) => {
+                        let e = element(shape, law, plasticity, voids, nlgeom, points)?;
+                        let e = finish_element(e, ty)?;
+                        solid = Some(e.clone());
+                        let mut kernels = add_element(&mut plugins, SolidPlugin::from(e))?;
+                        kernels.push("von_mises".into());
+                        kernels
+                    }
+                    (ElementType::KirchhoffLove { degree }, _) => {
+                        let build = KirchhoffLoveWith(degree, self.shell_points);
+                        let e = element(build, law, plasticity, voids, nlgeom, points)?;
+                        let first = props.len() - conn.len() / ty.num_nodes();
+                        nurbs.push((first..props.len(), e.clone()));
+                        add_element(&mut plugins, KirchhoffLovePlugin::from(e))?
+                    }
+                    _ => {
+                        let build = ShellWith(self.shell_points);
+                        let e = element(build, law, plasticity, voids, nlgeom, points)?;
+                        add_element(&mut plugins, ShellPlugin::from(e))?
+                    }
+                };
+                let kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
                 let elems = data.add_block(&s.elem_set, ty.num_nodes(), &conn, &kernels)?;
                 porous.extend(mat.voids.map(|v| (elems.clone(), v)));
                 if let Law::HardeningSoil { soil, ocr } = law {
-                    soils.push((elems.clone(), element, soil, ocr, name));
+                    let solid = solid.expect("not supported for shells");
+                    soils.push((elems.clone(), solid, soil, ocr, name));
                 }
                 plastic.extend(plasticity.map(|p| (elems, p)));
             }
@@ -638,10 +839,12 @@ impl Model {
         data.field_mut("youngs_modulus")?.data = props.iter().map(|p| p.0).collect();
         data.field_mut("poisson_ratio")?.data = props.iter().map(|p| p.1).collect();
         data.field_mut("density")?.data = props.iter().map(|p| p.2.unwrap_or(0.0)).collect();
-        if dim == 2 && !axisymmetric {
+        if shells || (dim == 2 && !axisymmetric) {
             data.register_field(FieldSpec::element("thickness", 1))?;
             data.field_mut("thickness")?.data = props.iter().map(|p| p.3).collect();
         }
+
+        let surfaces = self.set_up_shells(&mut data, &nurbs, &node_map, &elem_map)?;
 
         for (elems, voids) in porous {
             voids.apply(&mut data, elems)?;
@@ -704,6 +907,11 @@ impl Model {
         // loads
         let mut volumes = Vec::with_capacity(self.elements.len());
         for (e, nodes) in self.elements.iter().enumerate() {
+            let in_data = elem_map[e] as usize;
+            if let Some((_, shell)) = nurbs.iter().find(|(r, _)| r.contains(&in_data)) {
+                volumes.push(shell.nodal_areas(&data, in_data));
+                continue;
+            }
             let x: Vec<[f64; 3]> = nodes.iter().map(|&n| self.coords[n as usize]).collect();
             match self.elem_types[e].nodal_volumes(&x) {
                 Some(v) => volumes.push(v),
@@ -719,10 +927,14 @@ impl Model {
         let forces = |point_loads: &[(u32, usize, f64)], gravity: &[Gravity]| {
             let mut force = vec![0.0; num_dofs];
             for &(n, c, f) in point_loads {
-                if c >= dim {
+                if c >= ndof {
                     return err(format!(
-                        "node {} carries a load in z, but the model is 2-D",
-                        self.node_labels[n as usize]
+                        "node {} carries a load {}",
+                        self.node_labels[n as usize],
+                        match dim {
+                            2 => "in z, but the model is 2-D",
+                            _ => "on a degree of freedom that its elements do not have",
+                        }
                     ));
                 }
                 let Some(m) = node_map[n as usize] else {
@@ -731,7 +943,7 @@ impl Model {
                         self.node_labels[n as usize]
                     ));
                 };
-                force[dim * m as usize + c] += f;
+                force[ndof * m as usize + c] += f;
             }
             for g in gravity {
                 if g.acceleration[dim..].iter().any(|&a| a != 0.0) {
@@ -754,11 +966,12 @@ impl Model {
                     for (n, v) in self.elements[e].iter().zip(&volumes[e]) {
                         let m = node_map[*n as usize].expect("node is used") as usize;
                         let v = match dim {
+                            _ if shells => v * thickness,
                             2 if !axisymmetric => v * thickness,
                             _ => *v,
                         };
                         for c in 0..dim {
-                            force[dim * m + c] += rho * v * g.acceleration[c];
+                            force[ndof * m + c] += rho * v * g.acceleration[c];
                         }
                     }
                 }
@@ -773,7 +986,7 @@ impl Model {
             None => None,
             Some(g) => {
                 let fixed: BTreeSet<usize> = (g.fixed.iter())
-                    .filter(|&&(_, c)| c < dim)
+                    .filter(|&&(_, c)| c < ndof)
                     .filter_map(|&(n, c)| Some(data.dof(node_map[n as usize]? as usize, c)))
                     .collect();
                 Some(Preload {
@@ -784,24 +997,197 @@ impl Model {
         };
 
         let mut dropped = false;
-        let prescribed = (self.constraints.iter())
+        let mut prescribed: Vec<(usize, f64)> = (self.constraints.iter())
             .filter(|&&(_, c, v)| {
-                dropped |= c >= dim && v != 0.0;
-                c < dim
+                dropped |= c >= ndof && v != 0.0;
+                c < ndof
             })
             .filter_map(|&(n, c, v)| node_map[n as usize].map(|m| (data.dof(m as usize, c), v)))
             .collect();
         if dropped {
-            return err("a displacement in z is prescribed, but the model is 2-D".into());
+            return err(match dim {
+                2 => "a displacement in z is prescribed, but the model is 2-D".into(),
+                _ => "a rotation is prescribed, but the elements have none".to_string(),
+            });
         }
+        let ties = self.resolve_ties(&data, &node_map, &mut prescribed)?;
         Ok(Analysis {
             data,
             plugins,
             prescribed,
+            ties,
+            surfaces,
             geostatic,
             node_map,
             elem_map,
             warnings,
         })
+    }
+
+    /// Normals of Reissner-Mindlin shells, and shape functions of Kirchhoff-Love shells.
+    fn set_up_shells(
+        &self,
+        data: &mut GlobalData,
+        nurbs: &[(Range<usize>, KirchhoffLove)],
+        node_map: &[Option<u32>],
+        elem_map: &[u32],
+    ) -> Result<Vec<NurbsPart>> {
+        if self.elem_types.contains(&ElementType::Shell) {
+            for (nodes, &e) in self.elements.iter().zip(elem_map) {
+                let directors = data.field_mut("director")?.entity_mut(e as usize);
+                for (n, d) in nodes.iter().zip(directors.chunks_mut(3)) {
+                    let Some(normal) = self.normals.get(n) else {
+                        continue;
+                    };
+                    let length = normal.iter().map(|x| x * x).sum::<f64>().sqrt();
+                    let cos = normal.iter().zip(&*d).map(|(a, b)| a * b).sum::<f64>() / length;
+                    // also not a number; an angle above 60 degrees is hardly on purpose
+                    if cos.is_nan() || cos.abs() < 0.5 {
+                        return err(format!(
+                            "the normal given for node {} is not normal to its elements",
+                            self.node_labels[*n as usize]
+                        ));
+                    }
+                    let f = length.copysign(cos);
+                    d.iter_mut().zip(normal).for_each(|(d, n)| *d = n / f);
+                }
+            }
+        }
+        if nurbs.is_empty() {
+            return Ok(Vec::new());
+        }
+        for (n, &w) in &self.nurbs_weights {
+            if let Some(m) = node_map[*n as usize] {
+                data.field_mut("nurbs_weight")?.data[m as usize] = w;
+            }
+        }
+        let mut parts = Vec::new();
+        let mut done = 0;
+        for surface in &self.nurbs {
+            let mesh = surface.mesh(self)?;
+            let mut part = NurbsPart {
+                nodes: (surface.nodes.iter())
+                    .map(|&n| node_map[n as usize].expect("node is used"))
+                    .collect(),
+                elements: Vec::with_capacity(mesh.num_elements()),
+                mesh,
+            };
+            for i in 0..part.mesh.num_elements() {
+                let e = elem_map[surface.first_element as usize + i] as usize;
+                let Some((_, shell)) = nurbs.iter().find(|(r, _)| r.contains(&e)) else {
+                    return err("a NURBS surface has elements of another type".into());
+                };
+                shell.init_element(data, e, &part.mesh, i)?;
+                part.elements.push(e as u32);
+            }
+            done += part.elements.len();
+            parts.push(part);
+        }
+        match done == self.elements.len() {
+            true => Ok(parts),
+            false => err("every Kirchhoff-Love element must belong to one NURBS surface".into()),
+        }
+    }
+
+    /// [`Model::ties`] as `(slave, master)` dofs. Dofs tied to prescribed ones become
+    /// prescribed instead. Which dof of an equation comes first does not matter: the master is
+    /// the one at the node with the most neighbours, where [`crate::solver::tie_dofs`] finds
+    /// room for the sums.
+    fn resolve_ties(
+        &self,
+        data: &GlobalData,
+        node_map: &[Option<u32>],
+        prescribed: &mut Vec<(usize, f64)>,
+    ) -> Result<Vec<(usize, usize)>> {
+        if self.ties.is_empty() {
+            return Ok(Vec::new());
+        }
+        type Dof = (u32, usize);
+        let label = |(n, c): Dof| {
+            let node = self.node_labels[n as usize];
+            format!("node {node}, degree of freedom {}", c + 1)
+        };
+        let dof = |(n, c): Dof| match node_map[n as usize] {
+            Some(m) if c < data.ndof_per_node => Ok(data.dof(m as usize, c)),
+            _ => err(format!("{} is tied but does not exist", label((n, c)))),
+        };
+
+        // groups of equal dofs, each known by its smallest member
+        let mut group: BTreeMap<Dof, Dof> = BTreeMap::new();
+        let mut slaves = BTreeSet::new();
+        for &(slave, master) in &self.ties {
+            dof(slave)?;
+            dof(master)?;
+            if slave == master || !slaves.insert(slave) {
+                return err(format!("{} is tied twice or to itself", label(slave)));
+            }
+            let a = *group.entry(slave).or_insert(slave);
+            let b = *group.entry(master).or_insert(master);
+            for g in group.values_mut().filter(|g| **g == a || **g == b) {
+                *g = a.min(b);
+            }
+        }
+        let mut members: BTreeMap<Dof, Vec<Dof>> = BTreeMap::new();
+        for (&d, &g) in &group {
+            members.entry(g).or_default().push(d);
+        }
+
+        // nodes that share an element with a tied one, itself included
+        let mut near: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        near.extend(group.keys().map(|&(n, _)| (n, BTreeSet::new())));
+        for nodes in &self.elements {
+            for n in nodes {
+                if let Some(near) = near.get_mut(n) {
+                    near.extend(nodes);
+                }
+            }
+        }
+
+        let mut values: BTreeMap<usize, f64> = prescribed.iter().copied().collect();
+        let mut masters: BTreeMap<Dof, Dof> = BTreeMap::new();
+        for dofs in members.values() {
+            let mut value: Option<f64> = None;
+            for &d in dofs {
+                match (value, values.get(&dof(d)?).copied()) {
+                    (Some(v), Some(w)) if v != w => {
+                        return err(format!(
+                            "tied degrees of freedom are prescribed with different values, {v} \
+                             and {w}: {}",
+                            label(d)
+                        ));
+                    }
+                    (_, Some(w)) => value = Some(w),
+                    _ => {}
+                }
+            }
+            if let Some(v) = value {
+                for &d in dofs {
+                    values.insert(dof(d)?, v);
+                }
+                continue;
+            }
+            let master = *(dofs.iter().max_by_key(|d| near[&d.0].len())).expect("not empty");
+            masters.extend(dofs.iter().map(|&d| (d, master)));
+        }
+        *prescribed = values.into_iter().collect();
+
+        let mut ties = Vec::with_capacity(masters.len());
+        for (&(n, c), &master) in masters.iter().filter(|(d, m)| d != m) {
+            for &j in &near[&n] {
+                for c1 in 0..data.ndof_per_node {
+                    let other = masters.get(&(j, c1)).map_or(j, |m| m.0);
+                    if !near[&master.0].contains(&other) {
+                        return err(format!(
+                            "{} cannot be tied to {}: only nodes next to each other can be, such \
+                             as the first two rows of control points at an edge",
+                            label((n, c)),
+                            label(master)
+                        ));
+                    }
+                }
+            }
+            ties.push((dof((n, c))?, dof(master)?));
+        }
+        Ok(ties)
     }
 }

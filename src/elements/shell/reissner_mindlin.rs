@@ -1268,6 +1268,23 @@ impl CpuElementKernel for Shell {
     }
 }
 
+/// Integrals of the shape functions over the middle surface of the element at `x`.
+pub(crate) fn nodal_areas(x: &[[f64; 3]]) -> [f64; 4] {
+    let mut areas = [0.0; 4];
+    for ([r, s], weight) in in_surface(x.len()) {
+        let f = basis(x.len(), r, s);
+        let mut g = [[0.0; 3]; 2];
+        for (f, x) in f.iter().zip(x) {
+            add(&mut g[0], f[1], *x);
+            add(&mut g[1], f[2], *x);
+        }
+        let normal = cross(g[0], g[1]);
+        let area = weight * dot(normal, normal).sqrt();
+        areas.iter_mut().zip(f).for_each(|(a, f)| *a += f[0] * area);
+    }
+    areas
+}
+
 /// Add a load per area of the middle surface, such as self-weight or snow, on the
 /// shell elements `elems` to `external_force`, consistently integrated.
 pub fn add_area_load(data: &mut GlobalData, elems: Range<usize>, load: [f64; 3]) -> Result<()> {
@@ -1278,18 +1295,14 @@ pub fn add_area_load(data: &mut GlobalData, elems: Range<usize>, load: [f64; 3])
         if !(3..=4).contains(&nen) {
             return Err(Error::Mesh(format!("element {e} is not a shell")));
         }
-        for ([r, s], weight) in in_surface(nen) {
-            let f = basis(nen, r, s);
-            let mut g = [[0.0; 3]; 2];
-            for (f, &n) in f.iter().zip(nodes) {
+        let x: Vec<[f64; 3]> = (nodes.iter())
+            .map(|&n| {
                 let x = data.coords().entity(n as usize);
-                add(&mut g[0], f[1], [x[0], x[1], x[2]]);
-                add(&mut g[1], f[2], [x[0], x[1], x[2]]);
-            }
-            let normal = cross(g[0], g[1]);
-            let area = weight * dot(normal, normal).sqrt();
-            forces.extend(f.iter().zip(nodes).map(|(f, &n)| (n as usize, f[0] * area)));
-        }
+                [x[0], x[1], x[2]]
+            })
+            .collect();
+        let nodes = nodes.iter().map(|&n| n as usize);
+        forces.extend(nodes.zip(nodal_areas(&x)));
     }
     let field = data.field_mut(names::EXTERNAL_FORCE)?;
     for (n, area) in forces {

@@ -154,6 +154,40 @@ impl Patch {
         let coords = (s.points.iter())
             .flat_map(|p| [p[0] / p[3], p[1] / p[3], p[2] / p[3]])
             .collect();
+        NurbsMesh::new(p, n.map(|n| n + p), coords, weights)
+    }
+}
+
+impl NurbsMesh {
+    /// Mesh of degree `degree` with `size[0] x size[1]` control points and equal elements in
+    /// the parameters of the surface: the knots are uniform, with `degree + 1` equal ones at
+    /// both ends. `coords` and `weights` are those of the control points, first direction
+    /// fastest.
+    pub fn new(
+        degree: usize,
+        size: [usize; 2],
+        coords: Vec<f64>,
+        weights: Vec<f64>,
+    ) -> Result<Self> {
+        let p = degree;
+        let count = size[0] * size[1];
+        if p == 0 || size.iter().any(|&s| s <= p) {
+            return Err(Error::Mesh(format!(
+                "a NURBS surface of degree {p} cannot have {} x {} control points",
+                size[0], size[1]
+            )));
+        }
+        if coords.len() != 3 * count || weights.len() != count {
+            return Err(Error::Mesh(format!(
+                "a NURBS surface with {count} control points has {} coordinates and {} weights",
+                coords.len(),
+                weights.len()
+            )));
+        }
+        if weights.iter().any(|w| w.is_nan() || *w <= 0.0) {
+            return Err(Error::Mesh("the weights of NURBS must be positive".into()));
+        }
+        let n = size.map(|s| s - p);
         let row = n[0] + p;
         let mut conn = Vec::with_capacity(n[0] * n[1] * (p + 1) * (p + 1));
         for (ej, ei) in (0..n[1]).flat_map(|j| (0..n[0]).map(move |i| (j, i))) {
@@ -247,6 +281,16 @@ impl NurbsMesh {
         }
         sum.map(|s| s / weight)
     }
+}
+
+/// A NURBS surface within a model with other elements.
+#[derive(Clone, Debug)]
+pub struct NurbsPart {
+    pub mesh: NurbsMesh,
+    /// Node of the model for each control point.
+    pub nodes: Vec<u32>,
+    /// Element of the model for each element of the mesh.
+    pub elements: Vec<u32>,
 }
 
 #[cfg(test)]

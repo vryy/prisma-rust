@@ -260,7 +260,8 @@ add_area_load(&mut data, elems, [0.0, 0.0, -90.0])?;        // force per area
 * **Material:** any law for small strain, in plane stress, see below. `stress_top` and `stress_bottom` hold the stress on both faces at the centre of the element; the top is on the side of the normal.
 * **Folds.** Normals are averaged between elements that meet at less than 30°. Neighbours must be numbered in the same sense.
 * **Rotation about the normal** has a small artificial stiffness, `drilling_stiffness` (default 1e-3 of the shear modulus). Without it `K` would be singular on flat parts. Smaller values cost iterations, and 1 instead of 1e-3 makes the hemisphere 3 % stiffer on 16×16 elements.
-* **Not covered:** a thickness that changes in bending, layers, shells in Abaqus input files, and shells and solids in one model.
+* **Input files:** `S4` and `*SHELL SECTION`, see [below](#shells-in-input-files). `--inp <file>` writes the problem of the example as such a file.
+* **Not covered:** a thickness that changes in bending, layers, and shells and solids in one model.
 
 #### Triangles
 
@@ -331,10 +332,11 @@ The same example with `--kirchhoff-love` runs the same three shells. Deflection 
 
 * **Which shell?** Kirchhoff–Love for thin, smooth shells: with degree 3, the roof is converged on 8×8 elements. Reissner–Mindlin for thicker ones, for folds, and for meshes that are not a grid.
 * **Degree 3** is the best choice. Degree 2 locks on coarse meshes, as the table shows; 4 brings little.
-* **Clamped edges and symmetry** concern the first two rows of control points, because their difference is the slope at the edge. Clamped: fix both. Symmetry: tie the components in the plane of the first row to the second with `solver::tie_dofs`, and call `solver::copy_tied` after the solution.
-* **Displacements** in `displacement` belong to control points, which are not on the surface except at the corners. `NurbsMesh::eval` gives them at any point, and `io::write_vtk_surface` writes points of the surface.
+* **Clamped edges and symmetry** concern the first two rows of control points, because their difference is the slope at the edge. Clamped: fix both. Symmetry: tie the components in the plane of the first row to the second with `Statics::ties` or `LoadPath::ties`, or for a linear system of your own with `solver::tie_dofs`, and call `solver::copy_tied` after the solution.
+* **Displacements** in `displacement` belong to control points, which are not on the surface except at the corners. `NurbsMesh::eval` gives them at any point, and `io::write_vtk_nurbs` writes the surface with the results of the elements.
 * **Assemble in f64** here, too: with `K` in f32 the hemisphere (32×32) deflects 27 % too much.
-* **Not covered:** a thickness that changes in bending, several patches, trimmed surfaces, and Abaqus input files.
+* **Input files:** an extension, `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE`, see [below](#shells-in-input-files).
+* **Not covered:** a thickness that changes in bending, several patches that are joined, and trimmed surfaces.
 
 #### Kirchhoff–Love shells in finite strain
 
@@ -347,7 +349,7 @@ plugins.add(KirchhoffLovePlugin::from(shell.clone()))?;     // and "kl3_tl_mises
 
 `KirchhoffLove::with_law(3, law)?` takes a law for small strain. Laws, formulations, history, points through the thickness and names are those of the [Reissner–Mindlin shell](#finite-strain-and-other-materials), and so is the limit that the lever arm in bending does not follow the thinning.
 
-* **Symmetry and clamped edges** need no other conditions than in small strain: `LoadPath::new(..)?.ties(&ties)?` keeps rows of control points together along the path. `Statics` has no ties, only prescribed displacements.
+* **Symmetry and clamped edges** need no other conditions than in small strain: `LoadPath::new(..)?.ties(&ties)?` keeps rows of control points together along the path. `Statics` has the same `ties`.
 * **Thin shells only.** Terms of the order of thickness / radius of curvature are left out.
 
 With `--problem hemisphere --total-lagrangian --kirchhoff-love`, the deflections at 100 times the forces are 3.07 and 5.18 on 8×8 elements, 3.38 and 5.82 on 16×16, 3.41 and 5.86 on 32×32, the last as Reissner–Mindlin on 64×64.
@@ -1295,6 +1297,7 @@ cargo run --release -- -i examples/decks/cantilever.inp -o cantilever
 cargo run --release -- -i examples/decks/strip_footing.inp -o strip_footing
 cargo run --release -- -i examples/decks/necking_gtn.inp -o necking_gtn      # also necking.inp, necking_johnson_cook.inp
 cargo run --release -- -i examples/decks/strip_footing_hardening_soil.inp -o hardening_soil
+cargo run --release -- -i examples/decks/scordelis_lo_roof.inp -o roof       # shell, S4; also hemisphere_kirchhoff_love.inp
 ```
 
 * **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --inp`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
@@ -1306,10 +1309,13 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 
 | Keyword | Supported | Becomes |
 |---|---|---|
-| `*NODE` | | `coords` |
-| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I`; [B-bar and F-bar](#b-bar-and-f-bar) for `C3D8`, `CPE4`, `CAX4` with the parameter `BBAR` (small strain) or `FBAR` (`NLGEOM`), an extension |
+| `*NODE` | also with the normal for shells | `coords` |
+| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX`; shells `S4`, `S4R`, and [`*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE`](#shells-in-input-files) | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I`; [B-bar and F-bar](#b-bar-and-f-bar) for `C3D8`, `CPE4`, `CAX4` with the parameter `BBAR` (small strain) or `FBAR` (`NLGEOM`), an extension |
 | `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
 | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain and plane stress) | one element block per section and element type |
+| `*SHELL SECTION` | `ELSET`, `MATERIAL`, `SECTION INTEGRATION`; thickness, number of points | field `thickness`; see [below](#shells-in-input-files) |
+| `*NURBS SURFACE`, `*NURBS WEIGHT` | an extension: elements on a NURBS surface, in place of `*ELEMENT`. `TYPE` says which, so far only `KIRCHHOFF-LOVE`; see [below](#shells-in-input-files) | `KirchhoffLove` elements |
+| `*EQUATION` | two terms with opposite factors, nodes or sets | `Analysis::ties`: equal degrees of freedom of neighbouring nodes |
 | `*MATERIAL`, `*ELASTIC` | isotropic, no temperature dependence | `LinearElastic`, or `StVenantKirchhoff` with `NLGEOM` |
 | `*HYPERELASTIC, NEO HOOKE` | `D1 > 0` | `NeoHookean` with the same initial shear and bulk modulus |
 | `*PLASTIC` | `HARDENING=ISOTROPIC`: table of yield stress and plastic strain, constant beyond the last point; `HARDENING=JOHNSON COOK` | [`MetalPlasticity`](#metal-plasticity) on top of `*ELASTIC`, in finite strain with `NLGEOM` |
@@ -1323,13 +1329,13 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*DENSITY` | | field `density` |
 | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; hardening soil only | history of the elements |
 | `*GEOSTATIC` | the procedure of a first step before that with `*STATIC` | `Analysis::geostatic`: loads and constraints that act in full from the start |
-| `*BOUNDARY` | displacements, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
+| `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
 | `*STEP`, `*STATIC` | one step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
 | `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |
 | `*HEADING`, `*INCLUDE` | | |
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
-* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does so only with `BBAR` or `FBAR`, which Abaqus does not know; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; and the two neo-Hookean energies differ at large volume change.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does so only with `BBAR` or `FBAR`, which Abaqus does not know; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; `S4` and `S4R` are both the MITC4 [`Shell`](#shells), where Abaqus has other elements; and the two neo-Hookean energies differ at large volume change.
 * **Temperature** is not read. It is zero everywhere and stays so, also with `HARDENING=JOHNSON COOK`.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **After `*GEOSTATIC`** loads and constraints stay in the static step. There, a `*CLOAD` on the same degree of freedom and `GRAV` on the same element replace them, `OP=NEW` removes all loads, and the change is linear in time.
@@ -1337,6 +1343,34 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 * **`CPE9`, `CPS9`, `CAX9`** and their `R` versions are an extension, as Abaqus has no 2-D solid elements with 9 nodes: the nodes of `CPE8`, then the centre. With `R` they have 2×2 points and [hourglass control](#quadratic-elements).
 * **Axisymmetric decks:** `*CLOAD` is the total force on the ring. `GRAV` must act along the axis. A node on the axis that is free to move radially gives a warning.
 * **Not covered:** other elements (among them triangles and wedges), pressure, amplitudes, several steps, constraints such as `*TIE`, contact.
+
+### Shells in input files
+
+| Shell | In the file | Unknowns at a node | Small complete deck |
+|---|---|---|---|
+| Reissner–Mindlin | `*ELEMENT, TYPE=S4` | displacement 1–3, rotation 4–6 | `examples/decks/strip_reissner_mindlin.inp` |
+| Kirchhoff–Love | `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE` | displacement 1–3 | `examples/decks/strip_kirchhoff_love.inp` |
+
+Abaqus has no elements on NURBS. `*NURBS SURFACE` is an extension that takes the place of `*ELEMENT`: it describes a surface by a grid of control points, and `TYPE`, which is required, says which elements are made on it. So far there is only `KIRCHHOFF-LOVE`. Other programs do not read such a file:
+
+```
+** the nodes that are control points, row by row, 19 in each
+*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE, ELSET=ROOF, DEGREE=3, POINTS=19
+1, 2, 3, ...
+** for circles and other conics; 1 where none is given
+*NURBS WEIGHT
+2, 0.9876
+** as for S4: thickness, points through it
+*SHELL SECTION, ELSET=ROOF, MATERIAL=CONCRETE, SECTION INTEGRATION=GAUSS
+0.25, 5
+```
+
+* **The full description** is in the documentation of `io::abaqus::shell` ([source](src/io/abaqus/shell.rs), or `cargo doc --open`): all parameters, the numbering of the elements, normals, and supports.
+* **Edges of Kirchhoff–Love shells:** there are no rotations, so `XSYMM` or `ENCASTRE` are errors. Hold two rows of control points for a clamped edge, and tie the first row to the second with `*EQUATION` for symmetry.
+* **Section:** the points through the thickness are always those of Gauss; without `SECTION INTEGRATION=GAUSS`, a number of points gives a warning. All materials but `*HARDENING SOIL` can be used, with and without `NLGEOM`.
+* **Writing:** `io::abaqus::shell::model` turns the shell of your program into a `Model` for `io::abaqus::write`. The example does so with `--inp <file>`.
+* **Results:** stress on both faces, `stress_top` and `stress_bottom`, and as `von_mises` the larger of the two. Kirchhoff–Love shells are written as points of the surface, not as control points.
+* **Not covered:** `S3` and other shell elements, pressure, `OFFSET`, `*SHELL GENERAL SECTION`, layers, and shells of both kinds or shells and solids in one model.
 
 ### Hardening soil in input files
 
@@ -1612,6 +1646,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Pore water (`tests/pore_water_tests.rs`) | K matches finite differences of R for twelve elements, symmetric with an elastic solid; GPU matches CPU (2e-5 in f32, 1e-12 in f64); a solid gives the same K and R with and without the dof of the pressure; column against Terzaghi (0.007 of the load), first order in time; pressure in a cylinder against the coupled solution, which first rises (Mandel and Cryer); undrained and drained strength in plane strain against the closed form (1e-6); steady and hydrostatic flow; volume of the water that leaves equals the settlement; independent of the units |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
+| Shells in input files (`tests/inp_shell_tests.rs`, `tests/inp_cli_tests.rs`) | `S4` strip under force, moment and weight against beam theory (0.3 %), rolled up to a half circle by an end moment (0.5 %), plastic bending against the closed form (1.5 %); NURBS strip against beam theory and the elastica (0.2 %), same K as the element used directly for degrees 2 to 4; symmetry with `S4` and with `*EQUATION`; errors; decks written and read again are the same. Not compared with Abaqus |
 | Reduced integration, St. Venant-Kirchhoff (`tests/hex8r_tests.rs`) | exactly 6 zero-energy modes with hourglass control, 18 without; homogeneous deformation of a distorted mesh exact; invariant under rigid rotation; K matches finite differences of R; GPU matches CPU. Both elements within 2e-6 of CalculiX 2.21 for a cantilever that bends by up to 0.8 L (with CalculiX's hourglass coefficient) |
 | T3, Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE3`, `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
 | Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |

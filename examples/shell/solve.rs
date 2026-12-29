@@ -146,6 +146,8 @@ pub struct Options {
     pub load: Option<f64>,
     pub first_load: f64,
     pub minres: bool,
+    /// Write an input file instead of solving.
+    pub inp: Option<String>,
     pub cpu: bool,
     f32: bool,
     jacobi: bool,
@@ -164,6 +166,7 @@ impl Options {
             load: None,
             first_load: 0.02,
             minres: false,
+            inp: None,
             cpu: false,
             f32: false,
             jacobi: false,
@@ -188,6 +191,10 @@ impl Options {
                 "--load" => o.load = Some(positive()?),
                 "--step" => o.first_load = positive()?,
                 "--minres" => o.minres = true,
+                "--inp" => match args.next().filter(|f| !f.starts_with("--")) {
+                    Some(file) => o.inp = Some(file),
+                    None => return error("--inp needs a file name"),
+                },
                 "--cpu" => o.cpu = true,
                 "--out" => _ = args.next(), // read by `output::folder`
                 "--f32" => o.f32 = true,
@@ -229,6 +236,9 @@ impl Options {
             return error("--shape needs --reissner-mindlin; the other theory is on NURBS");
         }
         o.triangles = shape.unwrap_or(false);
+        if o.triangles && o.inp.is_some() {
+            return error("--inp needs --shape q4; input files have no shells with three nodes");
+        }
         if yield_stress.is_none() && hardening.is_some() {
             return error("--hardening needs --yield");
         }

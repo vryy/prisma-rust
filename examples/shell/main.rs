@@ -38,7 +38,7 @@
 //!
 //! The load is raised with the arc-length method. There are no reference values for these.
 //!
-//! Run: `cargo run --release --example shell [n] [--reissner-mindlin | --kirchhoff-love] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve] [--out <folder>]`
+//! Run: `cargo run --release --example shell [n] [--reissner-mindlin | --kirchhoff-love] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve] [--out <folder>] [--inp <file>]`
 //!
 //! `--shape` is `q4` (default) or `t3`, two triangles for each quadrilateral. On the same
 //! nodes they are a little stiffer.
@@ -50,6 +50,11 @@
 //! difference of large numbers, and the hemisphere is wrong by a factor of two.
 //! `--jacobi` replaces the SA-AMG preconditioner, and `--gpu-solve` runs the PCG
 //! iteration on the GPU.
+//!
+//! `--inp <file>` writes the problem as an Abaqus input file for the program `prisma`
+//! instead of solving it: `S4` for Reissner-Mindlin,
+//! `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE` for the other, see
+//! [`prisma::io::abaqus::shell`].
 //!
 //! Writes `shell_reissner_mindlin.vtk` or `shell_kirchhoff_love.vtk`, the latter with
 //! points of the surface instead of the control points, and prints a scale for
@@ -64,8 +69,47 @@ mod output;
 mod reissner_mindlin;
 mod solve;
 
+use prisma::io::abaqus;
+use prisma::model::{Law, Material, Plasticity};
+use prisma::nurbs::NurbsMesh;
 use prisma::*;
-use solve::{Options, Theory, run};
+use solve::{Model, Options, Theory, run};
+
+/// For `--inp`: the problem as an Abaqus input file.
+fn write_deck(
+    opts: &Options,
+    shell: &Model,
+    surface: Option<&NurbsMesh>,
+    file: &str,
+) -> Result<()> {
+    let [young, poisson, _] = opts.problem.section();
+    let plasticity = opts.plasticity.map(|[yield_stress, hardening]| {
+        let mut curve = vec![(yield_stress, 0.0)];
+        if hardening > 0.0 {
+            curve.push((yield_stress + hardening, 1.0));
+        }
+        Plasticity::Mises(curve)
+    });
+    let material = Material {
+        law: Some(Law::Elastic { young, poisson }),
+        plasticity,
+        ..Default::default()
+    };
+    let mut m = abaqus::shell::model(&shell.data, surface, material, &shell.bc, &shell.ties)?;
+    m.title = opts.problem.title().to_string();
+    let step = m.step.as_mut().expect("has the loads");
+    step.nlgeom = !opts.strain.is_small();
+    if opts.nonlinear() {
+        step.increments.initial = opts.first_load;
+    }
+    for (_, _, force) in &mut step.point_loads {
+        *force *= opts.load.unwrap_or(1.0);
+    }
+    abaqus::write(&m, file)?;
+    let (elements, nodes) = (m.elements.len(), m.coords.len());
+    println!("wrote {file}: {elements} elements, {nodes} nodes");
+    Ok(())
+}
 
 fn main() -> Result<()> {
     let opts = Options::from_args()?;
@@ -76,12 +120,20 @@ fn main() -> Result<()> {
     };
     let written = match opts.theory {
         Theory::ReissnerMindlin => {
-            let data = solve(reissner_mindlin::model(&opts)?)?;
+            let model = reissner_mindlin::model(&opts)?;
+            if let Some(file) = &opts.inp {
+                return write_deck(&opts, &model, None, file);
+            }
+            let data = solve(model)?;
             reissner_mindlin::write(&data, &path)
         }
         Theory::KirchhoffLove { degree } => {
             let mesh = kirchhoff_love::mesh(opts.problem, degree, opts.n)?;
-            let data = solve(kirchhoff_love::model(&opts, degree, &mesh)?)?;
+            let model = kirchhoff_love::model(&opts, degree, &mesh)?;
+            if let Some(file) = &opts.inp {
+                return write_deck(&opts, &model, Some(&mesh), file);
+            }
+            let data = solve(model)?;
             kirchhoff_love::write(&mesh, &data, &path)
         }
     };
