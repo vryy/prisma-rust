@@ -109,6 +109,27 @@ fn every_element_type() {
 }
 
 #[test]
+fn bbar_and_fbar() {
+    for (ty, conn) in [
+        ("C3D8", "1, 2, 3, 4, 5, 6, 7, 8"),
+        ("CPE4", "1, 2, 3, 4"),
+        ("CAX4", "1, 2, 3, 4"),
+    ] {
+        for (parameter, nlgeom) in [("BBAR", "NO"), ("FBAR", "YES")] {
+            let nodes: String = (1..=8).map(|i| format!("{i}, {i}.5\n")).collect();
+            let element = format!("*ELEMENT, TYPE={ty}, {parameter}");
+            let deck = format!(
+                "*NODE\n{nodes}{element}, ELSET=E\n7, {conn}\n*ELEMENT, TYPE={ty}\n8, {conn}\n\
+                 *STEP, NLGEOM={nlgeom}\n*STATIC\n*END STEP\n"
+            );
+            let text = round_trip(&parse(&deck).unwrap());
+            assert!(text.contains(&format!("{element}, ELSET=E\n")), "{text}");
+            assert!(text.contains(&format!("TYPE={ty}\n")), "{text}");
+        }
+    }
+}
+
+#[test]
 fn materials_sets_and_loads() {
     let deck = "*HEADING\nfirst line\nsecond line\n\
         *NODE\n5, 0.1, 0.\n3, 1., 0.\n8, 1., 1.\n2, 0., 1.\n11, 2., 0.\n12, 2., 1.\n\

@@ -149,7 +149,8 @@ impl Writer<'_> {
         for block in m.elem_types.chunk_by(|a, b| a == b) {
             let elems = start as u32..(start + block.len()) as u32;
             start += block.len();
-            let mut keyword = format!("*ELEMENT, TYPE={}", type_name(block[0])?);
+            let nlgeom = m.step.as_ref().is_some_and(|s| s.nlgeom);
+            let mut keyword = format!("*ELEMENT, TYPE={}", type_name(block[0], nlgeom)?);
             let is_set = |s: &&String| m.elem_sets[*s].iter().copied().eq(elems.clone());
             if let Some(s) = m.elem_sets.keys().find(is_set) {
                 keyword += &format!(", ELSET={}", name(s)?);
@@ -435,10 +436,16 @@ impl Writer<'_> {
     }
 }
 
-fn type_name(ty: ElementType) -> Result<&'static str> {
-    let is = |t: &&&str| element_type(t).is_some_and(|e| e.0 == ty);
-    match TYPES.iter().find(is) {
-        Some(t) => Ok(t),
-        None => err(format!("Abaqus has no element like {ty:?}")),
+/// The type, and `BBAR` or `FBAR` if the element has the average volume change.
+fn type_name(ty: ElementType, nlgeom: bool) -> Result<String> {
+    let known = |t: &&&str| element_type(t).is_some_and(|e| e.0 == ty);
+    let averaged = |t: &&&str| {
+        matches!(**t, "C3D8" | "CPE4" | "CAX4")
+            && element_type(t).is_some_and(|e| e.0.mean_dilatation() == ty)
+    };
+    match (TYPES.iter().find(known), TYPES.iter().find(averaged)) {
+        (Some(t), _) => Ok(t.to_string()),
+        (_, Some(t)) => Ok(format!("{t}, {}", if nlgeom { "FBAR" } else { "BBAR" })),
+        (None, None) => err(format!("Abaqus has no element like {ty:?}")),
     }
 }

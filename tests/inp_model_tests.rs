@@ -396,6 +396,38 @@ fn neo_hookean_beam_matches_calculix_at_small_strain() {
     ); // CalculiX
 }
 
+/// `BBAR` and `FBAR` cure a nearly incompressible beam of locking.
+#[test]
+fn bbar_and_fbar_do_not_lock() {
+    let (n, l) = ([8, 1, 2], [4.0, 1.0, 1.0]);
+    let root = nodes_where(n, l, |x| x[0] == 0.0);
+    let tip = nodes_where(n, l, |x| x[0] == l[0]);
+    for (parameter, nlgeom, kernel) in [
+        ("BBAR", "NO", "h8b_elastic"),
+        ("FBAR", "YES", "h8b_ul_svk"),
+    ] {
+        let deflection = |parameter: &str| {
+            let deck = format!(
+                "{}*NSET, NSET=ROOT\n{root}*NSET, NSET=TIP\n{tip}\
+                 *MATERIAL, NAME=M\n*ELASTIC\n1000., 0.4999\n\
+                 *SOLID SECTION, ELSET=ALL, MATERIAL=M\n*BOUNDARY\nROOT, 1, 3\n\
+                 *STEP, NLGEOM={nlgeom}\n*STATIC\n*CLOAD\nTIP, 3, -1e-3\n*END STEP\n",
+                box_deck(n, l).replace("TYPE=C3D8", &format!("TYPE=C3D8{parameter}"))
+            );
+            let m = abaqus::parse(&deck).unwrap();
+            let mut a = m.build().unwrap();
+            solve(&mut a, 1);
+            let label = tip.lines().next().unwrap().parse().unwrap();
+            (a.data.blocks[0].kernels[0].clone(), u_at(&a, &m, label)[2])
+        };
+        let (_, full) = deflection("");
+        let (name, averaged) = deflection(&format!(", {parameter}"));
+        println!("{name}: {averaged:.3e}, full integration {full:.3e}");
+        assert_eq!(name, kernel);
+        assert!(averaged < 2.0 * full && full < 0.0);
+    }
+}
+
 // ------------------------------------------- loads and boundary conditions ---
 
 #[test]

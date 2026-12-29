@@ -164,7 +164,7 @@
 //! | `--shape <name>` | shape functions, see below | `q8r` |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
-//! | `--inp <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; hardening soil: for `prisma` only, 2-D shapes | |
+//! | `--inp <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; `--bbar`, `--fbar`: for `prisma` only; hardening soil: for `prisma` only, 2-D shapes | |
 //! | `--out <folder>` | for all results | `target/strip_footing` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
@@ -551,16 +551,13 @@ fn bearing_capacity(tan_phi: f64) -> (f64, f64) {
 /// The element for an input file.
 fn element_type(kernel: &str, shape: Shape, soil: &Soil) -> Result<ElementType> {
     let ends = |c| kernel.split('_').next().is_some_and(|e| e.ends_with(c));
-    if ends('b') {
-        let e = "--inp: input files have no elements for --bbar and --fbar";
-        return Err(Error::Input(e.into()));
-    }
     let reduced = ends('r');
     if shape.dim() == 3 && matches!(soil, Soil::Hardening { .. }) {
         let e = "--inp needs a 2-D --shape for hardening soil";
         return Err(Error::Input(e.into()));
     }
     Ok(match (shape, reduced) {
+        _ if ends('b') => ElementType::solid(shape).mean_dilatation(),
         (Shape::H8, false) => ElementType::Hex8,
         (_, false) => ElementType::solid(shape),
         (_, true) => ElementType::solid(shape).with_integration(Integration::Reduced),

@@ -354,6 +354,45 @@ fn two_dimensional_and_incompatible_element_types() {
     check("C3D8I", c3d8i, 1);
 }
 
+/// `BBAR` in small strain, `FBAR` with `NLGEOM`.
+#[test]
+fn bbar_and_fbar() {
+    let nodes: String = (1..=8).map(|i| format!("{i}, {i}.\n")).collect();
+    let deck = |ty: &str, parameter: &str, step: &str| {
+        let n = if ty == "C3D8" { 8 } else { 4 };
+        let list: Vec<String> = (1..=n).map(|i| i.to_string()).collect();
+        let list = list.join(", ");
+        format!("*NODE\n{nodes}*ELEMENT, TYPE={ty}, {parameter}\n7, {list}\n{step}")
+    };
+    let small = "*STEP\n*STATIC\n*END STEP\n";
+    let finite = "*STEP, NLGEOM\n*STATIC\n*END STEP\n";
+    for (ty, shape, state) in [
+        ("C3D8", Shape::H8, StressState::PlaneStrain),
+        ("CPE4", Shape::Q4, StressState::PlaneStrain),
+        ("CAX4", Shape::Q4, StressState::Axisymmetric),
+    ] {
+        let expected = ElementType::solid(shape)
+            .with_integration(Integration::MeanDilatation)
+            .with_stress_state(state);
+        for (parameter, step) in [("BBAR", ""), ("bbar", small), ("FBAR", finite)] {
+            let m = parse(&deck(ty, parameter, step)).unwrap();
+            assert_eq!(m.elem_types, [expected], "{ty}, {parameter}");
+            assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+        }
+        fails(&deck(ty, "BBAR", finite), &["<input>:10", "use FBAR"]);
+        fails(&deck(ty, "FBAR", small), &["<input>:10", "use BBAR"]);
+        fails(&deck(ty, "FBAR", ""), &["use BBAR"]);
+        fails(&deck(ty, "BBAR, FBAR", small), &["not both"]);
+        fails(&deck(ty, "BBAR=NO", small), &["takes no value"]);
+    }
+    for ty in ["CPS4", "CPE4I", "C3D4"] {
+        fails(
+            &deck(ty, "BBAR", small),
+            &["only for C3D8, CPE4 and CAX4", ty],
+        );
+    }
+}
+
 #[test]
 fn elements_may_precede_their_nodes() {
     let (nodes, elems) = CUBE.split_at(CUBE.find("*ELEMENT").unwrap());

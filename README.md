@@ -229,7 +229,8 @@ plugins.add(SolidPlugin::from(e.mean_dilatation()?))?;                          
 * **No local iteration**, unlike incompatible modes.
 * **Not for** plane stress, which does not lock, or other shapes.
 * **Soil failure:** `strip_footing --bbar` is better than `q4`, but remains less accurate than `q8r` on the same cells: 1.19 × the exact pressure with 4 cells, against 1.33 and 1.03.
-* **In the examples:** `--bbar` with small strain, `--fbar` with `--updated-lagrangian` or `--total-lagrangian`, in `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing`. Input files have no element type for it.
+* **In the examples:** `--bbar` with small strain, `--fbar` with `--updated-lagrangian` or `--total-lagrangian`, in `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing`.
+* **In [input files](#abaqus-input-files):** `*ELEMENT, TYPE=C3D8, BBAR`, or `FBAR` with `NLGEOM`; also for `CPE4` and `CAX4`. `necking` and `strip_footing` write such files with `--inp`.
 
 ### Shells
 
@@ -1304,7 +1305,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | Keyword | Supported | Becomes |
 |---|---|---|
 | `*NODE` | | `coords` |
-| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I` |
+| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I`; [B-bar and F-bar](#b-bar-and-f-bar) for `C3D8`, `CPE4`, `CAX4` with the parameter `BBAR` (small strain) or `FBAR` (`NLGEOM`), an extension |
 | `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
 | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain and plane stress) | one element block per section and element type |
 | `*MATERIAL`, `*ELASTIC` | isotropic, no temperature dependence | `LinearElastic`, or `StVenantKirchhoff` with `NLGEOM` |
@@ -1326,7 +1327,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*HEADING`, `*INCLUDE` | | |
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
-* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does not; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; and the two neo-Hookean energies differ at large volume change.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does so only with `BBAR` or `FBAR`, which Abaqus does not know; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; and the two neo-Hookean energies differ at large volume change.
 * **Temperature** is not read. It is zero everywhere and stays so, also with `HARDENING=JOHNSON COOK`.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **After `*GEOSTATIC`** loads and constraints stay in the static step. There, a `*CLOAD` on the same degree of freedom and `GRAV` on the same element replace them, `OP=NEW` removes all loads, and the change is linear in time.

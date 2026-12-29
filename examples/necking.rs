@@ -103,7 +103,8 @@
 //! in 3-D 3, and twice that for linear elements. The default elongation is 14 mm, for
 //! `--gtn` in small strain 24 mm, in 100 increments.
 //!
-//! `--inp <file>` only writes the model as an Abaqus input file, for example
+//! `--inp <file>` only writes the model as an Abaqus input file (with `--fbar` or `--bbar` for
+//! the program `prisma` only), for example
 //! `examples/decks/necking_gtn.inp`. Johnson-Cook needs `--isothermal` for that.
 //!
 //! Prints the residual, the step length and the CG iterations of every Newton
@@ -400,10 +401,6 @@ fn model(
     [elongation, rate]: [f64; 2],
     steps: usize,
 ) -> Result<Model> {
-    if shape.strain.mean_dilatation()? {
-        let m = "--inp: input files have no elements for --bbar and --fbar";
-        return Err(Error::Input(m.into()));
-    }
     let johnson_cook = material == Material::JohnsonCook;
     if johnson_cook && !flag("--isothermal") {
         let m = "--inp: input files have no heating; add --isothermal";
