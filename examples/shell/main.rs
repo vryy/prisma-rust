@@ -38,7 +38,7 @@
 //!
 //! The load is raised with the arc-length method. There are no reference values for these.
 //!
-//! Run: `cargo run --release --example shell [n] [--reissner-mindlin | --kirchhoff-love] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve]`
+//! Run: `cargo run --release --example shell [n] [--reissner-mindlin | --kirchhoff-love] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve] [--out <folder>]`
 //!
 //! `--shape` is `q4` (default) or `t3`, two triangles for each quadrilateral. On the same
 //! nodes they are a little stiffer.
@@ -53,12 +53,14 @@
 //!
 //! Writes `shell_reissner_mindlin.vtk` or `shell_kirchhoff_love.vtk`, the latter with
 //! points of the surface instead of the control points, and prints a scale for
-//! *Warp By Vector* in ParaView.
+//! *Warp By Vector* in ParaView. The folder is `output/shell` or that of `--out`.
 
 mod kirchhoff_love;
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
 mod nonlinear;
+#[path = "../common/output.rs"]
+mod output;
 mod reissner_mindlin;
 mod solve;
 
@@ -67,7 +69,7 @@ use solve::{Options, Theory, run};
 
 fn main() -> Result<()> {
     let opts = Options::from_args()?;
-    let path = opts.theory.file();
+    let path = output::folder("shell")?.join(opts.theory.file());
     let solve = |model| match opts.nonlinear() {
         true => nonlinear::run(&opts, model),
         false => run(&opts, model),
@@ -75,14 +77,15 @@ fn main() -> Result<()> {
     let written = match opts.theory {
         Theory::ReissnerMindlin => {
             let data = solve(reissner_mindlin::model(&opts)?)?;
-            reissner_mindlin::write(&data, path)
+            reissner_mindlin::write(&data, &path)
         }
         Theory::KirchhoffLove { degree } => {
             let mesh = kirchhoff_love::mesh(opts.problem, degree, opts.n)?;
             let data = solve(kirchhoff_love::model(&opts, degree, &mesh)?)?;
-            kirchhoff_love::write(&mesh, &data, path)
+            kirchhoff_love::write(&mesh, &data, &path)
         }
     };
+    let path = path.display();
     let surface = written.map_err(|e| Error::Input(format!("cannot write {path}: {e}")))?;
     println!(
         "\nwrote {path}; to see the deformation, use Warp By Vector with scale {}",

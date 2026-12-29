@@ -136,7 +136,11 @@ pub fn model(opts: &Options, degree: usize, mesh: &NurbsMesh) -> Result<Model> {
 
 /// Points on the surface, with the displacement at them and the stresses of the
 /// elements.
-pub fn write(mesh: &NurbsMesh, data: &GlobalData, path: &str) -> std::io::Result<Surface> {
+pub fn write(
+    mesh: &NurbsMesh,
+    data: &GlobalData,
+    path: &std::path::Path,
+) -> std::io::Result<Surface> {
     let n = mesh.n.map(|n| n * SPLIT);
     let mut u = Vec::new();
     let displacement = &data.field(names::DISPLACEMENT).unwrap().data;

@@ -120,7 +120,7 @@ pub fn model(opts: &Options) -> Result<Model> {
     })
 }
 
-pub fn write(data: &GlobalData, path: &str) -> std::io::Result<Surface> {
+pub fn write(data: &GlobalData, path: &std::path::Path) -> std::io::Result<Surface> {
     io::write_vtk(data, path)?;
     let u = &data.field(names::DISPLACEMENT).unwrap().data;
     Ok(Surface {

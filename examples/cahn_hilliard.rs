@@ -9,7 +9,8 @@
 //!
 //! Run: `cargo run --release --example cahn_hilliard [nx ny [nz]] [--dim <2|3>]
 //! [--shape <name>] [--mean <c>] [--interface <width>] [--end <t>]
-//! [--dt <first step>] [--f64] [--cpu] [--no-line-search] [--verbose]`
+//! [--dt <first step>] [--f64] [--cpu] [--no-line-search] [--verbose]
+//! [--out <folder>]`
 //!
 //! | `--dim` | `--shape` | cells | `--interface` | `--end` |
 //! |---|---|---|---|---|
@@ -73,9 +74,9 @@
 //! being a full one. Where the line search acted, every Newton iteration is listed.
 //! `--verbose` lists all time steps and iterations.
 //!
-//! Writes `target/cahn_hilliard/ch_*.vtk`, which ParaView opens as a series, and
+//! Writes `output/cahn_hilliard/ch_*.vtk`, which ParaView opens as a series, and
 //! `history.csv` with a row for every accepted time step.
-//! Results of an earlier run are replaced.
+//! Results of an earlier run are replaced. `--out` sets another folder.
 
 use prisma::cahn_hilliard::CahnHilliard;
 use prisma::elements::{CahnHilliardPlugin, Shape};
@@ -98,6 +99,7 @@ struct Args {
     interface: f64,
     end: f64,
     dt: Option<f64>,
+    out: std::path::PathBuf,
     f64: bool,
     cpu: bool,
     line_search: bool,
@@ -112,6 +114,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         interface: 0.0,
         end: 0.0,
         dt: None,
+        out: "output/cahn_hilliard".into(),
         f64: false,
         cpu: false,
         line_search: true,
@@ -141,6 +144,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--mean" => a.mean = number(value()?)?,
             "--end" => end = Some(number(value()?)?),
             "--dt" => a.dt = Some(number(value()?)?),
+            "--out" => a.out = value()?.into(),
             "--f64" => a.f64 = true,
             "--cpu" => a.cpu = true,
             "--no-line-search" => a.line_search = false,
@@ -251,14 +255,15 @@ fn main() -> Result<()> {
         if args.line_search { "with" } else { "without" }
     );
 
-    let dir = std::path::Path::new("target/cahn_hilliard");
+    let dir = &args.out;
     let io_error = |e: std::io::Error| Error::Input(format!("{}: {e}", dir.display()));
     std::fs::create_dir_all(dir).map_err(io_error)?;
     // files of a longer earlier run would continue the series of this one
     for entry in std::fs::read_dir(dir).map_err(io_error)? {
         let path = entry.map_err(io_error)?.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if name.starts_with("ch_") && name.ends_with(".vtk") {
+        let number = (name.strip_prefix("ch_")).and_then(|n| n.strip_suffix(".vtk"));
+        if number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
             std::fs::remove_file(&path).map_err(io_error)?;
         }
     }

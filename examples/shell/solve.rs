@@ -189,6 +189,7 @@ impl Options {
                 "--step" => o.first_load = positive()?,
                 "--minres" => o.minres = true,
                 "--cpu" => o.cpu = true,
+                "--out" => _ = args.next(), // read by `output::folder`
                 "--f32" => o.f32 = true,
                 "--jacobi" => o.jacobi = true,
                 "--gpu-solve" => o.gpu_solve = true,

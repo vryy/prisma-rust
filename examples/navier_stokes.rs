@@ -4,7 +4,7 @@
 //! Run: `cargo run --release --example navier_stokes [--case <name>] [--domain box]
 //! [--dim 3] [--shape <name>] [--mach <M>] [--re <Re>] [--fluid <name>] [--index <n>]
 //! [--bingham <Bn>] [--time <lambda>] [nx ny [nz]] [--end <t>] [--dt <step>] [--f64]
-//! [--cpu] [--verbose]`
+//! [--cpu] [--verbose] [--out <folder>]`
 //!
 //! | `--case` | flow | compared with | cells |
 //! |---|---|---|---|
@@ -76,10 +76,10 @@
 //!
 //! # Output
 //!
-//! `target/navier_stokes/<case>_*.vtk` with pressure, velocity, temperature, density,
+//! `output/navier_stokes/<case>_*.vtk` with pressure, velocity, temperature, density,
 //! Mach number, shear rate and viscosity; ParaView opens the files as a series.
 //! `<case>.csv` has the forces over time, or the profile of the channel. Results of
-//! an earlier run of the same case are replaced.
+//! an earlier run of the same case are replaced. `--out` sets another folder.
 //!
 //! Newton's method always has a line search; the column `shortened` counts how often it
 //! shortened a step. If a time step still fails, it is divided.
@@ -97,7 +97,7 @@ use prisma::materials::{CarreauYasuda, HerschelBulkley, Newtonian, Sutherland, V
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::*;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 const GAMMA: f64 = 1.4;
@@ -138,6 +138,7 @@ struct Args {
     cells: [usize; 3],
     end: f64,
     dt: Option<f64>,
+    out: PathBuf,
     f64: bool,
     cpu: bool,
     verbose: bool,
@@ -159,6 +160,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         cells: [0; 3],
         end: 120.0,
         dt: None,
+        out: "output/navier_stokes".into(),
         f64: false,
         cpu: false,
         verbose: false,
@@ -223,6 +225,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--time" => a.lambda = number(value()?)?,
             "--end" => a.end = number(value()?)?,
             "--dt" => a.dt = Some(number(value()?)?),
+            "--out" => a.out = value()?.into(),
             "--f64" => a.f64 = true,
             "--cpu" => a.cpu = true,
             "--verbose" => a.verbose = true,
@@ -433,8 +436,7 @@ struct Output {
 }
 
 impl Output {
-    fn new(name: &str) -> Result<Self> {
-        let dir = Path::new("target/navier_stokes").to_path_buf();
+    fn new(dir: PathBuf, name: &str) -> Result<Self> {
         let out = Self {
             dir,
             name: name.into(),
@@ -445,7 +447,9 @@ impl Output {
         for entry in std::fs::read_dir(&out.dir).map_err(|e| out.error(e))? {
             let path = entry.map_err(|e| out.error(e))?.path();
             let file = path.file_name().unwrap_or_default().to_string_lossy();
-            if file.starts_with(&format!("{name}_")) && file.ends_with(".vtk") {
+            let number =
+                (file.strip_prefix(&format!("{name}_"))).and_then(|n| n.strip_suffix(".vtk"));
+            if number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
                 std::fs::remove_file(&path).map_err(|e| out.error(e))?;
             }
         }
@@ -1043,7 +1047,7 @@ fn main() -> Result<()> {
         data.num_elements(),
         data.num_dofs()
     );
-    let mut out = Output::new(&a.name)?;
+    let mut out = Output::new(a.out.clone(), &a.name)?;
     let mut ns = NavierStokes::new(data, plugins, ctx.as_ref().map(|c| (c, precision)))?;
     let timer = Instant::now();
     match a.case {

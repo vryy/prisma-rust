@@ -36,7 +36,7 @@
 //! | `--time-factor <T>` | when to stop | 2 |
 //! | `--steps <n>` | time steps, each longer than the last by the same factor | 60 |
 //! | `--shape <name>` | `q8`, `q9`, `h20`, `h27`, `t10`; append `r` for reduced integration | `q8r` |
-//! | `--out <folder>` | for all results | `target/consolidation` |
+//! | `--out <folder>` | for all results | `output/consolidation` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
 //! The first step is `h^2 / (6 cv)` with the cell height `h`: shorter ones make the pressure
@@ -45,7 +45,7 @@
 //! `K` is indefinite, so the linear systems are solved with GMRES on the CPU, preconditioned by
 //! an incomplete LU.
 //!
-//! All results are written to the folder of `--out`, `target/consolidation` if not given:
+//! All results are written to the folder of `--out`, `output/consolidation` if not given:
 //! `consolidation.csv`, the table with the exact solution, `consolidation.vtk`, the state at the
 //! end, and `step_*.vtk`, the state after each step. Open `steps.vtk.series` there in ParaView; its
 //! time is in days. Step 0 is that before the load, without pressure.

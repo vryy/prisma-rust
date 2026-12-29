@@ -57,7 +57,7 @@
 //! forces, the overlap of the bodies, which has to vanish as well, and the nodes in contact and those that stick.
 //!
 //! A table compares the stick radius on the axis x with the theory. In
-//! `target/frictional_contact`:
+//! `output/frictional_contact`:
 //!
 //! * `contact_*.vtk`: both bodies after every step, first those of pressing and then those
 //!   of sliding, with all fields, among them `contact_pressure`,
@@ -120,7 +120,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         cycle: false,
         swap: false,
         line_search: true,
-        out: "target/frictional_contact".into(),
+        out: "output/frictional_contact".into(),
         cpu: false,
         f32: false,
     };

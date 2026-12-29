@@ -78,7 +78,7 @@
 //!
 //! # Output
 //!
-//! In `target/beam_crack`: `load.csv` with the force and the opening of the notch over `u`,
+//! In `output/beam_crack`: `load.csv` with the force and the opening of the notch over `u`,
 //! and `beam_*.vtk` for ParaView. To see the crack, use *Threshold* on
 //! `crack_max_opening`, or *Warp By Vector* with `displacement`.
 
@@ -148,7 +148,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         end: 0.8,
         step: 0.02,
         shear: 1.0,
-        out: "target/beam_crack".into(),
+        out: "output/beam_crack".into(),
         f32: false,
         line_search: true,
         verbose: false,
