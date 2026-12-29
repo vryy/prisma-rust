@@ -49,6 +49,7 @@ src/
                   gurson        (metals with voids, GTN: ductile fracture; small and finite strain)
                   mohr_coulomb  (soils: friction, cohesion, dilation; associated or not; small and finite strain)
                   modified_cam_clay  (soils: Modified Cam Clay, critical state; small strain)
+                  casm          (clay and sand: CASM, critical state with a yield surface of any shape; small strain)
                   hardening_soil  (soils: stress-dependent stiffness, shear and compression hardening; small and finite strain)
                   viscosity     (Newtonian, Sutherland, Carreau-Yasuda, Herschel-Bulkley)
   plugins/        von_mises     (post-processing kernel)
@@ -388,7 +389,7 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 * **Nonlocal laws.** A law that softens can depend on a variable that is smoothed by gradient theory: `nonlocal()` and `evaluate_nonlocal()`, see `elements::implicit_gradient` and the [nonlocal GTN](#nonlocal-version-by-gradient-theory).
 * **Output of history.** `averages()` names history variables whose element average is written to an element field, such as `equivalent_plastic_strain`.
 
-`tests/constitutive_tests.rs` has two complete laws: general anisotropy, and J2 plasticity with a consistent tangent. For metals, use the built-in [plasticity](#metal-plasticity), also [with voids](#ductile-fracture-gursontvergaardneedleman), for soils [Mohr–Coulomb](#soils-mohrcoulomb), [hardening soil](#soils-hardening-soil) or [Modified Cam Clay](#soils-modified-cam-clay).
+`tests/constitutive_tests.rs` has two complete laws: general anisotropy, and J2 plasticity with a consistent tangent. For metals, use the built-in [plasticity](#metal-plasticity), also [with voids](#ductile-fracture-gursontvergaardneedleman), for soils [Mohr–Coulomb](#soils-mohrcoulomb), [hardening soil](#soils-hardening-soil), [Modified Cam Clay](#soils-modified-cam-clay) or, also for sand, [CASM](#soils-clay-and-sand-model-casm).
 
 ## Metal plasticity
 
@@ -757,7 +758,7 @@ clay.set_initial_stress(&mut data, &element, elems, 1.0, |_| [-100.0, -100.0, -1
 * **Stress update:** the volumetric laws are integrated exactly, so the undrained stress path and compression at a constant ratio of the stresses do not depend on the size of the increments. The tangent is exact and unsymmetric; solve as for [Mohr–Coulomb](#soils-mohrcoulomb).
 * **Not included:** finite strain, input files, a dependence of `M` on the third invariant (the strength in extension and plane strain is too high), structure, creep.
 
-`examples/triaxial.rs` makes two laboratory tests and compares each with its exact solution, with `--mcc` (default) on this material, with `--mohr-coulomb` on [Mohr–Coulomb](#soils-mohrcoulomb) and with `--hardening-soil` on [hardening soil](#soils-hardening-soil). In the **triaxial test** a cylinder is compressed, with `--undrained` (default) with [water in its pores](#soils-pore-water-pressure) that cannot leave, with `--drained` without; in the **oedometer test** a disc in a stiff ring is loaded, unloaded and loaded again. With the default clay, the parameters above:
+`examples/triaxial.rs` makes two laboratory tests and compares each with its exact solution, with `--mcc` (default) on this material, with `--casm` on [CASM](#soils-clay-and-sand-model-casm), with `--mohr-coulomb` on [Mohr–Coulomb](#soils-mohrcoulomb) and with `--hardening-soil` on [hardening soil](#soils-hardening-soil). In the **triaxial test** a cylinder is compressed, with `--undrained` (default) with [water in its pores](#soils-pore-water-pressure) that cannot leave, with `--drained` without; in the **oedometer test** a disc in a stiff ring is loaded, unloaded and loaded again. With the default clay, the parameters above:
 
 | undrained triaxial test, `p0` = 100 kPa | `q` at 20 % strain | exact, `M p0 (OCR/2)^(1 − κ/λ)` |
 |---|---|---|
@@ -813,15 +814,58 @@ python3 scripts/plot/triaxial_csv.py output/triaxial/triaxial/triaxial.csv      
 python3 scripts/plot/triaxial_csv.py a.csv b.csv --labels "OCR 1" "OCR 8" --m 1 --out compare.pdf
 ```
 
-`scripts/plot/triaxial.py` runs the example several times, for three OCR or with `--mohr-coulomb` or `--hardening-soil` for three cell pressures, and plots stress, stress path, pore pressure, volume and void ratio against the exact solutions. A second figure, `triaxial_pq`, has the stress paths of both tests in the p-q plane with the critical state or failure line, and the yield surfaces of Cam Clay at the start. Clay with OCR below 2 stays below the critical state line and reaches it from there; with more it yields above the line, softens, and comes down to it. The script needs Python with matplotlib:
+`scripts/plot/triaxial.py` runs the example several times, for three OCR, also with `--casm`, or with `--mohr-coulomb` or `--hardening-soil` for three cell pressures, and plots stress, stress path, pore pressure, volume and void ratio against the exact solutions. A second figure, `triaxial_pq`, has the stress paths of both tests in the p-q plane with the critical state or failure line, and the yield surfaces of Cam Clay or CASM at the start. Clay with OCR below 2 stays below the critical state line and reaches it from there; with more it yields above the line, softens, and comes down to it. The script needs Python with matplotlib:
 
 ```
 python3 scripts/plot/triaxial.py                    # output/triaxial_plot/mcc/triaxial.png and triaxial_pq.png
+python3 scripts/plot/triaxial.py --casm             # output/triaxial_plot/casm/...
 python3 scripts/plot/triaxial.py --mohr-coulomb     # output/triaxial_plot/mohr-coulomb/...
 python3 scripts/plot/triaxial.py --hardening-soil   # output/triaxial_plot/hardening-soil/...
 python3 scripts/plot/triaxial.py --drained --path examples/paths/drained.csv   # output/triaxial_plot/mcc-drained-path/path.png
 python3 scripts/plot/triaxial.py --drained          # output/triaxial_plot/mcc-drained/...
 python3 scripts/plot/triaxial.py --ocr 1 4 --format pdf -- --m 1.2   # options after -- go to the example
+```
+
+## Soils: Clay And Sand Model (CASM)
+
+`Casm` is the unified critical state model of Yu (1998), in small strain. It is [Modified Cam Clay](#soils-modified-cam-clay) with two more parameters for the shape of the yield surface, so that it also fits sand and strongly overconsolidated clay. With `η = q/p`:
+
+```
+yield         (η/M)ⁿ + ln(p/pc) / ln r = 0
+flow          dεᵥᵖ/dε_qᵖ = M (1 − (η/M)ⁿ) / (m (η/M)ⁿ⁻¹)        general, m from K0 (default)
+                         = 9 (M − η) / (9 + 3M − 2Mη)           Rowe, the original one
+hardening     dpc/pc = dεᵥᵖ / (λ* − κ*)                         elasticity as Modified Cam Clay
+```
+
+```rust
+use prisma::materials::{Casm, CasmFlow, CasmParameters};
+
+let element = Solid::new(Shape::Q8, Casm).reduced()?;                      // "q8r_casm"
+let clay = CasmParameters::new(0.9, 0.093, 0.025, 0.6, 4.5, 2.718);        // M, λ, κ, e0, n, r; ν = 0.3, K0 = 1 − sin φ
+let clay = CasmParameters { flow: CasmFlow::K0(0.6), ..clay };             // or General(m), Rowe
+clay.apply(&mut data, elems.clone())?;
+clay.set_initial_stress(&mut data, &element, elems, 1.0, |_| [-100.0, -100.0, -100.0, 0.0, 0.0, 0.0])?;
+```
+
+* **`n ≥ 1`** bends the yield surface, and the **spacing ratio `r > 1`** is `pc/p` at the critical state. Clay has about 1 to 5 and 1.5 to 3, sand a far larger `r`. `n = 1`, `r = e` is the yield surface of the original Cam Clay.
+* **State parameter:** sand is described by its void ratio less that at the critical state. `ocr_for_state` turns it into the `ocr` of `set_initial_stress`.
+* **Flow rule:** `K0` of normally consolidated soil gives the `m` of the general one. The original flow rule of Rowe gives `K0 = 1` in the oedometer for usual parameters, and far below the critical state the equations lose their ellipticity: runs with normally consolidated soil stop. Use it for overconsolidated or dense soil only. The critical state and the undrained stress path are the same with both.
+* **Stress update** as for Modified Cam Clay: undrained stress path and `K0` line exact for increments of any size, exact unsymmetric tangent. The initial stress is required.
+* **Loose soil softens** after the peak of an undrained test. The even state is then not the only solution, and the mesh leaves it: hardly for the clay below, a lot for loose sand; with very loose sand the run stops soon after the peak.
+* **Not included:** as for Modified Cam Clay.
+
+`triaxial --casm` makes the laboratory tests of [Modified Cam Clay](#soils-modified-cam-clay) with the same `M`, `λ`, `κ`, `e0`, and `n` = 4.5, `r` = 2.7:
+
+| `p0` = 100 kPa | undrained: largest `q` | at 20 % strain | exact | drained: largest `q` | at 20 % strain | exact |
+|---|---|---|---|---|---|---|
+| OCR 1 | 60.32 kPa | 45.71 kPa | 45.67 kPa | 127.62 kPa | 127.62 kPa | 127.89 kPa |
+| OCR 4 | 134.63 kPa | 134.63 kPa | 134.75 kPa | 149.67 kPa | 149.67 kPa | 149.66 kPa |
+| OCR 8 | 219.61 kPa | 219.61 kPa | 220.21 kPa | 177.16 kPa | 169.10 kPa | 169.09 kPa |
+
+There is no closed form for the strain, so the example compares with the equations of the law at a point, integrated in very small steps. In the oedometer the void ratio is exact to 1e-8 and `K0` = 0.571 to 1e-10. The strength at the critical state is `M p0 (OCR/r)^(1 − κ/λ)` undrained and `3 M p0 / (3 − M)` drained. Sand, dense by a state parameter of −0.02:
+
+```
+cargo run --release --example triaxial -- --casm --triaxial --drained --m 1.2 --lambda 0.0135 --kappa 0.005 --void-ratio 0.7 --n 4 --r 1000 --state-parameter -0.02
 ```
 
 ## Soils: pore water pressure
@@ -1411,6 +1455,7 @@ cargo run --release --example strip_footing        # bearing capacity of soil ag
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
 cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (--cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32, --cpu)
 cargo run --release --example triaxial            # triaxial test, undrained or --drained, and oedometer test, against the exact solutions, on Modified Cam Clay (--cells, --triaxial, --oedometer, --undrained, --drained, --path, --permeability, --duration, --stage-duration, --bulk-modulus, --m, --lambda, --kappa, --ocr, --void-ratio, --poisson, --cell-pressure, --strain, --steps, --rough, --pressures, --stage-steps, --shape, --out, --f32, --cpu)
+cargo run --release --example triaxial -- --casm  # the same on the Clay And Sand Model (as Modified Cam Clay, with --n, --r, --k0 or --rowe, --state-parameter)
 cargo run --release --example triaxial -- --mohr-coulomb  # the same on Mohr-Coulomb (instead of --m, --lambda, --kappa, --ocr: --friction, --dilatancy, --cohesion, --young)
 cargo run --release --example triaxial -- --hardening-soil  # the same on hardening soil (as Mohr-Coulomb, with --ocr, and instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio)
 cargo run --release --example strip_footing -- --hardening-soil  # the same on hardening soil with initial stress (instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio, --surcharge, --weight, --ocr)
@@ -1857,6 +1902,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Plasticity, total Lagrangian (`tests/pull_back_tests.rs`) | same K, R and history as updated Lagrangian (1e-9 required, at most 3e-14 found) for von Mises, Johnson–Cook, GTN and Mohr–Coulomb in six kinds of elements, from an existing history; stress is the second Piola–Kirchhoff stress; GPU matches CPU (1e-3 required, about 1e-6 found in f32; 1e-9 in f64) |
 | Hardening soil (`tests/hardening_soil_tests.rs`, `tests/inp_*.rs`) | triaxial test against the hyperbola and the Mohr–Coulomb strength (1e-6), at three cell pressures; oedometer test gives `Eoed` and `K0` (1 %); elastic unloading; yield conditions, plastic volume and tangent for 13,500 random steps from random states; stress continuous; first-order convergence with the increments; K matches finite differences of R; initial stress in equilibrium with the weight; GPU matches CPU including history; the program gives the force of the example for its deck; finite strain: K matches finite differences for strains of tens of percent with rotation, total and updated Lagrangian agree (1e-9), rotation turns the stress exactly, triaxial strength in true stress, same as small strain for small strain |
 | Modified Cam Clay (`tests/modified_cam_clay_tests.rs`) | undrained triaxial test: stress path (1e-9) for increments of any size, strain of first order, strength at the critical state, for four OCR; drained test ends on the critical state line; oedometer with unloading and reloading (1e-9); yield condition, flow rule, hardening and elastic law for 9,000 random steps, tangent against finite differences (1e-8); K matches finite differences of R for six kinds of elements; cylinder with pore water; GPU matches CPU including history (1e-6 in f32, 1e-15 in f64) |
+| CASM (`tests/casm_tests.rs`) | four soils, both flow rules: undrained stress path (1e-9) for increments of any size, strain of first order against the rate equations, strength at the critical state, for four OCR; loose sand loses its strength after a peak; drained test ends on the critical state line; oedometer with the given `K0`, unloading and reloading (1e-8); yield condition, flow rule, hardening and elastic law for 18,000 random steps, also at the tip of the yield surface; tangent against finite differences (1e-7); K matches finite differences of R for six kinds of elements; GPU matches CPU including history (2e-6 in f32, 1e-14 in f64) |
 | Pore water (`tests/pore_water_tests.rs`) | K matches finite differences of R for twelve elements, symmetric with an elastic solid; GPU matches CPU (2e-5 in f32, 1e-12 in f64); a solid gives the same K and R with and without the dof of the pressure; column against Terzaghi (0.007 of the load), first order in time; pressure in a cylinder against the coupled solution, which first rises (Mandel and Cryer); undrained and drained strength in plane strain against the closed form (1e-6); steady and hydrostatic flow; volume of the water that leaves equals the settlement; independent of the units |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |

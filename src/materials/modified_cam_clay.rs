@@ -217,9 +217,8 @@ impl ModifiedCamClayParameters {
     }
 }
 
-const WGSL: &str = r#"
-struct CcPoint { m2: real, hardening: real, kappa: real, ratio: real, }
-
+/// Also for [`casm`](crate::materials::casm). Needs [`MATH_WGSL`].
+pub(super) const CLAY_WGSL: &str = r#"
 fn cc_exp(x: real) -> real { return pl_exp(min(x, real(80.0))); }
 // h = (exp(x) - 1) / x and its derivative
 fn cc_secant(x: real) -> vec2<real> {
@@ -242,6 +241,11 @@ fn cc_dot(a: ptr<function, array<real, 6>>, b: ptr<function, array<real, 6>>) ->
     for (var i = 0u; i < 3u; i++) { s += (*a)[i] * (*b)[i] + 2.0 * (*a)[3u + i] * (*b)[3u + i]; }
     return s;
 }
+"#;
+
+const WGSL: &str = r#"
+struct CcPoint { m2: real, hardening: real, kappa: real, ratio: real, }
+
 // Plastic volume for the plastic multiplier phi: theta = phi (2 p - pc)
 fn cc_volume(c: CcPoint, p0: real, pc0: real, a: real, phi: real) -> real {
     let start = phi * (2.0 * p0 * cc_exp(a / c.kappa) - pc0);
@@ -356,24 +360,24 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
 }
 "#;
 
-type Voigt = [f64; 6];
+pub(super) type Voigt = [f64; 6];
 
 /// Double contraction of two tensors with tensor shear.
-fn dot(a: &Voigt, b: &Voigt) -> f64 {
+pub(super) fn dot(a: &Voigt, b: &Voigt) -> f64 {
     (0..3)
         .map(|i| a[i] * b[i] + 2.0 * a[3 + i] * b[3 + i])
         .sum()
 }
 /// Minus the mean, and the deviator.
-fn split(s: &Voigt) -> (f64, Voigt) {
+pub(super) fn split(s: &Voigt) -> (f64, Voigt) {
     let p = -(s[0] + s[1] + s[2]) / 3.0;
     (p, [s[0] + p, s[1] + p, s[2] + p, s[3], s[4], s[5]])
 }
-fn exp(x: f64) -> f64 {
+pub(super) fn exp(x: f64) -> f64 {
     x.min(MAX_EXPONENT).exp()
 }
 /// `(exp(x) - 1) / x` and its derivative.
-fn secant(x: f64) -> (f64, f64) {
+pub(super) fn secant(x: f64) -> (f64, f64) {
     if x.abs() > 1.0 {
         let e = exp(x);
         let h = (e - 1.0) / x;
@@ -507,7 +511,7 @@ impl ConstitutiveLaw for ModifiedCamClay {
         vec![("preconsolidation_pressure", PC)]
     }
     fn wgsl(&self) -> String {
-        format!("{MATH_WGSL}{WGSL}")
+        format!("{MATH_WGSL}{CLAY_WGSL}{WGSL}")
     }
     fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
         Some(self)

@@ -122,6 +122,16 @@ pub enum Law {
         kappa: f64,
         ratio: f64,
     },
+    /// The same for CASM, with `n`, `ln r` and the coefficient of the general flow rule, 0 for that of Rowe.
+    Casm {
+        m: f64,
+        hardening: f64,
+        kappa: f64,
+        ratio: f64,
+        n: f64,
+        ln_r: f64,
+        flow: f64,
+    },
     /// Moduli, and `[M, k, N]` of failure in compression and in extension: `|q| = M p + k`, with
     /// the plastic volume growing by `N` per shear strain.
     MohrCoulomb {
@@ -192,7 +202,7 @@ pub struct State {
     pub p: f64,
     pub q: f64,
     pub total: f64,
-    /// Size of the yield surface of Cam Clay, or of the cap of hardening soil, and the plastic
+    /// Size of the yield surface of Cam Clay and CASM, or of the cap of hardening soil, and the plastic
     /// shear strain of its cone.
     pub size: f64,
     pub gamma: f64,
@@ -278,7 +288,9 @@ impl Reference {
     /// Bulk and shear modulus.
     fn moduli(&self, x: &State) -> [f64; 2] {
         match self.law {
-            Law::CamClay { kappa, ratio, .. } => [x.p / kappa, ratio * x.p / kappa],
+            Law::CamClay { kappa, ratio, .. } | Law::Casm { kappa, ratio, .. } => {
+                [x.p / kappa, ratio * x.p / kappa]
+            }
             Law::MohrCoulomb { bulk, shear, .. } => [bulk, shear],
             Law::HardeningSoil(s) => {
                 let least = (x.p - x.q / 3.0).min(x.p + 2.0 * x.q / 3.0) + s.shift;
@@ -290,7 +302,7 @@ impl Reference {
             }
         }
     }
-    /// `sign` is 1 in compression and -1 in extension.
+    /// `sign` is 1 in compression and -1 in extension, and 0 for CASM without shear.
     fn surfaces(&self, x: &State, sign: f64) -> [Surface; 2] {
         match self.law {
             Law::CamClay { m, hardening, .. } => {
@@ -303,6 +315,34 @@ impl Reference {
                     g: f,
                     h: x.p * size,
                     size,
+                    gamma: 0.0,
+                };
+                [surface, NO_SURFACE]
+            }
+            Law::Casm {
+                m,
+                hardening,
+                n,
+                ln_r,
+                flow,
+                ..
+            } => {
+                let z = x.q.abs() / (m * x.p);
+                let steep = n * z.powf(n - 1.0);
+                // plastic volume and shear strain
+                let (volume, shear) = if flow > 0.0 {
+                    (m * (1.0 - z.powf(n)), flow * z.powf(n - 1.0))
+                } else if m * z < 3.0 {
+                    (9.0 * m * (1.0 - z), 9.0 + 3.0 * m - 2.0 * m * m * z)
+                } else {
+                    (-3.0, 1.0)
+                };
+                let surface = Surface {
+                    reached: z.powf(n) + (x.p / x.size).ln() / ln_r >= -1e-12,
+                    f: [(1.0 / ln_r - steep * z) / x.p, sign * steep / (m * x.p)],
+                    g: [volume, sign * shear],
+                    h: volume / (hardening * ln_r),
+                    size: x.size / hardening * volume,
                     gamma: 0.0,
                 };
                 [surface, NO_SURFACE]
@@ -385,6 +425,8 @@ impl Reference {
         };
         let sign = match x.q.abs() > 1e-9 * x.p.abs() {
             true => x.q.signum(),
+            // at the tip of its yield surface CASM shears only if it is driven to
+            false if elastic[1] == 0.0 && matches!(self.law, Law::Casm { .. }) => 0.0,
             false => elastic[1].signum(),
         };
         let y = self.surfaces(x, sign);
@@ -463,7 +505,9 @@ impl Reference {
             self.state = (self.change(&x, step))
                 .and_then(|d| self.change(&add(&x, &d, 0.5), step))
                 .map(|d| add(&x, &d, 1.0))
-                .filter(|x| x.p > 0.0 || !matches!(self.law, Law::CamClay { .. }))
+                .filter(|x| {
+                    x.p > 0.0 || !matches!(self.law, Law::CamClay { .. } | Law::Casm { .. })
+                })
                 .filter(|x| x.p.is_finite() && x.strain.abs() < 10.0);
         }
     }
