@@ -1253,6 +1253,8 @@ cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever -- --total-lagrangian  # finite strain, or --updated-lagrangian; the same here, because it hardly bends
 cargo run --release --example cantilever -- --load tip --updated-lagrangian  # large bending of a soft beam, Newton with adaptive load steps and AMG-PCG on the GPU (or --total-lagrangian, --small-strain; --fbar, or --bbar with small strain; --cpu-solve, --no-line-search, --one-step)
+cargo run --release --example cantilever -- --dynamics --shape h20  # swings under a load that grows with time, by Newmark's method (--newmark, --beta, --gamma) or --explicit; --t, --dt, any load and strain
+python3 scripts/plot/cantilever.py                  # runs it with both methods and plots them
 cargo run --release --example necking              # necking of a bar in tension, against CalculiX (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --no-coalescence, --no-voids, --amg)
@@ -1283,8 +1285,6 @@ cargo run --release --example shell -- --problem hemisphere --total-lagrangian  
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above, also --total-lagrangian and --yield)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--size, --crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
-cargo run --release --example cantilever_dynamics -- --shape h20  # beam that swings under a tip load, against beam theory (--implicit, --cells, --t, --dt, --f64)
-python3 scripts/plot/cantilever_dynamics.py         # runs it with both methods and plots them
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release -- -i examples/decks/dynamics.inp -o dynamics.vtk  # the same with a dynamic step
 cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi)
@@ -1295,7 +1295,7 @@ All arguments of the examples are named and come after `--`, which separates the
 
 | option | examples |
 |---|---|
-| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `cantilever_dynamics`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell` |
+| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell` |
 | `--refinement`, factor on the number of elements in each direction | `hertz_contact`, `frictional_contact`, `ironing`, `self_contact`, `overload_stop` |
 | `--size`, of the elements in mm | `beam_crack`, `l_panel_crack` |
 
@@ -1307,7 +1307,7 @@ Every example takes `--shape`. `t3` is one of its values in all of them but `con
 
 | example | with `t3` |
 |---|---|
-| `cantilever`, `cantilever_dynamics`, `solver_bench`, `strip_footing` | plane strain |
+| `cantilever`, `solver_bench`, `strip_footing` | plane strain |
 | `necking`, `upsetting` | axisymmetric |
 | `snap_back`, `snap_through`, `perforated_sheet` | plane stress |
 | `hertz_contact`, `frictional_contact`, `ironing` | plane strain, in place of the problem in 3-D. `--shape` is for both bodies, `--shape-die` and `--shape-slab` for one; in the first two the round body and the block |
@@ -1315,7 +1315,7 @@ Every example takes `--shape`. `t3` is one of its values in all of them but `con
 | `beam_crack` (needs `--crack plane`), `l_panel_crack` (default) | plane stress |
 | `shell` (not with `--kirchhoff-love`, which is on NURBS), `cylindrical_roof` | Reissner–Mindlin shell |
 
-`cantilever` and `cantilever_dynamics` take `--shape` with `h8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `q4`, `q8`, `q9`, and `h8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `--cells <nx> <ny> <nz>` are those along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense; `cantilever_dynamics` has a coarse mesh by default.
+`cantilever` takes `--shape` with `h8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `q4`, `q8`, `q9`, and `h8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `--cells <nx> <ny> <nz>` are those along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense. With `--dynamics` the default is coarser: 40×4×4, or 10×1×1 with quadratic elements.
 
 Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %, and by much more on finer meshes, because the example does not use `restore_translations` (see [GPU assembly](#gpu-assembly)). With `--updated-lagrangian` or `--total-lagrangian` Newton's method removes that error: 0.989 for Hex8 also in f32.
 
@@ -1371,14 +1371,27 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |
 | `*HEADING`, `*INCLUDE` | | |
 
-The Rust API is `Dynamics::new(&mut analysis.data, &analysis.plugins, &analysis.mass, &analysis.prescribed)?.solve(&options)?`. It adds `velocity`, `acceleration` and `time` fields to `GlobalData`; `Analysis::mass` is the HRZ-lumped diagonal mass of the solids (zero for shells). Dynamic force and displacement inputs are ramped linearly from zero over the step. The tolerance of Newton's method is relative to the largest of the applied, internal and inertia forces. Explicit time steps obey a conservative Gershgorin bound on the assembled tangent; implicit steps cut back on Newton failure and grow after easy convergence. The program assembles dynamic steps on the CPU (`examples/decks/dynamics.inp`) and prints accepted and rejected steps, Newton and PCG iterations, the last AMG hierarchy and the memory. In your own code, `.gpu(&assembler)` assembles on the GPU after `Dynamics::register_fields`, and `solve_with_step_stats` calls a function after each step; `examples/cantilever_dynamics.rs` does both.
+The Rust API is `Dynamics::new(&mut analysis.data, &analysis.plugins, &analysis.mass, &analysis.prescribed)?.solve(&options)?`. It adds `velocity`, `acceleration` and `time` fields to `GlobalData`; `Analysis::mass` is the HRZ-lumped diagonal mass of the solids (zero for shells). Dynamic force and displacement inputs are ramped linearly from zero over the step. The tolerance of Newton's method is relative to the largest of the applied, internal and inertia forces; with assembly in f32, a residual within the round-off passes too. Explicit time steps obey a conservative Gershgorin bound on the assembled tangent; implicit steps cut back on Newton failure and grow after easy convergence. The program assembles dynamic steps on the CPU (`examples/decks/dynamics.inp`) and prints accepted and rejected steps, Newton and PCG iterations, the last AMG hierarchy and the memory. In your own code, `.gpu(&assembler)` assembles on the GPU after `Dynamics::register_fields`, and `solve_with_step_stats` calls a function after each step; `examples/cantilever.rs` does both with `--dynamics`.
 
-`scripts/plot/cantilever_dynamics.py` runs this example with both methods and plots displacement and velocity of the tip against the exact solution of beam theory. The displacement follows it within 1.5 % of the largest deflection. It needs matplotlib:
+**Initial condition.** A solve starts from the fields `displacement` and `velocity`. They are zero unless you set them after `Dynamics::register_fields`, and always in the program: the body is at rest in its undeformed shape. The acceleration at the start is not an input but follows from the equation of motion, M a = f(0) − f_int(u). As the load grows from zero, it is zero for a body at rest. The body then swings about the static solution of the current load, the more the faster the load grows; a load that grows over many periods gives the static solution.
+
+**Newmark's parameters.** `DynamicsOptions::newmark` holds β and γ. The default is average acceleration, β = 1/4 and γ = 1/2, which is second-order accurate and does not damp. `Newmark::damped(gamma)` with γ up to 1 damps fast oscillations, but is only first-order accurate. With 2β < γ, for example linear acceleration with β = 1/6, only small steps are stable. γ < 1/2 is an error, because oscillations would grow.
+
+`cantilever --dynamics` has both methods for a beam that starts at rest, under its weight or a load at the tip:
+
+| option | |
+|---|---|
+| `--newmark` (default), `--explicit` | method |
+| `--gamma`, `--beta` | Newmark's parameters, by default γ = 1/2 and β = (γ + 1/2)²/4 |
+| `--t`, `--dt` | end of the time and largest step in s, by default 2 and 1/100 periods of the first bending mode |
+
+It works with any `--shape`, small or finite strain. Small deflections follow the exact solution of beam theory within 2 % of the largest deflection with `--shape h20`, and within 5 % with the default `h8`. `scripts/plot/cantilever.py` runs both methods and plots the tip against that solution and the static one. It needs matplotlib:
 
 ```
-python3 scripts/plot/cantilever_dynamics.py               # output/cantilever_dynamics_plot/cantilever_dynamics.png
-python3 scripts/plot/cantilever_dynamics.py --implicit --format pdf -- --shape q8r --t 0.5   # options after -- go to the example
-python3 scripts/plot/cantilever_dynamics.py --no-run      # plot the last run again
+python3 scripts/plot/cantilever.py               # output/cantilever_plot/cantilever.png
+python3 scripts/plot/cantilever.py --newmark --format pdf -- --gamma 0.7 --t 0.5   # options after -- go to the example
+python3 scripts/plot/cantilever.py -- --load tip --updated-lagrangian   # large deflection
+python3 scripts/plot/cantilever.py --no-run      # plot the last run again
 ```
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.

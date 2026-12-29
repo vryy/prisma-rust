@@ -1,5 +1,5 @@
 //! A clamped beam that bends under its own weight or under a load at its tip, in small or
-//! finite strain, assembled on the GPU.
+//! finite strain, assembled on the GPU. With `--dynamics` it swings under the load.
 //!
 //! # Load
 //!
@@ -43,6 +43,35 @@
 //! taken (1 is a full Newton step), the CG iterations, the norm of the residual and the tip
 //! displacement afterwards. Only the last of these states is in equilibrium with the load.
 //!
+//! # Dynamics
+//!
+//! `--dynamics` solves the equation of motion with either load and any kinematics.
+//!
+//! **Initial condition.** At `t = 0` the beam is at rest in its undeformed, straight shape:
+//! displacement and velocity are zero. There is no load yet, so the acceleration is zero as
+//! well. The load then grows in proportion to time and is complete at the end, `--t`. The beam
+//! follows it and swings about the static deflection at that load, the more the faster the
+//! load grows: a load that grows over many periods of the beam gives the static solution.
+//!
+//! * `--newmark` (default): Newmark's method, implicit, with `--beta` and `--gamma`.
+//!   `--gamma` is 0.5 by default, without damping; up to 1 it damps the swinging, at the cost
+//!   of accuracy. `--beta` is `(gamma + 1/2)^2 / 4` by default, which is 0.25 (average
+//!   acceleration) for `--gamma 0.5`. It is stable for any step if `beta >= gamma / 2`.
+//! * `--explicit`: central difference. The stability limit gives very small steps.
+//! * `--t`: end of the time in s, by default two periods of the first bending mode.
+//! * `--dt`: first and largest time step, by default 1/100 of this period. Steps are cut back
+//!   where Newton's method fails or, with `--explicit`, to the stability limit.
+//!
+//! The weight acts as forces at the nodes, computed once by the plugin; the mass is lumped.
+//! Small deflections are compared with the exact solution of Euler-Bernoulli beam theory for
+//! this load, a sum over the modes; those in finite strain under `--load tip` only with the
+//! static solution. Linear systems are always solved with SA-AMG-PCG on the CPU. The default
+//! mesh is coarser than in statics, 40 x 4 x 4 cells or 10 x 1 x 1 quadratic ones. The
+//! quadratic ones are more accurate and faster: use `--shape h20`.
+//!
+//! Also writes `cantilever.csv` with the tip over time, which
+//! `python3 scripts/plot/cantilever.py` plots for both methods.
+//!
 //! # Linear solver
 //!
 //! CG with SA-AMG, or with `--jacobi` the point-Jacobi preconditioner. `--cpu-solve` runs it
@@ -53,6 +82,8 @@
 //! # Running
 //!
 //! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>]`
+//!
+//! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--t <s>] [--dt <s>] [...]`
 //!
 //! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
 //! `t3`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
@@ -71,11 +102,17 @@ mod output;
 
 use amg_pcg::Solver;
 use lagrangian::Strain;
+use prisma::dynamics::{Dynamics, DynamicsMethod, DynamicsOptions, Newmark};
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{LinearElastic, NeoHookean};
+use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
+use prisma::model::Increments;
+use prisma::newton::NewtonOptions;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -143,6 +180,52 @@ struct Args {
     jacobi: bool,
     line_search: bool,
     one_step: bool,
+    dynamics: Option<TimeStepping>,
+}
+
+/// The options of `--dynamics`.
+#[derive(Clone, Copy, Debug)]
+struct TimeStepping {
+    method: DynamicsMethod,
+    newmark: Newmark,
+    /// `--t` and `--dt`, if given
+    end: Option<f64>,
+    dt: Option<f64>,
+}
+
+impl TimeStepping {
+    const FLAGS: [&'static str; 2] = ["--newmark", "--explicit"];
+    const VALUES: [&'static str; 4] = ["--beta", "--gamma", "--t", "--dt"];
+
+    /// From the options given, with their values.
+    fn new(given: &[(String, f64)]) -> Result<Self> {
+        let bad = |m: &str| Err(Error::Input(m.into()));
+        let value = |name: &str| given.iter().rev().find(|g| g.0 == name).map(|g| g.1);
+        let explicit = value("--explicit").is_some();
+        if explicit && value("--newmark").is_some() {
+            return bad("choose one of --newmark and --explicit");
+        }
+        let (beta, gamma) = (value("--beta"), value("--gamma"));
+        if explicit && (beta.is_some() || gamma.is_some()) {
+            return bad("--beta and --gamma are for --newmark, not --explicit");
+        }
+        let mut newmark = Newmark::damped(gamma.unwrap_or(0.5));
+        newmark.beta = beta.unwrap_or(newmark.beta);
+        newmark.check()?;
+        let (end, dt) = (value("--t"), value("--dt"));
+        if [end, dt].iter().flatten().any(|t| *t <= 0.0) {
+            return bad("--t and --dt need a positive number");
+        }
+        Ok(Self {
+            method: match explicit {
+                true => DynamicsMethod::Explicit,
+                false => DynamicsMethod::Implicit,
+            },
+            newmark,
+            end,
+            dt,
+        })
+    }
 }
 
 impl Args {
@@ -159,8 +242,10 @@ impl Args {
             jacobi: false,
             line_search: true,
             one_step: false,
+            dynamics: None,
         };
         let (mut cells, mut device) = (Vec::new(), None);
+        let (mut dynamics, mut stepping) = (false, Vec::new());
         let mut args = std::env::args().skip(1).peekable();
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -184,6 +269,15 @@ impl Args {
                         return bad("choose one of --cpu-solve and --gpu-solve".into());
                     }
                 }
+                "--dynamics" => dynamics = true,
+                flag if TimeStepping::FLAGS.contains(&flag) => stepping.push((arg, 0.0)),
+                flag if TimeStepping::VALUES.contains(&flag) => {
+                    let value = args.next().and_then(|v| v.parse().ok());
+                    match value.filter(|v: &f64| v.is_finite()) {
+                        Some(v) => stepping.push((arg, v)),
+                        None => return bad(format!("{arg} needs a number")),
+                    }
+                }
                 "--no-line-search" | "--one-step" if strain.is_small() => {
                     return bad(format!(
                         "{arg} is for finite strain: add --updated-lagrangian or --total-lagrangian"
@@ -202,8 +296,23 @@ impl Args {
             }
             a.element.mean_dilatation = true;
         }
+        if dynamics {
+            if a.jacobi || device == Some(true) || a.one_step || !a.line_search {
+                return bad(
+                    "--jacobi, --gpu-solve, --one-step and --no-line-search are not for --dynamics"
+                        .into(),
+                );
+            }
+            a.gpu_solve = false;
+            a.dynamics = Some(TimeStepping::new(&stepping)?);
+        } else if let Some((option, _)) = stepping.first() {
+            return bad(format!("{option} is for --dynamics"));
+        }
         a.cells = match cells[..] {
             [nx, ny, nz] => [nx, ny, nz],
+            // coarser for the many steps
+            [] if dynamics && a.element.shape.is_quadratic() => [10, 1, 1],
+            [] if dynamics => [40, 4, 4],
             // as many nodes with quadratic elements
             [] if a.element.shape.is_quadratic() => a.load.cells().map(|n| n / 2),
             [] => a.load.cells(),
@@ -425,6 +534,52 @@ fn elastica(load: Load, k: f64) -> (f64, f64) {
     (y[2], y[3])
 }
 
+/// Small vibrations of a clamped beam by Euler-Bernoulli, under a load that grows from zero in
+/// proportion to time, from rest: `m q'' + m w^2 q = F t / T` for each mode.
+struct Vibration {
+    /// For each mode the angular frequency, and the deflection of the tip under the full load
+    /// if it were static.
+    modes: Vec<(f64, f64)>,
+}
+
+impl Vibration {
+    fn new(load: Load, bending: f64) -> Self {
+        let mass = DENSITY * LEN * WIDTH * HEIGHT;
+        let modes = (0..20).map(|n| {
+            // root of cos(b) + 1 / cosh(b) = 0
+            let mut b = (n as f64 + 0.5) * std::f64::consts::PI;
+            for _ in 0..50 {
+                let slope = -b.sin() - b.tanh() / b.cosh();
+                b -= (b.cos() + 1.0 / b.cosh()) / slope;
+            }
+            let omega = b * b * (bending / (mass * LEN)).sqrt();
+            // the mode, whose square is 1 on average, at the tip and on average
+            let tip = if n % 2 == 0 { 2.0 } else { -2.0 };
+            let mean = 2.0 / b * (b.sinh() - b.sin()) / (b.cosh() + b.cos());
+            let share = match load {
+                Load::Weight => tip * mean,
+                Load::Tip => tip * tip,
+            };
+            (omega, share * load.force(bending) / (mass * omega * omega))
+        });
+        Self {
+            modes: modes.collect(),
+        }
+    }
+    /// The longest period.
+    fn period(&self) -> f64 {
+        std::f64::consts::TAU / self.modes[0].0
+    }
+    /// Deflection and velocity of the tip at `t`, with the full load at `end`.
+    fn tip(&self, t: f64, end: f64) -> (f64, f64) {
+        let modes = self.modes.iter().map(|(omega, u)| {
+            let swing = (omega * t).sin() / omega;
+            (u / end * (t - swing), u / end * (1.0 - (omega * t).cos()))
+        });
+        modes.fold((0.0, 0.0), |sum, m| (sum.0 + m.0, sum.1 + m.1))
+    }
+}
+
 // ---------------------------------------------------------- load and tip ---
 /// Shares of a load spread evenly over the end face, as `(node, share)`. They
 /// follow from integrating the shape functions, so with midside nodes they
@@ -639,6 +794,284 @@ impl Beam<'_> {
     }
 }
 
+// --------------------------------------------------------------- dynamics ---
+/// HRZ-lumped mass for each dof.
+fn lumped_mass(data: &GlobalData, element: Element) -> Result<Vec<f64>> {
+    let area = if data.dim == 2 { WIDTH } else { 1.0 };
+    let mut mass = vec![0.0; data.num_dofs()];
+    for e in 0..data.num_elements() {
+        let nodes = data.element_nodes(e);
+        let x: Vec<[f64; 3]> = (nodes.iter())
+            .map(|&n| {
+                [0, 1, 2].map(|c| {
+                    if c < data.dim {
+                        data.coords().get(n as usize, c)
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect();
+        let weights = (element.shape.lumped_mass_weights(&x, false))
+            .ok_or_else(|| Error::Mesh(format!("element {e} is inverted")))?;
+        for (&n, w) in nodes.iter().zip(weights) {
+            for c in 0..data.dim {
+                mass[data.dof(n as usize, c)] += DENSITY * area * w;
+            }
+        }
+    }
+    Ok(mass)
+}
+
+impl Beam<'_> {
+    /// The full load as forces at the nodes, which `Dynamics` can let grow. The weight is a
+    /// dead load on the undeformed beam, so its forces do not change with the deformation.
+    fn full_load_at_nodes(&self, data: &mut GlobalData) -> Result<()> {
+        self.set_load(data, self.full())?;
+        if self.load == Load::Weight {
+            // the undeformed beam has no other forces
+            self.asm.assemble();
+            let force = self.asm.download_residual()?.iter().map(|r| -r).collect();
+            data.field_mut(names::EXTERNAL_FORCE)?.data = force;
+            self.set_load(data, 0.0)?;
+        }
+        Ok(())
+    }
+
+    /// From rest at `t = 0`, with a load that grows in proportion to time.
+    fn solve_dynamics(
+        &self,
+        data: &mut GlobalData,
+        plugins: &PluginManager,
+        element: Element,
+        strain: Strain,
+        stepping: TimeStepping,
+        tol: f64,
+        csv: &Path,
+    ) -> Result<()> {
+        let io = |e: std::io::Error| Error::Input(format!("cannot write {}: {e}", csv.display()));
+        let vibration = Vibration::new(self.load, self.bending);
+        let end = stepping.end.unwrap_or(2.0 * vibration.period());
+        let dt = (stepping.dt.unwrap_or(0.01 * vibration.period())).min(end);
+        let explicit = stepping.method == DynamicsMethod::Explicit;
+        // beam theory is linear
+        let small = strain.is_small() || self.load == Load::Weight;
+        // the static deflection for each percent of the load
+        let statics: Vec<f64> = (0..=100)
+            .map(|i| {
+                let k = 0.01 * i as f64 * self.full();
+                match strain.is_small() {
+                    true => LEN * self.load.deflection() * k,
+                    false => LEN * elastica(self.load, k).0,
+                }
+            })
+            .collect();
+        let static_at = |t: f64| {
+            let x = 100.0 * t / end;
+            let i = (x as usize).min(99);
+            statics[i] + (x - i as f64) * (statics[i + 1] - statics[i])
+        };
+
+        let mass = lumped_mass(data, element)?;
+        self.full_load_at_nodes(data)?;
+        println!(
+            "\nstart   : at rest in the undeformed shape, displacement and velocity 0. No load at \
+             t = 0,\n          so the acceleration is 0 too. The load grows in proportion to time \
+             until t = {end:.4e} s"
+        );
+        println!(
+            "time    : steps of at most {dt:.3e} s; first bending mode of the beam {:.4e} s",
+            vibration.period()
+        );
+        match explicit {
+            true => println!("method  : explicit, central difference"),
+            false => {
+                let Newmark { beta, gamma } = stepping.newmark;
+                println!(
+                    "method  : Newmark, beta = {beta:.4}, gamma = {gamma:.4}: {}, {}",
+                    match gamma > 0.5 {
+                        true => "damps the motion",
+                        false => "no damping",
+                    },
+                    match stepping.newmark.is_unconditionally_stable() {
+                        true => "stable for any step",
+                        false => "stable only for small steps (beta < gamma / 2)",
+                    }
+                );
+            }
+        }
+        println!(
+            "mass    : {:.4e} kg",
+            mass.iter().sum::<f64>() / data.dim as f64
+        );
+
+        println!(
+            "\nw, v: mean deflection and velocity of the end face, positive along the load{}",
+            match small {
+                true => "; beam w: beam theory",
+                false => "",
+            }
+        );
+        println!("static w: deflection if the load of this time were at rest");
+        match explicit {
+            true => println!("only some of the steps are listed; the file has all\n"),
+            false => println!(
+                "Newton: iterations; short: how often the line search shortened one; CG: iterations\n"
+            ),
+        }
+        println!(
+            "   step      t [s]{}      w [m]    v [m/s]{}  static w [m]",
+            if explicit {
+                ""
+            } else {
+                "  Newton  short    CG"
+            },
+            if small { "  beam w [m]" } else { "" }
+        );
+
+        let mut file = std::io::BufWriter::new(std::fs::File::create(csv).map_err(io)?);
+        writeln!(
+            file,
+            "time,deflection,velocity,beam_deflection,beam_velocity,static_deflection"
+        )
+        .map_err(io)?;
+        let up = data.dim - 1;
+        let tip: Vec<(usize, f64)> = (self.tip.iter())
+            .map(|&(n, share)| (data.dof(n, up), share))
+            .collect();
+        let mean = |v: &[f64]| 0.0 - tip.iter().map(|&(d, share)| share * v[d]).sum::<f64>();
+        let (mut difference, mut largest, mut printed) = (0.0f64, 0.0f64, 0.0);
+
+        let options = DynamicsOptions {
+            method: stepping.method,
+            newmark: stepping.newmark,
+            increments: Increments {
+                initial: dt,
+                period: end,
+                min: 1e-6 * dt,
+                max: dt,
+            },
+            newton: NewtonOptions {
+                tol,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let clock = Instant::now();
+        let stats = Dynamics::new(data, plugins, &mass, &self.bc)?
+            .gpu(self.asm)
+            .solve_with_step_stats(&options, |step, u, v| {
+                let (w, v, t) = (mean(u), mean(v), step.time);
+                let (beam_w, beam_v) = vibration.tip(t, end);
+                difference = difference.max((w - beam_w).abs());
+                largest = largest.max(beam_w.abs());
+                let beam = match small {
+                    true => format!("{beam_w:.9e},{beam_v:.9e}"),
+                    false => ",".into(),
+                };
+                writeln!(file, "{t:.9e},{w:.9e},{v:.9e},{beam},{:.9e}", static_at(t))
+                    .map_err(io)?;
+                if explicit && t < end && t - printed < 0.02 * end {
+                    return Ok(());
+                }
+                printed = t;
+                print!("{:7}  {t:9.3e}", step.step);
+                if !explicit {
+                    print!(
+                        "  {:6}  {:5}  {:4}",
+                        step.newton_iterations, step.shortened, step.linear_iterations
+                    );
+                }
+                print!("  {w:9.3e}  {v:9.2e}");
+                if small {
+                    print!("  {beam_w:10.3e}");
+                }
+                println!("  {:12.3e}", static_at(t));
+                Ok(())
+            })?;
+        file.flush().map_err(io)?;
+
+        println!(
+            "\nsolve   : {} time steps of {:.3e} to {:.3e} s, {} rejected, {:.1} s",
+            stats.steps,
+            stats.smallest_step,
+            stats.largest_step,
+            stats.rejected_steps,
+            clock.elapsed().as_secs_f64()
+        );
+        if !explicit {
+            println!(
+                "Newton  : {} iterations, at most {} in a step",
+                stats.newton_iterations, stats.max_newton_iterations
+            );
+            println!(
+                "AMG     : {} linear solves, {} PCG iterations; {} setups, {:.2} s",
+                stats.linear_solves,
+                stats.linear_iterations,
+                stats.amg_setups,
+                stats.amg_setup_seconds
+            );
+            println!("          hierarchy of the last solve:");
+            for line in stats.amg_report.lines() {
+                println!("          {line}");
+            }
+        }
+        if small {
+            println!(
+                "compare : largest difference from beam theory {:.1} % of the largest deflection",
+                100.0 * difference / largest
+            );
+        }
+        println!("wrote {} (the tip over time)", csv.display());
+
+        println!("\n================ memory footprint ================\n");
+        let (host, gpu) = (data.memory_report(), self.asm.memory_report());
+        println!("{host}\n{gpu}");
+        let mut all = MemoryReport::new("Summary");
+        let work = match explicit {
+            true => "stiffness for the stability limit, residual",
+            false => "linear system, AMG and work vectors",
+        };
+        for (name, space, bytes, detail) in [
+            (
+                "global data",
+                MemSpace::Host,
+                host.total(MemSpace::Host),
+                "",
+            ),
+            (
+                "assembler (host side)",
+                MemSpace::Host,
+                gpu.total(MemSpace::Host),
+                "",
+            ),
+            (
+                "solver (peak)",
+                MemSpace::Host,
+                stats.peak_solver_bytes,
+                work,
+            ),
+            (
+                "GPU buffers (peak)",
+                MemSpace::Device,
+                gpu.total(MemSpace::Device),
+                "",
+            ),
+        ] {
+            all.add(name, space, bytes, detail);
+        }
+        println!("{all}");
+        if let Some((rss, peak)) = process_rss() {
+            println!(
+                "  process RSS: current {}, peak {}  (includes the GPU driver)\n",
+                fmt_bytes(rss),
+                fmt_bytes(peak)
+            );
+        }
+        Ok(())
+    }
+}
+
 // ------------------------------------------------------------------- main ---
 fn main() -> Result<()> {
     let args = Args::parse()?;
@@ -675,6 +1108,10 @@ fn main() -> Result<()> {
     }
     if dim == 2 {
         data.field_mut("thickness")?.fill(WIDTH);
+    }
+    if args.dynamics.is_some() {
+        // before the GPU buffers are made
+        Dynamics::register_fields(&mut data)?;
     }
     let mut bc = Vec::new();
     for n in 0..data.num_nodes() {
@@ -730,20 +1167,25 @@ fn main() -> Result<()> {
         },
         beam.full()
     );
-    println!(
-        "solver  : {}{}-PCG on the {}",
-        match (strain.is_small(), args.line_search) {
-            (true, _) => "",
-            (_, true) => "Newton, line search when needed, ",
-            (_, false) => "Newton, line search off, ",
-        },
-        if args.jacobi { "Jacobi" } else { "SA-AMG" },
-        match (args.gpu_solve, args.jacobi) {
-            (true, false) => "GPU (AMG setup on the CPU)",
-            (true, true) => "GPU",
-            _ => "CPU",
-        }
-    );
+    if !(args.dynamics).is_some_and(|d| d.method == DynamicsMethod::Explicit) {
+        println!(
+            "solver  : {}{}-PCG on the {}",
+            match (
+                strain.is_small() && args.dynamics.is_none(),
+                args.line_search
+            ) {
+                (true, _) => "",
+                (_, true) => "Newton, line search when needed, ",
+                (_, false) => "Newton, line search off, ",
+            },
+            if args.jacobi { "Jacobi" } else { "SA-AMG" },
+            match (args.gpu_solve, args.jacobi) {
+                (true, false) => "GPU (AMG setup on the CPU)",
+                (true, true) => "GPU",
+                _ => "CPU",
+            }
+        );
+    }
     asm.assemble();
     asm.sync()?;
     let t = Instant::now();
@@ -760,15 +1202,19 @@ fn main() -> Result<()> {
     let device = args.gpu_solve.then_some((&ctx, precision));
     let mut solver = Solver::new(device, beam.bc.capacity());
     solver.jacobi = args.jacobi;
-    if strain.is_small() {
+    let tol = match precision {
+        Precision::F32 => 1e-4,
+        Precision::F64 => 1e-8,
+    };
+    if let Some(stepping) = args.dynamics {
+        let csv = folder.join("cantilever.csv");
+        beam.solve_dynamics(&mut data, &plugins, element, strain, stepping, tol, &csv)?;
+    } else if strain.is_small() {
         solver.rtol = 1e-10; // no Newton iteration corrects what is left
         beam.solve_linear(&mut data, &mut solver)?;
     } else {
         let options = StaticsOptions {
-            tol: match precision {
-                Precision::F32 => 1e-4,
-                Precision::F64 => 1e-8,
-            },
+            tol,
             max_iter: MAX_NEWTON,
             line_search: match args.line_search {
                 true => LineSearch::WhenNeeded,
@@ -778,7 +1224,9 @@ fn main() -> Result<()> {
         };
         beam.solve_nonlinear(&mut data, &plugins, &mut solver, &options, args.one_step)?;
     }
-    solver.print_summary();
+    if args.dynamics.is_none() {
+        solver.print_summary();
+    }
 
     // equilibrium and stresses at the solution
     asm.upload_field(&data, names::DISPLACEMENT)?;
@@ -786,26 +1234,30 @@ fn main() -> Result<()> {
     asm.run_stage(Stage::PostProcess);
     let r = asm.download_residual()?;
     asm.download_field(&mut data, "stress")?;
-    let mut clamped = vec![false; r.len()];
-    beam.bc.iter().for_each(|b| clamped[b.0] = true);
-    let free = r.iter().zip(&clamped).filter(|r| !r.1);
-    let free = free.fold(0.0, |m: f64, r| m.max(r.0.abs()));
-    let reaction: f64 = (beam.bc.iter().filter(|b| b.0 % dim == up).map(|b| r[b.0])).sum();
-    println!(
-        "check   : max |R| at free dofs = {free:.2e} N, reaction Fz = {reaction:.4e} N (load {force:.4e} N)"
-    );
     let tip = beam.tip_of(&data).0;
-    let compare = |name: &str, theory: f64| {
-        let ratio = tip / theory;
+    if args.dynamics.is_none() {
+        let mut clamped = vec![false; r.len()];
+        beam.bc.iter().for_each(|b| clamped[b.0] = true);
+        let free = r.iter().zip(&clamped).filter(|r| !r.1);
+        let free = free.fold(0.0, |m: f64, r| m.max(r.0.abs()));
+        let reaction: f64 = (beam.bc.iter().filter(|b| b.0 % dim == up).map(|b| r[b.0])).sum();
         println!(
-            "          {name:<15} {:.4e} m, ratio {ratio:.3}",
-            theory * LEN
+            "check   : max |R| at free dofs = {free:.2e} N, reaction Fz = {reaction:.4e} N (load {force:.4e} N)"
         );
-    };
-    println!("result  : tip deflection  {:.4e} m", tip * LEN);
-    compare("Euler-Bernoulli", load.deflection() * beam.full());
-    if !strain.is_small() {
-        compare("elastica", elastica(load, beam.full()).0);
+        let compare = |name: &str, theory: f64| {
+            let ratio = tip / theory;
+            println!(
+                "          {name:<15} {:.4e} m, ratio {ratio:.3}",
+                theory * LEN
+            );
+        };
+        println!("result  : tip deflection  {:.4e} m", tip * LEN);
+        compare("Euler-Bernoulli", load.deflection() * beam.full());
+        if !strain.is_small() {
+            compare("elastica", elastica(load, beam.full()).0);
+        }
+    } else {
+        println!("result  : tip deflection  {:.4e} m at the end", tip * LEN);
     }
     if von_mises {
         asm.download_field(&mut data, "von_mises")?;
@@ -820,6 +1272,8 @@ fn main() -> Result<()> {
         "wrote {} (undeformed mesh; warp by `displacement` to see the shape)",
         file.display()
     );
-    solver.print_memory(&data, Some(&asm));
+    if args.dynamics.is_none() {
+        solver.print_memory(&data, Some(&asm));
+    }
     Ok(())
 }
