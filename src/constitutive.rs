@@ -64,7 +64,7 @@ pub const COMMIT_STATE: Stage = Stage::Custom("commit_state");
 
 /// A material model.
 pub trait ConstitutiveLaw: Send + Sync {
-    /// Identifier; elements derive their kernel name from it (`hex8_<name>`).
+    /// Identifier; elements derive their kernel name from it (`h8_<name>`).
     fn name(&self) -> &str;
     /// Whether the law is written for this strain measure, i.e. returns the
     /// stress and tangent that belong to it.

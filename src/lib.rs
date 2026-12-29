@@ -41,7 +41,7 @@
 //! use prisma::*;
 //! let (coords, conn) = mesh_gen::box_hex8(10, 2, 2, 10.0, 1.0, 1.0);
 //! let mut data = GlobalData::new(3, 3, coords)?;
-//! data.add_block("solid", 8, &conn, &["hex8_elastic", "von_mises"])?;
+//! data.add_block("solid", 8, &conn, &["h8_elastic", "von_mises"])?;
 //!
 //! let mut plugins = PluginManager::new();
 //! plugins.add(elements::ElasticityPlugin)?.add(plugins::VonMisesPlugin)?;

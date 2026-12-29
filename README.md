@@ -126,7 +126,7 @@ The result is bit-identical for any number of threads. `RAYON_NUM_THREADS` sets 
 ```rust
 struct BodyForce;
 impl ElementKernel for BodyForce {
-    fn name(&self) -> &str { "hex8_body_force" }
+    fn name(&self) -> &str { "h8_body_force" }
     fn nodes_per_element(&self) -> Option<usize> { Some(8) }
     fn dim(&self) -> Option<usize> { Some(3) }
     fn fields(&self) -> Vec<FieldSpec> {            // auto-registered
@@ -145,20 +145,20 @@ impl Plugin for BodyForcePlugin {
 }
 ```
 
-The version in `examples/cantilever.rs` (used with `--load weight`) works for every shape, with tables filled by `ElementKernel::init_fields`. Several kernels can run on the same block, for example `&["hex8_elastic", "hex8_body_force", "von_mises"]`. WGSL compile errors are reported with the offending source line.
+The version in `examples/cantilever.rs` (used with `--load weight`) works for every shape, with tables filled by `ElementKernel::init_fields`. Several kernels can run on the same block, for example `&["h8_elastic", "h8_body_force", "von_mises"]`. WGSL compile errors are reported with the offending source line.
 
 ## Elements
 
 | | nodes | Gauss points | | Abaqus | kernel, e.g. |
 |---|---|---|---|---|---|
-| `Hex8` | 8 | 2×2×2, or 1 with [hourglass control](#reduced-integration) | trilinear hexahedron | `C3D8`, `C3D8R` | `hex8_elastic`, `hex8r_elastic` |
+| `Hex8` | 8 | 2×2×2, or 1 with [hourglass control](#reduced-integration) | trilinear hexahedron | `C3D8`, `C3D8R` | `h8_elastic`, `h8r_elastic` |
 | `Shape::T3` | 3 | 1 | linear triangle | `CPE3` | `t3_elastic` |
 | `Shape::Q4` | 4 | 2×2, also with [incompatible modes](#incompatible-modes) or [B-bar/F-bar](#b-bar-and-f-bar) | bilinear quadrilateral | `CPE4`, `CPE4I` | `q4_elastic`, `q4i_elastic`, `q4b_elastic` |
 | `Shape::Q8` | 8 | 3×3 | serendipity quadrilateral | `CPE8`, `CPE8R` | `q8_elastic` |
 | `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9`, `CPE9R` in input files) | `q9_elastic` |
 | `Shape::T4` | 4 | 1 | linear tetrahedron | `C3D4` | `t4_elastic` |
 | `Shape::T10` | 10 | 4 | quadratic tetrahedron | `C3D10` | `t10_elastic` |
-| `Shape::H8` | 8 | 2×2×2, also with [incompatible modes](#incompatible-modes) or [B-bar/F-bar](#b-bar-and-f-bar) | trilinear hexahedron; `Hex8` is a short form of it | `C3D8I` | `hex8_elastic`, `h8i_elastic`, `h8b_elastic` |
+| `Shape::H8` | 8 | 2×2×2, also with [incompatible modes](#incompatible-modes) or [B-bar/F-bar](#b-bar-and-f-bar) | trilinear hexahedron; `Hex8` is a short form of it | `C3D8I` | `h8_elastic`, `h8i_elastic`, `h8b_elastic` |
 | `Shape::H20` | 20 | 3×3×3 | serendipity hexahedron | `C3D20` | `h20_elastic` |
 | `Shape::H27` | 27 | 3×3×3 | triquadratic hexahedron | `C3D27` | `h27_elastic` |
 
@@ -359,7 +359,7 @@ Every element works with any law. The element integrates and assembles, the kine
 ```rust
 struct MyLaw;
 impl ConstitutiveLaw for MyLaw {
-    fn name(&self) -> &str { "mylaw" }                 // element kernel: "hex8_mylaw"
+    fn name(&self) -> &str { "mylaw" }                 // element kernel: "h8_mylaw"
     fn fields(&self) -> Vec<FieldSpec> { vec![FieldSpec::element("my_modulus", 1)] }
     fn num_state(&self) -> usize { 0 }                 // history variables per Gauss point
     fn wgsl(&self) -> String { r#"
@@ -377,7 +377,7 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 
 * **Voigt order** is xx, yy, zz, xy, yz, xz with engineering shear strains.
 * **Tangent.** All 36 entries are used, so it may be anisotropic or unsymmetric. Conjugate gradients need a symmetric positive definite `K`; for others there is `solver::gmres_with`.
-* **History.** With `num_state() > 0`, `(*mp).state` holds the last committed history on entry and the updated history on exit. Put both `hex8_mylaw` and `hex8_mylaw_commit` on the block (`setup` checks this). After Newton has converged, assemble at the solution and call `asm.run_stage(COMMIT_STATE)`. Newton iterates always restart from the committed state.
+* **History.** With `num_state() > 0`, `(*mp).state` holds the last committed history on entry and the updated history on exit. Put both `h8_mylaw` and `h8_mylaw_commit` on the block (`setup` checks this). After Newton has converged, assemble at the solution and call `asm.run_stage(COMMIT_STATE)`. Newton iterates always restart from the committed state.
 * **Host version.** Implement `CpuConstitutiveLaw` and return it from `cpu()` to use the host assembler.
 
 * **Output of history.** `averages()` names history variables whose element average is written to an element field, such as `equivalent_plastic_strain`.
@@ -390,16 +390,16 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 
 | `FlowStress` | yield stress | kernels, small and finite strain |
 |---|---|---|
-| `IsotropicHardening` | classical von Mises: `yield_stress + hardening_modulus · p`, or a table | `hex8_mises`, `hex8_ul_mises` |
-| `JohnsonCook` | `(A + B pⁿ) (1 + C ln(ṗ/ṗ₀)) (1 − T*ᵐ)`, `T* = (T − T_ref)/(T_melt − T_ref)` | `hex8_johnson_cook`, `hex8_ul_johnson_cook` |
+| `IsotropicHardening` | classical von Mises: `yield_stress + hardening_modulus · p`, or a table | `h8_mises`, `h8_ul_mises` |
+| `JohnsonCook` | `(A + B pⁿ) (1 + C ln(ṗ/ṗ₀)) (1 − T*ᵐ)`, `T* = (T − T_ref)/(T_melt − T_ref)` | `h8_johnson_cook`, `h8_ul_johnson_cook` |
 
 ```rust
 use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters, MetalPlasticity};
 
 // classical von Mises, small strain, linear hardening
 let law = MetalPlasticity::small_strain(IsotropicHardening::linear());
-plugins.add(Hex8Plugin::from(Hex8::new(law).reduced()))?;                       // "hex8r_mises"
-let elems = data.add_block("part", 8, &conn, &["hex8r_mises", "hex8r_mises_commit", "von_mises"])?;
+plugins.add(Hex8Plugin::from(Hex8::new(law).reduced()))?;                       // "h8r_mises"
+let elems = data.add_block("part", 8, &conn, &["h8r_mises", "h8r_mises_commit", "von_mises"])?;
 plugins.setup(&mut data)?;
 data.field_mut("yield_stress")?.fill(250.0);
 data.field_mut("hardening_modulus")?.fill(1000.0);
@@ -441,7 +441,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 | 11.2 mm | 49.89 kN | 50.14 kN | 0.6076 | 0.6084 |
 | 14.0 mm | 22.50 kN | 22.80 kN | 0.3490 | 0.3508 |
 
-* **Shapes:** `--shape` takes `t3`, `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `t3`, `q4`, `hex8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
+* **Shapes:** `--shape` takes `t3`, `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `t3`, `q4`, `h8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
 * **Finite strain** is the default, as `--updated-lagrangian`; `--total-lagrangian` gives the same results. Also in `upsetting`.
 * **Small strain:** `--small-strain`, also in `upsetting`. The bar then does not neck, because the equilibrium ignores that it becomes thinner. The force agrees with a 1-D bar to 0.03 %.
 * **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
@@ -718,10 +718,10 @@ The same footing carries a third if it is loaded too fast for the water to leave
 
 ### Hex8
 
-`Hex8::reduced()` turns any Hex8 into the uniform strain element of Flanagan and Belytschko: one material point, average shape function gradients and hourglass stiffness. The kernel is named `hex8r_...` instead of `hex8_...`. `Solid::new(Shape::H8, law).reduced()?` is the same element.
+`Hex8::reduced()` turns any Hex8 into the uniform strain element of Flanagan and Belytschko: one material point, average shape function gradients and hourglass stiffness. The kernel is named `h8r_...` instead of `h8_...`. `Solid::new(Shape::H8, law).reduced()?` is the same element.
 
 ```rust
-plugins.add(Hex8Plugin::from(Hex8::new(LinearElastic).reduced()))?;                  // "hex8r_elastic"
+plugins.add(Hex8Plugin::from(Hex8::new(LinearElastic).reduced()))?;                  // "h8r_elastic"
 plugins.add(Hex8Plugin::from(Hex8::new(LinearElastic).reduced_with(0.01)))?;         // other hourglass coefficient
 ```
 
@@ -754,7 +754,7 @@ plugins.add(SolidPlugin::from(Solid::new(Shape::H27, LinearElastic).reduced_with
 
 ## Kinematics
 
-This section uses Hex8 as the example; `SolidPlugin` has the same two constructors. `Hex8Plugin::new(law)` uses small strain. `Hex8Plugin::with_kinematics(kin, law)?` takes any `Kinematics`, and its kernel is named `hex8_<kinematics>_<law>`. At each Gauss point the kinematics turns `grad u` into a strain for the law, and says how to form the weak form through two maps and a volume factor. With `g_a = P ∇₀N_a` and `w = vol · dV`, the element assembles
+This section uses Hex8 as the example; `SolidPlugin` has the same two constructors. `Hex8Plugin::new(law)` uses small strain. `Hex8Plugin::with_kinematics(kin, law)?` takes any `Kinematics`, and its kernel is named `h8_<kinematics>_<law>`. At each Gauss point the kinematics turns `grad u` into a strain for the law, and says how to form the weak form through two maps and a volume factor. With `g_a = P ∇₀N_a` and `w = vol · dV`, the element assembles
 
 ```
 R_a  = Σ w A σ g_a
@@ -775,11 +775,11 @@ K_ab = Σ w [ A B(g_a)ᵀ C B(g_b) Aᵀ + (g_a·σ g_b) I ]
 
 ```rust
 use prisma::{elements::Hex8Plugin, materials::NeoHookean, TotalLagrangian, UpdatedLagrangian};
-plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, NeoHookean::Material)?)?;   // "hex8_tl_neo_hooke"
-plugins.add(Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?)?;  // "hex8_ul_neo_hooke"
+plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, NeoHookean::Material)?)?;   // "h8_tl_neo_hooke"
+plugins.add(Hex8Plugin::with_kinematics(UpdatedLagrangian, NeoHookean::Spatial)?)?;  // "h8_ul_neo_hooke"
 ```
 
-The two are the same model and give the same `K` and `R`; pick by the stress you want. `StVenantKirchhoff::{Material, Spatial}` is linear elasticity for large rotations and works the same way (`hex8_tl_svk`, `hex8_ul_svk`); it is meant for small strains and gives no resistance to an element being inverted. `NeoHookean` reads `youngs_modulus` and `poisson_ratio` like `LinearElastic`, and reduces to it at small strain.
+The two are the same model and give the same `K` and `R`; pick by the stress you want. `StVenantKirchhoff::{Material, Spatial}` is linear elasticity for large rotations and works the same way (`h8_tl_svk`, `h8_ul_svk`); it is meant for small strains and gives no resistance to an element being inverted. `NeoHookean` reads `youngs_modulus` and `poisson_ratio` like `LinearElastic`, and reduces to it at small strain.
 
 #### Plasticity in the total Lagrangian formulation
 
@@ -787,7 +787,7 @@ The two are the same model and give the same `K` and `R`; pick by the stress you
 
 ```rust
 let law = PullBack(MetalPlasticity::finite_strain(JohnsonCook));
-plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;                    // "hex8_tl_johnson_cook"
+plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;                    // "h8_tl_johnson_cook"
 ```
 
 `K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
@@ -1205,7 +1205,7 @@ For your own meshes, `mesh_gen::CylinderInBox` makes the rectangle with a cylind
 ```rust
 let (coords, conn) = mesh_gen::box_hex8(80, 6, 6, 10.0, 1.0, 1.0);
 let mut data = GlobalData::new(3, 3, coords)?;
-data.add_block("beam", 8, &conn, &["hex8_elastic", "von_mises"])?;
+data.add_block("beam", 8, &conn, &["h8_elastic", "von_mises"])?;
 let mut plugins = PluginManager::new();
 plugins.add(elements::ElasticityPlugin)?.add(plugins::VonMisesPlugin)?;
 plugins.setup(&mut data)?;
@@ -1277,7 +1277,7 @@ Every example takes `--shape`. `t3` is one of its values in all of them but `con
 | `beam_crack` (needs `--crack plane`), `l_panel_crack` (default) | plane stress |
 | `shell` (not with `--kirchhoff-love`, which is on NURBS), `cylindrical_roof` | Reissner–Mindlin shell |
 
-`cantilever` takes `--shape` with `hex8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `q4`, `q8`, `q9`, and `hex8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `nx ny nz` are cells along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
+`cantilever` takes `--shape` with `h8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `q4`, `q8`, `q9`, and `h8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `nx ny nz` are cells along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
 
 Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %, and by much more on finer meshes, because the example does not use `restore_translations` (see [GPU assembly](#gpu-assembly)). With `--updated-lagrangian` or `--total-lagrangian` Newton's method removes that error: 0.989 for Hex8 also in f32.
 

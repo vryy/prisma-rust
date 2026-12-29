@@ -16,7 +16,7 @@ fn model() -> (GlobalData, PluginManager) {
     let tets: Vec<u32> = tets.iter().map(|n| n + first).collect();
 
     let mut data = GlobalData::new(3, 3, coords).unwrap();
-    let kernels = ["hex8_ul_neo_hooke", "von_mises"];
+    let kernels = ["h8_ul_neo_hooke", "von_mises"];
     data.add_block("hexes", 8, &hexes, &kernels).unwrap();
     let kernels = ["t4_ul_neo_hooke", "von_mises"];
     data.add_block("tets", 4, &tets, &kernels).unwrap();
@@ -119,7 +119,7 @@ fn deflection(data: &GlobalData, mut k: CsrMatrix) -> f64 {
 fn stiffness_in_f32_needs_restored_translations() {
     let (coords, conn) = mesh_gen::box_hex8(40, 10, 10, 10.0, 1.0, 1.0);
     let mut data = GlobalData::new(3, 3, coords).unwrap();
-    data.add_block("beam", 8, &conn, &["hex8_elastic"]).unwrap();
+    data.add_block("beam", 8, &conn, &["h8_elastic"]).unwrap();
     let mut plugins = PluginManager::new();
     plugins.add(elements::ElasticityPlugin).unwrap();
     plugins.setup(&mut data).unwrap();

@@ -127,7 +127,7 @@ fn global_data_and_hex8_match_the_mesh_generator() {
 
     let (coords, conn) = mesh_gen::box_hex8(n[0], n[1], n[2], l[0], l[1], l[2]);
     let mut data = GlobalData::new(3, 3, coords).unwrap();
-    data.add_block("ref", 8, &conn, &["hex8_elastic", "von_mises"])
+    data.add_block("ref", 8, &conn, &["h8_elastic", "von_mises"])
         .unwrap();
     a.plugins.setup(&mut data).unwrap();
     data.field_mut("youngs_modulus").unwrap().fill(1000.);
@@ -136,7 +136,7 @@ fn global_data_and_hex8_match_the_mesh_generator() {
     assert_eq!(a.data.coords().data, data.coords().data);
     assert_eq!(a.data.connectivity, data.connectivity);
     assert_eq!(a.data.elem_ptr, data.elem_ptr);
-    assert_eq!(a.data.blocks[0].kernels, ["hex8_elastic", "von_mises"]);
+    assert_eq!(a.data.blocks[0].kernels, ["h8_elastic", "von_mises"]);
     let (k, _) = cpu::assemble(&mut a.data, &a.plugins).unwrap();
     let (k_ref, _) = cpu::assemble(&mut data, &a.plugins).unwrap();
     assert_eq!(k.values, k_ref.values);
@@ -262,7 +262,7 @@ fn linear_elastic_uniaxial_tension() {
 #[test]
 fn neo_hookean_uses_updated_lagrangian() {
     let mut a = build(&tension(RUBBER, "*STEP, NLGEOM=YES", 0.5));
-    assert_eq!(a.data.blocks[0].kernels[0], "hex8_ul_neo_hooke");
+    assert_eq!(a.data.blocks[0].kernels[0], "h8_ul_neo_hooke");
     solve(&mut a, 5);
     let far = a.data.field(names::DISPLACEMENT).unwrap().entity(7); // node (1, 1, 1)
     let (l1, l2) = (1. + far[0], 1. + far[1]);
@@ -279,7 +279,7 @@ fn neo_hookean_uses_updated_lagrangian() {
 #[test]
 fn material_must_fit_the_kinematics() {
     let a = build(&tension(STEEL, "*STEP, NLGEOM", 1.));
-    assert_eq!(a.data.blocks[0].kernels[0], "hex8_ul_svk");
+    assert_eq!(a.data.blocks[0].kernels[0], "h8_ul_svk");
     assert!(
         a.warnings
             .iter()
@@ -368,7 +368,7 @@ fn element_types_and_materials_can_be_mixed() {
         .collect();
     assert_eq!(
         kernels,
-        ["hex8_ul_svk", "hex8r_ul_svk", "hex8r_ul_neo_hooke"]
+        ["h8_ul_svk", "h8r_ul_svk", "h8r_ul_neo_hooke"]
     );
     assert_eq!(a.elem_map, [0, 1, 2]);
     cpu::assemble(&mut a.data, &a.plugins).unwrap();
@@ -806,10 +806,10 @@ fn plastic_materials_get_their_own_curve() {
     assert_eq!(
         kernels,
         [
-            "hex8_mises",
-            "hex8_mises",
-            "hex8_elastic",
-            "hex8_johnson_cook"
+            "h8_mises",
+            "h8_mises",
+            "h8_elastic",
+            "h8_johnson_cook"
         ]
     );
     let row = |f: &str, e: usize| d.field(f).unwrap().entity(e).to_vec();
@@ -1245,8 +1245,8 @@ fn hardening_soil_needs_a_consistent_deck() {
     build_fails(&soil_deck(SOIL, &steep, FIRST), "exceeds the strength");
     // small strain, or updated Lagrangian with NLGEOM
     for (step, kernel) in [
-        ("", "hex8_hardening_soil"),
-        (", NLGEOM", "hex8_ul_hardening_soil"),
+        ("", "h8_hardening_soil"),
+        (", NLGEOM", "h8_ul_hardening_soil"),
     ] {
         let deck = soil_deck(SOIL, INITIAL, FIRST);
         let deck = deck.replace("*STEP\n*STATIC", &format!("*STEP{step}\n*STATIC"));

@@ -5,11 +5,11 @@
 //! solves the same K; GPU solves are timed as the median of `--reps` runs after
 //! one warm-up. Accuracy is reported as the true residual ‖b − K u‖/‖b‖ in f64.
 //!
-//! Run: `cargo run --release --example solver_bench -- [nx ny nz] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--shape hex8] [--out <folder>]`
+//! Run: `cargo run --release --example solver_bench -- [nx ny nz] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--shape h8] [--out <folder>]`
 //!
 //! Writes the table as `solver_bench.csv` to `output/solver_bench` or the folder of `--out`.
 //!
-//! `--shape` is `hex8`, `h20`, `h27`, `t4`, `t10`, or in plane strain `t3`, `q4`, `q8`, `q9`,
+//! `--shape` is `h8`, `h20`, `h27`, `t4`, `t10`, or in plane strain `t3`, `q4`, `q8`, `q9`,
 //! which ignore `ny`. The default is 120x12x12 cells, half as many in each direction with
 //! quadratic shapes. A cell has six tetrahedra or two triangles.
 //!
@@ -71,10 +71,9 @@ fn main() -> Result<()> {
     let reps = opt("--reps", 3.0) as usize;
     let skip_jacobi = args.iter().any(|a| a == "--skip-jacobi");
     let name = (args.iter().position(|a| a == "--shape"))
-        .map_or("hex8", |i| args.get(i + 1).map_or("", String::as_str));
-    let label = |s: Shape| if s == Shape::H8 { "hex8" } else { s.name() };
-    let Some(shape) = Shape::ALL.into_iter().find(|&s| label(s) == name) else {
-        let names = Shape::ALL.map(label).join(", ");
+        .map_or("h8", |i| args.get(i + 1).map_or("", String::as_str));
+    let Some(shape) = Shape::ALL.into_iter().find(|&s| s.name() == name) else {
+        let names = Shape::ALL.map(|s| s.name()).join(", ");
         return Err(Error::Input(format!("--shape needs one of {names}")));
     };
     let file = output::folder("solver_bench")?.join("solver_bench.csv");

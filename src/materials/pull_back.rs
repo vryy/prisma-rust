@@ -72,7 +72,7 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
 /// # use prisma::{*, elements::*, materials::*};
 /// # fn f(plugins: &mut PluginManager) -> Result<()> {
 /// let law = PullBack(MetalPlasticity::finite_strain(JohnsonCook));
-/// plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;          // "hex8_tl_johnson_cook"
+/// plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;          // "h8_tl_johnson_cook"
 /// # Ok(()) }
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

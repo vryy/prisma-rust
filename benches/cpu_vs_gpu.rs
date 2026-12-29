@@ -130,8 +130,8 @@ impl Beam {
         let (element, n) = (self.element, self.cells);
         let l = [10.0, 1.0, 1.0];
         let (name, shape, kernel) = match element {
-            Element::Hex8 => ("Hex8", None, "hex8_elastic"),
-            Element::Hex8NeoHooke => ("Hex8 neo-Hooke", None, "hex8_ul_neo_hooke"),
+            Element::Hex8 => ("Hex8", None, "h8_elastic"),
+            Element::Hex8NeoHooke => ("Hex8 neo-Hooke", None, "h8_ul_neo_hooke"),
             Element::H20 => ("H20", Some(Shape::H20), "h20_elastic"),
             Element::T10 => ("T10", Some(Shape::T10), "t10_elastic"),
         };

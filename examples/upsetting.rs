@@ -8,14 +8,14 @@
 //! `sigma_y(p) A h0 / h` at the strain `p = ln(h0 / h)`.
 //!
 //! `--shape` is `q8r` (default), `t3`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
-//! or in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`,
+//! or in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`,
 //! `h27r`, `t4`, `t10`, `t10r`. `r` is reduced integration and `i` incompatible modes.
-//! Fully integrated linear elements (`t3`, `q4`, `hex8`, `t4`) and `t10r` are too stiff in
+//! Fully integrated linear elements (`t3`, `q4`, `h8`, `t4`) and `t10r` are too stiff in
 //! plastic flow. `q4i` and `h8i` fail at the rim of a sticking plate,
 //! also with small increments: they solve for their modes from zero every time, which
 //! no longer converges where the strain concentrates.
 //!
-//! `--fbar`, or `--bbar` with `--small-strain`, cures `q4` (then the default) and `hex8` of
+//! `--fbar`, or `--bbar` with `--small-strain`, cures `q4` (then the default) and `h8` of
 //! being too stiff in plastic flow: all points get the average volume change of the element.
 //!
 //! `--small-strain` uses small strain: the strain is `1 - h / h0` and the growing area

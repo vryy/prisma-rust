@@ -41,7 +41,7 @@ fn model(nx: usize, ny: usize, nz: usize) -> (GlobalData, PluginManager, Vec<boo
         }
     }
     let mut data = GlobalData::new(3, 3, coords).unwrap();
-    data.add_block("solid", 8, &conn, &["hex8_elastic", "von_mises"])
+    data.add_block("solid", 8, &conn, &["h8_elastic", "von_mises"])
         .unwrap();
     let mut plugins = PluginManager::new();
     plugins
@@ -302,10 +302,10 @@ fn gpu_multi_block_equals_single_block() {
         let mut d = GlobalData::new(3, 3, coords.clone()).unwrap();
         let cut = split * 8;
         if cut > 0 {
-            d.add_block("a", 8, &conn[..cut], &["hex8_elastic"])
+            d.add_block("a", 8, &conn[..cut], &["h8_elastic"])
                 .unwrap();
         }
-        d.add_block("b", 8, &conn[cut..], &["hex8_elastic"])
+        d.add_block("b", 8, &conn[cut..], &["h8_elastic"])
             .unwrap();
         let mut p = PluginManager::new();
         p.add(elements::ElasticityPlugin).unwrap();

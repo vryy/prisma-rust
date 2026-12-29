@@ -39,8 +39,8 @@ impl Element {
         ("q8r", Shape::Q8, Rule::Reduced),
         ("q9", Shape::Q9, Rule::Full),
         ("q9r", Shape::Q9, Rule::Reduced),
-        ("hex8", Shape::H8, Rule::Full),
-        ("hex8r", Shape::H8, Rule::Reduced),
+        ("h8", Shape::H8, Rule::Full),
+        ("h8r", Shape::H8, Rule::Reduced),
         ("h8i", Shape::H8, Rule::Incompatible),
         ("h20", Shape::H20, Rule::Full),
         ("h20r", Shape::H20, Rule::Reduced),
@@ -53,7 +53,7 @@ impl Element {
 
     /// The values of `--shape`, `q8r` if it is not given, and
     /// `--updated-lagrangian` (default), `--total-lagrangian` or `--small-strain`. With
-    /// `--fbar` or `--bbar` the shape is `q4` (default) or `hex8`.
+    /// `--fbar` or `--bbar` the shape is `q4` (default) or `h8`.
     pub fn from_args() -> Result<Self> {
         let strain = Strain::from_args(&[Strain::Updated, Strain::Total, Strain::Small])?;
         let mean = strain.mean_dilatation()?;
@@ -71,7 +71,7 @@ impl Element {
         let rule = match (mean, shape, rule) {
             (false, ..) => rule,
             (true, Shape::Q4 | Shape::H8, Rule::Full) => Rule::MeanDilatation,
-            _ => return Strain::no_mean_dilatation(&value, "q4 or hex8"),
+            _ => return Strain::no_mean_dilatation(&value, "q4 or h8"),
         };
         Ok(Self {
             shape,
