@@ -53,6 +53,19 @@
 //! accumulate history. Once a step has converged, run the [`COMMIT_STATE`]
 //! stage to accept the state of the most recent assembly. That assembly must
 //! have been made at the converged displacement.
+//!
+//! # Nonlocal laws
+//!
+//! A law that softens can depend on a variable that is smoothed over the neighbourhood by a
+//! differential equation, see [`crate::elements::nonlocal`]. It returns `true` from
+//! [`ConstitutiveLaw::nonlocal`], its name ends in [`NONLOCAL_SUFFIX`], and `MaterialPoint` has
+//! one more member:
+//!
+//! ```wgsl
+//! nl: NonlocalPoint,          // value: in; the others: out, zero on entry
+//! ```
+//!
+//! On the host that is the argument of [`CpuConstitutiveLaw::evaluate_nonlocal`].
 
 use crate::data::GlobalData;
 use crate::field::FieldSpec;
@@ -82,6 +95,10 @@ pub trait ConstitutiveLaw: Send + Sync {
     fn averages(&self) -> Vec<(&str, usize)> {
         Vec::new()
     }
+    /// Whether the law depends on a nonlocal variable, see the [module docs](self).
+    fn nonlocal(&self) -> bool {
+        false
+    }
     /// WGSL source defining `fn constitutive_law(mp: ptr<function, MaterialPoint>)`.
     fn wgsl(&self) -> String;
     /// Optional host implementation, used for verification and CPU fallback.
@@ -93,7 +110,48 @@ pub trait ConstitutiveLaw: Send + Sync {
 /// Host (f64) implementation of a constitutive law.
 pub trait CpuConstitutiveLaw: Send + Sync {
     fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint);
+    /// The same for a [nonlocal](ConstitutiveLaw::nonlocal) law.
+    fn evaluate_nonlocal(
+        &self,
+        data: &GlobalData,
+        mp: &mut MaterialPoint,
+        _nonlocal: &mut NonlocalPoint,
+    ) {
+        self.evaluate(data, mp);
+    }
 }
+
+/// End of the name of every nonlocal law, and so of the kernels with it.
+pub const NONLOCAL_SUFFIX: &str = "_nonlocal";
+
+/// What a [nonlocal](ConstitutiveLaw::nonlocal) law adds to a [`MaterialPoint`]. Derivatives by
+/// the strain are by the same one as `tangent`, and in the same Voigt order.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NonlocalPoint {
+    /// In: the nonlocal variable.
+    pub value: f64,
+    /// `d stress / d value`
+    pub stress: [f64; 6],
+    /// The local variable, whose average over the neighbourhood is the nonlocal one, and its
+    /// derivatives.
+    pub source: f64,
+    pub source_strain: [f64; 6],
+    pub source_value: f64,
+    /// A stress by which the equation of the nonlocal variable is multiplied, so that its
+    /// residual compares with the forces. It has no effect on the solution.
+    pub scale: f64,
+}
+
+/// WGSL twin of [`NonlocalPoint`].
+const NONLOCAL_POINT_WGSL: &str = "struct NonlocalPoint {
+    value: real,
+    stress: array<real, 6>,
+    source: real,
+    source_strain: array<real, 6>,
+    source_value: real,
+    scale: real,
+}
+";
 
 /// Input and output of one constitutive evaluation; see the [module docs](self).
 #[derive(Clone, Debug, PartialEq)]
@@ -112,8 +170,16 @@ pub struct MaterialPoint {
 /// WGSL declaration of `MaterialPoint` (and `NUM_STATE`) for elements to
 /// place ahead of the law's source.
 pub fn material_point_wgsl(num_state: usize) -> String {
+    point_wgsl(num_state, false)
+}
+/// The same for a law that may be nonlocal.
+pub(crate) fn point_wgsl(num_state: usize, nonlocal: bool) -> String {
+    let (declaration, member) = match nonlocal {
+        true => (NONLOCAL_POINT_WGSL, "    nl: NonlocalPoint,\n"),
+        false => ("", ""),
+    };
     format!(
-        "const NUM_STATE: u32 = {num_state}u;
+        "{declaration}const NUM_STATE: u32 = {num_state}u;
 struct MaterialPoint {{
     elem: u32,
     qp: u32,
@@ -122,7 +188,7 @@ struct MaterialPoint {{
     stress: array<real, 6>,
     tangent: array<real, 36>,
     state: array<real, {len}>,
-}}
+{member}}}
 ",
         len = num_state.max(1) // WGSL has no zero-length arrays
     )

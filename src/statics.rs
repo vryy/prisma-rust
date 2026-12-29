@@ -116,8 +116,9 @@ pub fn solve_ilu_gmres(
 }
 
 /// One load increment, or time step if there is [pore water](crate::elements::pore_water): the
-/// last of `dim + 1` dofs of a node is then its pressure. Such a system is scaled before the
-/// linear solver gets it, and needs one for indefinite matrices. Dead loads in `external_force` and any kinematics and
+/// last of `dim + 1` dofs of a node is then its pressure. With a [nonlocal](crate::elements::nonlocal)
+/// material it is the nonlocal variable. Such a system is scaled before the
+/// linear solver gets it, and needs one for indefinite or unsymmetric matrices. Dead loads in `external_force` and any kinematics and
 /// material; history is not committed.
 pub struct Statics<'a> {
     data: &'a mut GlobalData,
@@ -198,7 +199,9 @@ impl<'a> Statics<'a> {
         let x = &self.data.coords().data;
         let (lo, hi) = (x.iter()).fold((f64::MAX, f64::MIN), |(l, h), &x| (l.min(x), h.max(x)));
         let dim = self.data.dim;
-        let pressure = (self.data.ndof_per_node == dim + 1).then_some((dim, hi - lo));
+        let extra = self.data.ndof_per_node == dim + 1;
+        let nonlocal = extra && crate::elements::nonlocal::is_nonlocal(self.data);
+        let pressure = extra.then_some((dim, hi - lo));
         let mut problem = Equilibrium {
             data: self.data,
             plugins: self.plugins,
@@ -209,6 +212,7 @@ impl<'a> Statics<'a> {
             masters,
             k: None,
             pressure,
+            nonlocal,
             volume_weight: None,
         };
         let mut stats = StaticsStats::default();
@@ -249,11 +253,13 @@ struct Equilibrium<'a> {
     masters: Vec<usize>,
     /// `K` at the last residual, if it was assembled on the CPU.
     k: Option<CsrMatrix>,
-    /// If the last dof of each node is a pore pressure: displacements per node and the size of
-    /// the model.
+    /// If the last dof of each node is a pore pressure, or a nonlocal variable: displacements per
+    /// node and the size of the model.
     pressure: Option<(usize, f64)>,
+    /// Whether it is a nonlocal variable.
+    nonlocal: bool,
     /// With pore pressure: force per volume, to measure the balance of the water in the same
-    /// unit as the forces.
+    /// unit as the forces. The same for the equation of the nonlocal variable.
     volume_weight: Option<f64>,
 }
 
@@ -362,7 +368,10 @@ impl NonlinearProblem for Equilibrium<'_> {
             if let (None, Some(asm)) = (&self.k, self.gpu) {
                 self.k = Some(asm.download_stiffness()?);
             }
-            self.volume_weight = self.k.as_ref().map(|k| volume_weight(k, dim));
+            self.volume_weight = (self.k.as_ref()).map(|k| match self.nonlocal {
+                true => nonlocal_weight(k, dim),
+                false => volume_weight(k, dim),
+            });
         }
         gather_ties(r, &self.masters);
         self.fixed.iter().for_each(|&(d, _)| r[d] = 0.0);
@@ -388,6 +397,14 @@ impl NonlinearProblem for Equilibrium<'_> {
             u.map(|v| v * v).sum::<f64>().sqrt()
         };
         let nodes = (x.len() / (dim + 1)) as f64;
+        // a nonlocal variable has a say in the stress; porosity and damage are of the order of 1
+        let last = |v: &[f64]| {
+            let v = v.iter().skip(dim).step_by(dim + 1);
+            v.map(|v| v * v).sum::<f64>().sqrt()
+        };
+        if self.nonlocal && last(dx) > tol * last(x).max(1e-2 * nodes.sqrt()) {
+            return false;
+        }
         norm(dx) <= tol * norm(x).max(1e-6 * size * nodes.sqrt())
     }
     fn solve_linear(&mut self, rhs: &[f64], dx: &mut [f64]) -> Result<usize> {
@@ -413,6 +430,20 @@ fn volume_weight(k: &CsrMatrix, dim: usize) -> f64 {
         }
     }
     let w = stiffness / area;
+    if w.is_finite() && w > 0.0 { w } else { 1.0 }
+}
+
+/// The same for a nonlocal variable, whose equation is that of an energy: the ratio of the
+/// largest stiffnesses makes both residuals energies relative to their own stiffness.
+fn nonlocal_weight(k: &CsrMatrix, dim: usize) -> f64 {
+    let mut largest = [0.0f64; 2];
+    for i in 0..k.nrows() {
+        if let Some(s) = k.pattern.find(i, i) {
+            let m = &mut largest[usize::from(i % (dim + 1) == dim)];
+            *m = m.max(k.values[s].abs());
+        }
+    }
+    let w = (largest[0] / largest[1]).sqrt();
     if w.is_finite() && w > 0.0 { w } else { 1.0 }
 }
 

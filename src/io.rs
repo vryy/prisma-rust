@@ -16,7 +16,8 @@ use std::io::{BufWriter, Write};
 /// the six dofs of shells are written as `displacement` and `rotation`, and their
 /// loads as `external_force` and `external_moment`. With [pore
 /// water](crate::elements::pore_water) the last dof is written as `pressure` and its load
-/// as `external_flow`. `displacement` is the active vector
+/// as `external_flow`, with a [nonlocal](crate::elements::nonlocal) material as `nonlocal` and
+/// `external_nonlocal`. `displacement` is the active vector
 /// of the file, so that *Warp By Vector* takes it by default.
 pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
     let mut w = BufWriter::new(std::fs::File::create(path)?);
@@ -32,6 +33,10 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
     }
     let shell = data.dim == 3 && data.ndof_per_node == 6;
     let porous = data.ndof_per_node == data.dim + 1;
+    let last = match crate::elements::nonlocal::is_nonlocal(data) {
+        true => ["nonlocal", "external_nonlocal"],
+        false => ["pressure", "external_flow"],
+    };
     let ne = data.num_elements();
     writeln!(w, "CELLS {ne} {}", ne + data.connectivity.len())?;
     for e in 0..ne {
@@ -87,8 +92,8 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
                 continue;
             }
             let scalar = match name {
-                names::DISPLACEMENT => "pressure",
-                names::EXTERNAL_FORCE => "external_flow",
+                names::DISPLACEMENT => last[0],
+                names::EXTERNAL_FORCE => last[1],
                 _ => "",
             };
             if porous && !scalar.is_empty() {

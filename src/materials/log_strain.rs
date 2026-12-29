@@ -76,6 +76,15 @@ impl LogStrain {
         })
     }
 
+    /// Voigt components of the tensor with the principal values `v` in the axes of the point.
+    pub fn tensor(&self, v: [f64; 3]) -> [f64; 6] {
+        PAIRS.map(|(r, t)| {
+            (0..3)
+                .map(|i| v[i] * self.axes[i][r] * self.axes[i][t])
+                .sum()
+        })
+    }
+
     /// Update the history for the principal increments `dp` of the plastic strain.
     pub fn flow(&self, state: &mut [f64], dp: [f64; 3]) {
         // C_p^-1 += F^-1 (b_e - trial b_e) F^-T
@@ -207,6 +216,12 @@ fn ls_trial(mp: ptr<function, MaterialPoint>) -> LogStrain {
     }
     for (var i = 0u; i < 3u; i++) { t.eps[i] = ls_half_log1p(t.be[i]); }
     return t;
+}
+
+// Voigt components of the tensor with the principal values v
+fn ls_tensor(t: LogStrain, v: vec3<real>) -> array<real, 6> {
+    let a = ls_outer(t.n[0], t.n[0]) * v.x + ls_outer(t.n[1], t.n[1]) * v.y + ls_outer(t.n[2], t.n[2]) * v.z;
+    return array<real, 6>(a[0][0], a[1][1], a[2][2], a[1][0], a[2][1], a[2][0]);
 }
 
 // Update the history for the principal increments dp of the plastic strain
