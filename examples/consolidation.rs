@@ -46,6 +46,20 @@
 //! Writes `consolidation.csv`, `consolidation.vtk`, the state at the end, and the state after each
 //! step as `step_*.vtk` in the folder of `--out`. Open `steps.vtk.series` there in ParaView; its
 //! time is in days. Step 0 is that before the load, without pressure.
+//!
+//! # Fields in the VTK files
+//!
+//! Those that have to do with the water, besides `displacement`:
+//!
+//! | field | at | |
+//! |---|---|---|
+//! | `pressure` | nodes | pressure of the water in kPa, positive in compression, in excess of the hydrostatic one: 0 is the state before loading, not soil without water. Smooth, the best one for contours |
+//! | `pore_pressure` | elements | the same, average of the element |
+//! | `stress` | elements | effective stress, that of the soil skeleton, positive in tension: xx, yy, zz, xy, yz, xz. The total vertical stress is the vertical component (yy, in 3-D zz) minus `pore_pressure`, and equals minus the load once that is placed |
+//! | `water_velocity` | elements | Darcy's velocity in m/s, where the water flows to |
+//! | `external_flow` | nodes | volume of water supplied, here 0 |
+//! | `pore_water` | elements | not a result but the parameters: `k / gamma_w` in x, y and z, the storage `S = n / Kw`, and the weight of the water in x, y and z, here 0 because the pressure is the excess one |
+//! | `pore_water_old` | nodes | displacement and pressure at the start of the step, for the time integration |
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;

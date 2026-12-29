@@ -47,6 +47,12 @@
 //!
 //! Options of the other material are an error.
 //!
+//! **Initial stress.** The stiffness of hardening soil depends on the stress, so the ground does
+//! not start without. The vertical pressure is that of the surcharge and the weight, and the
+//! horizontal one `K0` times that. Settlements count from this state, and the pressure below
+//! the footing starts at the surcharge. With Mohr-Coulomb the ground has neither weight nor
+//! surcharge.
+//!
 //! # Pore water
 //!
 //! With `--permeability` the ground is saturated with water, which the footing puts under
@@ -80,11 +86,19 @@
 //! the sides and the base are impermeable. Needs a quadratic `--shape` and small strain, and has no
 //! `--inp` and `--amg`.
 //!
-//! **Initial stress.** The stiffness of hardening soil depends on the stress, so the ground does
-//! not start without. The vertical pressure is that of the surcharge and the weight, and the
-//! horizontal one `K0` times that. Settlements count from this state, and the pressure below
-//! the footing starts at the surcharge. With Mohr-Coulomb the ground has neither weight nor
-//! surcharge.
+//! ## Fields in the VTK files
+//!
+//! Those that have to do with the water, besides `displacement`:
+//!
+//! | field | at | |
+//! |---|---|---|
+//! | `pressure` | nodes | pressure of the water in kPa, positive in compression, in excess of the hydrostatic one: 0 is the state before loading, not soil without water. Smooth, the best one for contours |
+//! | `pore_pressure` | elements | the same, average of the element |
+//! | `stress` | elements | effective stress, that of the soil skeleton, positive in tension: xx, yy, zz, xy, yz, xz. The total stress is `stress` minus `pore_pressure` in xx, yy and zz |
+//! | `water_velocity` | elements | Darcy's velocity in m/s, where the water flows to |
+//! | `external_flow` | nodes | volume of water supplied, here 0 |
+//! | `pore_water` | elements | not a result but the parameters: `k / gamma_w` in x, y and z, the storage `S = n / Kw` (0 if incompressible), and the weight of the water in x, y and z, here 0 because the pressure is the excess one |
+//! | `pore_water_old` | nodes | displacement and pressure at the start of the step, for the time integration |
 //!
 //! # Exact solution
 //!
