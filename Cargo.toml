@@ -22,3 +22,24 @@ bench = false
 [[bench]]
 name = "cpu_vs_gpu"
 harness = false
+
+# Cargo finds only examples directly in examples/, or with a main.rs in their folder.
+[[example]]
+name = "frictional_contact"
+path = "examples/contact/frictional_contact.rs"
+
+[[example]]
+name = "hertz_contact"
+path = "examples/contact/hertz_contact.rs"
+
+[[example]]
+name = "ironing"
+path = "examples/contact/ironing.rs"
+
+[[example]]
+name = "overload_stop"
+path = "examples/contact/overload_stop.rs"
+
+[[example]]
+name = "self_contact"
+path = "examples/contact/self_contact.rs"
