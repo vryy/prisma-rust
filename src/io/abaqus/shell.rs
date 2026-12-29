@@ -202,6 +202,7 @@ pub fn model(
         (n, c, *f)
     });
     m.step = Some(Step {
+        procedure: crate::model::StepProcedure::Static,
         name: "LOAD".into(),
         nlgeom: false,
         increments: Increments {

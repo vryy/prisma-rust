@@ -1,7 +1,7 @@
 //! Command line program: `prisma -i job.inp -o result` runs an Abaqus input
 //! file and writes every field to `result.vtk`.
 //!
-//! The load is applied in equal increments of the size given on `*STATIC`,
+//! The load of a `*STATIC` step is applied in equal increments of the size given there,
 //! each solved with Newton's method, with a line search if it does not converge
 //! otherwise. An increment without convergence is halved, down to the smallest size
 //! on `*STATIC`. The linear solver is SA-AMG-PCG, or GMRES with an incomplete LU if
@@ -10,6 +10,9 @@
 //!
 //! The loads of a step with `*GEOSTATIC` act in full from the start. If they do not balance
 //! the initial stress, that state is found first, in one increment.
+//!
+//! Dynamic steps use CPU assembly, with adaptive implicit Newmark or explicit central
+//! difference.
 
 #[path = "../examples/common/amg_pcg.rs"]
 mod amg_pcg;
@@ -224,6 +227,7 @@ fn run(args: &Args) -> Result<()> {
         ties,
         surfaces,
         geostatic,
+        mass,
         warnings,
         ..
     } = model.build()?;
@@ -242,6 +246,98 @@ fn run(args: &Args) -> Result<()> {
     let cannot_write =
         |e: std::io::Error| Error::Input(format!("cannot write {}: {e}", args.output.display()));
     check_writable(&args.output).map_err(cannot_write)?;
+
+    if let Some(step) = model
+        .step
+        .as_ref()
+        .filter(|s| !matches!(s.procedure, StepProcedure::Static))
+    {
+        let method = match step.procedure {
+            StepProcedure::DynamicExplicit => DynamicsMethod::Explicit,
+            StepProcedure::DynamicImplicit => DynamicsMethod::Implicit,
+            StepProcedure::Static => unreachable!(),
+        };
+        println!("device  : CPU [F64] (dynamics assembly)");
+        let options = DynamicsOptions {
+            method,
+            increments: step.increments,
+            newton: newton::NewtonOptions {
+                tol: 1e-8,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let stats = {
+            let mut dynamics = Dynamics::new(&mut data, &plugins, &mass, &prescribed)?;
+            dynamics.solve(&options)?
+        };
+        cpu::assemble(&mut data, &plugins)?;
+        cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
+        println!("\n================ solver summary ================\n");
+        println!("method             : {method:?}");
+        println!("accepted time steps: {}", stats.steps);
+        println!("rejected attempts  : {}", stats.rejected_steps);
+        println!("final time         : {:.6e}", stats.final_time);
+        println!(
+            "accepted dt range  : {:.6e} .. {:.6e}",
+            stats.smallest_step, stats.largest_step
+        );
+        if method == DynamicsMethod::Implicit {
+            println!("Newton iterations  : {}", stats.newton_iterations);
+            println!("linear solves      : {}", stats.linear_solves);
+            println!("PCG iterations     : {}", stats.linear_iterations);
+            println!("max Newton/step    : {}", stats.max_newton_iterations);
+        }
+        if stats.amg_setups > 0 {
+            println!(
+                "AMG setups         : {}, {:.2} s; hierarchy of the last one:",
+                stats.amg_setups, stats.amg_setup_seconds
+            );
+            for line in stats.amg_report.lines() {
+                println!("  {line}");
+            }
+        }
+        let data_bytes = data.memory_report().total(memory::MemSpace::Host);
+        let mut memory = data.memory_report();
+        memory.title = "Dynamics memory footprint (host estimate)".into();
+        memory.add(
+            "lumped mass",
+            memory::MemSpace::Host,
+            mass.capacity() * std::mem::size_of::<f64>(),
+            format!("f64 × {} dofs", mass.len()),
+        );
+        memory.add(
+            "rollback snapshot",
+            memory::MemSpace::Host,
+            data_bytes,
+            "GlobalData clone during time-step attempts",
+        );
+        memory.add(
+            "peak assembly/solver",
+            memory::MemSpace::Host,
+            stats.peak_solver_bytes,
+            match method {
+                DynamicsMethod::Implicit => "CSR, AMG and work vectors (estimate)",
+                DynamicsMethod::Explicit => "CSR and assembly residual",
+            },
+        );
+        println!("\n{memory}");
+        if let Some((rss, peak)) = memory::process_rss() {
+            println!(
+                "  process RSS: current {}, peak {}",
+                memory::fmt_bytes(rss),
+                memory::fmt_bytes(peak)
+            );
+        }
+        println!(
+            "result  : max |u_i| = {:.6e}, max von Mises (element average) = {:.4e}",
+            max_abs(&data.field(names::DISPLACEMENT)?.data),
+            max_abs(&data.field("von_mises")?.data)
+        );
+        io::write_vtk(&data, &args.output).map_err(cannot_write)?;
+        println!("output  : {}", args.output.display());
+        return Ok(());
+    }
 
     let mut gpu = match args.cpu {
         true => None,

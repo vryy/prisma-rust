@@ -380,6 +380,48 @@ impl Shape {
         }
         Some(v)
     }
+
+    /// Positive diagonal mass weights obtained by scaling the integrals of
+    /// `N_a^2` to the element volume (HRZ lumping), for nodes at `x`. In 2-D the area takes
+    /// the place of the volume, or the volume of the whole ring if `axisymmetric`. `None` if
+    /// the element is inverted.
+    pub fn lumped_mass_weights(
+        self,
+        x: &[[f64; 3]],
+        axisymmetric: bool,
+    ) -> Option<Vec<f64>> {
+        let mut diagonal = vec![0.0; self.num_nodes()];
+        let mut volume = 0.0;
+        for (xi, w) in self.quadrature() {
+            let (n, dn) = self.eval(xi);
+            let mut g = vec![[0.0; 3]; n.len()];
+            let det = gradients(self.dim(), x, &dn, &mut g);
+            if !det.is_finite() || det <= 0.0 {
+                return None;
+            }
+            let dvol = w
+                * det
+                * if axisymmetric {
+                    TAU * radius(&n, x)
+                } else {
+                    1.0
+                };
+            if !dvol.is_finite() || dvol <= 0.0 {
+                return None;
+            }
+            volume += dvol;
+            diagonal
+                .iter_mut()
+                .zip(n)
+                .for_each(|(m, n)| *m += n * n * dvol);
+        }
+        let sum = diagonal.iter().sum::<f64>();
+        if !(volume > 0.0 && sum > 0.0 && volume.is_finite() && sum.is_finite()) {
+            return None;
+        }
+        diagonal.iter_mut().for_each(|m| *m *= volume / sum);
+        Some(diagonal)
+    }
 }
 
 /// Radius at a point of an axisymmetric element with shape functions `n`.
@@ -509,6 +551,37 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn lumped_mass_weights_are_positive_and_conserve_element_mass() {
+        for shape in Shape::ALL {
+            let x = shape.node_coords();
+            let weights = shape.lumped_mass_weights(&x, false).unwrap();
+            assert!(weights.iter().all(|w| *w > 0.0), "{shape:?}: {weights:?}");
+            let volume: f64 = shape.quadrature().iter().map(|(_, w)| w).sum();
+            assert!(
+                (weights.iter().sum::<f64>() - volume).abs() < 1e-12,
+                "{shape:?}"
+            );
+        }
+        for shape in [Shape::Q4, Shape::Q8, Shape::Q9] {
+            let x: Vec<_> = shape
+                .node_coords()
+                .into_iter()
+                .map(|mut p| {
+                    p[0] += 2.0;
+                    p
+                })
+                .collect();
+            let weights = shape.lumped_mass_weights(&x, true).unwrap();
+            let volume: f64 = shape.nodal_volumes(&x, true).unwrap().iter().sum();
+            assert!(weights.iter().all(|w| *w > 0.0), "{shape:?}: {weights:?}");
+            assert!(
+                (weights.iter().sum::<f64>() - volume).abs() < 1e-12,
+                "{shape:?}"
+            );
         }
     }
 }

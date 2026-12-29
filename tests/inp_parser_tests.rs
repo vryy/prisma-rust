@@ -3,7 +3,7 @@
 
 use prisma::elements::{Integration, Shape, StressState};
 use prisma::io::abaqus::{parse, read};
-use prisma::model::{ElementType, Increments, Law, Model};
+use prisma::model::{ElementType, Increments, Law, Model, StepProcedure};
 use std::path::PathBuf;
 
 const CUBE: &str = "\
@@ -80,6 +80,55 @@ fn syntax_numbers() {
 }
 
 #[test]
+fn dynamic_procedures_and_increments() {
+    let implicit = cube("*STEP\n*DYNAMIC\n0.01, 0.2, 0.001, 0.04\n*END STEP\n");
+    let step = implicit.step.unwrap();
+    assert_eq!(step.procedure, StepProcedure::DynamicImplicit);
+    assert_eq!(
+        step.increments,
+        Increments {
+            initial: 0.01,
+            period: 0.2,
+            min: 0.001,
+            max: 0.04,
+        }
+    );
+
+    let explicit = cube("*STEP\n*DYNAMIC, EXPLICIT\n, 0.1\n*END STEP\n");
+    let step = explicit.step.unwrap();
+    assert_eq!(step.procedure, StepProcedure::DynamicExplicit);
+    assert_eq!(step.increments.period, 0.1);
+    assert_eq!(step.increments.initial, 0.1);
+
+    let explicit = cube("*STEP\n*DYNAMIC, EXPLICIT\n, 0.1, , 1e-5\n*END STEP\n");
+    let increments = explicit.step.unwrap().increments;
+    assert_eq!((increments.period, increments.max), (0.1, 1e-5));
+    assert_eq!(increments.initial, 1e-5);
+    for line in ["0.1", "0.1, 0.2", ", 0.2, 0.1"] {
+        cube_fails(
+            &format!("*STEP\n*DYNAMIC, EXPLICIT\n{line}\n*END STEP\n"),
+            &["must be blank", "the time period is the second"],
+        );
+    }
+    cube_fails(
+        "*STEP\n*DYNAMIC, EXPLICIT\n, -0.1\n*END STEP\n",
+        &["times must be positive"],
+    );
+    cube_fails(
+        "*STEP\n*DYNAMIC\n0.1, 1., 0.2, 2.\n*END STEP\n",
+        &["between the minimum and maximum"],
+    );
+    cube_fails(
+        "*STEP\n*GEOSTATIC\n*END STEP\n*STEP\n*DYNAMIC\n*END STEP\n",
+        &["after a step with *GEOSTATIC"],
+    );
+    cube_fails(
+        "*STEP\n*STATIC\n*DYNAMIC\n*END STEP\n",
+        &["already has a procedure"],
+    );
+}
+
+#[test]
 fn syntax_quoted_names_keep_case_and_commas() {
     let m = cube(
         "*NSET, NSET=\"Left, top\"\n1\n*NSET, NSET=left\n2\n*NSET, NSET=Q\n\"Left, top\", LEFT\n",
@@ -136,7 +185,11 @@ fn unsupported_input_is_never_skipped() {
     ] {
         fails(kw, &["flat input file"]);
     }
-    fails("*STEP\n*DYNAMIC\n*END STEP\n", &["*DYNAMIC"]);
+    let dynamic = cube("*STEP\n*DYNAMIC\n*END STEP\n");
+    assert_eq!(
+        dynamic.step.unwrap().procedure,
+        StepProcedure::DynamicImplicit
+    );
 }
 
 #[test]
@@ -718,7 +771,7 @@ fn step_and_static() {
 
     fails("*STEP, NLGEOM=MAYBE\n", &["NLGEOM=MAYBE"]);
     fails("*STEP\n*STATIC\n", &["<input>:1:", "no *END STEP"]);
-    fails("*STEP\n*END STEP\n", &["no *STATIC"]);
+    fails("*STEP\n*END STEP\n", &["no analysis procedure"]);
     fails("*STEP\n*STEP\n", &["no *END STEP"]);
     fails("*STEP, PERTURBATION\n", &["PERTURBATION"]);
     fails("*STEP\n*STATIC, RIKS\n", &["RIKS"]);

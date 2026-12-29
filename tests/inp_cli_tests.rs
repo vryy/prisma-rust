@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const DECK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/decks/cantilever.inp");
+const DYNAMICS_DECK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/decks/dynamics.inp");
 
 /// Empty folder for one test.
 fn folder(name: &str) -> PathBuf {
@@ -148,6 +149,40 @@ fn nonlinear_deck_runs_in_increments() {
     std::fs::write(dir.join("b.inp"), hard).unwrap();
     fails(&dir, &["-i", "b.inp", "--cpu"], 1, "increment 1 of 1");
     assert_eq!(files(&dir), ["a.inp", "b.inp", "xxx.vtk"]);
+}
+
+#[test]
+fn dynamic_decks_run_in_the_cli() {
+    let dir = folder("dynamics");
+    let implicit = succeeds(&dir, &["-i", DYNAMICS_DECK, "-o", "implicit", "--cpu"]);
+    for summary in [
+        "solver summary",
+        "Newton iterations",
+        "PCG iterations",
+        "SA-AMG: ",
+        "Abaqus applies them at once",
+        "memory footprint",
+        "rollback snapshot",
+    ] {
+        assert!(implicit.contains(summary), "{implicit}");
+    }
+    let vtk = std::fs::read_to_string(dir.join("implicit.vtk")).unwrap();
+    assert!(vtk.contains("velocity 3 8"));
+    assert!(vtk.contains("acceleration 3 8"));
+
+    let explicit_deck = std::fs::read_to_string(DYNAMICS_DECK)
+        .unwrap()
+        .replace("*DYNAMIC\n", "*DYNAMIC, EXPLICIT\n")
+        .replace("0.0001, 0.001, 0.000001, 0.0002", ", 0.001");
+    std::fs::write(dir.join("explicit.inp"), explicit_deck).unwrap();
+    let explicit = succeeds(&dir, &["-i", "explicit.inp", "-o", "explicit"]);
+    assert!(explicit.contains("solver summary"), "{explicit}");
+    assert!(explicit.contains("accepted time steps"), "{explicit}");
+    assert!(explicit.contains("memory footprint"), "{explicit}");
+    assert!(
+        explicit.contains("CPU [F64] (dynamics assembly)"),
+        "{explicit}"
+    );
 }
 
 #[test]

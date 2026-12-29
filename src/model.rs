@@ -133,6 +133,13 @@ impl ElementType {
             Self::KirchhoffLove { .. } => None,
         }
     }
+    fn lumped_mass_weights(self, x: &[[f64; 3]]) -> Option<Vec<f64>> {
+        match self {
+            Self::Hex8 | Self::Hex8Reduced => Shape::H8.lumped_mass_weights(x, false),
+            Self::Solid { shape, .. } => shape.lumped_mass_weights(x, self.is_axisymmetric()),
+            Self::Shell | Self::KirchhoffLove { .. } => None,
+        }
+    }
 }
 
 /// Isotropic material model, by its small-strain constants or parameters.
@@ -204,7 +211,7 @@ impl NurbsSurface {
     }
 }
 
-/// Time incrementation of a static step.
+/// Time incrementation of a static or dynamic step.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Increments {
     pub initial: f64,
@@ -221,6 +228,15 @@ impl Increments {
     }
 }
 
+/// Procedure selected inside an Abaqus-style step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepProcedure {
+    #[default]
+    Static,
+    DynamicImplicit,
+    DynamicExplicit,
+}
+
 /// Uniform acceleration acting on some elements.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gravity {
@@ -228,10 +244,11 @@ pub struct Gravity {
     pub acceleration: [f64; 3],
 }
 
-/// A static load step.
+/// A static or dynamic analysis step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub name: String,
+    pub procedure: StepProcedure,
     /// Finite strain and rotation.
     pub nlgeom: bool,
     pub increments: Increments,
@@ -357,6 +374,9 @@ pub struct Analysis {
     pub node_map: Vec<Option<u32>>,
     /// Element in `data` of each model element.
     pub elem_map: Vec<u32>,
+    /// Diagonal, HRZ-lumped mass in global degree-of-freedom order.
+    /// Zero when a material has no density; dynamics requires positive mass.
+    pub mass: Vec<f64>,
     pub warnings: Vec<String>,
 }
 
@@ -583,6 +603,25 @@ impl Model {
             return err("shells need 2 to 20 points through the thickness".into());
         }
         let mut warnings = self.warnings.clone();
+        if let Some(step) = &self.step
+            && step.procedure != StepProcedure::Static
+        {
+            if shells {
+                return err("*DYNAMIC is not supported for shells".into());
+            }
+            if !self.ties.is_empty() {
+                return err("*DYNAMIC is not supported together with *EQUATION".into());
+            }
+            let moved = self.constraints.iter().any(|c| c.2 != 0.0);
+            if moved || !step.point_loads.is_empty() || !step.gravity.is_empty() {
+                warnings.push(
+                    "*DYNAMIC: loads and prescribed displacements grow linearly from zero over \
+                     the step. Abaqus applies them at once by default, and like this only with \
+                     AMPLITUDE=RAMP on *STEP"
+                        .into(),
+                );
+            }
+        }
 
         // nodes
         let mut used = vec![false; self.coords.len()];
@@ -906,6 +945,7 @@ impl Model {
 
         // loads
         let mut volumes = Vec::with_capacity(self.elements.len());
+        let mut mass = vec![0.0; data.num_dofs()];
         for (e, nodes) in self.elements.iter().enumerate() {
             let in_data = elem_map[e] as usize;
             if let Some((_, shell)) = nurbs.iter().find(|(r, _)| r.contains(&in_data)) {
@@ -914,7 +954,38 @@ impl Model {
             }
             let x: Vec<[f64; 3]> = nodes.iter().map(|&n| self.coords[n as usize]).collect();
             match self.elem_types[e].nodal_volumes(&x) {
-                Some(v) => volumes.push(v),
+                Some(v) => {
+                    let mapped_elem = elem_map[e] as usize;
+                    if let (Some(rho), false) =
+                        (props[mapped_elem].2, self.elem_types[e].is_shell())
+                    {
+                        if !(rho > 0.0 && rho.is_finite()) {
+                            return err(format!(
+                                "material density for element {} must be positive and finite",
+                                self.elem_labels[e]
+                            ));
+                        }
+                        let weights =
+                            self.elem_types[e].lumped_mass_weights(&x).ok_or_else(|| {
+                                Error::Mesh(format!(
+                                    "element {} has invalid geometry for a mass matrix",
+                                    self.elem_labels[e]
+                                ))
+                            })?;
+                        let thickness = if dim == 2 && !axisymmetric {
+                            props[mapped_elem].3
+                        } else {
+                            1.0
+                        };
+                        for (&n, weight) in nodes.iter().zip(weights) {
+                            let node = node_map[n as usize].expect("node is used") as usize;
+                            for c in 0..dim {
+                                mass[data.dof(node, c)] += rho * weight * thickness;
+                            }
+                        }
+                    }
+                    volumes.push(v)
+                }
                 None => {
                     return err(format!(
                         "element {} is inverted or badly distorted; check its node order",
@@ -1020,6 +1091,7 @@ impl Model {
             geostatic,
             node_map,
             elem_map,
+            mass,
             warnings,
         })
     }
