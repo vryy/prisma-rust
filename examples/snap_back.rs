@@ -18,18 +18,23 @@
 //! under the force goes *back up* while the force falls. Neither load control nor
 //! displacement control gets past that, but the arc-length method does.
 //!
-//! The mesh has 8-node elements in plane stress, with finite rotation (St.
+//! The mesh has elements in plane stress, with finite rotation (St.
 //! Venant-Kirchhoff; total Lagrangian, or with `--updated-lagrangian` updated Lagrangian,
 //! which gives the same path). For comparison the program prints the limit points of a
 //! geometrically exact beam. They come from integrating the beam's differential equations
 //! numerically, independent of this library.
+//!
+//! `--shape` is `q8` (default), `q9`, `q4` or `t3`. The default is one row of 40 quadratic
+//! elements for each bar. The linear ones are much too stiff in bending unless they are
+//! small, so they get 480 cells in each of 8 rows; a cell has two triangles. `--rows` sets the
+//! number of rows, which has to be even for `q4` and `t3`.
 //!
 //! [1] Lee, Manuel and Rossow, Large deflections and stability of elastic frames, (1968)
 //! [2] Schweizerhof and Wriggers, Consistent linearization for path following methods in
 //!     nonlinear FE analysis, (1986)
 //!
 //! Run: `cargo run --release --example snap_back [elements per bar, a multiple of 5]
-//! [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk]`
+//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk]`
 //!
 //! Prints down as y (factor: -1) displacement of the loading point, and right as x (factor: 1)
 //! displacement of the point at x = LEN + LOAD_AT and HEIGHT / 2.0
@@ -45,6 +50,7 @@ use prisma::arc_length::ArcLengthOptions;
 use prisma::elements::{Shape, SolidPlugin};
 use prisma::*;
 
+const SHAPES: [Shape; 4] = [Shape::Q8, Shape::Q9, Shape::Q4, Shape::T3];
 const LEN: f64 = 120.0;
 const LOAD_AT: f64 = 24.0;
 const HEIGHT: f64 = 2.0;
@@ -57,23 +63,35 @@ const BEAM_LOAD: [(f64, f64); 2] = [(1.8557, 48.73), (-0.9414, 58.22)];
 const BEAM_DISPLACEMENT: [(f64, f64); 2] = [(1.1944, 61.00), (-0.4380, 50.75)];
 
 fn main() -> Result<()> {
-    let mut first = 0.1;
-    let args = Args::parse(40, |name, v| {
-        let known = name == "--step";
-        if known {
-            first = v;
+    let (mut first, mut rows) = (0.1, None);
+    let args = Args::parse(&SHAPES, |name, v| {
+        match name {
+            "--step" => first = v,
+            "--rows" => rows = Some(v as usize),
+            _ => return false,
         }
-        known
+        true
     });
-    let n = args.cells;
+    let (shape, linear) = (args.shape, !args.shape.is_quadratic());
+    let rows = rows.unwrap_or(if linear { 8 } else { 1 });
+    if linear && rows % 2 == 1 {
+        return Err(Error::Input(
+            "there must be nodes on the axis: use an even number of --rows".into(),
+        ));
+    }
+    let n = match (args.cells, linear) {
+        (0, false) => 40,
+        (0, true) => 480,
+        (n, _) => n,
+    };
     if !n.is_multiple_of(5) {
         return Err(Error::Input(
             "there must be a node under the load: use a multiple of 5".into(),
         ));
     }
 
-    // one row of elements along both bars, with a mitred corner
-    let (mut coords, conn) = mesh_gen::box_mesh(Shape::Q8, [2 * n, 1, 0], [2.0 * LEN, HEIGHT, 0.0]);
+    // rows of elements along both bars, with a mitred corner
+    let (mut coords, conn) = mesh_gen::box_mesh(shape, [2 * n, rows, 0], [2.0 * LEN, HEIGHT, 0.0]);
     let find = |coords: &[f64], s: f64| {
         let at = |x: &[f64]| (x[0] - s).abs() + (x[1] - HEIGHT / 2.0).abs() < 1e-9;
         coords.chunks(2).position(at).expect("node on the axis")
@@ -89,12 +107,12 @@ fn main() -> Result<()> {
             false => ((s - LEN) * scale - d, LEN + d),
         };
     }
-    let plugin = SolidPlugin::from(args.solid(Shape::Q8)?.plane_stress()?);
+    let plugin = SolidPlugin::from(args.solid()?.plane_stress()?);
     let kernel = plugin.name().to_string();
     let mut plugins = PluginManager::new();
     plugins.add(plugin)?;
     let mut data = GlobalData::new(2, 2, coords)?;
-    data.add_block("frame", 8, &conn, &[&kernel])?;
+    data.add_block("frame", shape.num_nodes(), &conn, &[&kernel])?;
     plugins.setup(&mut data)?;
     data.field_mut("youngs_modulus")?.fill(720.0);
     data.field_mut("poisson_ratio")?.fill(0.3);

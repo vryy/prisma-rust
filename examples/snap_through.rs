@@ -22,17 +22,22 @@
 //! gets 1 while the load still rises. The path itself stays symmetric, as nothing pushes
 //! the frame sideways.
 //!
-//! The mesh has 8-node elements in plane stress, with finite rotation (St.
+//! The mesh has elements in plane stress, with finite rotation (St.
 //! Venant-Kirchhoff; total Lagrangian, or with `--updated-lagrangian` updated Lagrangian,
 //! which gives the same path). For comparison the program prints the limit points of a
 //! geometrically exact beam. They come from integrating the beam's differential equations
 //! numerically, independent of this library.
 //!
+//! `--shape` is `q8` (default), `q9`, `q4` or `t3`. The default is one row of 40 quadratic
+//! elements for each bar. The linear ones are much too stiff in bending unless they are
+//! small, so they get 400 cells in each of 8 rows; a cell has two triangles. `--rows` sets the
+//! number of rows, which has to be even for `q4` and `t3`.
+//!
 //! [1] Williams, An approach to the non-linear behaviour of the members of a rigid
 //!     jointed plane framework with finite deflections, (1964)
 //!
 //! Run: `cargo run --release --example snap_through [elements per bar] [--rise <in>]
-//! [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk]`
+//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk]`
 //!
 //! Prints sideways and down as x (factor: 1) and y (factor: -1) displacement of the loading point
 //!
@@ -47,6 +52,7 @@ use prisma::arc_length::ArcLengthOptions;
 use prisma::elements::{Shape, SolidPlugin};
 use prisma::*;
 
+const SHAPES: [Shape; 4] = [Shape::Q8, Shape::Q9, Shape::Q4, Shape::T3];
 /// Horizontal length of one bar.
 const SPAN: f64 = 12.943;
 const HEIGHT: f64 = 0.243;
@@ -58,22 +64,34 @@ const BEAM: [(f64, [(f64, f64); 2]); 2] = [
 ];
 
 fn main() -> Result<()> {
-    let (mut rise, mut first) = (0.5, None);
-    let args = Args::parse(40, |name, v| {
+    let (mut rise, mut first, mut rows) = (0.5, None, None);
+    let args = Args::parse(&SHAPES, |name, v| {
         match name {
             "--rise" => rise = v,
             "--step" => first = Some(v),
+            "--rows" => rows = Some(v as usize),
             _ => return false,
         }
         true
     });
+    let (shape, linear) = (args.shape, !args.shape.is_quadratic());
+    let rows = rows.unwrap_or(if linear { 8 } else { 1 });
+    if linear && rows % 2 == 1 {
+        return Err(Error::Input(
+            "there must be nodes on the axis: use an even number of --rows".into(),
+        ));
+    }
+    let n = match (args.cells, linear) {
+        (0, false) => 40,
+        (0, true) => 400,
+        (n, _) => n,
+    };
     // the path ends at about twice the first limit load
     let end = 120.0 * (rise / 0.5f64).powi(2);
 
-    // one row of elements along both bars, with vertical end sections
-    let n = args.cells;
+    // rows of elements along both bars, with vertical end sections
     let size = [2.0 * SPAN, HEIGHT, 0.0];
-    let (mut coords, conn) = mesh_gen::box_mesh(Shape::Q8, [2 * n, 1, 0], size);
+    let (mut coords, conn) = mesh_gen::box_mesh(shape, [2 * n, rows, 0], size);
     let slope = rise / SPAN;
     let mut fixed = Vec::new();
     let mut crown = None;
@@ -90,12 +108,12 @@ fn main() -> Result<()> {
     }
     let crown = crown.expect("node at the crown");
 
-    let plugin = SolidPlugin::from(args.solid(Shape::Q8)?.plane_stress()?);
+    let plugin = SolidPlugin::from(args.solid()?.plane_stress()?);
     let kernel = plugin.name().to_string();
     let mut plugins = PluginManager::new();
     plugins.add(plugin)?;
     let mut data = GlobalData::new(2, 2, coords)?;
-    data.add_block("frame", 8, &conn, &[&kernel])?;
+    data.add_block("frame", shape.num_nodes(), &conn, &[&kernel])?;
     plugins.setup(&mut data)?;
     data.field_mut("youngs_modulus")?.fill(1.03e7);
     data.field_mut("poisson_ratio")?.fill(0.3);

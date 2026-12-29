@@ -1,6 +1,7 @@
 //! What both theories share: the three problems, the options, the solution
 //! and the summary.
 
+use crate::lagrangian::Strain;
 use prisma::amg::{Amg, AmgOptions};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
@@ -65,6 +66,14 @@ impl Problem {
             Hemisphere => ([0, 0], 0, 0.094),
         }
     }
+    /// Factor on the loads that turns parts of the shell by a large angle.
+    pub fn large_load(self) -> f64 {
+        match self {
+            Roof => 10.0,
+            Cylinder => 5e5,
+            Hemisphere => 100.0,
+        }
+    }
     /// Edges in planes of symmetry: direction of the parameter that is constant, its
     /// value, and the axis normal to the plane.
     pub fn symmetry(self) -> Vec<(usize, usize, usize)> {
@@ -102,9 +111,18 @@ impl Theory {
 
 pub struct Options {
     pub theory: Theory,
+    /// Triangles instead of quadrilaterals, with Reissner-Mindlin.
+    pub triangles: bool,
     pub problem: Problem,
     pub n: usize,
-    cpu: bool,
+    pub strain: Strain,
+    /// Yield stress and hardening modulus.
+    pub plasticity: Option<[f64; 2]>,
+    /// Factor on the loads, for nonlinear problems, and the part of it in the first step.
+    pub load: Option<f64>,
+    pub first_load: f64,
+    pub minres: bool,
+    pub cpu: bool,
     f32: bool,
     jacobi: bool,
     gpu_solve: bool,
@@ -114,21 +132,38 @@ impl Options {
     pub fn from_args() -> Result<Self> {
         let mut o = Self {
             theory: Theory::ReissnerMindlin,
+            triangles: false,
             problem: Roof,
             n: 0,
+            strain: Strain::from_args(&[Strain::Small, Strain::Total, Strain::Updated])?,
+            plasticity: None,
+            load: None,
+            first_load: 0.02,
+            minres: false,
             cpu: false,
             f32: false,
             jacobi: false,
             gpu_solve: false,
         };
         let (mut reissner_mindlin, mut kirchhoff_love) = (false, false);
-        let mut degree = None;
+        let (mut degree, mut shape) = (None, None);
+        let (mut yield_stress, mut hardening) = (None, None);
         let mut args = std::env::args().skip(1);
         let error = |m: &str| Err(Error::Input(m.into()));
         while let Some(arg) = args.next() {
+            let mut positive = || match args.next().and_then(|a| a.parse::<f64>().ok()) {
+                Some(v) if v > 0.0 && v.is_finite() => Ok(v),
+                _ => Err(Error::Input(format!("{arg} needs a positive number"))),
+            };
             match arg.as_str() {
                 "--reissner-mindlin" => reissner_mindlin = true,
                 "--kirchhoff-love" => kirchhoff_love = true,
+                a if Strain::FLAGS.contains(&a) => {}
+                "--yield" => yield_stress = Some(positive()?),
+                "--hardening" => hardening = Some(positive()?),
+                "--load" => o.load = Some(positive()?),
+                "--step" => o.first_load = positive()?,
+                "--minres" => o.minres = true,
                 "--cpu" => o.cpu = true,
                 "--f32" => o.f32 = true,
                 "--jacobi" => o.jacobi = true,
@@ -136,6 +171,11 @@ impl Options {
                 "--degree" => match args.next().and_then(|a| a.parse().ok()) {
                     Some(p) => degree = Some(p),
                     None => return error("--degree needs a number"),
+                },
+                "--shape" => match args.next().unwrap_or_default().to_lowercase().as_str() {
+                    "q4" => shape = Some(false),
+                    "t3" => shape = Some(true),
+                    _ => return error("--shape needs q4 or t3"),
                 },
                 "--problem" => {
                     o.problem = match args.next().as_deref() {
@@ -160,10 +200,40 @@ impl Options {
         } else if degree.is_some() {
             return error("--degree needs --kirchhoff-love");
         }
+        if kirchhoff_love && shape.is_some() {
+            return error("--shape needs --reissner-mindlin; the other theory is on NURBS");
+        }
+        o.triangles = shape.unwrap_or(false);
+        if yield_stress.is_none() && hardening.is_some() {
+            return error("--hardening needs --yield");
+        }
+        o.plasticity = yield_stress.map(|y| [y, hardening.unwrap_or(0.0)]);
+        if o.nonlinear() {
+            if kirchhoff_love {
+                return error("finite strain and plasticity need --reissner-mindlin");
+            }
+            if o.f32 || o.jacobi || o.gpu_solve {
+                return error("--f32, --jacobi and --gpu-solve are for the linear problem");
+            }
+            o.load.get_or_insert(o.problem.large_load());
+            if o.first_load > 1.0 {
+                return error("--step is a part of the load, at most 1");
+            }
+        } else if o.load.is_some() || o.minres {
+            return error(
+                "--load and --minres need --total-lagrangian, --updated-lagrangian or --yield",
+            );
+        }
+        if o.n == 0 && o.nonlinear() {
+            o.n = 16;
+        }
         if o.n == 0 {
             o.n = if kirchhoff_love { 32 } else { 64 };
         }
         Ok(o)
+    }
+    pub fn nonlinear(&self) -> bool {
+        !self.strain.is_small() || self.plasticity.is_some()
     }
 }
 
@@ -202,6 +272,8 @@ pub struct Model {
     pub ties: Vec<(usize, usize)>,
     /// Dof whose value is compared with the reference.
     pub monitor: usize,
+    /// Displacements in the output of nonlinear problems: name, dof, sign, explanation.
+    pub monitors: Vec<(&'static str, usize, f64, &'static str)>,
 }
 
 enum Assembler<'a> {
@@ -247,7 +319,7 @@ impl Assembler<'_> {
 }
 
 /// Largest von Mises stress on both faces. The normal stress of a face is zero.
-fn max_von_mises(data: &GlobalData) -> Result<f64> {
+pub fn max_von_mises(data: &GlobalData) -> Result<f64> {
     let mut max: f64 = 0.0;
     for name in ["stress_top", "stress_bottom"] {
         for s in data.field(name)?.data.chunks(6) {
@@ -269,6 +341,7 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
         bc,
         ties,
         monitor,
+        ..
     } = model;
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
 
@@ -289,7 +362,7 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
         opts.problem.section()[2]
     );
     println!(
-        "mesh      : {0} x {0} = {1} elements, {2} nodes, {3} dofs",
+        "mesh      : {0} x {0} cells, {1} elements, {2} nodes, {3} dofs",
         opts.n,
         data.num_elements(),
         data.num_nodes(),

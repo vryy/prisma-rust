@@ -6,7 +6,7 @@ mod lagrangian;
 
 use lagrangian::Strain;
 use prisma::arc_length::{ArcLengthOptions, PathStep};
-use prisma::elements::{Shape, Solid};
+use prisma::elements::{Shape, Shell, Solid};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::StVenantKirchhoff;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
@@ -15,9 +15,11 @@ use prisma::*;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// `[--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--name <value>]... [cells]`
+/// `[--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--shape <name>] [--name <value>]... [cells]`
 pub struct Args {
+    /// 0 if not given.
     pub cells: usize,
+    pub shape: Shape,
     strain: Strain,
     /// Assemble on the CPU even if there is a GPU.
     cpu: bool,
@@ -29,12 +31,14 @@ pub struct Args {
 }
 
 impl Args {
+    /// `shapes` are those that `--shape` takes, the default first.
     /// `extra` takes the value of an argument that is not one of the common ones, and
     /// returns false if it does not know it. Ends the program for wrong arguments.
-    pub fn parse(cells: usize, mut extra: impl FnMut(&str, f64) -> bool) -> Self {
+    pub fn parse(shapes: &[Shape], mut extra: impl FnMut(&str, f64) -> bool) -> Self {
         let strain = Strain::from_args(&[Strain::Total, Strain::Updated]);
         let mut s = Self {
-            cells,
+            cells: 0,
+            shape: shapes[0],
             strain: strain.unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 std::process::exit(2);
@@ -58,6 +62,18 @@ impl Args {
                     s.vtk = true;
                     true
                 }
+                "--shape" => {
+                    let name = args.next().unwrap_or_default().to_lowercase();
+                    let names: Vec<&str> = shapes.iter().map(|s| s.name()).collect();
+                    match names.iter().position(|n| *n == name) {
+                        Some(i) => s.shape = shapes[i],
+                        None => {
+                            eprintln!("error: --shape needs one of {}", names.join(", "));
+                            std::process::exit(2);
+                        }
+                    }
+                    true
+                }
                 _ if Strain::FLAGS.contains(&a.as_str()) => true,
                 _ if a.starts_with("--") => {
                     let value = args.next().and_then(|v| v.parse().ok());
@@ -75,8 +91,23 @@ impl Args {
         }
         s
     }
+    /// Reissner-Mindlin shell for finite strain with the St. Venant-Kirchhoff material: three
+    /// nodes for [`Shape::T3`], or four.
+    #[allow(dead_code)] // not every example needs it
+    pub fn shell(&self) -> Result<Shell> {
+        let shell = Shell::finite_strain(StVenantKirchhoff::Material)?;
+        let shell = match self.shape {
+            Shape::T3 => shell.triangle(),
+            _ => shell,
+        };
+        Ok(match self.strain {
+            Strain::Updated => shell.updated_lagrangian(),
+            _ => shell,
+        })
+    }
     /// Element for finite rotation, with the St. Venant-Kirchhoff material.
-    pub fn solid(&self, shape: Shape) -> Result<Solid> {
+    pub fn solid(&self) -> Result<Solid> {
+        let shape = self.shape;
         match self.strain {
             Strain::Updated => {
                 Solid::with_kinematics(shape, UpdatedLagrangian, StVenantKirchhoff::Spatial)
@@ -135,8 +166,9 @@ pub fn follow(
         None => None,
     };
     println!(
-        "model     : {} elements, {} dofs",
+        "model     : {} {}, {} dofs",
         data.num_elements(),
+        args.shape.name().to_uppercase(),
         data.num_dofs()
     );
     println!("strain    : {}", args.strain.describe());

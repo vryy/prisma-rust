@@ -167,9 +167,9 @@
 //! | `--out <folder>` | for the VTK file of each increment | `target/strip_footing` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
-//! `--shape` is `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
+//! `--shape` is `t3`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
 //! one cell without strain across it, which is the same problem. Append `r` for reduced
-//! integration (not `q4`, `t4`). `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
+//! integration (not `t3`, `q4`, `t4`). `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
 //! linear elements are too stiff by far. Incompatible modes do not work with these laws.
 //!
 //! Newton's method takes full steps, and if that fails starts again with line search. `K`
@@ -491,6 +491,7 @@ fn element(soil: &Soil, strain: Strain) -> Result<(Solid, Shape)> {
     };
     let base = name.trim_end_matches('r');
     let shape = match base {
+        "t3" => Shape::T3,
         "q4" => Shape::Q4,
         "q8" => Shape::Q8,
         "q9" => Shape::Q9,

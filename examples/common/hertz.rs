@@ -2,10 +2,79 @@
 
 #![allow(dead_code)] // each example uses a part
 
-use prisma::contact::{Contact, ContactStats, Iteration};
+use prisma::contact::{Contact, ContactStats, Iteration, SlaveNode};
 use prisma::elements::Shape;
 use prisma::*;
 use std::f64::consts::PI;
+
+/// What `--shape` gives for both bodies, and `--shape-die` and `--shape-slab` for one. The
+/// latter take precedence, in any order.
+pub struct PerBody<T> {
+    both: Option<T>,
+    lower: Option<T>,
+    upper: Option<T>,
+}
+
+impl<T: Copy> PerBody<T> {
+    pub fn new() -> Self {
+        Self {
+            both: None,
+            lower: None,
+            upper: None,
+        }
+    }
+    /// Whether `option` is one of these.
+    pub fn has(option: &str) -> bool {
+        option == "--shape" || Self::is_lower(option) || Self::is_upper(option)
+    }
+    fn is_lower(option: &str) -> bool {
+        matches!(option, "--shape-slab" | "--shape-block")
+    }
+    fn is_upper(option: &str) -> bool {
+        matches!(option, "--shape-die" | "--shape-round")
+    }
+    pub fn set(&mut self, option: &str, value: T) {
+        let place = match option {
+            _ if Self::is_lower(option) => &mut self.lower,
+            _ if Self::is_upper(option) => &mut self.upper,
+            _ => &mut self.both,
+        };
+        *place = Some(value);
+    }
+    /// For the lower and the upper body, `None` if not given.
+    pub fn get(&self) -> [Option<T>; 2] {
+        [self.lower.or(self.both), self.upper.or(self.both)]
+    }
+}
+
+pub fn parse_shape(option: &str, name: &str) -> std::result::Result<Shape, String> {
+    match name.to_lowercase().as_str() {
+        "t3" => Ok(Shape::T3),
+        "q4" => Ok(Shape::Q4),
+        "h8" => Ok(Shape::H8),
+        "t4" => Ok(Shape::T4),
+        v => Err(format!("{option} {v}: must be t3, q4, h8 or t4")),
+    }
+}
+
+/// Shapes of the lower and the upper body. A body without one gets a quadrilateral or a
+/// hexahedron. The dimension is `dim`, or that of the shapes, or 2.
+pub fn choose_shapes(
+    dim: Option<usize>,
+    shapes: &PerBody<Shape>,
+) -> std::result::Result<[Shape; 2], String> {
+    let given = shapes.get();
+    let first = given.iter().flatten().next();
+    let dim = dim.or(first.map(|s| s.dim())).unwrap_or(2);
+    if let Some(s) = given.iter().flatten().find(|s| s.dim() != dim) {
+        return Err(format!(
+            "{} is not a shape in {dim}-D; both bodies need the same dimension",
+            s.name()
+        ));
+    }
+    let default = if dim == 2 { Shape::Q4 } else { Shape::H8 };
+    Ok(given.map(|s| s.unwrap_or(default)))
+}
 
 /// Radius of the round body in mm.
 pub const RADIUS: f64 = 50.0;
@@ -96,6 +165,35 @@ pub fn body(shape: Shape, n: [usize; 2], round: bool, both: bool) -> (Vec<f64>, 
 /// Distance from the axis.
 pub fn distance(x: &[f64]) -> f64 {
     x[..x.len() - 1].iter().map(|x| x * x).sum::<f64>().sqrt()
+}
+
+/// Lower the round body, whose nodes begin with `first`, until the first node of the slave
+/// is in contact. The mean gap that the mortar method assigns to a node can be above zero
+/// although the bodies touch, if their elements differ. Then nothing would hold the round
+/// body at the start. Returns the distance, 0 if there was contact.
+pub fn close_gap(data: &mut GlobalData, contact: &Contact, first: usize) -> Result<f64> {
+    let (d, x) = (data.dim, data.coords());
+    let gap = |s: &SlaveNode| -> f64 {
+        let along = |n: u32| {
+            (0..d)
+                .map(|i| s.normal[i] * x.get(n as usize, i))
+                .sum::<f64>()
+        };
+        let master: f64 = s.master.iter().map(|&(n, m)| m * along(n)).sum();
+        master / s.area - along(s.node)
+    };
+    let least = (contact.nodes().iter())
+        .map(gap)
+        .fold(f64::INFINITY, f64::min);
+    if least < 1e-12 * SIZE {
+        return Ok(0.0);
+    }
+    let x = data.field_mut(names::COORDS)?;
+    for n in first..x.len_entities() {
+        let height = x.get(n, d - 1);
+        x.set(n, d - 1, height - least);
+    }
+    Ok(least)
 }
 
 /// Position of a node in the deformed state.

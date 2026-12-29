@@ -73,7 +73,7 @@
 
 use super::Shape;
 use super::common::{dot, mat_vec};
-use super::shape::gradients;
+use super::shape::{gradients, triangle_points};
 use crate::data::{GlobalData, names};
 use crate::error::Result;
 use crate::field::FieldSpec;
@@ -301,7 +301,7 @@ fn element_kernel(e: u32) {
         let lawf = viscosity_law(e, flow_rate2(flow_strain(gradf)), f.t);
         let heatf = select(f.cp * lawf.x / prandtl, conductivity, conductivity > 0.0);
         var metric = jit * transpose(jit);
-        if (TETRAHEDRON) {      // so that all corners are equal
+        if (SIMPLEX) {      // so that all corners are equal
             let sum = jit[0] + jit[1] + jit[2];
             metric += mat3x3<real>(sum * sum.x, sum * sum.y, sum * sum.z);
         }
@@ -648,50 +648,12 @@ pub(crate) fn volume(data: &GlobalData, e: usize) -> f64 {
     nodal.map_or(0.0, |v| v.iter().sum())
 }
 
-/// Integration points: those of [`Shape::quadrature`], but exact to order 2 for T4
-/// and to order 5 for T10.
-fn quadrature(shape: Shape) -> Vec<([f64; 3], f64)> {
-    match shape {
-        Shape::T4 => Shape::T10.quadrature(),
-        Shape::T10 => {
-            // 14 points, Walkington (2000), in barycentric coordinates
-            let mut points = Vec::new();
-            for (a, w) in [
-                (0.310_885_919_263_300_6, 0.112_687_925_718_015_85),
-                (0.092_735_250_310_891_23, 0.073_493_043_116_361_95),
-            ] {
-                points.extend((0..4).map(|q| {
-                    let x = |i: usize| if i + 1 == q { 1.0 - 3.0 * a } else { a };
-                    ([x(0), x(1), x(2)], w / 6.0)
-                }));
-            }
-            let (a, w) = (0.045_503_704_125_649_65, 0.042_546_020_777_081_466);
-            for i in 0..4 {
-                for j in 0..i {
-                    let x = |k: usize| if k + 1 == i + 1 || k == j { a } else { 0.5 - a };
-                    points.push(([x(1), x(2), x(3)], w / 6.0));
-                }
-            }
-            points
-        }
-        _ => shape.quadrature(),
-    }
-}
-
 /// Faces of an element, edges in 2-D: for each the integration points with the
 /// outward normal in natural coordinates, times the weight.
 fn faces(shape: Shape) -> Vec<Vec<([f64; 3], [f64; 3])>> {
     let unit = |k: usize, v: f64| [0, 1, 2].map(|i| if i == k { v } else { 0.0 });
     if is_tetrahedron(shape) {
-        // 6 points, exact to order 4
-        let mut triangle = Vec::new();
-        for (a, w) in [
-            (0.445_948_490_915_964_9, 0.223_381_589_678_011_47),
-            (0.091_576_213_509_770_74, 0.109_951_743_655_321_87),
-        ] {
-            let b = 1.0 - 2.0 * a;
-            triangle.extend([[a, a], [a, b], [b, a]].map(|x| (x, 0.5 * w)));
-        }
+        let triangle = triangle_points();
         let side = |k: usize| {
             let place = move |[a, b]: [f64; 2]| match k {
                 0 => [0.0, a, b],
@@ -709,6 +671,17 @@ fn faces(shape: Shape) -> Vec<Vec<([f64; 3], [f64; 3])>> {
     }
     let g = 0.6f64.sqrt();
     let line = [(-g, 5.0 / 9.0), (0.0, 8.0 / 9.0), (g, 5.0 / 9.0)];
+    if shape == Shape::T3 {
+        let edge = |place: fn(f64) -> [f64; 3], normal: [f64; 3]| {
+            line.map(|(a, w)| (place(0.5 * (1.0 + a)), normal.map(|n| 0.5 * w * n)))
+                .to_vec()
+        };
+        return vec![
+            edge(|a| [a, 0.0, 0.0], unit(1, -1.0)),
+            edge(|a| [1.0 - a, a, 0.0], [1.0, 1.0, 0.0]),
+            edge(|a| [0.0, a, 0.0], unit(0, -1.0)),
+        ];
+    }
     let mut faces = Vec::new();
     for k in 0..shape.dim() {
         for s in [-1.0, 1.0] {
@@ -816,7 +789,7 @@ impl Flow {
         let dim = self.shape.dim();
         let (mut n, mut dn, mut w) = (Vec::new(), Vec::new(), Vec::new());
         let flat = |d: Vec<[f64; 3]>| d.into_iter().flat_map(move |d| d.into_iter().take(dim));
-        for (x, weight) in quadrature(self.shape) {
+        for (x, weight) in self.shape.mass_quadrature() {
             let (shape, dshape) = self.shape.eval(x);
             n.extend(shape);
             dn.extend(flat(dshape));
@@ -882,14 +855,14 @@ impl ElementKernel for Flow {
     fn wgsl(&self) -> String {
         format!(
             "const NEN: u32 = {}u;\nconst NQP: u32 = {}u;\n\
-             const QUADRATIC: bool = {};\nconst TETRAHEDRON: bool = {};\n\
+             const QUADRATIC: bool = {};\nconst SIMPLEX: bool = {};\n\
              const METRIC: f32 = {:?};\n\
              const SMOOTH_JUMP: real = {SMOOTH_JUMP:?};\n{POW_WGSL}\n\
              // ---- viscosity law ----\n{}\n{}",
             self.shape.num_nodes(),
-            quadrature(self.shape).len(),
+            self.shape.mass_quadrature().len(),
             self.shape.is_quadratic(),
-            is_tetrahedron(self.shape),
+            is_simplex(self.shape),
             metric_factor(self.shape),
             self.law.wgsl(),
             WGSL.replace("SHAPE", &format!("{}_flow", self.shape.name())),
@@ -951,7 +924,7 @@ impl CpuElementKernel for Flow {
         };
         let mut fluxes = vec![0.0; self.flux_components()];
         let (mut mean_rate, mut mean_viscosity) = (0.0, 0.0);
-        let points = quadrature(self.shape);
+        let points = self.shape.mass_quadrature();
         for &(xi, weight) in &points {
             let (n, dn) = self.shape.eval(xi);
             let w = weight * gradients(dim, &x, &dn, &mut g);
@@ -1123,15 +1096,19 @@ impl CpuElementKernel for Flow {
 
 /// Factor for natural coordinates that are not from -1 to 1 or have nodes between.
 fn metric_factor(shape: Shape) -> f64 {
-    let tet = if is_tetrahedron(shape) { 2.0 } else { 1.0 };
+    let simplex = if is_simplex(shape) { 2.0 } else { 1.0 };
     let quadratic = if shape.is_quadratic() { 4.0 } else { 1.0 };
-    tet * quadratic
+    simplex * quadratic
 }
 fn is_tetrahedron(shape: Shape) -> bool {
     matches!(shape, Shape::T4 | Shape::T10)
 }
+/// Triangle or tetrahedron.
+fn is_simplex(shape: Shape) -> bool {
+    shape == Shape::T3 || is_tetrahedron(shape)
+}
 
-/// `sum_k dxi_k/dx_i dxi_k/dx_j` over the natural coordinates, or all four barycentric
+/// `sum_k dxi_k/dx_i dxi_k/dx_j` over the natural coordinates, or all barycentric
 /// ones, times the [factor](metric_factor): nodes are about `2 / sqrt(metric)` apart.
 fn metric(shape: Shape, x: &[[f64; 3]], dn: &[[f64; 3]]) -> [[f64; 3]; 3] {
     let dim = shape.dim();
@@ -1146,7 +1123,7 @@ fn metric(shape: Shape, x: &[[f64; 3]], dn: &[[f64; 3]]) -> [[f64; 3]; 3] {
     }
     gradients(dim, &columns, &unit, &mut inverse);
     let mut rows = inverse[..dim].to_vec();
-    if is_tetrahedron(shape) {
+    if is_simplex(shape) {
         rows.push([0, 1, 2].map(|i| inverse.iter().map(|r| r[i]).sum()));
     }
     let mut m = [[0.0; 3]; 3];
@@ -1186,17 +1163,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tetrahedra_are_integrated_exactly() {
+    fn triangles_and_tetrahedra_are_integrated_exactly() {
         let factorial = |n: i32| (1..=n).map(f64::from).product::<f64>();
-        for (shape, order) in [(Shape::T4, 2), (Shape::T10, 5)] {
+        for (shape, order) in [(Shape::T3, 2), (Shape::T4, 2), (Shape::T10, 5)] {
             for i in 0..=order {
                 for j in 0..=order - i {
-                    for k in 0..=order - i - j {
-                        let q: f64 = (quadrature(shape).iter())
+                    for k in 0..=if shape.dim() == 3 { order - i - j } else { 0 } {
+                        let q: f64 = (shape.mass_quadrature().iter())
                             .map(|(x, w)| w * x[0].powi(i) * x[1].powi(j) * x[2].powi(k))
                             .sum();
-                        let exact =
-                            factorial(i) * factorial(j) * factorial(k) / factorial(i + j + k + 3);
+                        let exact = factorial(i) * factorial(j) * factorial(k)
+                            / factorial(i + j + k + shape.dim() as i32);
                         assert!(
                             (q - exact).abs() < 1e-14,
                             "{shape:?} {i}{j}{k}: {q} {exact}"

@@ -2,10 +2,11 @@
 //! shell obstacle course, and GPU against CPU.
 
 use prisma::amg::{Amg, AmgOptions, NearNullspace};
-use prisma::elements::ShellPlugin;
 use prisma::elements::shell::reissner_mindlin::{SHELL_KERNEL, add_area_load};
+use prisma::elements::{Shell, ShellPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
-use prisma::mesh_gen::surface_q4;
+use prisma::materials::LinearElastic;
+use prisma::mesh_gen::{surface_q4, triangles};
 use prisma::*;
 
 const E: f64 = 200.0;
@@ -13,11 +14,26 @@ const NU: f64 = 0.3;
 
 type V3 = [f64; 3];
 
-fn model(coords: Vec<f64>, conn: &[u32], [e, nu, h]: V3) -> (GlobalData, PluginManager) {
+fn model(coords: Vec<f64>, conn: &[u32], section: V3) -> (GlobalData, PluginManager) {
+    model_of(4, coords, conn, section)
+}
+/// With 3 nodes, two triangles take the place of each quadrilateral.
+fn model_of(
+    nodes: usize,
+    coords: Vec<f64>,
+    conn: &[u32],
+    [e, nu, h]: V3,
+) -> (GlobalData, PluginManager) {
+    let shell = Shell::new(LinearElastic);
+    let (shell, conn) = match nodes {
+        3 => (shell.triangle(), triangles(conn)),
+        _ => (shell, conn.to_vec()),
+    };
+    let kernel = shell.name().to_string();
     let mut plugins = PluginManager::new();
-    plugins.add(ShellPlugin).unwrap();
+    plugins.add(ShellPlugin::from(shell)).unwrap();
     let mut data = GlobalData::new(3, 6, coords).unwrap();
-    data.add_block("shell", 4, conn, &[SHELL_KERNEL]).unwrap();
+    data.add_block("shell", nodes, &conn, &[&kernel]).unwrap();
     plugins.setup(&mut data).unwrap();
     let values = [
         ("youngs_modulus", e),
@@ -112,8 +128,12 @@ fn check_stress(data: &GlobalData, name: &str, [s1, s2, s12]: V3, tol: f64) {
 
 /// Prescribes `exact` at the boundary and checks that the interior follows.
 fn patch(exact: impl Fn(V3) -> [V3; 2], top: V3, bottom: V3) {
+    patch_of(4, &exact, top, bottom);
+    patch_of(3, &exact, top, bottom);
+}
+fn patch_of(nodes: usize, exact: impl Fn(V3) -> [V3; 2], top: V3, bottom: V3) {
     let (x, conn, boundary) = plate(4, [2.0, 1.5], 0.25);
-    let (mut data, plugins) = model(x.clone(), &conn, [E, NU, 0.05]);
+    let (mut data, plugins) = model_of(nodes, x.clone(), &conn, [E, NU, 0.05]);
     let expected: Vec<f64> = (x.chunks(3))
         .flat_map(|x| exact(local(x)).into_iter().flat_map(combine))
         .collect();
@@ -169,10 +189,15 @@ fn bending_patch_test() {
 
 #[test]
 fn transverse_shear_patch_test() {
+    for nodes in [4, 3] {
+        transverse_shear_patch_test_of(nodes);
+    }
+}
+fn transverse_shear_patch_test_of(nodes: usize) {
     // w = a x + b y without rotation: strain only from transverse shear
     let exact = |x: V3| [[0.0, 0.0, 1e-3 * x[0] - 2e-3 * x[1]], [0.0; 3]];
     let (x, conn, _) = plate(4, [2.0, 1.5], 0.25);
-    let (mut data, plugins) = model(x.clone(), &conn, [E, NU, 0.05]);
+    let (mut data, plugins) = model_of(nodes, x.clone(), &conn, [E, NU, 0.05]);
     data.field_mut(names::DISPLACEMENT).unwrap().data = (x.chunks(3))
         .flat_map(|x| exact(local(x)).into_iter().flat_map(combine))
         .collect();
@@ -186,8 +211,13 @@ fn transverse_shear_patch_test() {
 
 #[test]
 fn stiffness_is_symmetric_consistent_and_free_of_force_in_rigid_motion() {
+    for nodes in [4, 3] {
+        stiffness_is_symmetric_consistent_and_free_of_force_in_rigid_motion_of(nodes);
+    }
+}
+fn stiffness_is_symmetric_consistent_and_free_of_force_in_rigid_motion_of(nodes: usize) {
     let (x, conn) = curved();
-    let (mut data, plugins) = model(x.clone(), &conn, [E, NU, 0.1]);
+    let (mut data, plugins) = model_of(nodes, x.clone(), &conn, [E, NU, 0.1]);
     let modes = NearNullspace::shell_rigid_body_modes(&x);
     let (k, _) = cpu::assemble(&mut data, &plugins).unwrap();
     let size = k.values.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
@@ -223,16 +253,32 @@ fn only_rigid_body_modes_have_no_energy() {
     ];
     let (mut data, plugins) = model(x, &[0, 1, 2, 3], [E, NU, 0.1]);
     let (k, _) = cpu::assemble(&mut data, &plugins).unwrap();
-    let mut a = vec![[0.0; 24]; 24];
-    for i in 0..24 {
-        for j in 0..24 {
+    check_modes(&k);
+    // one triangle: `model_of` would make two
+    let mut plugins = PluginManager::new();
+    plugins
+        .add(ShellPlugin::from(Shell::new(LinearElastic).triangle()))
+        .unwrap();
+    let x = vec![0.0, 0.0, 0.0, 1.1, 0.1, 0.05, 0.2, 0.9, -0.05];
+    let mut data = GlobalData::new(3, 6, x).unwrap();
+    data.add_block("shell", 3, &[0, 1, 2], &["shell3_elastic"])
+        .unwrap();
+    plugins.setup(&mut data).unwrap();
+    data.field_mut("thickness").unwrap().fill(0.1);
+    check_modes(&cpu::assemble(&mut data, &plugins).unwrap().0);
+}
+fn check_modes(k: &CsrMatrix) {
+    let n = k.nrows();
+    let mut a = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in 0..n {
             a[i][j] = k.values[k.pattern.find(i, j).unwrap()];
         }
     }
     // eigenvalues by Jacobi rotations
     for _ in 0..30 {
-        for p in 0..24 {
-            for q in p + 1..24 {
+        for p in 0..n {
+            for q in p + 1..n {
                 if a[p][q].abs() < 1e-300 {
                     continue;
                 }
@@ -241,15 +287,15 @@ fn only_rigid_body_modes_have_no_energy() {
                 for row in a.iter_mut() {
                     (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
                 }
-                for i in 0..24 {
+                for i in 0..n {
                     (a[p][i], a[q][i]) = (c * a[p][i] - s * a[q][i], s * a[p][i] + c * a[q][i]);
                 }
             }
         }
     }
-    let mut eigenvalues: Vec<f64> = (0..24).map(|i| a[i][i]).collect();
+    let mut eigenvalues: Vec<f64> = (0..n).map(|i| a[i][i]).collect();
     eigenvalues.sort_by(f64::total_cmp);
-    let max = eigenvalues[23];
+    let max = eigenvalues[n - 1];
     assert!(
         eigenvalues[..6].iter().all(|v| v.abs() < 1e-13 * max),
         "{eigenvalues:?}"
@@ -261,10 +307,15 @@ fn only_rigid_body_modes_have_no_energy() {
 /// The same mesh must do for any thickness, or the element locks in shear.
 #[test]
 fn clamped_plate_does_not_lock() {
+    for nodes in [4, 3] {
+        clamped_plate_does_not_lock_of(nodes);
+    }
+}
+fn clamped_plate_does_not_lock_of(nodes: usize) {
     for h in [1e-1, 1e-2, 1e-3, 1e-4] {
         let n = 16;
         let (x, conn, boundary) = plate(n, [1.0, 1.0], 0.0);
-        let (mut data, plugins) = model(x, &conn, [E, NU, h]);
+        let (mut data, plugins) = model_of(nodes, x, &conn, [E, NU, h]);
         let normal = axes()[2];
         let q = h.powi(3);
         let elems = 0..data.num_elements();
@@ -285,14 +336,15 @@ fn clamped_plate_does_not_lock() {
         let w = u[0] * normal[0] + u[1] * normal[1] + u[2] * normal[2];
         let d = E * h.powi(3) / (12.0 * (1.0 - NU * NU));
         let ratio = w / (0.00126532 * q / d);
-        println!("h = {h:e}: {ratio:.4}");
+        println!("{nodes} nodes, h = {h:e}: {ratio:.4}");
         // the thick plate is softer: 0.001505 (Reissner-Mindlin, h/L = 0.1)
         let expected = if h == 1e-1 {
             0.001505 / 0.00126532
         } else {
             1.0
         };
-        assert!((ratio / expected - 1.0).abs() < 0.01, "h = {h}: {ratio}");
+        let tol = if nodes == 4 { 0.01 } else { 0.08 };
+        assert!((ratio / expected - 1.0).abs() < tol, "h = {h}: {ratio}");
     }
 }
 
@@ -313,7 +365,7 @@ fn directors() {
     assert!(d(0, 1)[0] < -0.05 && d(0, 1)[2] > 0.9);
 
     let mut plugins = PluginManager::new();
-    plugins.add(ShellPlugin).unwrap();
+    plugins.add(ShellPlugin::new(LinearElastic)).unwrap();
     let mut flat = GlobalData::new(3, 6, vec![0.0; 12]).unwrap();
     flat.add_block("shell", 4, &[0, 1, 2, 3], &[SHELL_KERNEL])
         .unwrap();
@@ -330,14 +382,25 @@ fn directors() {
 /// as many iterations on the finer mesh.
 #[test]
 fn pinched_cylinder() {
+    for nodes in [4, 3] {
+        pinched_cylinder_of(nodes);
+    }
+}
+fn pinched_cylinder_of(nodes: usize) {
     let mut iterations = Vec::new();
-    for (n, low) in [(16, 0.90), (32, 0.97)] {
+    // the triangles are stiffer
+    let limits = if nodes == 4 {
+        [0.90, 0.97]
+    } else {
+        [0.82, 0.94]
+    };
+    for (n, low) in [16, 32].into_iter().zip(limits) {
         let map = |u: f64, v: f64| {
             let (s, c) = (v * std::f64::consts::FRAC_PI_2).sin_cos();
             [300.0 * u, 300.0 * s, 300.0 * c]
         };
         let (x, conn) = surface_q4([n, n], map);
-        let (mut data, plugins) = model(x.clone(), &conn, [3e6, 0.3, 3.0]);
+        let (mut data, plugins) = model_of(nodes, x.clone(), &conn, [3e6, 0.3, 3.0]);
         let mut bc = Vec::new();
         for (i, x) in x.chunks(3).enumerate() {
             let mut fix = |dofs: &[usize]| bc.extend(dofs.iter().map(|c| (6 * i + c, 0.0)));
@@ -363,7 +426,10 @@ fn pinched_cylinder() {
         let mut amg = Amg::for_model(&k, &data, &AmgOptions::default()).unwrap();
         let stats = solver::pcg_with(&k, &rhs, &mut u, &mut amg, 1e-9, 1000).unwrap();
         let ratio = u[dof] / -1.8248e-5;
-        println!("{n}: {ratio:.4}, {} iterations", stats.iterations);
+        println!(
+            "{nodes} nodes, {n}: {ratio:.4}, {} iterations",
+            stats.iterations
+        );
         assert!(ratio > low && ratio < 1.01, "{n}: {ratio}");
         iterations.push(stats.iterations);
     }
@@ -372,6 +438,11 @@ fn pinched_cylinder() {
 
 #[test]
 fn gpu_matches_cpu() {
+    for nodes in [4, 3] {
+        gpu_matches_cpu_of(nodes);
+    }
+}
+fn gpu_matches_cpu_of(nodes: usize) {
     let Ok(ctx) = GpuContext::new() else {
         eprintln!("skipping GPU test: no adapter");
         return;
@@ -381,7 +452,7 @@ fn gpu_matches_cpu() {
         precisions.push((Precision::F64, 1e-11));
     }
     let (x, conn) = curved();
-    let (mut data, plugins) = model(x, &conn, [E, NU, 0.1]);
+    let (mut data, plugins) = model_of(nodes, x, &conn, [E, NU, 0.1]);
     let fields = [
         ("youngs_modulus", E, 50.0),
         ("thickness", 0.1, 0.03),

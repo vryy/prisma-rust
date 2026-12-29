@@ -41,6 +41,7 @@ pub(super) fn position(dim: usize, x: &[f64], node: u32) -> V3 {
 /// Facets of an element, numbered so that the normal points outwards.
 fn facets(dim: usize, nodes: usize) -> Option<&'static [&'static [usize]]> {
     match (dim, nodes) {
+        (2, 3) => Some(&[&[0, 1], &[1, 2], &[2, 0]]),
         (2, 4) => Some(&[&[0, 1], &[1, 2], &[2, 3], &[3, 0]]),
         (3, 4) => Some(&[&[0, 2, 1], &[0, 1, 3], &[1, 2, 3], &[0, 3, 2]]),
         (3, 8) => Some(&[
@@ -78,7 +79,7 @@ impl Surface {
             let nodes = data.element_nodes(e);
             let table = facets(data.dim, nodes.len()).ok_or_else(|| {
                 Error::Mesh(format!(
-                    "contact needs Q4, T4 or H8 elements, element {e} has {} nodes",
+                    "contact needs T3, Q4, T4 or H8 elements, element {e} has {} nodes",
                     nodes.len()
                 ))
             })?;

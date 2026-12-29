@@ -1,5 +1,5 @@
 //! Solid elements of any [`Shape`] with any [`Kinematics`]
-//! and [`ConstitutiveLaw`]: Q4, Q8, Q9 (plane strain, plane stress or
+//! and [`ConstitutiveLaw`]: T3, Q4, Q8, Q9 (plane strain, plane stress or
 //! axisymmetric), T4, T10, H8, H20, H27, with full integration, reduced
 //! integration (Q8, Q9, T10, H8, H20, H27; [`Solid::reduced`]) or incompatible
 //! modes (Q4, H8; [`Solid::incompatible`]).
@@ -596,7 +596,7 @@ const VOIGT: [[usize; 3]; 3] = [[0, 3, 5], [3, 1, 4], [5, 4, 2]];
 
 /// Kinematics and law of an element, known to be compatible.
 #[derive(Clone)]
-struct Formulation {
+pub(super) struct Formulation {
     pub kin: Arc<dyn Kinematics>,
     pub law: Arc<dyn ConstitutiveLaw>,
     /// Let the thickness strain adjust itself so that `stress_zz = 0`.
@@ -777,7 +777,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
     /// force, and the tangent is condensed. The maps of the kinematics must not
     /// mix the z direction with the others. If there is no solution the stress
     /// is not finite, like that of an inverted element.
-    fn evaluate(
+    pub fn evaluate(
         &self,
         name: &str,
         data: &GlobalData,
@@ -1680,7 +1680,7 @@ fn condense(nd: usize, na: usize, n: usize, out: &mut ElementOutput) -> Vec<f64>
 }
 
 /// Accepts the current history: `state_old = state`.
-struct CommitState {
+pub(super) struct CommitState {
     pub name: String,
     pub state: String,
     pub state_old: String,

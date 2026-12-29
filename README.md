@@ -33,13 +33,12 @@ src/
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
                   schwarz       (plan of the multigrid method of GpuGmres)
-  elements/       shape, solid  (Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H20, H27
+  elements/       shape, solid  (T3, Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H20, H27
                                  and H8, for which Hex8 is a short form; also with reduced integration or
                                  incompatible modes; any kinematics and constitutive law)
-                  cahn_hilliard (Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
-                  embedded_crack (3-node triangle, plane stress; cohesive crack inside the element, SKON)
-                  cracked_solid (the same for Q4 in plane stress, T4 and H8)
-                  shell/        reissner_mindlin (4-node shell, MITC4, six dofs per node),
+                  cahn_hilliard (T3, Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
+                  embedded_crack (T3 and Q4 in plane stress, T4, H8; cohesive crack inside the element, SKON)
+                  shell/        reissner_mindlin (shell with 4 or 3 nodes, MITC4 and MITC3, six dofs per node, finite strain),
                                 kirchhoff_love (thin shell on NURBS of degree 2 to 4, three dofs per node)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
                   pore_water    (water in the pores of soil, on top of a quadratic solid; consolidation)
@@ -153,6 +152,7 @@ The version in `examples/cantilever.rs` (used with `--load weight`) works for ev
 | | nodes | Gauss points | | Abaqus | kernel, e.g. |
 |---|---|---|---|---|---|
 | `Hex8` | 8 | 2×2×2, or 1 with [hourglass control](#reduced-integration) | trilinear hexahedron | `C3D8`, `C3D8R` | `hex8_elastic`, `hex8r_elastic` |
+| `Shape::T3` | 3 | 1 | linear triangle | `CPE3` | `t3_elastic` |
 | `Shape::Q4` | 4 | 2×2, also with [incompatible modes](#incompatible-modes) | bilinear quadrilateral | `CPE4`, `CPE4I` | `q4_elastic`, `q4i_elastic` |
 | `Shape::Q8` | 8 | 3×3 | serendipity quadrilateral | `CPE8`, `CPE8R` | `q8_elastic` |
 | `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9`, `CPE9R` in input files) | `q9_elastic` |
@@ -175,6 +175,7 @@ plugins.add(SolidPlugin::with_kinematics(Shape::T10, UpdatedLagrangian, NeoHooke
 * **Node order** is that of the VTK cell; see the docs of `elements::shape`.
 * **2-D is plane strain** by default; see [below](#plane-stress-and-axisymmetry) for the alternatives. Create the data with `GlobalData::new(2, 2, coords)`. The element field `thickness` (default 1) scales forces and stiffness. The law sees a 3-D strain without z components, and `stress` keeps all six, including `zz`.
 * **T4** is very stiff in bending (0.50 × beam theory with two cells through the thickness, against 0.99 for T10) and locks near incompressibility. Prefer T10.
+* **T3** is the same in 2-D: 0.95 × beam theory with six cells through the thickness, against 0.99 for Q4. The generated meshes have two triangles in each cell, with diagonals that alternate, so that a symmetric problem stays symmetric.
 * **T10** integrates elements with curved edges only approximately with its four points; straight-sided ones are exact.
 * **`stress`** is the volume average over the element.
 * **New shapes** need only an entry in `Shape`: nodes, shape functions and quadrature. The shader reads them from tables in global fields (`h20_dshape`, `h20_weight`) that `ElementKernel::init_fields` fills.
@@ -215,14 +216,14 @@ plugins.add(SolidPlugin::from(Solid::new(Shape::Q4, LinearElastic).incompatible(
 
 ### Shells
 
-`Shell` is a four-node Reissner–Mindlin shell for thin and moderately thick shells, plates and folded structures: the MITC4 of Dvorkin and Bathe, which does not lock in shear. Each node has six dofs, the displacement and then the rotation vector, both in global axes:
+`Shell` is a four-node Reissner–Mindlin shell for thin and moderately thick shells, plates and folded structures: the MITC4 of Dvorkin and Bathe, which does not lock in shear. [Triangles](#triangles) work the same way. Each node has six dofs, the displacement and then the rotation vector, both in global axes:
 
 ```rust
-use prisma::elements::{ShellPlugin, shell::reissner_mindlin::add_area_load};
+use prisma::{elements::{ShellPlugin, shell::reissner_mindlin::add_area_load}, materials::LinearElastic};
 let (coords, conn) = mesh_gen::surface_q4([32, 32], |u, v| [u, v, 0.1 * u * u]);   // any surface
 let mut data = GlobalData::new(3, 6, coords)?;
 let elems = data.add_block("roof", 4, &conn, &["shell4_elastic"])?;
-plugins.add(ShellPlugin)?;
+plugins.add(ShellPlugin::new(LinearElastic))?;
 plugins.setup(&mut data)?;                                  // also computes the normals at the nodes
 data.field_mut("thickness")?.fill(0.01);
 add_area_load(&mut data, elems, [0.0, 0.0, -90.0])?;        // force per area
@@ -236,12 +237,49 @@ add_area_load(&mut data, elems, [0.0, 0.0, -90.0])?;        // force per area
 | pinched cylinder | 1.8248e-5 | 0.380 | 0.748 | 0.930 | 0.989 | 1.007 |
 | hemisphere with a hole | 0.094 | 1.030 | 0.997 | 0.991 | 0.993 | 0.995 |
 
-* **Assemble in f64**, on the CPU if the GPU has none. The bending stiffness of a thin shell is a small difference of large numbers: with `K` in f32 the hemisphere (radius / thickness = 250, 32×32) deflects 2.3 times too much, and nothing warns of it.
+* **Assemble in f64**, on the CPU if the GPU has none. The bending stiffness of a thin shell is a small difference of large numbers: with `K` in f32 the hemisphere (radius / thickness = 250, 32×32) is wrong by a factor of two, and nothing warns of it.
 * **Solver.** SA-AMG-PCG with the rigid body modes of shells, which `Amg::for_model` chooses for six dofs per node in 3-D. The three shells take 160 to 330 iterations to 1e-8, many more than solids, but no more on finer meshes. Jacobi needs 2400 to 4000 on 32×32.
-* **Material:** isotropic linear elasticity in plane stress, small strain. `stress_top` and `stress_bottom` hold the stress on both faces at the centre of the element; the top is on the side of the normal.
+* **Material:** any law for small strain, in plane stress, see below. `stress_top` and `stress_bottom` hold the stress on both faces at the centre of the element; the top is on the side of the normal.
 * **Folds.** Normals are averaged between elements that meet at less than 30°. Neighbours must be numbered in the same sense.
 * **Rotation about the normal** has a small artificial stiffness, `drilling_stiffness` (default 1e-3 of the shear modulus). Without it `K` would be singular on flat parts. Smaller values cost iterations, and 1 instead of 1e-3 makes the hemisphere 3 % stiffer on 16×16 elements.
-* **Not covered:** large rotations, layers, other materials, shells in Abaqus input files, and shells and solids in one model.
+* **Not covered:** a thickness that changes in bending, layers, shells in Abaqus input files, and shells and solids in one model.
+
+#### Triangles
+
+`Shell::new(law).triangle()`, or `Shell::finite_strain(law)?.triangle()`, is the MITC3 of Lee and Bathe, `shell3_...` in place of `shell4_...`, with everything below. `mesh_gen::triangles` divides quadrilaterals. In the example: `--shape t3`. With two triangles in each cell of 32×32:
+
+| | triangles | quadrilaterals |
+|---|---|---|
+| Scordelis-Lo roof | 0.986 | 0.995 |
+| pinched cylinder | 0.953 | 0.989 |
+| hemisphere with a hole | 0.984 | 0.993 |
+
+A thin clamped plate is 7 % too stiff on 16×16 cells and 1.4 % on 32×32, where quadrilaterals are within 0.3 %.
+
+#### Finite strain and other materials
+
+```rust
+use prisma::{elements::{Shell, ShellPlugin}, materials::*};
+let law = MetalPlasticity::finite_strain(IsotropicHardening::linear());
+let shell = Shell::finite_strain(law)?;                    // or Shell::finite_strain(law)?.updated_lagrangian()
+plugins.add(ShellPlugin::from(shell))?;                    // "shell4_tl_mises" and "shell4_tl_mises_commit"
+```
+
+| | kernel | strain | `stress_top`, `stress_bottom` |
+|---|---|---|---|
+| `Shell::new(law)` | `shell4_<law>` | small, small rotation | Cauchy |
+| `Shell::finite_strain(law)?` | `shell4_tl_<law>` | large | second Piola–Kirchhoff |
+| `Shell::finite_strain(law)?.updated_lagrangian()` | `shell4_ul_<law>` | large | Cauchy |
+| `Shell::new(law).total_lagrangian()`, `.updated_lagrangian()` | `shell4_tl_small_<law>`, `shell4_ul_small_<law>` | about 1 %, any rotation | as above |
+
+* **Total or updated?** Both give the same `R`, `K` and history, to the last bit: they are one element, integrated over the undeformed shell, and differ in the stress of the output only.
+* **Laws for finite strain** are those of the solids, for the total or the updated formulation: `StVenantKirchhoff`, `NeoHookean`, `MetalPlasticity::finite_strain`, `Gtn::finite_strain`, `FiniteMohrCoulomb`, `FiniteHardeningSoil`, or your own if it is isotropic. Plasticity is multiplicative, `F = F_e F_p`, and holds for large shear. In its plane the shell equals the Q4 element in plane stress with the same law.
+* **Laws for small strain** can be used with large rotation, but only for strains of about 1 %. They take the Green–Lagrange strain for the strain, so in tension the yield stress is 2 % too high at 1 % strain and 22 % at 10 %.
+* **Thickness.** The sheet gets thinner as it is stretched, and the forces in it follow. The directors keep their length, so the lever arm in bending stays that of the undeformed shell.
+* **History.** Put the commit kernel on the block and run `COMMIT_STATE` after every step, as for solids. There are five points through the thickness then, instead of two; change that with `thickness_points(n)`.
+* **Solving.** The rotation vector in `displacement` is the total rotation and is added up like a displacement, so `Statics` and `LoadPath` work as for solids. A node must not turn by a full 360° or more. Moments in `external_force` belong to the rotation vector; about a fixed axis they are ordinary moments. For very thin shells, tolerances below about 1e-7 can be out of reach of f64.
+
+`cargo run --release --example shell -- --problem hemisphere --total-lagrangian` raises the forces to 100 times those of the linear problem. Deflections under the outward and inward force at the factor 100, interpolated between the steps: 3.33 and 5.67 on 16×16 elements, 3.40 and 5.83 on 32×32, 3.41 and 5.86 on 64×64 (radius 10, thickness 0.04). The linear theory gives 9.3 for both. With `--minres` the iterations hardly change along the path: on 16×16 elements 290 at the start and 320 at the end for one linear system.
 
 ### Kirchhoff–Love shells
 
@@ -350,7 +388,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 
 * **Commit** after every converged increment, otherwise the next one starts without the plastic strain. Read stresses before that: with a rate-dependent material an assembly after the commit is already the start of the next increment.
 * **Finite strain** is multiplicative plasticity, `F = F_e F_p`, with logarithmic elastic strain, for `UpdatedLagrangian`, or with [`PullBack`](#plasticity-in-the-total-lagrangian-formulation) for `TotalLagrangian`. Any rotation and plastic strain are allowed, and the hardening curve is that of true stress (Kirchhoff, equal to Cauchy up to the elastic volume change) over logarithmic plastic strain.
-* **Locking.** Plastic flow keeps the volume, so `Hex8`, `Q4` and `T4` with full integration are much too stiff. Use `Hex8::reduced`, reduced Q8 or H20, or incompatible modes. The last can fail where the strain concentrates, as in a neck, also with small increments: they solve for their modes from zero every time, which then no longer converges.
+* **Locking.** Plastic flow keeps the volume, so `Hex8`, `T3`, `Q4` and `T4` with full integration are much too stiff. Use `Hex8::reduced`, reduced Q8 or H20, or incompatible modes. The last can fail where the strain concentrates, as in a neck, also with small increments: they solve for their modes from zero every time, which then no longer converges.
 * **Rate** (`C`) needs the time increment in the global field `time_increment`. At zero, the default, or below the reference rate, the rate has no effect.
 * **Temperature** is the element field `temperature` plus the rise by plastic work, `ρ c dT = β σ dp`, with the element fields `density`, `specific_heat` and `inelastic_heat_fraction` (β, default 0: no heating). There is no heat conduction. The rise acts from the next increment on.
 * **Softening** by heat, or a falling hardening curve, can make `K` indefinite; PCG then stops with an error. The same happens at a plastic limit load in small strain without hardening. Prescribe displacements instead of forces there.
@@ -369,7 +407,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 | 11.2 mm | 49.89 kN | 50.14 kN | 0.6076 | 0.6084 |
 | 14.0 mm | 22.50 kN | 22.80 kN | 0.3490 | 0.3508 |
 
-* **Shapes:** `--shape` takes `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `q4`, `hex8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
+* **Shapes:** `--shape` takes `t3`, `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `hex8`, `hex8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `t3`, `q4`, `hex8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
 * **Finite strain** is the default, as `--updated-lagrangian`; `--total-lagrangian` gives the same results. Also in `upsetting`.
 * **Small strain:** `--small-strain`, also in `upsetting`. The bar then does not neck, because the equilibrium ignores that it becomes thinner. The force agrees with a 1-D bar to 0.03 %.
 * **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
@@ -789,6 +827,10 @@ Three classic benchmarks are included. They write the path to `target/<example>/
 | `snap_through`: Williams' toggle, two slender bars, Q8 in plane stress | 54.25 lb, 30.74 lb | 54.33 lb, 30.69 lb: the same beam theory |
 | `cylindrical_roof`: hinged roof in 3-D, H27, 12.7 mm | 2208 N, 524 N | with 16×16 instead of 8×8 elements 2200 N, 530 N |
 | `cylindrical_roof --thickness 6.35`, which also snaps back | 588 N, −384 N | with 16×16 elements 583 N, −383 N |
+| `cylindrical_roof --shape q4`, 12.7 mm: shell | 2217 N, 522 N | as above |
+| `cylindrical_roof --shape t3`: shell triangles, 16×16 cells | 2216 N, 511 N | as above |
+| `snap_back --shape t3`, 480 cells in 8 rows for each bar | 1.956, −0.954 | as above. Linear elements are too stiff in bending; `--rows` and the number of cells refine them |
+| `snap_through --shape t3`, 400 cells in 8 rows | 55.25 lb, 32.90 lb | as above |
 
 ## Contact
 
@@ -845,12 +887,14 @@ The theory is for undeformed bodies, so a small difference remains on fine meshe
 
 The stick radius lies between the two nodes given. The force `Q` was applied in 4, 4, 2, 2 and 1 steps. The theory is for a flat contact between undeformed bodies; that this one is slightly curved leaves about 2 % on fine meshes. For the sphere the theory itself is approximate, as it neglects friction across the direction of `Q`. In a cycle, the area of the loop of force over displacement and the work of the friction in the contact differ by 2.0 %, 0.3 % and 0.1 % with 4, 8 and 16 steps from 0 to `Q`, because the area is computed with straight lines between the steps.
 
-`examples/ironing.rs` has large strain and large sliding in 3-D: a thin, stiff cylindrical die (half of a tube with radius 3, wall 0.2 and width 5.2) is pressed into a soft slab (9 × 4 × 3) and slides along it, centred on its width. This is the ironing problem of Puso and Laursen (2004), but **elastic constants, distances and how the die is held are from memory, not compared with the paper**; they are at the top of the file. There is no friction unless `--friction <mu>` turns it on. Steps that do not converge are cut into halves.
+`examples/ironing.rs` has large strain and large sliding in 3-D: a thin, stiff cylindrical die (half of a tube with radius 3, wall 0.2 and width 5.2) is pressed into a soft slab (9 × 4 × 3) and slides along it, centred on its width. This is the ironing problem of Puso and Laursen (2004), but **elastic constants, distances and how the die is held are from memory, not compared with the paper**; they are at the top of the file. There is no friction unless `--friction <mu>` turns it on. Steps that do not converge are cut into halves. `--shape t3`, `q4` or `q4i` is the same problem in 2-D, a section in plane strain. `--shape` sets the element of both bodies, `--shape-die` and `--shape-slab` that of one.
 
 ```
 cargo run --release --example ironing -- --friction 0.3 --block mises:E=1,nu=0.3,yield=0.1,H=0.1
 cargo run --release --example ironing -- --die linear:E=2000 --block johnson-cook:A=0.1,B=0.2,n=0.4,C=0.05,rate0=0.1 --speed 1
 cargo run --release --example ironing -- --small-strain --press 0.4
+cargo run --release --example ironing -- --shape t3
+cargo run --release --example ironing -- --shape-die q4i --shape-slab t3
 ```
 
 * **Materials:** `--die` and `--block` take `linear`, `mises` or `johnson-cook` with a list of constants; those left out have defaults, which are not those of any metal. See the top of the file for all of them.
@@ -903,40 +947,30 @@ let stats = ch.step(dt)?;                                          // on failure
 
 ## Embedded cracks
 
-`elements::EmbeddedCrack` is a 3-node triangle (plane stress, small strain) that can crack inside, so the mesh stays as it is when a crack grows and no dofs are added. The formulation is SKON, statically and kinematically optimal and nonsymmetric:
-
-```
-ε = B d − sym(∇φ ⊗ w)      the parts of the element move apart without strain   (kinematics)
-n·σ = t(w)                 the traction balances the stress next to the crack    (equilibrium)
-K = A h Bᵀ (D B − D G (Q + ∂t/∂w)⁻¹ Pᵀ D B),   Q = Pᵀ D G,   Pᵀσ = n·σ,   G w = sym(∇φ ⊗ w)
-```
-
-φ is the sum of the shape functions of the nodes on the positive side. The opening `w` is eliminated within the element. The cohesive law is rigid up to `tensile_strength`, then softens exponentially with `fracture_energy`, unloads to the origin and closes in compression.
-
-* **Where cracks are** is input: set `crack_normal` and `crack_side` of an element. After each converged step call `elements::embedded_crack::commit`.
-* **`K` is not symmetric**: use `solver::gmres_with`, not conjugate gradients.
-* **Use nearly equilateral triangles.** If the normal and ∇φ are far from parallel, as in right triangles cut at a bad angle, the opening need not be unique.
-
-### Q4, T4 and H8
-
-`elements::CrackedSolid` is the same formulation for other shape functions, in 2-D (plane stress) and 3-D:
+`elements::EmbeddedCrack` is an element that can crack inside, so the mesh stays as it is when a crack grows and no dofs are added. There is a T3 and a Q4 in plane stress, a T4 and an H8, with small strain and linear elasticity next to the crack:
 
 ```rust
-use prisma::elements::{CrackedSolidPlugin, Shape, cracked_solid, embedded_crack};
-plugins.add(CrackedSolidPlugin::new(Shape::H8)?)?;                        // "h8_embedded_crack"
-cracked_solid::insert(&mut data, Shape::H8, e, &point, &normal)?;         // a plane through element e
+use prisma::elements::{EmbeddedCrackPlugin, Shape, embedded_crack};
+plugins.add(EmbeddedCrackPlugin::new(Shape::H8)?)?;                       // "h8_embedded_crack"
+embedded_crack::insert(&mut data, Shape::H8, e, &point, &normal)?;        // a plane through element e
 embedded_crack::commit(&mut data)?;                                       // after each converged step
 ```
 
-The parts of a Q4 or H8 can also rotate against each other. Without that they lock when a crack opens like a hinge. With `K_el` the elastic stiffness, `R α` the relative motion of the parts at the nodes, `H` = 1 on the positive side, `S d` the work of the stress on the crack, and `T` the stiffness of the cohesive law:
+The formulation is SKON, statically and kinematically optimal and nonsymmetric. With `K_el` the elastic stiffness, `R α` the relative motion of the two parts of the element at the nodes, `H` = 1 for the nodes on the positive side, `S d` the work of the stress on the crack, and `T` the stiffness of the cohesive law:
 
 ```
-R = K_el (d − H R α)          K = K_el (I − H R (S H R + T)⁻¹ S)
+S H R α + ∫ rᵀ t(w) = S d      the traction balances the stress on the crack       (equilibrium, solved in the element)
+R = K_el (d − H R α)           the parts of the element move apart without strain   (kinematics)
+K = K_el (I − H R (S H R + T)⁻¹ S)
 ```
 
-* **The crack has to fit the element.** For a T4 the opening is unique only if cos²θ > ν, with θ between the crack normal and ∇φ. `cracked_solid::alignment` returns cos²θ. For ν = 0.18, 8 % of random cuts violate this in right-angled tetrahedra, as `mesh_gen::box_mesh` makes them, and 2 % in those of a body-centred cubic lattice.
+In a T3 or T4 the opening is constant. The parts of a Q4 or H8 can also rotate against each other; without that they lock when a crack opens like a hinge. The cohesive law is almost rigid up to `tensile_strength`, then softens exponentially with `fracture_energy`, unloads to the origin and closes in compression.
+
+* **Where cracks are** is input: call `insert` for the elements that a crack passes.
+* **`K` is not symmetric**: use `solver::gmres_with`, not conjugate gradients.
+* **The crack has to fit the element.** For a T3 or T4 the opening is unique only if cos²θ > ν, or ν / (1 + ν) in plane stress, with θ between the crack normal and ∇φ, where φ is the sum of the shape functions of the nodes on the positive side. `embedded_crack::alignment` returns cos²θ. Use nearly equilateral triangles. For ν = 0.18, 8 % of random cuts violate this in right-angled tetrahedra, as `mesh_gen::box_mesh` makes them, and 2 % in those of a body-centred cubic lattice.
 * **No crack tracking in 3-D.** Either give the crack surface, or let the elements [crack on their own](#cracks-without-tracking-in-3-d).
-* **One shape per model**, as the fields of the crack differ.
+* **One shape per model**, as the fields of the crack differ. `Shape::T3` is there for cracks only, not for the other elements or `mesh_gen`.
 
 ### Crack tracking
 
@@ -985,7 +1019,7 @@ Its largest force is 6.92 kN. The path to the left of about x = 140 mm is uncert
 `examples/beam_crack.rs` is a notched concrete beam in three-point bending, 2000 × 200 × 50 mm, with T4. No crack path is computed. Each element decides from the state around it whether it cracks, and turns its crack while the opening is small:
 
 1. **Crack** perpendicular to the largest principal stress, where the traction reaches the strength. The stress is an average over the neighbouring elements: that of a single T4 scatters too much.
-2. **Sides.** `cracked_solid::orient` gives a T4 a crack without a place in it. It divides the nodes so that ∇φ fits the normal best. The first cracked element at a node decides on which side the node is, and all others follow.
+2. **Sides.** `embedded_crack::orient` gives a T4 a crack without a place in it. It divides the nodes so that ∇φ fits the normal best. The first cracked element at a node decides on which side the node is, and all others follow.
 3. **Rotate** the crack perpendicular to the largest principal strain after each step, as long as it has never opened more than 0.2 G_f / f_t (`--limit`).
 
 Rule 2 matters most. Without it, neighbours put more than half of their common nodes on different sides and lock, and rotating the cracks does not help. The rotation has to follow the strain, not the stress: the stress across a softening crack is soon no longer the largest.
@@ -1045,7 +1079,7 @@ ns.write_vtk("flow.vtk")?;
 * **Time:** implicit, backward Euler or BDF2 (`second_order`). The time step is not limited by the speed of sound.
 * **Linear solver:** GMRES with multigrid on the GPU, or with an ILU on the CPU; see [below](#solving-the-flow-on-the-gpu).
 * **Yield stress** fluids are the hardest: with a small `regularization_rate`, Newton's method needs its line search, which is always on, and up to 40 iterations (`ns.newton`). `ns.advance(dt)` also divides a time step that fails.
-* **Shapes:** all of `Shape`, in 2-D and 3-D. In smooth flow the quadratic ones are more accurate for the same number of nodes: the error at the nodes fell like h⁴ in the velocity for Kovasznay flow, compared with h² for `Q4`. At a shock they overshoot more, so use `Q4` or `H8` there.
+* **Shapes:** all of `Shape`, in 2-D and 3-D. In smooth flow the quadratic ones are more accurate for the same number of nodes: the error at the nodes fell like h⁴ in the velocity for Kovasznay flow, compared with h² for `Q4` and `T3`. At a shock they overshoot more, so use `Q4` or `H8` there.
 * **Not included:** turbulence models, gravity, chemical reactions, real gases, and moving boundaries.
 
 ### Solving the flow on the GPU
@@ -1072,9 +1106,9 @@ Developed and verified on Mesa lavapipe, which runs GPU kernels on the CPU. Ther
 | `channel` | compared with the exact profile of any fluid | rectangle | extruded |
 | `wedge` | compared with the exact oblique shock | rectangle | extruded |
 
-`--shape` takes `q4` (default), `q8`, `q9`, or `h8` (default with `--dim 3`), `h20`, `h27`, `t4`, `t10`, which imply `--dim 3`. Quadratic shapes use half as many cells per direction by default, so that the nodes are as dense. The example writes VTK files and prints forces, a summary of the linear solver with the time of each part, and the memory on the host and the GPU (`ns.linear_stats()`, `ns.solver_memory()`, `ns.gpu_solver_memory()`).
+`--shape` takes `q4` (default), `t3`, `q8`, `q9`, or `h8` (default with `--dim 3`), `h20`, `h27`, `t4`, `t10`, which imply `--dim 3`. Quadratic shapes use half as many cells per direction by default, so that the nodes are as dense. The example writes VTK files and prints forces, a summary of the linear solver with the time of each part, and the memory on the host and the GPU (`ns.linear_stats()`, `ns.solver_memory()`, `ns.gpu_solver_memory()`).
 
-For your own meshes, `mesh_gen::CylinderInBox` makes the rectangle with a cylinder in any shape, and `mesh_gen::convert` turns any mesh of `Q4` or `H8` elements into the other shapes.
+For your own meshes, `mesh_gen::CylinderInBox` makes the rectangle with a cylinder in any shape, and `mesh_gen::convert` turns any mesh of `Q4` or `H8` elements into the other shapes, `T3` and `T4` included.
 
 ## Usage
 
@@ -1113,9 +1147,9 @@ cargo run --release --example strip_footing        # bearing capacity of soil ag
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
 cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32, --cpu)
 cargo run --release --example strip_footing -- --hardening-soil  # the same on hardening soil with initial stress (instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio, --surcharge, --weight, --ocr)
-cargo run --release --example snap_through         # slender frame, arc-length method (elements per bar, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
-cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; elements per edge, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
-cargo run --release --example snap_back            # Lee's frame, arc-length method (elements per bar, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
+cargo run --release --example snap_through         # slender frame, arc-length method (elements per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
+cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; elements per edge, --shape h27|h20|t10, or q4|t3 for shells, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
+cargo run --release --example snap_back            # Lee's frame, arc-length method (elements per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock
@@ -1124,19 +1158,32 @@ cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylin
 cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
 cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
-cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, --swap, --f32, --cpu)
-cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, ...)
-cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --press, --slide, --steps 7 10, --shape, --cpu)
-cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
+cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, 2 for a finer mesh, --radius or --press, --shape, or --shape-die and --shape-slab, --swap, --f32, --cpu)
+cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, --shape, or --shape-die and --shape-slab, ...)
+cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --press, --slide, --steps 7 10, --shape, or --shape-die and --shape-slab, --cpu)
+cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (32 for a coarser mesh, --shape t3, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
+cargo run --release --example shell -- --problem hemisphere --total-lagrangian  # finite strain, 16x16 (--updated-lagrangian, --yield and --hardening for plasticity, --load, --step, --minres)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above)
-cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|q4|h8, --f32, --cpu)
+cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
-cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG
+cargo run --release --example solver_bench -- 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi)
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
 
-`cantilever` takes `--shape` with `hex8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `q4`, `q8`, `q9`, and `hex8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `nx ny nz` are cells along the length, width and height; a cell has six tetrahedra, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
+Every example takes `--shape`. `t3` is one of its values in all of them but `consolidation`, where the pore water needs quadratic elements, as also in `strip_footing --permeability`:
+
+| example | with `t3` |
+|---|---|
+| `cantilever`, `solver_bench`, `strip_footing` | plane strain |
+| `necking`, `upsetting` | axisymmetric |
+| `snap_back`, `snap_through` | plane stress |
+| `hertz_contact`, `frictional_contact`, `ironing` | plane strain, in place of the problem in 3-D. `--shape` is for both bodies, `--shape-die` and `--shape-slab` for one; in the first two the round body and the block |
+| `cahn_hilliard`, `navier_stokes` | 2-D |
+| `beam_crack` (needs `--crack plane`), `l_panel_crack` (default) | plane stress |
+| `shell` (not with `--kirchhoff-love`, which is on NURBS), `cylindrical_roof` | Reissner–Mindlin shell |
+
+`cantilever` takes `--shape` with `hex8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `q4`, `q8`, `q9`, and `hex8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `nx ny nz` are cells along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense.
 
 Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %, and by much more on finer meshes, because the example does not use `restore_translations` (see [GPU assembly](#gpu-assembly)). With `--updated-lagrangian` or `--total-lagrangian` Newton's method removes that error: 0.989 for Hex8 also in f32.
 
@@ -1166,7 +1213,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | Keyword | Supported | Becomes |
 |---|---|---|
 | `*NODE` | | `coords` |
-| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I` |
+| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX` | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I` |
 | `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
 | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain and plane stress) | one element block per section and element type |
 | `*MATERIAL`, `*ELASTIC` | isotropic, no temperature dependence | `LinearElastic`, or `StVenantKirchhoff` with `NLGEOM` |
@@ -1472,18 +1519,18 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
 | Reduced integration, St. Venant-Kirchhoff (`tests/hex8r_tests.rs`) | exactly 6 zero-energy modes with hourglass control, 18 without; homogeneous deformation of a distorted mesh exact; invariant under rigid rotation; K matches finite differences of R; GPU matches CPU. Both elements within 2e-6 of CalculiX 2.21 for a cantilever that bends by up to 0.8 L (with CalculiX's hourglass coefficient) |
-| Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
+| T3, Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE3`, `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
 | Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
-| Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
-| Embedded crack (`tests/embedded_crack_tests.rs`) | separation under uniform stress exact on a distorted mesh, mode I and mixed mode, loading and unloading (1e-9); traction balances the stress; K, unsymmetric, matches finite differences of R for opening, unloading and closed cracks; GPU matches CPU (2e-4 in f32, 1e-11 in f64) |
-| Embedded crack in Q4, T4, H8 (`tests/cracked_solid_tests.rs`) | without a crack equal to the elastic element; separation under uniform stress exact on distorted meshes; Q4 and H8 open like a hinge without stress; an H8 slab with ν = 0 equals Q4 in plane stress; K matches finite differences of R; GPU matches CPU (1e-3 in f32, 1e-9 in f64) |
+| Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (T3, Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
+| Embedded crack in T3, Q4, T4, H8 (`tests/embedded_crack_tests.rs`) | without a crack equal to the elastic element; separation under uniform stress exact on distorted meshes, mode I and mixed mode, loading and unloading; the traction balances the stress; Q4 and H8 open like a hinge without stress; an H8 slab with ν = 0 equals Q4 in plane stress; K, unsymmetric, matches finite differences of R; GPU matches CPU (1e-3 in f32, 1e-9 in f64) |
 | Reissner–Mindlin shell (`tests/shell_tests.rs`) | patch tests for membrane, bending and transverse shear on distorted meshes in an inclined plane; exactly 6 modes without energy; no force under rigid motion of a curved, warped mesh; clamped plate within 0.3 % of Kirchhoff for thickness / length from 1e-2 to 1e-4 on the same mesh, and of the shear-flexible solution for 0.1 within 1 %; pinched cylinder 0.988 of the reference on 32×32; GPU matches CPU (1e-6 in f32, 1e-15 in f64) |
+| Reissner–Mindlin shell, finite strain and other laws (`tests/shell_finite_tests.rs`) | K matches finite differences of R for elasticity, von Mises, GTN and Mohr–Coulomb, with laws for small and for finite strain; in its plane the same R, K and plastic strain as the Q4 in plane stress, for shear up to 2 (1e-10); constant shear stress in perfect plasticity for shear up to 4 (1e-3); strip clamped at both ends, bent and stretched by up to 17 %, within 2.5 % of Q8 solids once the middle has moved by two thicknesses, before that within 6 %; at zero displacement it is that of small strain (1e-14); a rigid rotation gives no force, and one on top of a deformation turns the forces and the Cauchy stress and leaves the second Piola–Kirchhoff stress and the history (1e-13); strip rolled up to 0.9 of a circle by an end moment, within 0.6 % of the length on 32 elements, second order; elastica within 2e-4 on 20 elements; elastic-plastic strip within 1 % of beam theory; clamped roof within 2.5 % of 27-node solids up to a deflection of five thicknesses on 12×12; limit loads of the hinged roof within 2 % (of the first) of solids; GPU matches CPU including history (1e-4 in f32, 1e-14 in f64) |
 | Kirchhoff–Love shell (`tests/kirchhoff_love_tests.rs`) | refinement keeps a sphere exact (1e-14); patch tests for membrane and bending on a skewed mesh in an inclined plane, degrees 2 to 4; no force under rigid motion of a doubly curved, rational surface; energy equals that from finite differences of metric and curvature (1e-3); simply supported and clamped plates within 5e-5 of the series solutions on 16×16 for degree 3, second order for degree 2; a quarter with tied dofs equals the whole plate (1e-7); pinched cylinder 0.989 of the reference on 16×16; GPU matches CPU (1e-6 in f32, 2e-15 in f64) |
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
-| Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4, above 3 for Q8, Q9, T10 and H20; cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
-| Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching Q4, T4 (1e-9) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64) |
+| Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4 (T3: 1.8 and 1.5 at least), above 3 for Q8, Q9, T10 and H20; cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
+| Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching T3, Q4, T4 (1e-9) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64) |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -1521,4 +1568,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) have their own linear elastic material, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are triangles (except the one with an [embedded crack](#embedded-cracks)), wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [Reissner–Mindlin shell](#shells) takes these materials, in plane stress, the Kirchhoff–Love shell has its own linear elastic material, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration and incompatible modes, and kinematic hardening.

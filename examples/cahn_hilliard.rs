@@ -13,10 +13,11 @@
 //!
 //! | `--dim` | `--shape` | cells | `--interface` | `--end` |
 //! |---|---|---|---|---|
-//! | 2 (default) | `q4`, `q8`, `q9` | 128x128 | 0.015 | 0.1 |
+//! | 2 (default) | `q4`, `q8`, `q9`, `t3` | 128x128 | 0.015 | 0.1 |
 //! | 3 | `h8`, `h20`, `h27` | 32x32x32 | 0.06 | 0.5 |
 //!
-//! The first shape and the numbers are the defaults; quadratic shapes use half as
+//! The first shape and the numbers are the defaults; `t3` has two triangles in each cell,
+//! and quadratic shapes use half as
 //! many cells. `--interface` is the width `sqrt(2 kappa / W)`. Keep it at about two
 //! elements or more: in 3-D it is wider by default because the mesh is coarser. All
 //! times are proportional to its square.

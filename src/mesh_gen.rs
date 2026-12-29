@@ -46,10 +46,14 @@ pub fn box_hex8(
 }
 
 /// Box `[0,lx]x[0,ly]x[0,lz]` meshed with elements of any [`Shape`]:
-/// `n[0]*n[1]*n[2]` cells of one quadrilateral or hexahedron, or six
-/// tetrahedra each. For 2-D shapes the third entries are ignored, and `coords`
-/// has two components per node. Returns `(coords, connectivity)`.
+/// `n[0]*n[1]*n[2]` cells of one quadrilateral or hexahedron, two
+/// triangles, or six tetrahedra each. The diagonals of the triangles alternate. For 2-D
+/// shapes the third entries are ignored, and `coords` has two components per node. Returns `(coords, connectivity)`.
 pub fn box_mesh(shape: Shape, n: [usize; 3], l: [f64; 3]) -> (Vec<f64>, Vec<u32>) {
+    if shape == Shape::T3 {
+        let (coords, quads) = box_mesh(Shape::Q4, n, l);
+        return (coords, triangles(&quads));
+    }
     let dim = shape.dim();
     let n = if dim == 2 { [n[0], n[1], 0] } else { n };
     let size = n.map(|n| 2 * n + 1); // lattice with midside nodes
@@ -393,7 +397,7 @@ pub fn extrude_q4(coords: &[f64], conn: &[u32], n: usize, depth: f64) -> (Vec<f6
 }
 
 /// Other elements from a mesh of Q4 or H8 elements: the shapes of the same dimension,
-/// with six tetrahedra for each H8.
+/// with six tetrahedra for each H8 and two triangles for each Q4.
 ///
 /// `place` gives the position of an additional node from those of the corners that it
 /// lies between; [`midpoint`] is their mean, and [`on_circles`] suits meshes of rings
@@ -406,6 +410,7 @@ pub fn convert(
 ) -> (Vec<f64>, Vec<u32>) {
     let dim = shape.dim();
     let (corners, conn) = match shape {
+        Shape::T3 => (Shape::T3, triangles(&conn)),
         Shape::T4 | Shape::T10 => (Shape::T4, tetrahedra(&coords, &conn)),
         Shape::H8 | Shape::H20 | Shape::H27 => (Shape::H8, conn),
         _ => (Shape::Q4, conn),
@@ -438,6 +443,48 @@ pub fn convert(
         }
     }
     (coords, out)
+}
+
+/// Two triangles for each Q4, also of [`surface_q4`], with the same nodes. The diagonals
+/// join every other node, so in a regular mesh
+/// they alternate and no direction is preferred: a symmetric mesh stays symmetric if its
+/// number of cells is even. Where the nodes cannot alternate, as around a ring with an
+/// odd number of cells, the diagonal is that of the first node.
+pub fn triangles(conn: &[u32]) -> Vec<u32> {
+    let count = conn.iter().max().map_or(0, |n| *n as usize + 1);
+    let mut neighbours = vec![Vec::new(); count];
+    for q in conn.chunks(4) {
+        for a in 0..4 {
+            let (n, m) = (q[a], q[(a + 1) % 4]);
+            neighbours[n as usize].push(m);
+            neighbours[m as usize].push(n);
+        }
+    }
+    let mut chosen: Vec<Option<bool>> = vec![None; count];
+    for first in 0..count {
+        if chosen[first].is_some() {
+            continue;
+        }
+        chosen[first] = Some(true);
+        let mut queue = std::collections::VecDeque::from([first]);
+        while let Some(n) = queue.pop_front() {
+            for &m in &neighbours[n] {
+                if chosen[m as usize].is_none() {
+                    chosen[m as usize] = chosen[n].map(|c| !c);
+                    queue.push_back(m as usize);
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(conn.len() / 4 * 6);
+    for q in conn.chunks(4) {
+        let on = |a: usize| chosen[q[a] as usize] == Some(true);
+        out.extend(match on(1) && on(3) && !on(0) {
+            true => [q[0], q[1], q[3], q[1], q[2], q[3]],
+            false => [q[0], q[1], q[2], q[0], q[2], q[3]],
+        });
+    }
+    out
 }
 
 /// Six tetrahedra for each H8. Every quadrilateral is divided by the diagonal at its
@@ -540,6 +587,7 @@ mod tests {
     /// Faces that belong to one element only must be on the boundary.
     fn is_conforming(shape: Shape, (x, conn): &(Vec<f64>, Vec<u32>), on: &dyn Fn(&[f64]) -> bool) {
         let faces: &[&[usize]] = match shape {
+            Shape::T3 => &[&[0, 1], &[1, 2], &[2, 0]],
             Shape::Q4 | Shape::Q8 | Shape::Q9 => &[&[0, 1], &[1, 2], &[2, 3], &[3, 0]],
             Shape::T4 | Shape::T10 => &[&[0, 1, 2], &[0, 1, 3], &[1, 2, 3], &[0, 2, 3]],
             _ => &[

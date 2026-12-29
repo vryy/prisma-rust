@@ -16,7 +16,7 @@
 //! The dimensions are those of the beams of Petersson (1981).
 //!
 //! Run: `cargo run --release --example beam_crack [element size in mm]
-//! [--crack rotating|fixed|plane] [--shape t4|q4|h8] [--limit <l>] [--distort <d>]
+//! [--crack rotating|fixed|plane] [--shape t4|t3|q4|h8] [--limit <l>] [--distort <d>]
 //! [--width <w>] [--end <u>] [--step <du>] [--shear <b>] [--out <folder>] [--f32] [--cpu]
 //! [--no-line-search] [--verbose]`
 //!
@@ -29,7 +29,8 @@
 //!
 //! `--crack plane` puts a crack into all elements on the vertical plane above the notch,
 //! before the load. It is closed until the stress reaches the strength. This is the
-//! reference: here the path is known. It works for all shapes.
+//! reference: here the path is known. It works for all shapes; `t3` and `q4`, which are in
+//! plane stress, and `h8` need it.
 //!
 //! With `--crack rotating` nothing is known in advance, and nothing follows a crack path.
 //! Every T4 decides from the state around it whether it cracks and in which direction.
@@ -85,9 +86,8 @@
 mod crack;
 
 use crack::{Problem, device, largest_opening, print_memory, print_search, print_solver};
-use prisma::elements::cracked_solid::{alignment, insert, orient, principal};
-use prisma::elements::embedded_crack::commit;
-use prisma::elements::{CrackedSolidPlugin, Shape};
+use prisma::elements::embedded_crack::{alignment, commit, insert, orient, principal};
+use prisma::elements::{EmbeddedCrackPlugin, Shape};
 use prisma::gpu::GpuContext;
 use prisma::newton::NewtonStats;
 use prisma::*;
@@ -173,9 +173,10 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--shape" => {
                 a.shape = match value()?.to_lowercase().as_str() {
                     "t4" => Shape::T4,
+                    "t3" => Shape::T3,
                     "q4" => Shape::Q4,
                     "h8" => Shape::H8,
-                    v => return Err(format!("--shape needs t4, q4 or h8, not {v}")),
+                    v => return Err(format!("--shape needs t4, t3, q4 or h8, not {v}")),
                 }
             }
             "--limit" => a.limit = number(value()?)?,
@@ -196,7 +197,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         return Err("size, --end, --step and --shear must be positive".into());
     }
     let fits = |l: f64| l >= a.h && (l / a.h - (l / a.h).round()).abs() < 1e-9;
-    if a.h > 20.0 || !fits(NOTCH) || !(fits(a.width) || a.shape == Shape::Q4) {
+    if a.h > 20.0 || !fits(NOTCH) || !(fits(a.width) || a.shape.dim() == 2) {
         return Err("the size must divide the notch, 100 mm, and the width".into());
     }
     if a.shape != Shape::T4 && a.rule != Rule::Plane {
@@ -467,7 +468,7 @@ fn main() -> Result<()> {
     let kernel = format!("{}_embedded_crack", args.shape.name());
     data.add_block("beam", args.shape.num_nodes(), &conn, &[&kernel])?;
     let mut plugins = PluginManager::new();
-    plugins.add(CrackedSolidPlugin::new(args.shape)?)?;
+    plugins.add(EmbeddedCrackPlugin::new(args.shape)?)?;
     plugins.setup(&mut data)?;
     for (name, v) in [
         ("youngs_modulus", YOUNG),
