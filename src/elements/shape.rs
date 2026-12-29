@@ -382,8 +382,10 @@ impl Shape {
     }
 
     /// Positive diagonal mass weights obtained by scaling the integrals of
-    /// `N_a^2` to the element volume (HRZ lumping).
-    pub(crate) fn lumped_mass_weights(
+    /// `N_a^2` to the element volume (HRZ lumping), for nodes at `x`. In 2-D the area takes
+    /// the place of the volume, or the volume of the whole ring if `axisymmetric`. `None` if
+    /// the element is inverted.
+    pub fn lumped_mass_weights(
         self,
         x: &[[f64; 3]],
         axisymmetric: bool,

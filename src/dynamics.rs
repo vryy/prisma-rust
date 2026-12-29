@@ -1,4 +1,16 @@
 //! Explicit and implicit dynamics of solid elements with adaptive time steps.
+//!
+//! # Initial conditions
+//!
+//! A solve starts from the fields `displacement` and `velocity`, which are zero unless they
+//! are set before: the body is at rest in its undeformed shape. The acceleration at the start
+//! is no input. It follows from the equation of motion, `M a = f(0) - f_int(u)`, and is zero
+//! for a body at rest.
+//!
+//! The load and the prescribed displacements grow linearly from zero at the start to their
+//! full value at the end of the time. So nothing jumps at the start but the velocity of
+//! moving supports and the rate of the load, and the body swings about the static solution.
+//! A second solve goes on from the end of the first, but again with no load at its start.
 
 use crate::amg::{Amg, AmgOptions};
 use crate::constitutive::COMMIT_STATE;
@@ -6,7 +18,7 @@ use crate::cpu;
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
-use crate::gpu::GpuAssembler;
+use crate::gpu::{GpuAssembler, Precision};
 use crate::model::Increments;
 use crate::newton::{self, NewtonOptions, NewtonStats, NonlinearProblem};
 use crate::plugin::PluginManager;
@@ -17,9 +29,66 @@ use crate::sparsity::CsrMatrix;
 pub enum DynamicsMethod {
     /// Central difference with a stability-limited lumped-mass step.
     Explicit,
-    /// Average-acceleration Newmark with Newton equilibrium iterations.
+    /// [`Newmark`]'s method with Newton equilibrium iterations.
     #[default]
     Implicit,
+}
+
+/// Parameters of Newmark's method, for the step from `u, v, a` to `u', v', a'`:
+///
+/// ```text
+/// u' = u + dt v + dt^2 ((1/2 - beta) a + beta a')
+/// v' = v + dt ((1 - gamma) a + gamma a')
+/// ```
+///
+/// * `gamma = 1/2` is second-order accurate and does not damp. More damps the motion, fast
+///   oscillations most, but is only first-order accurate. Less would let it grow and is an error.
+/// * `beta >= gamma / 2` is stable for any time step. Below, the step is limited by the highest
+///   frequency of the mesh, see [`Newmark::is_unconditionally_stable`].
+///
+/// Common choices: average acceleration (1/4, 1/2), the default; linear acceleration
+/// (1/6, 1/2); with damping, [`Newmark::damped`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Newmark {
+    pub beta: f64,
+    pub gamma: f64,
+}
+
+impl Default for Newmark {
+    fn default() -> Self {
+        Self::damped(0.5)
+    }
+}
+
+impl Newmark {
+    /// `beta = (gamma + 1/2)^2 / 4`, which damps the highest frequencies most for this
+    /// `gamma`. Average acceleration for `gamma = 1/2`.
+    pub fn damped(gamma: f64) -> Self {
+        Self {
+            beta: 0.25 * (gamma + 0.5) * (gamma + 0.5),
+            gamma,
+        }
+    }
+    pub fn is_unconditionally_stable(self) -> bool {
+        2.0 * self.beta >= self.gamma
+    }
+    /// An error unless `0 < beta <= 1` and `1/2 <= gamma <= 1`.
+    pub fn check(self) -> Result<()> {
+        if !(self.beta > 0.0 && self.beta <= 1.0) {
+            return Err(Error::Input(format!(
+                "Newmark's beta must be above 0 and at most 1, not {}; beta = 0 is the explicit \
+                 method",
+                self.beta
+            )));
+        }
+        if !(0.5..=1.0).contains(&self.gamma) {
+            return Err(Error::Input(format!(
+                "Newmark's gamma must be from 0.5 to 1, not {}; below 0.5 oscillations grow",
+                self.gamma
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -31,7 +100,10 @@ pub struct DynamicsOptions {
     /// Newton settings for implicit steps. Here `tol` is relative to the largest of the
     /// applied, internal and inertia forces. A full step is also the last one if it
     /// changes the displacement by at most `dx_tol` of the increment; 0 stands for `tol`.
+    /// With assembly in f32, residuals within the round-off of the internal force also pass.
     pub newton: NewtonOptions,
+    /// Parameters of implicit steps.
+    pub newmark: Newmark,
     /// Multiplier for the explicit stability limit.
     pub critical_dt_safety_factor: f64,
     /// Maximum step growth after an accepted step.
@@ -49,6 +121,7 @@ impl Default for DynamicsOptions {
                 max: 0.1,
             },
             newton: NewtonOptions::default(),
+            newmark: Newmark::default(),
             critical_dt_safety_factor: 0.9,
             growth_factor: 1.25,
         }
@@ -237,11 +310,11 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         monitor: &mut dyn FnMut(DynamicsStepStats, &[f64], &[f64]) -> Result<()>,
     ) -> Result<DynamicsStats> {
         let inc = options.increments;
-        let (beta, gamma) = (0.25, 0.5); // average-acceleration Newmark
+        let Newmark { beta, gamma } = options.newmark;
         let mut stats = DynamicsStats::default();
         let mut time = 0.0;
         let mut proposed = inc.initial.min(inc.max);
-        let mut internal_force = 0.0;
+        let mut internal_force = self.initial_acceleration(force, inc.period)?;
         while time < inc.period {
             let mut dt = fit_step(proposed, inc.period - time);
             let min_dt = inc.min.min(dt);
@@ -362,6 +435,8 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         let mut problem = ImplicitStep {
             start: &u_old,
             scale,
+            round_off: None,
+            tol: newton_options.tol,
             internal_force,
             totals,
             data: self.data,
@@ -404,6 +479,19 @@ impl<'a, 'g> Dynamics<'a, 'g> {
         self.data.field_mut("time")?.data[0] = end_time;
         self.commit_state()?;
         Ok((stats, linear_solves, linear_iterations, internal_force))
+    }
+
+    /// `M a = f(0) - f_int(u)`. Returns the norm of the internal force.
+    fn initial_acceleration(&mut self, force: &[f64], period: f64) -> Result<f64> {
+        // there is no load at the start, so the residual is the internal force
+        self.set_load(force, 0.0, period)?;
+        let assembled = self.assemble();
+        self.set_load(force, period, period)?;
+        let (_, internal) = assembled?;
+        let mut acceleration = self.acceleration_from_residual(&internal);
+        self.zero_constrained_acceleration(&mut acceleration);
+        self.data.field_mut("acceleration")?.data = acceleration;
+        Ok(norm(&internal))
     }
 
     fn explicit(
@@ -614,6 +702,9 @@ struct ImplicitStep<'a, 'g> {
     start: &'a [f64],
     /// Norm of the forces that residuals are relative to; 0 if none is known yet.
     scale: f64,
+    /// The scale for which `tol` is the round-off of the assembly at the start of the step.
+    round_off: Option<f64>,
+    tol: f64,
     /// Norm of the internal force at the last residual, reactions included.
     internal_force: f64,
     totals: &'a mut DynamicsStats,
@@ -623,6 +714,18 @@ struct ImplicitStep<'a, 'g> {
     k: Option<CsrMatrix>,
     linear_solves: usize,
     linear_iterations: usize,
+}
+
+/// Norm of `|K| |x|`, the size of the terms that cancel in the internal force `K x`.
+fn sum_of_magnitudes(k: &CsrMatrix, x: &[f64]) -> f64 {
+    let p = &k.pattern;
+    let row = |i: usize| {
+        let slots = p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize;
+        slots
+            .map(|s| (k.values[s] * x[p.col_idx[s] as usize]).abs())
+            .sum::<f64>()
+    };
+    norm(&(0..p.nrows).map(row).collect::<Vec<_>>())
 }
 
 fn norm(v: &[f64]) -> f64 {
@@ -662,6 +765,13 @@ impl NonlinearProblem for ImplicitStep<'_, '_> {
             // nothing but a prescribed motion, in the first step
             self.scale = self.internal_force;
         }
+        if self.round_off.is_none() {
+            let f32_assembly = (self.gpu).is_some_and(|a| a.precision() == Precision::F32);
+            self.round_off = Some(match f32_assembly && self.tol > 0.0 {
+                true => f64::from(f32::EPSILON) * sum_of_magnitudes(&k, x) / self.tol,
+                false => 0.0,
+            });
+        }
         for i in 0..residual.len() {
             residual[i] += self.mass[i] * (x[i] - self.predictor[i]) * self.inv_beta_dt2;
         }
@@ -693,6 +803,8 @@ impl NonlinearProblem for ImplicitStep<'_, '_> {
         self.totals.amg_setup_seconds += amg.setup_seconds();
         self.totals.amg_report = amg.report();
         let iterations = solver::pcg_with(&k, &rhs, dx, &mut amg, 1e-10, 2000)?.iterations;
+        // Only now, so that no step passes without a solve, whose result is the acceleration.
+        self.scale = self.scale.max(self.round_off.unwrap_or(0.0));
         self.linear_solves += 1;
         self.linear_iterations += iterations;
         Ok(iterations)
@@ -731,6 +843,9 @@ fn validate_options(options: &DynamicsOptions) -> Result<()> {
         && inc.initial <= inc.period)
     {
         return Err(Error::Solver("invalid dynamic time increments".into()));
+    }
+    if options.method == DynamicsMethod::Implicit {
+        options.newmark.check()?;
     }
     if !(options.growth_factor.is_finite() && options.growth_factor > 1.0) {
         return Err(Error::Solver(

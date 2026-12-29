@@ -1,8 +1,8 @@
 use prisma::dynamics::DynamicsStepStats;
 use prisma::model::Increments;
 use prisma::{
-    Dynamics, DynamicsMethod, DynamicsOptions, DynamicsStats, Result, StepProcedure, cpu, io,
-    names, newton::NewtonOptions,
+    Dynamics, DynamicsMethod, DynamicsOptions, DynamicsStats, Newmark, Result, StepProcedure, cpu,
+    io, names, newton::NewtonOptions,
 };
 
 const DECK: &str = include_str!("../examples/decks/dynamics.inp");
@@ -185,10 +185,24 @@ struct Run {
 
 /// Runs a deck with a relative tolerance of 1e-8, as the program does.
 fn run(deck: &str, method: DynamicsMethod, increments: Increments) -> Result<Run> {
+    run_from(deck, method, increments, Newmark::default(), |_| ())
+}
+
+/// As [`run`], from the state that `start` sets.
+fn run_from(
+    deck: &str,
+    method: DynamicsMethod,
+    increments: Increments,
+    newmark: Newmark,
+    start: impl FnOnce(&mut prisma::GlobalData),
+) -> Result<Run> {
     let mut a = io::abaqus::parse(deck)?.build()?;
+    Dynamics::register_fields(&mut a.data)?;
+    start(&mut a.data);
     let options = DynamicsOptions {
         method,
         increments,
+        newmark,
         newton: NewtonOptions {
             tol: 1e-8,
             ..Default::default()
@@ -343,4 +357,177 @@ fn dynamics_rejects_equations_between_degrees_of_freedom() {
     model.ties = vec![((5, 0), (6, 0))];
     let error = model.build().err().unwrap().to_string();
     assert!(error.contains("*EQUATION"), "{error}");
+}
+
+/// Every step is that of Newmark's formulas for one degree of freedom.
+#[test]
+fn newmark_parameters_give_the_steps_of_the_formulas() {
+    let (deck, stiffness, omega) = oscillator();
+    let period = 3.0 * std::f64::consts::TAU / omega;
+    let n = 60;
+    let dt = period / n as f64;
+    let last = |newmark: Newmark| {
+        let Newmark { beta, gamma } = newmark;
+        let start = |data: &mut prisma::GlobalData| {
+            for node in [1, 2, 5, 6] {
+                data.field_mut("velocity").unwrap().data[3 * node] = 1e-3;
+            }
+        };
+        let increments = equal_steps(period, n);
+        let run = run_from(&deck, DynamicsMethod::Implicit, increments, newmark, start).unwrap();
+        let mass = stiffness / (omega * omega);
+        let (mut u, mut v, mut a) = (0.0, 1e-3, 0.0);
+        for (i, (_, fe_u, fe_v)) in run.steps.iter().enumerate() {
+            let load = 100.0 * (i + 1) as f64 / n as f64;
+            let predictor = u + dt * v + dt * dt * (0.5 - beta) * a;
+            let next = (load - stiffness * predictor) / (mass + beta * dt * dt * stiffness);
+            u = predictor + beta * dt * dt * next;
+            v += dt * ((1.0 - gamma) * a + gamma * next);
+            a = next;
+            assert!((fe_u[3] - u).abs() < 1e-7 * 1e-3 / omega, "{newmark:?}");
+            assert!((fe_v[3] - v).abs() < 1e-7 * 1e-3, "{newmark:?}");
+        }
+        v
+    };
+    let average = last(Newmark::default());
+    let linear = last(Newmark {
+        beta: 1.0 / 6.0,
+        gamma: 0.5,
+    });
+    let damped = last(Newmark::damped(0.8));
+    // three full swings: only damping takes from the velocity at the start
+    assert!(average > 0.98e-3 && linear > 0.98e-3, "{average} {linear}");
+    assert!(damped < 0.5e-3, "{damped}");
+}
+
+#[test]
+fn newmark_parameters_are_checked() {
+    let check = |beta, gamma| Newmark { beta, gamma }.check();
+    assert_eq!(Newmark::default(), Newmark::damped(0.5));
+    assert_eq!(Newmark::default().beta, 0.25);
+    assert!(Newmark::default().is_unconditionally_stable());
+    assert!(Newmark::damped(0.9).is_unconditionally_stable());
+    let linear = Newmark {
+        beta: 1.0 / 6.0,
+        gamma: 0.5,
+    };
+    assert!(linear.check().is_ok() && !linear.is_unconditionally_stable());
+    for (beta, gamma, message) in [
+        (0.0, 0.5, "explicit"),
+        (f64::NAN, 0.5, "beta"),
+        (0.25, 0.4, "oscillations grow"),
+        (0.25, f64::NAN, "gamma"),
+    ] {
+        let error = check(beta, gamma).err().unwrap().to_string();
+        assert!(error.contains(message), "{error}");
+    }
+    // also by the solver
+    let newmark = Newmark {
+        beta: 0.25,
+        gamma: 0.4,
+    };
+    let steps = equal_steps(1e-3, 10);
+    assert!(run_from(DECK, DynamicsMethod::Implicit, steps, newmark, |_| ()).is_err());
+}
+
+/// Released from a stretched state without load, it swings as `u cos(w t)`: the acceleration
+/// at the start has to come from the stretch.
+#[test]
+fn initial_acceleration_is_in_equilibrium() {
+    let (deck, _, omega) = oscillator();
+    let deck = deck.replace("1, 25.", "1, 0.");
+    let period = 2.2 * std::f64::consts::TAU / omega;
+    for method in [DynamicsMethod::Implicit, DynamicsMethod::Explicit] {
+        let start = |data: &mut prisma::GlobalData| {
+            for node in [1, 2, 5, 6] {
+                data.field_mut(names::DISPLACEMENT).unwrap().data[3 * node] = 1e-4;
+            }
+        };
+        let steps = equal_steps(period, 400);
+        let run = run_from(&deck, method, steps, Newmark::default(), start).unwrap();
+        for (step, u, _) in &run.steps {
+            let exact = 1e-4 * (omega * step.time).cos();
+            assert!(
+                (u[3] - exact).abs() < 2e-3 * 1e-4,
+                "{method:?} {}",
+                step.time
+            );
+        }
+    }
+}
+
+/// On this slender mesh the round-off of f32 in the internal force is above the tolerance.
+/// It must not make the solver cut the steps.
+#[test]
+fn round_off_in_f32_rejects_no_steps() {
+    use prisma::elements::{Shape, Solid, SolidPlugin};
+    use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+    let ctx = match GpuContext::new() {
+        Ok(ctx) => ctx,
+        Err(e) => return eprintln!("skipping GPU test: {e}"),
+    };
+    let (coords, conn) = prisma::mesh_gen::box_mesh(Shape::Q4, [40, 4, 0], [10.0, 1.0, 0.0]);
+    let mut data = prisma::GlobalData::new(2, 2, coords).unwrap();
+    let solid = Solid::new(Shape::Q4, prisma::materials::LinearElastic);
+    let name = prisma::ElementKernel::name(&solid).to_string();
+    data.add_block("beam", 4, &conn, &[&name]).unwrap();
+    let mut plugins = prisma::PluginManager::new();
+    plugins.add(SolidPlugin::from(solid)).unwrap();
+    plugins.setup(&mut data).unwrap();
+    data.field_mut("youngs_modulus").unwrap().fill(210e9);
+    data.field_mut("poisson_ratio").unwrap().fill(0.3);
+    data.field_mut("thickness").unwrap().fill(1.0);
+    Dynamics::register_fields(&mut data).unwrap();
+
+    let mut mass = vec![0.0; data.num_dofs()];
+    for e in 0..data.num_elements() {
+        let nodes: Vec<usize> = (data.element_nodes(e).iter())
+            .map(|&n| n as usize)
+            .collect();
+        let x: Vec<[f64; 3]> = (nodes.iter())
+            .map(|&n| [data.coords().get(n, 0), data.coords().get(n, 1), 0.0])
+            .collect();
+        let weights = Shape::Q4.lumped_mass_weights(&x, false).unwrap();
+        for (n, w) in nodes.into_iter().zip(weights) {
+            mass[2 * n] += 7850.0 * w;
+            mass[2 * n + 1] += 7850.0 * w;
+        }
+    }
+    assert!((mass.iter().sum::<f64>() - 2.0 * 7850.0 * 10.0).abs() < 1e-6);
+    let force: Vec<f64> = (mass.iter().enumerate())
+        .map(|(i, m)| if i % 2 == 1 { -9.81 * m } else { 0.0 })
+        .collect();
+    data.field_mut(names::EXTERNAL_FORCE).unwrap().data = force;
+    let clamp: Vec<(usize, f64)> = (0..data.num_nodes())
+        .filter(|&n| data.coords().get(n, 0) < 1e-9)
+        .flat_map(|n| [(2 * n, 0.0), (2 * n + 1, 0.0)])
+        .collect();
+
+    let solve = |gpu: Option<&GpuAssembler>, tol: f64| {
+        let mut data = data.clone();
+        let options = DynamicsOptions {
+            increments: equal_steps(0.2284, 200),
+            newton: NewtonOptions {
+                tol,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut dynamics = Dynamics::new(&mut data, &plugins, &mass, &clamp).unwrap();
+        if let Some(gpu) = gpu {
+            dynamics = dynamics.gpu(gpu);
+        }
+        let stats = dynamics.solve(&options).unwrap();
+        assert_eq!((stats.steps, stats.rejected_steps), (200, 0));
+        data.field(names::DISPLACEMENT).unwrap().data.clone()
+    };
+    let cpu = solve(None, 1e-8);
+    let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, Precision::F32).unwrap();
+    let gpu = solve(Some(&asm), 1e-4);
+    let error: Vec<f64> = cpu.iter().zip(&gpu).map(|(a, b)| a - b).collect();
+    assert!(
+        largest(&error) < 5e-3 * largest(&cpu),
+        "{:e}",
+        largest(&error) / largest(&cpu)
+    );
 }
