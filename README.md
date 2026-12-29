@@ -1030,6 +1030,8 @@ Height y of the crack in mm (the inner corner is at x = y = 250), compared with 
 
 Its largest force is 6.92 kN. The path to the left of about x = 140 mm is uncertain: the two principal stresses ahead of the tip are nearly equal there, so nothing defines a direction, and the crack goes straight on. A comparison with the measured crack is still missing.
 
+**When Newton's method fails.** The panel can snap while the crack passes an element, above all a square of which it cuts off a flat corner. Then there is no equilibrium close by, and the line search, which is on, finds no step that lowers the residual. The load step is repeated with half the size, and the crack may enter the next element already at 95 % of the strength. With the defaults this does not happen; with `5 --shape q4 --step 0.0025` it does, once. The summary counts both.
+
 ### Cracks without tracking in 3-D
 
 `examples/beam_crack.rs` is a notched concrete beam in three-point bending, 2000 × 200 × 50 mm, with T4. No crack path is computed. Each element decides from the state around it whether it cracks, and turns its crack while the opening is small:
