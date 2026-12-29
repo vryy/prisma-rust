@@ -79,7 +79,7 @@ use prisma::*;
 use std::io::Write;
 use std::time::Instant;
 
-#[path = "common/hertz.rs"]
+#[path = "../common/hertz.rs"]
 mod hertz;
 use hertz::{
     Hertz, MAX_PRESS, SIZE, Steps, body, deformed, distance, explain_newton, face, line,

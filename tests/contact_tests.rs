@@ -973,7 +973,7 @@ fn friction_follows_a_sliding_body() {
 
 /// An arm, cut free from a block by a slot, bends until it touches the block: contact of a
 /// body with itself, between two parts of its surface without common nodes. Against the
-/// theory of beams, as in `examples/self_contact.rs`: first the tip touches, then the
+/// theory of beams, as in `examples/contact/overload_stop.rs`: first the tip touches, then the
 /// contact moves towards the load. The flexibility of the root comes from the deflection
 /// before contact.
 #[test]
@@ -1058,4 +1058,27 @@ fn a_body_touches_itself() {
             assert!((centre - place).abs() < 0.3, "{centre} {place}");
         }
     }
+}
+
+/// Surfaces that are too far apart at the start: `new` refuses them, `new_apart` finds them
+/// once they come within reach, and the result is that of `new`.
+#[test]
+fn surfaces_may_start_apart() {
+    let make = || boxes(Shape::Q4, [4, 5], [1.0; 2], [100.0; 2], 1.0, true, |_| ());
+    let mut m = make();
+    let new = |m: &mut Pair, reach| Contact::new(&mut m.data, &m.slave, &m.master, &m.fixed, reach);
+    assert!(new(&mut m, 0.5).is_err());
+    let mut c = Contact::new_apart(&mut m.data, &m.slave, &m.master, &m.fixed, 0.5).unwrap();
+    assert!(c.nodes().is_empty());
+    let mut other = make();
+    let mut near = new(&mut other, 1.5).unwrap();
+    for (push, touches) in [(-0.4, false), (-0.8, false), (-1.1, true)] {
+        let bc = m.push(push);
+        let stats = m.solve(&mut c, &bc).unwrap();
+        other.solve(&mut near, &bc).unwrap();
+        assert_eq!(stats.active > 0, touches, "{push}");
+    }
+    check_conditions(&c, &m.data, 10.0);
+    let (a, b) = (c.force()[1], near.force()[1]);
+    assert!(a.abs() > 1.0 && (a / b - 1.0).abs() < 1e-7, "{a} {b}");
 }

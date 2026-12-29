@@ -87,7 +87,7 @@
 //! * The bodies may slide any distance, but not turn over within one increment. Whether
 //!   their strain may be large depends on their elements.
 //! * One pair of surfaces. Both may belong to the same body if they share no nodes, see the
-//!   example `self_contact`. A surface is not searched for contact with itself.
+//!   examples `self_contact` and `overload_stop`. A surface is not searched for contact with itself.
 //! * Elements with straight edges: `Q4` (plane strain or plane stress), `H8`, `T4`.
 //!   With another `thickness` than 1 the pressure is multiplied by it. Axisymmetric
 //!   elements do not work, as the integrals lack the radius.
@@ -291,6 +291,26 @@ impl<'a> Contact<'a> {
         prescribed: &[(usize, f64)],
         reach: f64,
     ) -> Result<Self> {
+        let contact = Self::new_apart(data, slave, master, prescribed, reach)?;
+        if contact.nodes.is_empty() {
+            return Err(Error::Mesh(format!(
+                "the contact surfaces do not face each other within {reach}"
+            )));
+        }
+        Ok(contact)
+    }
+
+    /// Like [`new`](Self::new), for surfaces that need not face each other within `reach`
+    /// yet, such as the two sides of a strip that will be wound up. They must not come
+    /// closer by more than `reach` within one increment, or they pass each other unseen.
+    /// Not for [`small_sliding`](Self::small_sliding), which never looks again.
+    pub fn new_apart(
+        data: &mut GlobalData,
+        slave: &Surface,
+        master: &Surface,
+        prescribed: &[(usize, f64)],
+        reach: f64,
+    ) -> Result<Self> {
         if data.ndof_per_node != data.dim || !(2..=3).contains(&data.dim) {
             return Err(Error::Mesh(
                 "contact needs the displacements as only dofs, in 2-D or 3-D".into(),
@@ -299,11 +319,6 @@ impl<'a> Contact<'a> {
         let mut fixed = vec![false; data.num_dofs()];
         prescribed.iter().for_each(|&(d, _)| fixed[d] = true);
         let nodes = mortar::interface(data.dim, &data.coords().data, slave, master, &fixed, reach)?;
-        if nodes.is_empty() {
-            return Err(Error::Mesh(format!(
-                "the contact surfaces do not face each other within {reach}"
-            )));
-        }
         data.register_field(FieldSpec::node(PRESSURE, 1))?;
         data.register_field(FieldSpec::node(GAP, 1))?;
         data.register_field(FieldSpec::node(FRICTION, data.dim))?;

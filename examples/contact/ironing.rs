@@ -140,13 +140,13 @@ use prisma::*;
 use std::io::Write;
 use std::time::Instant;
 
-#[path = "common/hertz.rs"]
+#[path = "../common/hertz.rs"]
 mod hertz;
 use hertz::{explain_newton, print_newton};
-#[path = "common/lagrangian.rs"]
+#[path = "../common/lagrangian.rs"]
 mod lagrangian;
 use lagrangian::Strain;
-#[path = "common/material.rs"]
+#[path = "../common/material.rs"]
 mod material;
 use material::Material;
 

@@ -45,7 +45,7 @@
 //! whose length follows from the deflection at a small load *before* the arm touches. The
 //! contact is therefore not fitted to the theory. Both agree within about 1 % after that.
 //!
-//! Run: `cargo run --release --example self_contact [refinement]
+//! Run: `cargo run --release --example overload_stop [refinement]
 //! [--updated-lagrangian | --total-lagrangian | --small-strain] [--friction <mu>]
 //! [--force <N/mm>] [--steps <n>] [--swap] [--out <folder>] [--cpu]`
 //!
@@ -61,9 +61,9 @@
 //! Elements are Q4 with incompatible modes. Assembly and linear solver run on the GPU in f64.
 //! Without a GPU that has f64, or with `--cpu`, the CPU does both.
 //!
-//! In `target/self_contact`:
+//! In `target/overload_stop`:
 //!
-//! * `self_contact_*.vtk`: the body after every step with all fields, a series for ParaView.
+//! * `overload_stop_*.vtk`: the body after every step with all fields, a series for ParaView.
 //!   Warp by `displacement`;
 //! * `forces.csv`: the table at the end.
 
@@ -78,13 +78,13 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::time::Instant;
 
-#[path = "common/hertz.rs"]
+#[path = "../common/hertz.rs"]
 mod hertz;
 use hertz::{explain_newton, print_newton};
-#[path = "common/lagrangian.rs"]
+#[path = "../common/lagrangian.rs"]
 mod lagrangian;
 use lagrangian::Strain;
-#[path = "common/material.rs"]
+#[path = "../common/material.rs"]
 #[allow(dead_code)] // only the elastic one is used
 mod material;
 use material::Material;
@@ -126,7 +126,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         force: 120.0,
         steps: 12,
         swap: false,
-        out: "target/self_contact".into(),
+        out: "target/overload_stop".into(),
         cpu: false,
     };
     let mut args = std::env::args().skip(1);
@@ -322,7 +322,7 @@ fn write_step(
             cpu::run_stage(data, plugins, Stage::PostProcess)?;
         }
     }
-    io::write_vtk(data, dir.join(format!("self_contact_{step:03}.vtk")))
+    io::write_vtk(data, dir.join(format!("overload_stop_{step:03}.vtk")))
         .map_err(|e| Error::Input(e.to_string()))
 }
 
@@ -634,7 +634,7 @@ fn main() -> Result<()> {
         );
     }
     println!("\nResults in {}:", dir.display());
-    println!("  self_contact_*.vtk   the body, a series for ParaView");
+    println!("  overload_stop_*.vtk   the body, a series for ParaView");
     println!("  forces.csv           the table above");
     Ok(())
 }
