@@ -183,7 +183,7 @@ use super::shape::{Shape, gradients, radius};
 use crate::constitutive::{COMMIT_STATE, ConstitutiveLaw, MaterialPoint, material_point_wgsl};
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
-use crate::field::FieldSpec;
+use crate::field::{Field, FieldSpec};
 use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
 use crate::kinematics::{IDENTITY, KinematicPoint, Kinematics, SmallStrain, kinematic_point_wgsl};
 use crate::materials::LinearElastic;
@@ -1742,6 +1742,34 @@ impl Solid {
         (self.points.iter())
             .map(|p| [0, 1, 2].map(|c| if c < dim { at(p, c) } else { 0.0 }))
             .collect()
+    }
+    /// Small strain at the integration points of element `e` for the present `displacement`,
+    /// Voigt with engineering shear. Plane strain or 3-D, not averaged over the element.
+    pub fn small_strains(&self, data: &GlobalData, e: usize) -> Result<Vec<[f64; 6]>> {
+        let dim = self.shape.dim();
+        let displacement = data.field(names::DISPLACEMENT)?;
+        let at = |f: &Field| -> Vec<[f64; 3]> {
+            let nodes = data.element_nodes(e).iter();
+            nodes
+                .map(|&n| [0, 1, 2].map(|c| if c < dim { f.get(n as usize, c) } else { 0.0 }))
+                .collect()
+        };
+        let (x, u) = (at(data.coords()), at(displacement));
+        let mut g = vec![[0.0; 3]; x.len()];
+        let mut strain = |p: &Point| {
+            gradients(dim, &x, &p.dn, &mut g);
+            let h = |i: usize, j: usize| u.iter().zip(&g).map(|(u, g)| u[i] * g[j]).sum::<f64>();
+            let shear = |i, j| h(i, j) + h(j, i);
+            [
+                h(0, 0),
+                h(1, 1),
+                h(2, 2),
+                shear(0, 1),
+                shear(1, 2),
+                shear(0, 2),
+            ]
+        };
+        Ok(self.points.iter().map(&mut strain).collect())
     }
     /// The kernel that commits the history, if there is any.
     fn commit_kernel(&self) -> Option<CommitState> {

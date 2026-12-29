@@ -291,6 +291,32 @@ impl HardeningSoilParameters {
         Ok(())
     }
 
+    /// Place `elems`, made of `element`, on ground that has already moved: the soil has no stress, and
+    /// strains count from the present `displacement`. For fill that is built in layers. Small
+    /// strain, in plane strain or 3-D, and without hourglass control, whose forces would count
+    /// from zero displacement.
+    ///
+    /// Call this as [`set_initial_stress`](Self::set_initial_stress), and after the
+    /// displacement is set.
+    pub fn place(&self, data: &mut GlobalData, element: &Solid, elems: Range<usize>) -> Result<()> {
+        self.set_initial_stress(data, element, elems.clone(), 1.0, |_| [0.0; 6])?;
+        let name = ElementKernel::name(element).to_string();
+        if name.contains("_ax_") || name.contains("_ul_") || name.contains("_tl_") {
+            let e = format!("hardening soil: {name} cannot be placed on ground that has moved");
+            return Err(Error::Mesh(e));
+        }
+        for e in elems {
+            let strains = element.small_strains(data, e)?;
+            for suffix in ["_state", "_state_old"] {
+                let f = data.field_mut(&format!("{name}{suffix}"))?;
+                for (state, strain) in f.entity_mut(e).chunks_mut(PP + 1).zip(&strains) {
+                    state[6..12].copy_from_slice(strain);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Checked constants, with the parameters of the cap.
     fn point(&self) -> Result<Point> {
         let fail = |why: &str| Err(Error::Mesh(format!("hardening soil: {why}: {self:?}")));

@@ -29,6 +29,7 @@ src/
                   LoadPath                           – equilibrium path beyond limit points
   contact/        Contact, Surface                   – contact of non-matching meshes with friction, mortar method
   dynamics/       solid: Dynamics, Newmark           – explicit and implicit solid dynamics with adaptive steps
+                  consolidation: Consolidation       – soil with pore water: implicit Euler with adaptive steps
   cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
   flow.rs         NavierStokes                       – fluid dynamics: time steps, steady flow, boundary conditions, forces
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
@@ -815,11 +816,41 @@ pore_water::interpolate_pressure(&mut data)?;
 * **Time steps** are implicit Euler, first order. `dt = 0` is perfectly undrained. Right after a sudden load, steps shorter than `h²/(6 cv)` make the pressure overshoot at the drained surface.
 * **Solver:** `K` is indefinite. Use GMRES with an incomplete LU and `Criterion::Residual`. Undrained soil at failure is nearly singular and needs the complete factors (`IluPattern::new(.., usize::MAX)`) and `StaticsOptions::residual_tol`, as in the example. SA-AMG is not made for this system.
 * **Results:** `displacement` and `pressure` at the nodes, and for each element `stress` (effective), `pore_pressure` and `water_velocity`.
-* **Not included:** finite strain, unsaturated soil, permeability that changes with the volume, inertia, linear elements, and pore water in input files.
+* **Not included:** finite strain, unsaturated soil, permeability that changes with the volume (`embankment` updates it between the steps), inertia, linear elements, and pore water in input files.
 
 **Consolidation.** `examples/consolidation.rs` loads a clay layer and compares settlement and pressure with Terzaghi's solution at every step. With the default 60 steps the degree of consolidation is within 0.011 and the pressure at the base within 0.017 of the initial one; with 240 steps within 0.002 and 0.003. The VTK files hold the exact solution as `terzaghi_pressure` and `terzaghi_displacement` next to the computed one.
 
 Both examples take the bulk modulus of the water in kPa, `--bulk-modulus`, and the `--porosity` (default 0.4). They write all results to one folder, `output/consolidation` and `output/strip_footing` or that of `--out`: the state after every step as `step_*.vtk`, the state at the end and a CSV table; open `steps.vtk.series` there in ParaView, which has the time of each step.
+
+**Time integration.** `dynamics::Consolidation` does the steps above by itself, with sizes that adapt: it limits the change of the pressure per step, repeats steps that exceed it or do not converge, commits the history, and stops after a time or when the pressure has fallen below a limit. The load can grow over the time.
+
+```rust
+use prisma::dynamics::{Consolidation, ConsolidationOptions, Until};
+let options = ConsolidationOptions {
+    until: Until::Pressure { pressure: 1.0, limit: 1e5 },             // or Until::Time(30.0)
+    first_step: 0.05, min_step: 1e-4, max_step: 1e4, growth: 1.5,
+    pressure_change: 2.0,                                             // at most, in a step
+    statics: StaticsOptions { criterion: Criterion::Residual, ..Default::default() },
+};
+Consolidation::new(&mut data, &plugins, &bc).solve(&options, |step, data| {
+    println!("{} {}", step.time, step.pressure);                      // after each step
+    Ok(())
+})?;
+```
+
+**Embankment.** `examples/embankment.rs` builds a road embankment in two lifts on 3 m of peat and 3 m of clay, after a tutorial of PLAXIS 2D: 2 m in two days, 30 days of consolidation, 2 m more in one day, then consolidation until the excess pressure is below 1 kPa. Peat and clay are Modified Cam Clay with a permeability that falls as they are compressed, sand and fill hardening soil. A new lift is placed without stress on the ground that has settled (`HardeningSoilParameters::place`).
+
+| after | days | settlement in the middle mm | toe outwards mm | largest excess pressure kPa |
+|---|---|---|---|---|
+| first lift | 2 | 396 | 180 | 24.8 |
+| consolidation | 32 | 593 | 258 | 0.0 |
+| second lift | 33 | 783 | 360 | 31.6 |
+| consolidation | 43 | 948 | 432 | 0.7 |
+
+* **The soil data are from memory**, not checked against the tutorial, and its Soft Soil model is replaced by Modified Cam Clay. The results are not compared with PLAXIS.
+* **Accuracy:** the settlement changes by less than 0.2 % with the mesh, Q8 or Q9, and the size of the steps. The toe moves by 429 to 442 mm, but by 390 mm with `q8r`.
+* Compression without movement to the side gives 886 mm in the middle.
+* `scripts/plot/embankment.py` runs it and plots displacement and pressure over time.
 
 **Strip footing.** `--permeability` saturates the ground of `strip_footing`, for both materials, and `--duration` is the time in days in which the footing sinks in. Mohr–Coulomb with `φ = 20°`, `ψ = 0`, 40 mm in one day, 6 cells below half the footing:
 
@@ -1360,6 +1391,7 @@ cargo run --release --example upsetting            # steel cylinder between plat
 cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --inp, --out, --f32, --cpu)
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
 cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (--cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32, --cpu)
+cargo run --release --example embankment           # road embankment built in two lifts on peat and clay, which consolidate (--cells, --first-lift, --wait, --second-lift, --end-pressure, --pressure-change, --constant-permeability, --shape q8, q8r or q9, --out, --f32, --cpu)
 cargo run --release --example triaxial            # triaxial test, undrained or --drained, and oedometer test, against the exact solutions, on Modified Cam Clay (--cells, --triaxial, --oedometer, --undrained, --drained, --path, --permeability, --duration, --stage-duration, --bulk-modulus, --m, --lambda, --kappa, --ocr, --void-ratio, --poisson, --cell-pressure, --strain, --steps, --rough, --pressures, --stage-steps, --shape, --out, --f32, --cpu)
 cargo run --release --example triaxial -- --mohr-coulomb  # the same on Mohr-Coulomb (instead of --m, --lambda, --kappa, --ocr: --friction, --dilatancy, --cohesion, --young)
 cargo run --release --example triaxial -- --hardening-soil  # the same on hardening soil (as Mohr-Coulomb, with --ocr, and instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio)
@@ -1395,7 +1427,7 @@ All arguments of the examples are named and come after `--`, which separates the
 
 | option | examples |
 |---|---|
-| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell` |
+| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `embankment`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell` |
 | `--refinement`, factor on the number of elements in each direction | `hertz_contact`, `frictional_contact`, `ironing`, `self_contact`, `overload_stop` |
 | `--size`, of the elements in mm | `beam_crack`, `l_panel_crack` |
 
@@ -1403,7 +1435,7 @@ A number without an option, which used to give the mesh, is an error that names 
 
 Every example writes its results to `output/<example>` in the current folder, or to the folder given with `--out <folder>`. The one exception to the name is `l_panel_crack --shape q4`, which writes to `output/l_panel_crack_q4`.
 
-Every example takes `--shape`. `t3` is one of its values in all of them but `consolidation` and `triaxial`, where the pore water needs quadratic elements, as also in `strip_footing --permeability`:
+Every example takes `--shape`. `t3` is one of its values in all of them but `consolidation`, `embankment` and `triaxial`, where the pore water needs quadratic elements, as also in `strip_footing --permeability`:
 
 | example | with `t3` |
 |---|---|
@@ -1807,6 +1839,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Hardening soil (`tests/hardening_soil_tests.rs`, `tests/inp_*.rs`) | triaxial test against the hyperbola and the Mohr–Coulomb strength (1e-6), at three cell pressures; oedometer test gives `Eoed` and `K0` (1 %); elastic unloading; yield conditions, plastic volume and tangent for 13,500 random steps from random states; stress continuous; first-order convergence with the increments; K matches finite differences of R; initial stress in equilibrium with the weight; GPU matches CPU including history; the program gives the force of the example for its deck; finite strain: K matches finite differences for strains of tens of percent with rotation, total and updated Lagrangian agree (1e-9), rotation turns the stress exactly, triaxial strength in true stress, same as small strain for small strain |
 | Modified Cam Clay (`tests/modified_cam_clay_tests.rs`) | undrained triaxial test: stress path (1e-9) for increments of any size, strain of first order, strength at the critical state, for four OCR; drained test ends on the critical state line; oedometer with unloading and reloading (1e-9); yield condition, flow rule, hardening and elastic law for 9,000 random steps, tangent against finite differences (1e-8); K matches finite differences of R for six kinds of elements; cylinder with pore water; GPU matches CPU including history (1e-6 in f32, 1e-15 in f64) |
 | Pore water (`tests/pore_water_tests.rs`) | K matches finite differences of R for twelve elements, symmetric with an elastic solid; GPU matches CPU (2e-5 in f32, 1e-12 in f64); a solid gives the same K and R with and without the dof of the pressure; column against Terzaghi (0.007 of the load), first order in time; pressure in a cylinder against the coupled solution, which first rises (Mandel and Cryer); undrained and drained strength in plane strain against the closed form (1e-6); steady and hydrostatic flow; volume of the water that leaves equals the settlement; independent of the units |
+| Consolidation with adaptive steps (`tests/consolidation_tests.rs`) | column against Terzaghi, error of first order in the limit of the pressure; same steps on the GPU (1e-8); stops at the time or pressure asked for; growing load carried by the water if fast and by the soil if slow; hardening soil placed on displaced ground has no stress and then responds as if it had not moved |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
 | Shells in input files (`tests/inp_shell_tests.rs`, `tests/inp_cli_tests.rs`) | `S4` strip under force, moment and weight against beam theory (0.3 %), rolled up to a half circle by an end moment (0.5 %), plastic bending against the closed form (1.5 %); NURBS strip against beam theory and the elastica (0.2 %), same K as the element used directly for degrees 2 to 4; symmetry with `S4` and with `*EQUATION`; errors; decks written and read again are the same. Not compared with Abaqus |
