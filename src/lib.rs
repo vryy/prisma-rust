@@ -33,6 +33,8 @@
 //! * **NURBS** ([`nurbs`]): smooth surfaces for Kirchhoff-Love shells.
 //! * **Nonlocal softening** ([`elements::implicit_gradient`]): gradient-enhanced materials, such as
 //!   [`materials::Gtn::nonlocal`], whose fracture does not depend on the mesh.
+//! * **Interfaces** ([`elements::interface`]): elements without thickness between solids, with any
+//!   [`InterfaceLaw`], such as [`materials::MasonryJoint`] for the detailed micro-model of masonry.
 //! * **Pore water** ([`elements::pore_water`]): consolidation of saturated soil, coupled
 //!   to a solid element with any material.
 //! * **Phase field** ([`cahn_hilliard`]): the Cahn-Hilliard equation.
@@ -73,6 +75,7 @@ pub mod field;
 pub mod flow;
 pub mod gpu;
 pub mod ilu;
+pub mod interface;
 pub mod io;
 pub mod kernel;
 pub mod kinematics;
@@ -94,6 +97,7 @@ pub mod elements {
     pub mod embedded_crack;
     pub mod flow;
     pub mod implicit_gradient;
+    pub mod interface;
     pub mod pore_water;
     pub mod shape;
     pub mod shell;
@@ -101,6 +105,7 @@ pub mod elements {
     pub use cahn_hilliard::{CahnHilliard, CahnHilliardPlugin};
     pub use embedded_crack::{EmbeddedCrack, EmbeddedCrackPlugin};
     pub use flow::{Flow, FlowPlugin};
+    pub use interface::{Interface, InterfacePlugin, InterfaceShape};
     pub use pore_water::{PoreWater, PoreWaterParameters, PoreWaterPlugin};
     pub use shape::Shape;
     pub use shell::{KirchhoffLove, KirchhoffLovePlugin, Shell, ShellPlugin};
@@ -115,6 +120,7 @@ pub mod materials {
     pub mod hardening_soil;
     pub mod linear_elastic;
     mod log_strain;
+    pub mod masonry_joint;
     pub mod modified_cam_clay;
     pub mod mohr_coulomb;
     pub mod neo_hookean;
@@ -126,6 +132,7 @@ pub mod materials {
     pub use gurson::{Gtn, GtnParameters};
     pub use hardening_soil::{FiniteHardeningSoil, HardeningSoil, HardeningSoilParameters};
     pub use linear_elastic::LinearElastic;
+    pub use masonry_joint::{MasonryJoint, MasonryJointParameters};
     pub use modified_cam_clay::{ModifiedCamClay, ModifiedCamClayParameters};
     pub use mohr_coulomb::{FiniteMohrCoulomb, MohrCoulomb, MohrCoulombParameters};
     pub use neo_hookean::NeoHookean;
@@ -151,6 +158,7 @@ pub use dynamics::{
 };
 pub use error::{Error, Result};
 pub use field::{Field, FieldId, FieldSpec, Location};
+pub use interface::{CpuInterfaceLaw, InterfaceLaw, InterfacePoint};
 pub use kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
 pub use kinematics::{
     CpuKinematics, KinematicPoint, KinematicTerms, Kinematics, SmallStrain, StrainMeasure,

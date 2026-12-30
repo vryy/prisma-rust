@@ -172,11 +172,30 @@ pub struct BlockIlu<'a> {
     work: Vec<f64>,
 }
 
-/// `a -= b c`
+/// `a -= b c`. The usual sizes are unrolled, which is several times faster.
 fn sub_mul(n: usize, a: &mut [f64], b: &[f64], c: &[f64]) {
+    match n {
+        2 => return sub_mul_fixed::<2>(a, b, c),
+        3 => return sub_mul_fixed::<3>(a, b, c),
+        4 => return sub_mul_fixed::<4>(a, b, c),
+        _ => (),
+    }
     for (a, b) in a.chunks_exact_mut(n).zip(b.chunks_exact(n)) {
         for (b, c) in b.iter().zip(c.chunks_exact(n)) {
             a.iter_mut().zip(c).for_each(|(a, c)| *a -= b * c);
+        }
+    }
+}
+
+/// The same with the same round-off.
+#[inline(always)]
+fn sub_mul_fixed<const N: usize>(a: &mut [f64], b: &[f64], c: &[f64]) {
+    let (a, b, c) = (&mut a[..N * N], &b[..N * N], &c[..N * N]);
+    for i in 0..N {
+        for k in 0..N {
+            for j in 0..N {
+                a[N * i + j] -= b[N * i + k] * c[N * k + j];
+            }
         }
     }
 }

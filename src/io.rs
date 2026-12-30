@@ -58,6 +58,8 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
             (2, 3) => 5,          // triangle
             (2, 8) => 23,         // quadratic quad
             (2, 9) => 28,         // biquadratic quad
+            (2, 6) => 30,         // quadratic-linear quad, an interface
+            (3, 6) => 13,         // wedge, an interface
             (3, 10) => 24,        // quadratic tetra
             (3, 20) => 25,        // quadratic hexahedron
             (3, 27) => 29,        // triquadratic hexahedron
