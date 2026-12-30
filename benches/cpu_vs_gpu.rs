@@ -40,8 +40,11 @@ Options:
   --quick           small meshes only, one to two minutes
   --large           adds a mesh of 256,000 Hex8 (4.3 GiB of memory without GPU)
   --mem 6gb         run only one mesh, the largest whose GPU memory stays below
-                    this (gb, mb: powers of 1000; gib, mib: powers of 1024);
-                    the host needs about 2.5 times as much
+                    this (gb, mb: powers of 1000; gib, mib: powers of 1024)
+  --check           only tell whether the memory of the host is enough, by the
+                    exit code, too: 0 if it is, 1 if not
+  --ignore-host-memory
+                    run even if the memory of the host does not seem enough
   --threads 1,4,8   CPU thread counts (default: 1 and all)
   --reps N          timed runs per entry (default: 3 to 50, for about 1 s)
   --cpu-only        do not use a GPU
@@ -57,6 +60,8 @@ struct Options {
     quick: bool,
     large: bool,
     mem: Option<u64>,
+    check: bool,
+    ignore_host_memory: bool,
     threads: Vec<usize>,
     reps: Option<usize>,
     cpu_only: bool,
@@ -71,6 +76,8 @@ impl Options {
             quick: false,
             large: false,
             mem: None,
+            check: false,
+            ignore_host_memory: false,
             threads: vec![1, all],
             reps: None,
             cpu_only: false,
@@ -92,6 +99,8 @@ impl Options {
                 "--bench" => {} // passed by cargo
                 "--quick" => o.quick = true,
                 "--large" => o.large = true,
+                "--check" => o.check = true,
+                "--ignore-host-memory" => o.ignore_host_memory = true,
                 "--cpu-only" => o.cpu_only = true,
                 "--mem" => o.mem = Some(parse_bytes(&value()?)?),
                 "--threads" => {
@@ -231,12 +240,15 @@ impl Model {
 
 // ---- choosing a mesh for --mem ----
 
-/// Device memory in bytes that a group needs on one mesh.
-struct DeviceMemory {
-    /// All buffers that exist at the same time, with those for the upload.
-    peak: u64,
-    /// The largest single buffer.
+/// Memory in bytes that a group needs on one mesh, and whether its indices fit.
+#[derive(Clone, Copy, Default)]
+struct Need {
+    /// All buffers that exist on the device at the same time.
+    device: u64,
+    /// The largest array that must be in a single buffer.
     largest: u64,
+    /// The longest array; the device has 32-bit indices.
+    entries: u64,
 }
 
 /// Upper bound of the device memory for a beam of `cells` Hex8, without
@@ -244,61 +256,102 @@ struct DeviceMemory {
 ///
 /// The assembler and K are exact. The size of the AMG hierarchy is only known
 /// after its setup; the bounds hold for 4n x n x n cells with n = 2 to 44.
-fn device_memory(small: &GlobalData, cells: [usize; 3], group: &str, p: Precision) -> DeviceMemory {
+fn device_memory(small: &GlobalData, cells: [usize; 3], group: &str, p: Precision) -> Need {
     let real = match p {
         Precision::F32 => 4,
         Precision::F64 => 8,
     };
-    let [x, y, z] = cells.map(|n| n as u64);
-    let elements = x * y * z;
-    let nodes = (x + 1) * (y + 1) * (z + 1);
-    let dofs = 3 * nodes;
-    // a node is coupled with itself and its neighbours: 3 per direction, 2 at the ends
-    let nnz = 9 * (3 * x + 1) * (3 * y + 1) * (3 * z + 1);
+    let (elements, dofs, nnz) = beam_size(cells);
 
     // GpuAssembler: elem_ptr, connectivity, color list and map_ptr in one buffer
     let index = 4 * (11 * elements + 2);
-    let map = 4 * 24 * 24 * elements;
+    let map = 24 * 24 * elements;
     let fields = small.fields.iter().map(|(_, f)| {
         let entities = match f.spec.location {
-            Location::Node => nodes,
+            Location::Node => dofs / 3,
             Location::Element => elements,
             Location::Global => 1,
         };
         real * entities * f.spec.ncomp as u64
     });
     let fields = fields.sum::<u64>();
-    let assembler = index + map + fields + real * (nnz + dofs);
-    // wgpu fills a buffer through a second one, which is in the memory of the
-    // GPU, too, if the CPU can access all of it (Resizable BAR, integrated GPUs)
-    let assembler_upload = index + map + fields;
+    let assembler = index + 4 * map + fields + real * (nnz + dofs);
 
     // GpuPcg: K and the AMG hierarchy, whose coarsest level is a dense inverse
     let entries = nnz + nnz * 95 / 100;
     let coarse = AmgOptions::default().max_coarse as u64;
-    let solver_index = 4 * (entries + dofs + 1);
-    let solver_values = real * (entries + coarse * coarse);
+    let values = entries + coarse * coarse;
     let vectors = real * (dofs * 17 / 2 + 2 * coarse);
-    let solver_upload = solver_index + solver_values;
-    let solver = solver_upload + vectors;
+    let solver = 4 * (entries + dofs + 1) + real * values + vectors;
 
+    // K is downloaded buffer by buffer, each at most 2 GiB
+    let download = (real * nnz).min(1 << 31);
+    // wgpu fills buffers through others, which can be in GPU memory, too: at most
+    // 64 MiB for the assembler, the same for the solver, and its vectors b and x
+    let upload = |bytes: u64| bytes.min(64 << 20);
+    let assembler_upload = upload(index + 4 * map + fields);
+    let solver_upload = upload(solver - vectors) + 2 * real * dofs;
     let small_buffers = 1 << 20; // dispatch tables, scalars, 512 KiB of wgpu itself
-    let of_assembler = map.max(fields).max(real * nnz);
-    let of_solver = solver_index.max(solver_values);
-    let (peak, largest) = match group {
-        "solver" => (solver + solver_upload, of_solver),
+
+    let whole = index.max(fields);
+    let (device, largest, entries) = match group {
+        "solver" => (solver + solver_upload, vectors, values),
         "analysis" => (
-            assembler + (solver + solver_upload).max(assembler_upload),
-            of_assembler.max(of_solver),
+            assembler + assembler_upload + (solver + solver_upload).max(download),
+            whole.max(vectors),
+            map.max(values),
         ),
         // K is downloaded for the comparison
-        "assembly" => (assembler + assembler_upload.max(real * nnz), of_assembler),
-        _ => (assembler + assembler_upload, of_assembler),
+        "assembly" => (assembler + assembler_upload.max(download), whole, map),
+        _ => (assembler + assembler_upload, whole, map),
     };
-    DeviceMemory {
-        peak: peak + small_buffers,
+    Need {
+        device: device + small_buffers,
         largest,
+        entries,
     }
+}
+
+/// Host memory in bytes that a group needs for a beam of Hex8. Measured per
+/// element on up to 144,000 Hex8, and rounded up.
+fn host_memory(cells: [usize; 3], group: &str, with_gpu: bool) -> u64 {
+    let per_element = match (group, with_gpu) {
+        ("assembly" | "stress", false) => 13_000,
+        ("assembly" | "stress", true) => 18_000,
+        ("solver", false) => 16_000,
+        ("solver", true) => 24_000,
+        (_, false) => 25_000,
+        (_, true) => 33_000,
+    };
+    let program = if with_gpu { 256 << 20 } else { 16 << 20 };
+    beam_size(cells).0 * per_element + program
+}
+
+/// Print whether the host has enough memory for `cells`. `None` if the system
+/// does not tell how much is available.
+fn check_host_memory(cells: [usize; 3], groups: &[String], with_gpu: bool) -> Option<bool> {
+    let need = groups.iter().map(|g| host_memory(cells, g, with_gpu));
+    let need = need.max().unwrap_or(0) as usize;
+    let enough = memory::host_has(need);
+    let available = memory::available_host().map_or("an unknown amount".into(), memory::fmt_bytes);
+    println!(
+        "Host memory: needs about {}, {available} available: {}",
+        memory::fmt_bytes(need),
+        match enough {
+            Some(true) => "enough",
+            Some(false) => "NOT ENOUGH",
+            None => "cannot tell",
+        }
+    );
+    enough
+}
+
+/// Elements, dofs and nonzeros of K of a beam of Hex8.
+fn beam_size(cells: [usize; 3]) -> (u64, u64, u64) {
+    let [x, y, z] = cells.map(|n| n as u64);
+    // a node is coupled with itself and its neighbours: 3 per direction, 2 at the ends
+    let nnz = 9 * (3 * x + 1) * (3 * y + 1) * (3 * z + 1);
+    (x * y * z, 3 * (x + 1) * (y + 1) * (z + 1), nnz)
 }
 
 /// The largest beam that all chosen groups can run in `budget` bytes of device
@@ -320,24 +373,28 @@ fn mesh_for_memory(
         let all = groups
             .iter()
             .map(|g| device_memory(&small, cells(n), g, precision));
-        all.fold((0, 0), |(p, l), m| (m.peak.max(p), m.largest.max(l)))
+        all.fold(Need::default(), |a, b| Need {
+            device: a.device.max(b.device),
+            largest: a.largest.max(b.largest),
+            entries: a.entries.max(b.entries),
+        })
     };
     let limit = ctx.map_or(u64::MAX, |ctx| {
         let l = ctx.device.limits();
         l.max_storage_buffer_binding_size.min(l.max_buffer_size)
     });
+    let allowed = |n: Need| n.largest <= limit && n.entries <= u32::MAX as u64;
     let size = |b: u64| memory::fmt_bytes(b as usize);
 
     const MIN: usize = 2;
-    let (peak, largest) = need(MIN);
-    if peak > budget || largest > limit {
+    if need(MIN).device > budget || !allowed(need(MIN)) {
         return Err(Error::Input(format!(
             "--mem: the smallest mesh needs {} of GPU memory",
-            size(peak)
+            size(need(MIN).device)
         )));
     }
     let mut n = MIN;
-    while need(n + 1).0 <= budget && need(n + 1).1 <= limit {
+    while need(n + 1).device <= budget && allowed(need(n + 1)) {
         n += 1;
     }
     let c = cells(n);
@@ -346,16 +403,20 @@ fn mesh_for_memory(
         c[0],
         c[1],
         c[2],
-        size(need(n).0),
+        size(need(n).device),
         size(budget)
     );
-    if need(n + 1).0 <= budget {
-        println!(
-            "      NOTE: more would fit, but the device allows only {} per buffer, and the next \
-             mesh needs {}.",
-            size(limit),
-            size(need(n + 1).1)
-        );
+    let next = need(n + 1);
+    if next.device <= budget {
+        let why = match next.largest > limit {
+            true => format!(
+                "the device allows only {} per buffer, and the next mesh needs {}",
+                size(limit),
+                size(next.largest)
+            ),
+            false => "the next mesh has more entries than 32-bit indices can count".into(),
+        };
+        println!("      NOTE: more would fit, but {why}.");
     }
     Ok(c)
 }
@@ -774,6 +835,19 @@ fn run(opt: Options) -> Result<bool> {
         // f64 needs more, so it decides; without a GPU, take the mesh of one with f64
         let p = b.precisions.last().copied().unwrap_or(Precision::F64);
         sizes = vec![mesh_for_memory(budget, &b.opt.groups, p, b.gpu.as_ref())?];
+    }
+    if let Some(&largest) = sizes.last() {
+        let enough = check_host_memory(largest, &b.opt.groups, b.gpu.is_some());
+        if b.opt.check {
+            return Ok(enough != Some(false));
+        }
+        if enough == Some(false) && !b.opt.ignore_host_memory {
+            return Err(Error::Input(
+                "not enough host memory; choose a smaller --mem, fewer groups or --quick, or run \
+                 anyway with --ignore-host-memory"
+                    .into(),
+            ));
+        }
     }
     for group in GROUPS {
         if !b.opt.groups.iter().any(|g| g == group) {

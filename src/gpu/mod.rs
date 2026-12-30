@@ -9,6 +9,7 @@
 pub mod codegen;
 pub mod gmres;
 pub mod solver;
+mod split;
 
 pub use gmres::{GmresStats, GpuGmres};
 pub use solver::{GpuCgStats, GpuMinres, GpuPcg, GpuPreconditioner, GpuSolveStats};
@@ -21,6 +22,7 @@ use crate::memory::{MemSpace, MemoryReport};
 use crate::plugin::PluginManager;
 use crate::sparsity::{CsrMatrix, CsrPattern};
 use codegen::{FieldArenaLayout, IndexArenaLayout, WORKGROUP_SIZE};
+use split::{Split, SplitBuffer, Uploader, check_buffer_count, max_binding};
 use wgpu::util::DeviceExt;
 
 /// Device floating-point type used for fields, `K` and `R`.
@@ -76,7 +78,17 @@ impl GpuContext {
         pollster::block_on(Self::new_async())
     }
 
+    /// As [`new`](Self::new), but as if the device could bind at most `bytes` of
+    /// a buffer, like one with a lower limit. Larger arrays are split.
+    pub fn with_max_binding(bytes: u64) -> Result<Self> {
+        pollster::block_on(Self::create(bytes))
+    }
+
     pub async fn new_async() -> Result<Self> {
+        Self::create(u64::MAX).await
+    }
+
+    async fn create(max_binding: u64) -> Result<Self> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = instance
@@ -86,10 +98,13 @@ impl GpuContext {
             })
             .await
             .map_err(|e| Error::Gpu(format!("no GPU adapter: {e}")))?;
+        let mut limits = adapter.limits(); // big meshes need large storage buffers
+        limits.max_storage_buffer_binding_size =
+            limits.max_storage_buffer_binding_size.min(max_binding);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("prisma"),
-                required_limits: adapter.limits(), // big meshes need large storage buffers
+                required_limits: limits,
                 required_features: adapter.features() & wgpu::Features::SHADER_F64,
                 ..Default::default()
             })
@@ -171,7 +186,7 @@ pub struct GpuAssembler<'c> {
     fields: FieldArenaLayout,
     num_dofs: usize,
     field_buf: wgpu::Buffer,
-    k_buf: wgpu::Buffer,
+    k_buf: SplitBuffer,
     r_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     pipelines: Vec<wgpu::ComputePipeline>,
@@ -210,9 +225,7 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
 /// Error if a storage buffer of `bytes` would exceed the device's binding or
 /// buffer-size limit.
 pub(crate) fn check_storage_binding(limits: &wgpu::Limits, what: &str, bytes: usize) -> Result<()> {
-    let max = limits
-        .max_storage_buffer_binding_size
-        .min(limits.max_buffer_size);
+    let max = max_binding(limits);
     if bytes as u64 > max {
         return Err(Error::Gpu(format!(
             "{what} needs {bytes} bytes, above this device's storage buffer limit of {max} bytes; \
@@ -252,6 +265,14 @@ impl<'c> GpuAssembler<'c> {
             )));
         }
         let dev = &ctx.device;
+        let block = |e| (data.element_nodes(e).len() * data.ndof_per_node).pow(2);
+        let entries: usize = (0..data.num_elements()).map(block).sum();
+        if entries > u32::MAX as usize {
+            return Err(Error::Gpu(format!(
+                "the scatter map has {entries} entries, above the storage buffer limit of u32 \
+                 indices; use a smaller mesh or split it across several assemblers"
+            )));
+        }
         let pattern = CsrPattern::from_mesh(data);
         let (map_ptr, scatter) = pattern.scatter_map(data);
         let colors = ColorPlan::build(data);
@@ -275,50 +296,45 @@ impl<'c> GpuAssembler<'c> {
         };
 
         let fields = FieldArenaLayout::new(data);
-        let prelude = codegen::prelude(data, &fields, &idx, precision)?;
+        let limits = dev.limits();
+        let map_split = Split::new(&limits, scatter.len(), 4);
+        let k_split = Split::new(&limits, pattern.nnz(), precision.bytes());
+        let prelude = codegen::prelude(data, &fields, &idx, &map_split, &k_split, precision)?;
 
         // Mobile GPUs often allow only ~128 MiB per storage binding; fail with a
         // clear error instead of a wgpu validation panic.
         let field_bytes = Self::pack_fields(data, precision);
-        let limits = dev.limits();
         check_storage_binding(&limits, "index arena", index.len() * 4)?;
-        check_storage_binding(&limits, "scatter map", scatter.len() * 4)?;
         check_storage_binding(&limits, "field arena", field_bytes.len())?;
-        check_storage_binding(
-            &limits,
-            "stiffness values",
-            pattern.nnz() * precision.bytes(),
-        )?;
         check_storage_binding(&limits, "residual", data.num_dofs() * precision.bytes())?;
+        let buffers = 3 + map_split.parts() + k_split.parts();
+        check_buffer_count(&limits, "the assembler", buffers)?;
 
         let usage_rw = wgpu::BufferUsages::STORAGE
             | wgpu::BufferUsages::COPY_DST
             | wgpu::BufferUsages::COPY_SRC;
-        let index_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("index_arena"),
-            contents: &bytes_or_pad(&index),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let map_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("scatter_map"),
-            contents: &bytes_or_pad(&scatter),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let field_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("field_arena"),
-            contents: &field_bytes,
-            usage: usage_rw,
-        });
-        let mk = |label, n: usize| {
+        let mk = |label, bytes: usize| {
             dev.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: (n.max(1) * precision.bytes()) as u64,
+                size: bytes.max(precision.bytes()) as u64,
                 usage: usage_rw,
                 mapped_at_creation: false,
             })
         };
-        let k_buf = mk("k_values", pattern.nnz());
-        let r_buf = mk("residual", data.num_dofs());
+        let index_buf = mk("index_arena", index.len() * 4);
+        let map_buf = SplitBuffer::new(ctx, "scatter_map", map_split);
+        let field_buf = mk("field_arena", field_bytes.len());
+        let k_buf = SplitBuffer::new(ctx, "k_values", k_split);
+        let r_buf = mk("residual", data.num_dofs() * precision.bytes());
+        let mut up = Uploader::new(ctx);
+        up.write(&index_buf, index.len(), 4, |r| {
+            bytemuck::cast_slice(&index[r]).to_vec()
+        });
+        map_buf.upload(&mut up, |r| bytemuck::cast_slice(&scatter[r]).to_vec());
+        up.write(&field_buf, field_bytes.len() / 4, 4, |r| {
+            field_bytes[4 * r.start..4 * r.end].to_vec()
+        });
+        drop((index, scatter, field_bytes));
 
         // ---- dispatch table (one uniform slot per dispatch, dynamic offsets) ----
         let align = ctx
@@ -388,61 +404,69 @@ impl<'c> GpuAssembler<'c> {
         });
 
         // ---- layout, bind group, pipelines ----
+        let mut layout_entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(
+                        std::mem::size_of::<DispatchInfo>() as u64
+                    ),
+                },
+                count: None,
+            },
+            storage_entry(1, true),
+            storage_entry(3, false),
+            storage_entry(5, false),
+        ];
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<DispatchInfo>() as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: index_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: field_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: r_buf.as_entire_binding(),
+            },
+        ];
+        let further = codegen::FURTHER_BINDINGS;
+        map_buf.bind(
+            codegen::MAP_BINDING,
+            further,
+            false,
+            &mut layout_entries,
+            &mut entries,
+        );
+        let further = codegen::further_k(&map_split);
+        k_buf.bind(
+            codegen::K_BINDING,
+            further,
+            true,
+            &mut layout_entries,
+            &mut entries,
+        );
         let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("prisma"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<DispatchInfo>() as u64,
-                        ),
-                    },
-                    count: None,
-                },
-                storage_entry(1, true),
-                storage_entry(2, true),
-                storage_entry(3, false),
-                storage_entry(4, false),
-                storage_entry(5, false),
-            ],
+            entries: &layout_entries,
         });
         let bind_group = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("prisma"),
             layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &uniform_buf,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<DispatchInfo>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: index_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: map_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: field_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: k_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: r_buf.as_entire_binding(),
-                },
-            ],
+            entries: &entries,
         });
         let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("prisma"),
@@ -574,7 +598,9 @@ impl<'c> GpuAssembler<'c> {
     fn run(&self, init_residual: bool, stage: Stage) {
         let mut enc = self.ctx.device.create_command_encoder(&Default::default());
         if init_residual {
-            enc.clear_buffer(&self.k_buf, 0, None);
+            for part in &self.k_buf.parts {
+                enc.clear_buffer(part, 0, None);
+            }
         }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -682,7 +708,7 @@ impl<'c> GpuAssembler<'c> {
             s.uniform as usize,
             format!("uniform: {} dispatches", self.cmds.len() + 1),
         );
-        let staging = (s.k.max(s.r).max(s.field)) as usize;
+        let staging = (self.k_buf.largest().max(s.r).max(s.field)) as usize;
         m.add(
             "readback staging",
             MemSpace::Device,
@@ -711,14 +737,13 @@ impl<'c> GpuAssembler<'c> {
 
     /// Download the global stiffness matrix (CSR, f64 on host).
     pub fn download_stiffness(&self) -> Result<CsrMatrix> {
-        let raw = self.ctx.read_buffer(
-            &self.k_buf,
-            0,
-            (self.pattern.nnz() * self.precision.bytes()) as u64,
-        )?;
+        let mut values = Vec::with_capacity(self.pattern.nnz());
+        self.k_buf.download(self.ctx, |raw| {
+            values.extend(self.precision.decode(raw));
+        })?;
         Ok(CsrMatrix {
             pattern: self.pattern.clone(),
-            values: self.precision.decode(&raw),
+            values,
         })
     }
 
@@ -732,9 +757,18 @@ impl<'c> GpuAssembler<'c> {
         Ok(self.precision.decode(&raw))
     }
 
-    /// Raw device buffers, for chaining a GPU linear solver without a round trip.
-    pub fn device_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) {
-        (&self.k_buf, &self.r_buf, &self.field_buf)
+    /// Raw device buffers of `K`, `R` and the fields, for chaining a GPU linear
+    /// solver without a round trip. Error if `K` is above the device's limit for
+    /// one buffer and therefore split into several.
+    pub fn device_buffers(&self) -> Result<(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer)> {
+        let [k] = &self.k_buf.parts[..] else {
+            return Err(Error::Gpu(format!(
+                "K needs {} bytes, above this device's storage buffer limit, and this solver \
+                 needs it in one buffer; use a smaller mesh",
+                self.k_buf.size()
+            )));
+        };
+        Ok((k, &self.r_buf, &self.field_buf))
     }
 }
 

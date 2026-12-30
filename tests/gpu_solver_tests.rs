@@ -1,7 +1,7 @@
 //! GPU PCG and MINRES (Jacobi and SA-AMG preconditioning) against the host solver.
 #![allow(clippy::needless_range_loop)]
 use prisma::amg::{Amg, AmgOptions, Smoother};
-use prisma::gpu::{GpuContext, GpuMinres, GpuPcg, GpuPreconditioner, Precision};
+use prisma::gpu::{GpuAssembler, GpuContext, GpuMinres, GpuPcg, GpuPreconditioner, Precision};
 use prisma::*;
 
 fn gpu() -> Option<GpuContext> {
@@ -282,4 +282,42 @@ fn gpu_single_level_and_bad_input() {
     .unwrap();
     assert!(GpuPcg::new(&ctx, &k, GpuPreconditioner::Amg(&sgs), Precision::F32).is_err());
     assert!(g.solve_device(&rhs[1..], &mut u, 1e-6, 10).is_err());
+}
+
+/// Arrays above the limit of the device for one buffer are split into several.
+/// With a limit of 64 KiB, all large ones are, and nothing else changes.
+#[test]
+fn split_buffers_change_nothing() {
+    let Some(ctx) = gpu() else { return };
+    let small = GpuContext::with_max_binding(64 << 10).unwrap();
+    let (data, k, rhs) = system(12, 3, 3);
+    assert!(k.values.len() * 4 > 2 * (64 << 10));
+    let mut plugins = PluginManager::new();
+    plugins.add(elements::ElasticityPlugin).unwrap();
+    let mut precisions = vec![Precision::F32];
+    if ctx.supports_f64() {
+        precisions.push(Precision::F64);
+    }
+    for p in precisions {
+        let assemble = |ctx| {
+            let asm = GpuAssembler::with_precision(ctx, &data, &plugins, p).unwrap();
+            asm.assemble();
+            asm.assemble(); // K is cleared in all buffers
+            let k = asm.download_stiffness().unwrap();
+            (k.values, asm.device_buffers().is_ok())
+        };
+        let (whole, split) = (assemble(&ctx), assemble(&small));
+        assert_eq!(whole.0, split.0, "K in {p:?}");
+        assert_eq!((whole.1, split.1), (true, false));
+
+        let amg = Amg::for_model(&k, &data, &AmgOptions::default()).unwrap();
+        let solve = |ctx| {
+            let pcg = GpuPcg::new(ctx, &k, GpuPreconditioner::Amg(&amg), p).unwrap();
+            let mut u = vec![0.0; rhs.len()];
+            let stats = pcg.solve(&k, &rhs, &mut u, 1e-8, 1000).unwrap();
+            assert!(stats.converged);
+            (u, stats.iterations)
+        };
+        assert!(solve(&ctx) == solve(&small), "solution in {p:?}");
+    }
 }

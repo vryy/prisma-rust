@@ -9,11 +9,17 @@
 //! @group(0) @binding(3) storage, rw      field_arena    real: every registered field, back to back
 //! @group(0) @binding(4) storage, rw      k_values       real: CSR values of global K
 //! @group(0) @binding(5) storage, rw      residual       real: global R
+//! @group(0) @binding(6..)                further buffers of scatter_map, then of k_values
 //! ```
+//!
+//! `scatter_map` and `k_values` are split into several buffers if they exceed the
+//! device's limit for one, so kernels use them through `add_k` or
+//! `scatter_map_at(i)`, `k_values_at(i)` and `k_values_add(i, v)`.
 //!
 //! Because all fields live in one arena, plugins can add any number of fields
 //! without hitting per-stage binding limits; each gets generated accessors.
 
+use super::split::Split;
 use crate::data::GlobalData;
 use crate::error::{Error, Result};
 use std::fmt::Write;
@@ -75,12 +81,24 @@ fn u32_const(name: &str, v: usize) -> Result<String> {
     Ok(format!("const {name}: u32 = {v}u;\n"))
 }
 
+pub(crate) const MAP_BINDING: u32 = 2;
+pub(crate) const K_BINDING: u32 = 4;
+/// Bindings from here on are for arrays split into several buffers.
+pub(crate) const FURTHER_BINDINGS: u32 = 6;
+
+/// Binding of the second buffer of `K`, after those of the scatter map.
+pub(crate) fn further_k(map: &Split) -> u32 {
+    FURTHER_BINDINGS + map.parts() as u32 - 1
+}
+
 /// Common prelude: bindings, mesh constants, connectivity helpers, assembly
 /// helpers and one accessor pair per field.
-pub fn prelude(
+pub(crate) fn prelude(
     data: &GlobalData,
     fields: &FieldArenaLayout,
     idx: &IndexArenaLayout,
+    map: &Split,
+    k: &Split,
     precision: super::Precision,
 ) -> Result<String> {
     let mut s = String::new();
@@ -101,13 +119,14 @@ pub fn prelude(
         r#"struct DispatchInfo { first: u32, count: u32, threads_x: u32, _pad: u32 };
 @group(0) @binding(0) var<uniform> dispatch_info: DispatchInfo;
 @group(0) @binding(1) var<storage, read> index_arena: array<u32>;
-@group(0) @binding(2) var<storage, read> scatter_map: array<u32>;
 @group(0) @binding(3) var<storage, read_write> field_arena: array<real>;
-@group(0) @binding(4) var<storage, read_write> k_values: array<real>;
 @group(0) @binding(5) var<storage, read_write> residual: array<real>;
 
 "#,
     );
+    s += &map.wgsl("scatter_map", "u32", MAP_BINDING, FURTHER_BINDINGS, false);
+    s += &k.wgsl("k_values", "real", K_BINDING, further_k(map), true);
+    s += "\n";
     s += &u32_const("DIM", data.dim)?;
     s += &u32_const("NDOF_PER_NODE", data.ndof_per_node)?;
     s += &u32_const("NUM_NODES", data.num_nodes())?;
@@ -133,8 +152,8 @@ fn add_r(e: u32, i: u32, v: real) {
 // K[global(i), global(j)] += v
 fn add_k(e: u32, i: u32, j: u32, v: real) {
     let nd = nodes_per_elem(e) * NDOF_PER_NODE;
-    let slot = scatter_map[index_arena[MAP_PTR_OFS + e] + i * nd + j];
-    k_values[slot] += v;
+    let slot = scatter_map_at(index_arena[MAP_PTR_OFS + e] + i * nd + j);
+    k_values_add(slot, v);
 }
 
 // ---- field accessors ----

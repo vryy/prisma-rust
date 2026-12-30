@@ -207,7 +207,7 @@ impl<'a> Problem<'a> {
                 let plan = SchwarzPlan::new(&k, data.dim);
                 linear.hierarchy = plan.report();
                 let assembler = GpuAssembler::with_precision(ctx, &data, plugins, precision)?;
-                let matrix = Some(assembler.device_buffers().0);
+                let matrix = Some(assembler.device_buffers()?.0);
                 let solver = GpuGmres::new(ctx, &k.pattern, &plan, matrix, precision)?;
                 Some(Device {
                     assembler,

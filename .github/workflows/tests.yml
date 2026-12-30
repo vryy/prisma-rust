@@ -50,7 +50,9 @@ jobs:
       - name: Benchmarks (results only, times on lavapipe mean nothing)
         run: cargo bench -- --quick --reps 1
       - name: Benchmark for a given GPU memory (fails if it uses more)
-        run: cargo bench -- --mem=100mb --reps 1
+        run: |
+          cargo bench -- --mem=100mb --check
+          cargo bench -- --mem=100mb --reps 1
       - name: Install the program and run it
         run: |
           scripts/install.sh --prefix "$RUNNER_TEMP/prisma"

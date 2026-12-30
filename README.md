@@ -99,7 +99,7 @@ A field is one contiguous `Vec<f64>` laid out `data[entity * ncomp + comp]`. Plu
 
 ## GPU assembly
 
-1. **Arenas.** All fields are packed into one device buffer, the *field arena*. Connectivity, the color lists and the scatter-map offsets go into one `u32` *index arena*. The whole kernel therefore uses only six bindings, however many fields the plugins add.
+1. **Arenas.** All fields are packed into one device buffer, the *field arena*. Connectivity, the color lists and the scatter-map offsets go into one `u32` *index arena*. The whole kernel therefore uses only six bindings, however many fields the plugins add. Large meshes are the exception: wgpu binds at most 2 GiB of a buffer (many phones and software renderers 128 MiB), so the scatter map and the values of `K` are split into several buffers above that, and `add_k` picks the right one. Everything else must fit into one buffer.
 2. **Code generation.** For every field, the prelude generates `<name>_get(i, c)` and `<name>_set(i, c, v)`. It also generates `node_of(e, a)`, `add_r(e, i, v)` and `add_k(e, i, j, v)`. An element plugin writes only `fn element_kernel(e: u32)`.
 3. **Scatter map.** For each element entry `(i, j)`, the host precomputes its slot in the CSR value array, so `add_k` is a direct write on the device with no searching.
 4. **Coloring.** Elements are greedily colored so that no two elements of one color share a node. Each color is one dispatch, so scatter-adds need no atomics. WGSL has no portable float atomics, and this also makes results bit-reproducible.
@@ -1832,7 +1832,7 @@ let stats = g.solve(&k, &rhs, &mut du, 1e-8, 1000)?;          // iteration: GPU
 ```
 
 * **Split.** The AMG setup (aggregation, QR, sparse products) stays on the CPU. `GpuPcg::new` uploads K, every level's A, P, `R = Pᵀ` and D⁻¹, the Chebyshev coefficients and a dense inverse of the coarsest level (column-major, up to 2048 dofs; above that, Chebyshev relaxation). It then records the dispatch lists for initialisation and for one iteration.
-* **Iteration.** Everything in an iteration runs in WGSL: SpMV (8 threads per row for K, P and R), the Chebyshev or Jacobi V-cycle, dot products, and the CG scalars α and β. Iterations are submitted in batches of 10, and the host reads back only a few scalars per batch. After convergence a batch's remaining iterations leave x unchanged. The layout follows the assembler: arenas plus one dynamic-offset uniform table, with six bindings.
+* **Iteration.** Everything in an iteration runs in WGSL: SpMV (8 threads per row for K, P and R), the Chebyshev or Jacobi V-cycle, dot products, and the CG scalars α and β. Iterations are submitted in batches of 10, and the host reads back only a few scalars per batch. After convergence a batch's remaining iterations leave x unchanged. The layout follows the assembler: arenas plus one dynamic-offset uniform table, with six bindings. The arenas of the matrices are split like the scatter map if they exceed the limit of the device.
 * **Reproducibility.** Dot products use a fixed reduction tree (1024 entries per workgroup, then one workgroup over the partial sums), so device solves are bit-reproducible.
 * **Precision.** With `Precision::F64` the device solve matches the host iteration for iteration. With `Precision::F32` (Metal, WebGPU and most mobile GPUs), `solve` wraps the device solve in f64 iterative refinement: the host computes `r = b − K x` in f64, and the GPU solves for the correction to 3e-2. K rounded to f32 limits each correction to about a 30× gain, so reaching 1e-8 takes about 6 device solves and 2–3× the iterations of f64. The result has f64 accuracy.
 * **Tolerance floor.** `solve` measures the true residual `‖b − K x‖/‖b‖` in f64. On these steel beams it has a round-off floor of about 1.5e-10, while the CPU solver checks the recursively updated residual. If refinement stagnates above `rtol`, `solve` stops at the floor and returns `converged = false`.
@@ -1851,6 +1851,7 @@ cargo bench                                 # everything
 cargo bench -- --quick                      # small meshes, one to two minutes
 cargo bench -- assembly solver --large      # some groups, with a mesh of 256,000 Hex8
 cargo bench -- --mem=6gb                    # one mesh only, the largest that fits into 6 GB of GPU memory
+cargo bench -- --mem=6gb --check            # is the memory of the host enough for that?
 cargo bench -- --threads 1,4,8,16 --csv results.csv
 ```
 
@@ -1866,7 +1867,7 @@ A steel beam of 10 × 1 × 1 m (E = 210 GPa, ν = 0.3), clamped at x = 0, with i
 | 120×30×30 | 108,000 | 348,843 | 237 MiB | default |
 | 160×40×40 | 256,000 | 811,923 | 563 MiB | `--large` |
 
-`--large` can be combined with `--quick`. The scatter map must fit into one buffer of the device; see `too large` below.
+`--large` can be combined with `--quick`.
 
 ### A mesh for a given GPU memory
 
@@ -1874,16 +1875,31 @@ A steel beam of 10 × 1 × 1 m (E = 210 GPa, ν = 0.3), clamped at x = 0, with i
 
 | `--mem` | all groups, or `analysis` | `solver` | `assembly`, `stress` |
 |---|---|---|---|
-| `4gb` | 156×39×39 | 172×43×43 | 208×52×52 |
-| `6gb` | 180×45×45 | 200×50×50 | 236×59×59 |
-| `8gb` | 196×49×49 | 220×55×55 | 260×65×65 |
+| `6gb` | 204×51×51 | 248×62×62 | 244×61×61 |
+| `8gb` | 228×57×57 | 276×69×69 | 272×68×68 |
+| `16gb` | 288×72×72 | 348×87×87 | 364×91×91 |
+| `32gb` | 364×91×91 | 440×110×110 | 472×118×118 |
 
-This is for a GPU with f64, which needs more memory than f32 and therefore decides; without f64 the meshes are larger. The mesh can also be smaller, because no buffer may exceed the limit of the device. The program says so if that is the reason.
+The last mesh of the first column has 3 million Hex8 and 9.3 million dofs. This is for a GPU with f64, which needs more memory than f32 and therefore decides; without f64 the meshes are larger. If a limit of the device or of 32-bit indices requires a smaller mesh, the program says so.
 
 * **Units.** `gb` and `mb` are powers of 1000, `gib` and `mib` powers of 1024. A "6 GB" card has 6 GiB, so `6gb` leaves 0.4 GiB for the driver and the desktop. Give less if other programs use the GPU.
-* **What counts.** All buffers that exist at the same time, with those that wgpu needs for the upload. The latter are in GPU memory only if the CPU can access all of it (Resizable BAR, integrated GPUs); otherwise about a third stays free.
+* **What counts.** All buffers that exist at the same time, with those that wgpu needs for transfers. The latter are in GPU memory only if the CPU can access all of it (Resizable BAR, integrated GPUs).
 * **Estimate.** The assembler and K are computed exactly. The AMG hierarchy is only known after its setup, so an upper bound is used, which was checked for up to 341,000 Hex8. At the end the program prints the memory really used (Vulkan and DirectX 12), and fails if it is above `--mem`.
-* **Host memory** is not limited. Allow 2.5 times the value of `--mem`, i.e. 15 GB for `6gb`.
+* **Time.** The CPU solves the same problem, once for each number of threads. For large meshes, `--threads 16 --reps 1` leaves out the run with one thread and the repetitions.
+
+### Is the host memory enough?
+
+Before the first mesh, the program prints how much memory the host needs and has:
+
+```
+$ cargo bench -- --mem=32gb --check
+Host memory: needs about 92.89 GiB, 480.12 GiB available: enough
+```
+
+* **`--check`** stops after this line. The exit code is 0 if the memory is enough and 1 if not.
+* **Without it,** the benchmark does not start if the memory is not enough; `--ignore-host-memory` overrides that.
+* **Need.** 33 kB per Hex8 for `analysis` with a GPU, less for the other groups or without a GPU. This is measured on small meshes and rounded up.
+* **Available** is what `memory::available_host()` returns: `MemAvailable` on Linux and Android, or less if a container or batch job has a lower limit. On other systems it is unknown, and the program runs. `memory::host_has(bytes)` answers the question in your own code.
 
 ### What is measured
 
@@ -1923,7 +1939,7 @@ One table per group, in Markdown, with times in milliseconds. This row shows the
 | Hex8 80x20x20 | 32000 | 107163 | 348 | 207 | 126 | 190 | 1.68x | 1.65x | 1.09x |
 
 * **The last columns are speed-ups:** the time of the backend named second divided by that of the first. Above 1 the first is faster. `2 thr vs 1` is how well the CPU code scales, and `GPU ... vs 2 thr` compares the GPU with the largest number of CPU threads.
-* **`too large`:** a buffer would exceed the limit of the device. This is not a failure. Usually it is the scatter map; lavapipe and many phones allow 128 MiB.
+* **`too large`:** a buffer would exceed the limit of the device. This is not a failure. The scatter map and the matrices are split into several buffers, so it only happens for fields, vectors and the connectivity, or if a shader cannot use enough buffers.
 * **`failed`:** the GPU run ended with an error, which is printed below the tables.
 * **CSV.** `--csv FILE` writes one line per mesh and backend with the time in seconds and, for the GPU, the deviation from the CPU.
 
@@ -1935,6 +1951,8 @@ One table per group, in Markdown, with times in milliseconds. This row shows the
 | `--quick` | only the two smallest meshes |
 | `--large` | adds 160×40×40; needs 4.3 GiB of memory on the CPU alone, more with a GPU |
 | `--mem 6gb` | only the largest mesh that fits into this much GPU memory; excludes `--quick` and `--large` |
+| `--check` | only tell whether the host memory is enough |
+| `--ignore-host-memory` | run even if it does not seem enough |
 | `--threads 1,4,8` | CPU thread counts, default 1 and all |
 | `--reps N` | number of timed runs |
 | `--cpu-only` | do not use a GPU, which also happens, with a message, if none is found |
@@ -1985,7 +2003,7 @@ adb pull /data/local/tmp/prisma/output/cantilever/cantilever.vtk .
 
 For 32-bit devices, set `ANDROID_ABI=armeabi-v7a` and `ANDROID_TRIPLE=armv7-linux-androideabi` (in PowerShell: `$env:ANDROID_ABI = 'armeabi-v7a'`, `$env:ANDROID_TRIPLE = 'armv7-linux-androideabi'`).
 
-Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` then applies f64 iterative refinement automatically. Phones typically allow about 128 MiB per storage buffer. `GpuAssembler::new` checks every buffer against the device limit and returns `Error::Gpu` naming the buffer that is too large. The scatter map (2.25 KiB per Hex8) usually hits the limit first, at about 58 k Hex8 elements per assembler with a 128 MiB limit. Long runs heat the phone, and it lowers its clocks, so repeat benchmark timings and expect drift.
+Phone GPUs have no `SHADER_F64`, so use the default `Precision::F32`. `GpuPcg` then applies f64 iterative refinement automatically. Phones typically allow about 128 MiB per storage buffer. The scatter map and the matrices are split into several buffers above that. Fields, vectors and the connectivity are not: `GpuAssembler::new` and `GpuPcg::new` check them and return `Error::Gpu` naming the buffer that is too large. Long runs heat the phone, and it lowers its clocks, so repeat benchmark timings and expect drift.
 
 ## Tests on pull requests
 
@@ -2054,7 +2072,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
-| GPU PCG (`tests/gpu_solver_tests.rs`) | f64 device AMG-PCG matches the host iteration count (±1) and solution (1e-8); f32 + refinement and Jacobi reach 1e-10 true residual; Chebyshev-relaxed coarse level and Jacobi smoother; bit-identical repeat solves |
+| GPU PCG (`tests/gpu_solver_tests.rs`) | f64 device AMG-PCG matches the host iteration count (±1) and solution (1e-8); f32 + refinement and Jacobi reach 1e-10 true residual; Chebyshev-relaxed coarse level and Jacobi smoother; bit-identical repeat solves; matrices split into several buffers give bit-identical `K` and solutions |
 | GPU MINRES (`tests/gpu_solver_tests.rs`, `tests/arc_length_tests.rs`) | system with 11 negative eigenvalues, on which PCG breaks down: AMG and Jacobi, f32 and f64, equal LDLᵀ (1e-6); iterations as on the host in f64; bit-identical repeat solves; whole path of the arch with the limit loads of the direct solver (1e-5) |
 | SA-AMG (`tests/amg_tests.rs`) | rigid-body modes in ker K; `P_tent B_c = B` with orthonormal columns; symmetric SPD V-cycle for all smoothers; same solution as Jacobi-PCG and as the eliminated system; bit-identical on 1 and 3 threads |
 
@@ -2067,6 +2085,7 @@ Every major container reports its own allocation as a `MemoryReport`, which prin
 * `k.memory_report("K")`: the downloaded CSR matrix.
 * `path.memory_report()`: everything a `LoadPath` holds, including its linear solver.
 * `memory::process_rss()`: current and peak resident memory of the process (Linux).
+* `memory::available_host()` and `memory::host_has(bytes)`: memory that the host has left, and whether it is enough (Linux, Android).
 
 `cantilever` prints all of these at the end. For its default mesh of 80×6×6 Hex8 (11,907 dofs):
 
@@ -2087,5 +2106,5 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * `GpuPcg` issues about 30 dispatches per AMG iteration. Fusing the vector updates into the SpMV and smoother kernels would cut the launch overhead on small meshes.
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
-* The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
+* The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27. Above the buffer limit of the device it is split.
 * Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) take these materials, in plane stress, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration, incompatible modes, B-bar and F-bar, and kinematic hardening.
