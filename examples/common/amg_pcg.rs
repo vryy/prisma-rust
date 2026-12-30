@@ -35,7 +35,12 @@ const FILL: usize = 2;
 struct Ilu {
     /// [`FILL`], or `usize::MAX` for the complete factors.
     fill: usize,
-    pattern: Option<IluPattern>,
+    /// Made once and kept until the program ends.
+    pattern: Option<&'static IluPattern>,
+    /// Use the factors again as long as GMRES needs few iterations with them, at most this many.
+    reuse: Option<usize>,
+    factors: Option<BlockIlu<'static>>,
+    factorisations: usize,
     solves: usize,
     failed: usize,
     iterations: usize,
@@ -44,7 +49,7 @@ struct Ilu {
 
 impl Ilu {
     fn add_memory(&self, report: &mut MemoryReport) {
-        let (pattern, values) = (self.pattern.as_ref()).map_or((0, 0), |p| p.memory_bytes());
+        let (pattern, values) = self.pattern.map_or((0, 0), |p| p.memory_bytes());
         report.add("ILU pattern", MemSpace::Host, pattern, "");
         report.add("ILU factors", MemSpace::Host, values, "f64");
     }
@@ -87,6 +92,9 @@ impl<'a> Solver<'a> {
             ilu: ilu.then_some(Ilu {
                 fill: FILL,
                 pattern: None,
+                reuse: None,
+                factors: None,
+                factorisations: 0,
                 solves: 0,
                 failed: 0,
                 iterations: 0,
@@ -101,6 +109,15 @@ impl<'a> Solver<'a> {
     pub fn complete(mut self) -> Self {
         if let Some(ilu) = &mut self.ilu {
             ilu.fill = usize::MAX;
+        }
+        self
+    }
+    /// Keep the factors for the next systems, until GMRES needs more than this many iterations
+    /// with them. For materials of which only a small part changes its stiffness at a time.
+    #[allow(dead_code)]
+    pub fn reuse(mut self, iterations: usize) -> Self {
+        if let Some(ilu) = &mut self.ilu {
+            ilu.reuse = Some(iterations);
         }
         self
     }
@@ -187,11 +204,28 @@ impl<'a> Solver<'a> {
         let ilu = self.ilu.as_mut()?;
         let t = Instant::now();
         let block = data.ndof_per_node;
-        let pattern =
-            (ilu.pattern).get_or_insert_with(|| IluPattern::new(&k.pattern, block, ilu.fill));
-        let result = BlockIlu::new(pattern, k)
-            .and_then(|mut m| solver::gmres_with(k, rhs, du, &mut m, rtol, 500));
+        let pattern = *(ilu.pattern).get_or_insert_with(|| {
+            Box::leak(Box::new(IluPattern::new(&k.pattern, block, ilu.fill)))
+        });
         ilu.solves += 1;
+        if let (Some(mut old), Some(most)) = (ilu.factors.take(), ilu.reuse) {
+            if let Ok(stats) = solver::gmres_with(k, rhs, du, &mut old, rtol, most) {
+                ilu.factors = Some(old);
+                ilu.seconds += t.elapsed().as_secs_f64();
+                ilu.iterations += stats.iterations;
+                return Some(stats.iterations);
+            }
+            du.fill(0.0);
+            ilu.iterations += most;
+        }
+        ilu.factorisations += 1;
+        let result = BlockIlu::new(pattern, k).and_then(|mut m| {
+            let stats = solver::gmres_with(k, rhs, du, &mut m, rtol, 500)?;
+            if ilu.reuse.is_some() {
+                ilu.factors = Some(m);
+            }
+            Ok(stats)
+        });
         ilu.seconds += t.elapsed().as_secs_f64();
         let Ok(stats) = result else {
             ilu.failed += 1;
@@ -228,6 +262,12 @@ impl<'a> Solver<'a> {
                 ilu.seconds,
                 ilu.failed
             );
+            if ilu.reuse.is_some() {
+                println!(
+                    "          {} factorisations, used again in between",
+                    ilu.factorisations
+                );
+            }
             if n.solves == 0 {
                 return;
             }

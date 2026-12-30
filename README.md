@@ -43,6 +43,7 @@ src/
                                 kirchhoff_love (thin shell on NURBS of degree 2 to 4, three dofs per node, finite strain)
                   flow          (all shapes; Navier-Stokes: pressure, velocity and temperature)
                   pore_water    (water in the pores of soil, on top of a quadratic solid; consolidation)
+                  interface     (elements without thickness between solids, with any interface law; cuts a mesh into bodies)
                   implicit_gradient  (averages one variable of a softening material by gradient theory, part of the solid)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
                   plasticity    (von Mises with isotropic hardening, Johnson-Cook; small and finite strain)
@@ -51,6 +52,7 @@ src/
                   modified_cam_clay  (soils: Modified Cam Clay, critical state; small strain)
                   casm          (clay and sand: CASM, critical state with a yield surface of any shape; small strain)
                   hardening_soil  (soils: stress-dependent stiffness, shear and compression hardening; small and finite strain)
+                  masonry_joint  (interface law: bond of brick and mortar, tension cut-off and friction with softening)
                   viscosity     (Newtonian, Sutherland, Carreau-Yasuda, Herschel-Bulkley)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
@@ -1345,6 +1347,59 @@ Force in N with 10 mm elements. With `--crack plane` the crack is given, on the 
 * **Give the plane if you know it.** It is more accurate and several times faster.
 * **Newton's method** starts each step from the last two states, continued along a straight line. Before the first crack that is already the solution, so the table shows 0 iterations. The line search is on (`--no-line-search`). It is not needed up to about 0.86 mm, and after that it does not help either, because there the linear solver fails. `--verbose` prints every iteration, also in `l_panel_crack`.
 
+## Masonry: interfaces between bricks and mortar
+
+For the detailed micro-model of masonry, bricks and mortar are solids with any material, and `elements::Interface` elements without thickness between them carry the bond. `split` cuts an ordinary mesh along the borders of its bodies and makes these elements:
+
+```rust
+use prisma::elements::{InterfacePlugin, InterfaceShape, interface::split};
+use prisma::materials::{MasonryJoint, MasonryJointParameters};
+let mesh = split(Shape::Q4, &coords, &conn, &body)?;                      // body[e]: number of the brick or the mortar
+let mut data = GlobalData::new(2, 2, mesh.coords)?;
+data.add_block("solids", 4, &mesh.conn, &["q4_ps_elastic"])?;
+let joints = data.add_block("joints", 4, &mesh.faces, &["line2_masonry_joint", "line2_masonry_joint_commit"])?;
+plugins.add(InterfacePlugin::new(InterfaceShape::Line2, MasonryJoint))?;
+plugins.setup(&mut data)?;
+MasonryJointParameters { tensile_strength: 0.25, mode_1_energy: 0.018, cohesion: 0.35, .. }.apply(&mut data, joints)?;
+```
+
+| | nodes | between |
+|---|---|---|
+| `Line2` | 4 | T3, Q4 |
+| `Line3` | 6 | Q8, Q9 |
+| `Tri3` | 6 | T4 |
+| `Quad4` | 8 | H8 |
+
+**The law.** `MasonryJoint` is the multisurface plasticity of Lourenço and Rots (1997, from memory) without its compression cap, with the traction `t_n` (tension positive) and `t_s`:
+
+```
+t_n ≤ f_t e^(−κ)                          tension cut-off, fracture energy G_I
+|t_s| + μ(κ) t_n ≤ c e^(−κ)               Coulomb friction, fracture energy G_II, μ from μ₀ to μ_r
+dκ = √((f_t dλ₁ / G_I)² + (c dλ₂ / G_II)²)     one variable: bond lost in shear is also lost in tension
+```
+
+* **Dilatancy** is optional and ends with the bond. **Dry joints** have no strength and no energies. **Cracks in bricks** take the same law, on interfaces through the bricks: give the halves different body numbers.
+* **The cap is left out** because crushing belongs to the solids in this approach. In the simplified micro-model, where the mortar has no elements, it would be needed.
+* **Stiffness** `k_n`, `k_s` is a penalty here, about 100 times that of the mortar layer. `apply` rejects values so low that the joint would snap.
+* **Other laws:** implement `InterfaceLaw`, the counterpart of `ConstitutiveLaw` for surfaces.
+* **Unloading is elastic,** so an open crack that closes carries compression too early. Not for load cycles.
+* **Small displacements only,** and not axisymmetric or in Abaqus input files.
+
+**Solving.** `K` is unsymmetric and indefinite. The exact tangent converges quadratically or, once a thin layer of mortar softens on both faces, cycles for ever between open and closed. `masonry_joint::set_tangent(&mut data, 0.0)` leaves the softening out of the tangent, not out of the law; together with a line search on the work this converges, if slowly.
+
+### Example
+
+`examples/masonry_wall.rs` is a shear wall of 18 courses, that of the tests J4D to J7D of Raijmakers and Vermeltfoort. It is compressed, then its upper edge is held at this height and pushed sideways. The horizontal force under a pressure of 0.3 N/mm²:
+
+| displacement | 0.2 mm | 0.4 mm | 0.75 mm | 1 mm | 1.5 mm | 2 mm |
+|---|---|---|---|---|---|---|
+| 6,138 dofs (default) | 17.8 kN | 30.2 kN | 43.8 kN | 47.7 kN | 56.0 kN | 65.3 kN |
+| 11,350 dofs, `--cells 4` | 17.7 kN | 30.1 kN | 43.5 kN | 47.7 kN | – | – |
+
+First the joints open at two corners, then a crack in steps runs along the joints of the diagonal, and near 2 mm bricks begin to crack. **The force does not fall afterwards, unlike that of a real wall:** the mortar yields at 10.5 N/mm², but there is no material yet that softens in compression, so the compressed corners never fail. Results are meaningful up to about the diagonal crack. The material data are from memory; there is no comparison with the tests yet.
+
+`scripts/plot/masonry_wall.py` runs the example and plots the force and the cracked wall (needs numpy and matplotlib).
+
 ## Fluid dynamics
 
 `flow::NavierStokes` solves the Navier–Stokes equations for mass, momentum and energy, in 2-D and 3-D. One element covers liquids and gases, Newtonian or not, from Mach 0 to supersonic flow:
@@ -1479,6 +1534,7 @@ cargo run --release --example shell                # Reissner-Mindlin shell: roo
 cargo run --release --example shell -- --problem hemisphere --total-lagrangian  # finite strain, 16x16 (--updated-lagrangian, --yield and --hardening for plasticity, --load, --step, --minres)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above, also --total-lagrangian and --yield)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--size, --crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32, --cpu)
+cargo run --release --example masonry_wall         # shear wall of bricks, mortar and interfaces between them (--pressure, --cells, --shape, --displacement, --steps, --mortar-strength or --no-crushing, --no-brick-cracks, --no-softening, --amg, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
 cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release -- -i examples/decks/dynamics.inp -o dynamics.vtk  # the same with a dynamic step
@@ -1490,7 +1546,7 @@ All arguments of the examples are named and come after `--`, which separates the
 
 | option | examples |
 |---|---|
-| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell` |
+| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell`, `masonry_wall` |
 | `--refinement`, factor on the number of elements in each direction | `hertz_contact`, `frictional_contact`, `ironing`, `self_contact`, `overload_stop` |
 | `--size`, of the elements in mm | `beam_crack`, `l_panel_crack` |
 
@@ -1512,7 +1568,7 @@ Every example takes `--shape`. `t3` is one of its values in all of them but `con
 |---|---|
 | `cantilever`, `solver_bench`, `strip_footing` | plane strain |
 | `necking`, `upsetting`, `triaxial` (`q8`, `q9`) | axisymmetric |
-| `snap_back`, `snap_through`, `perforated_sheet` | plane stress |
+| `snap_back`, `snap_through`, `perforated_sheet`, `masonry_wall` | plane stress |
 | `hertz_contact`, `frictional_contact`, `ironing` | plane strain, in place of the problem in 3-D. `--shape` is for both bodies, `--shape-die` and `--shape-slab` for one; in the first two the round body and the block |
 | `cahn_hilliard`, `navier_stokes` | 2-D |
 | `beam_crack` (needs `--crack plane`), `l_panel_crack` (default) | plane stress |
@@ -1943,6 +1999,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | B-bar and F-bar (same files) | patch test on distorted meshes, no spurious modes, little locking at ν = 0.4999; the law sees the volume change of the element; F-bar becomes B-bar at small strain; total and updated Lagrangian agree; K matches finite differences of R, also in plastic flow; GPU matches CPU |
 | Cahn–Hilliard (`tests/cahn_hilliard_tests.rs`) | K symmetric and matches finite differences of R; L2 error of order 2 (T3, Q4) and 3 (Q8, Q9) for a manufactured solution; growth and decay of small waves within 0.2 % of linear theory; flat interface with the exact profile and energy (1e-4); mass conserved, energy falls in every step in 2-D and 3-D; 3-D reproduces 2-D for a state that does not depend on z; GPU matches CPU (4e-5 in f32, 1e-13 in f64), also over several time steps |
 | Embedded crack in T3, Q4, T4, H8 (`tests/embedded_crack_tests.rs`) | without a crack equal to the elastic element; separation under uniform stress exact on distorted meshes, mode I and mixed mode, loading and unloading; the traction balances the stress; Q4 and H8 open like a hinge without stress; an H8 slab with ν = 0 equals Q4 in plane stress; K, unsymmetric, matches finite differences of R; GPU matches CPU (1e-3 in f32, 1e-9 in f64) |
+| Interfaces and masonry joints (`tests/interface_tests.rs`) | tension follows the closed form; work of G_I and G_II in tension and in shear under compression; uplift by dilatancy; dry joint; random paths stay within the strength; tangent and K match finite differences; meshes of T3, Q4, Q8, Q9, T4, H8 cut into bodies; uniform tension across joints; two blocks pulled apart cost G_I times the area; GPU matches CPU including history (2e-4 in f32, 1e-10 in f64) |
 | Reissner–Mindlin shell (`tests/shell_tests.rs`) | patch tests for membrane, bending and transverse shear on distorted meshes in an inclined plane; exactly 6 modes without energy; no force under rigid motion of a curved, warped mesh; clamped plate within 0.3 % of Kirchhoff for thickness / length from 1e-2 to 1e-4 on the same mesh, and of the shear-flexible solution for 0.1 within 1 %; pinched cylinder 0.988 of the reference on 32×32; GPU matches CPU (1e-6 in f32, 1e-15 in f64) |
 | Reissner–Mindlin shell, finite strain and other laws (`tests/shell_finite_tests.rs`) | K matches finite differences of R for elasticity, von Mises, GTN and Mohr–Coulomb, with laws for small and for finite strain; in its plane the same R, K and plastic strain as the Q4 in plane stress, for shear up to 2 (1e-10); constant shear stress in perfect plasticity for shear up to 4 (1e-3); strip clamped at both ends, bent and stretched by up to 17 %, within 2.5 % of Q8 solids once the middle has moved by two thicknesses, before that within 6 %; at zero displacement it is that of small strain (1e-14); a rigid rotation gives no force, and one on top of a deformation turns the forces and the Cauchy stress and leaves the second Piola–Kirchhoff stress and the history (1e-13); strip rolled up to 0.9 of a circle by an end moment, within 0.6 % of the length on 32 elements, second order; elastica within 2e-4 on 20 elements; elastic-plastic strip within 1 % of beam theory; clamped roof within 2.5 % of 27-node solids up to a deflection of five thicknesses on 12×12; limit loads of the hinged roof within 2 % (of the first) of solids; GPU matches CPU including history (1e-4 in f32, 1e-14 in f64) |
 | Kirchhoff–Love shell (`tests/kirchhoff_love_tests.rs`) | refinement keeps a sphere exact (1e-14); patch tests for membrane and bending on a skewed mesh in an inclined plane, degrees 2 to 4; no force under rigid motion of a doubly curved, rational surface; energy equals that from finite differences of metric and curvature (1e-3); simply supported and clamped plates within 5e-5 of the series solutions on 16×16 for degree 3, second order for degree 2; a quarter with tied dofs equals the whole plate (1e-7); pinched cylinder 0.989 of the reference on 16×16; GPU matches CPU (1e-6 in f32, 2e-15 in f64) |
@@ -1988,4 +2045,4 @@ The scatter map (`(nen·ndof)² × 4 B` = 2.25 KiB per Hex8) and `K` dominate de
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * The scatter map stores `(nen·ndof)²` `u32` per element (2.3 KB for Hex8). Index offsets are `u32`, which allows about 7 M Hex8 elements per assembler. The quadratic hexahedra need much more: 14 KiB per H20 and 26 KiB per H27, so a device with a 128 MiB buffer limit holds about 9,300 H20 or 5,100 H27.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) take these materials, in plane stress, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration, incompatible modes, B-bar and F-bar, and kinematic hardening.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) take these materials, in plane stress, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are materials that soften in compression, such as brick and mortar, quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration, incompatible modes, B-bar and F-bar, and kinematic hardening.

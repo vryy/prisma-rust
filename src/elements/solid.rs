@@ -2699,9 +2699,9 @@ pub(super) struct CommitState {
     pub name: String,
     pub state: String,
     pub state_old: String,
-    ncomp: usize,
-    nen: usize,
-    dim: usize,
+    pub ncomp: usize,
+    pub nen: usize,
+    pub dim: usize,
 }
 
 impl ElementKernel for CommitState {
