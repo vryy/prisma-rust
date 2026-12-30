@@ -1091,10 +1091,13 @@ Radius 100 mm, length 300 mm = 1.5 diameters, thickness 1 mm, `E` = 70000 MPa, y
 | `--length 300` (default) | largest force | then falls to |
 |---|---|---|
 | Perfect and elastic, 8 waves around the cylinder | 0.921 | |
-| Imperfect, plastic | 0.451 | 0.167 at a shortening of 5.5 mm |
+| Imperfect, plastic | 0.450 | 0.137 at a shortening of 5.5 mm |
+| The same with `--bias 0.1` | 0.451 | 0.167 |
 | The same with `--bias 0` | 0.452 | 0.174 |
 
-The buckles start as a ring of dents at each clamped end. Without `--bias`, which makes the imperfection larger at the top than at the bottom (default 0.1), both rings grow; that state has one negative eigenvalue and is unstable. With it, the lower ring disappears after the largest force, the upper one takes all further shortening, and a second row of dents forms below it. This state is stable.
+The buckles start as a ring of dents at each clamped end. With `--bias 0` both rings grow; that state has one negative eigenvalue and is unstable. The default `--bias -0.1` makes the imperfection a tenth larger at the bottom and smaller at the top: the upper ring disappears after the largest force, the lower one takes all further shortening, and dents of a second row form above it, only at every second place, four around the cylinder. This state is stable.
+
+**`--bias 0.1` is not the mirror image.** It is up to a shortening of about 1.5 mm. There the dents of the second row lie between the planes of symmetry, which force them to be equal, so that all eight grow and the cylinder carries more. With the default they lie on these planes and are free to differ. The lower force is the one to trust, and a model of the whole circumference might find a still lower one.
 
 A shorter cylinder with `--length 100 --elastic --bias 0`:
 
@@ -1105,9 +1108,9 @@ A shorter cylinder with `--length 100 --elastic --bias 0`:
 | `--imperfection 0.1` | 0.672 | 0.520 |
 | `--imperfection 0.3` | 0.501 | 0.500 |
 
-* **Mesh:** 32 instead of 24 elements around the quarter change the largest forces by 0.3 % or less, but the force of the plastic cylinder in the folds is 10 % lower at a shortening of 1.7 mm. Refine for the crushing force.
+* **Mesh:** 32 instead of 24 elements around the quarter change the largest forces by 0.3 % or less, but the force of the plastic cylinder in the folds is 8 % lower at a shortening of 1.7 mm. Refine for the crushing force.
 * **Check:** the perfect cylinder of 100 mm buckles at 0.924 and 0.911 with 30×48 and 46×72 of the four-node Reissner–Mindlin shells, which is not part of the example.
-* **Even numbers of waves only,** because a quarter of the circumference is modelled.
+* **Even numbers of waves only,** and dents that are mirror images at the planes of symmetry, because a quarter of the circumference is modelled.
 * **Long elastic cylinders** have very many unstable states, with rings of dents at any height. The path winds from one to the next and does not reach the end: `--elastic` with 300 mm reaches 0.676 and is still at a shortening of about 1 mm after 150 steps. The same happens with `--length 100 --bias 0 --imperfection 0.01`. `--max-steps` ends it.
 * **No contact:** folds that touch would go through each other.
 

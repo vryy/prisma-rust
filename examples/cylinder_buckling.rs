@@ -24,9 +24,9 @@
 //! 1. **Perfect cylinder.** It is pushed down until `K` gets its first negative eigenvalue.
 //!    There buckles branch off from the smooth shape. The eigenvector is their shape.
 //! 2. **Imperfect cylinder.** The undeformed surface gets this shape with a small amplitude,
-//!    `--imperfection` times the thickness, and `--bias` times more at the top and less at the
-//!    bottom. The arc-length method follows it over the largest force and beyond, where the
-//!    buckles grow.
+//!    `--imperfection` times the thickness, by default a tenth more at the
+//!    bottom and less at the top (`--bias -0.1`; positive values are for the top). The
+//!    arc-length method follows it over the largest force and beyond, where the buckles grow.
 //!
 //! The plates move without tilting and one quarter of the circumference is modelled, so the
 //! number of waves around the cylinder is even. The strain is finite (total Lagrangian, or
@@ -34,9 +34,12 @@
 //! von Mises plasticity, `--yield` and `--hardening`, or with `--elastic` it is
 //! St. Venant-Kirchhoff. The perfect cylinder is always elastic.
 //!
-//! The buckles start in a ring at each clamped end. Without `--bias` both rings grow, but this
-//! state is unstable (`negative` is 1): a real cylinder has some difference between its ends, and
+//! The buckles start in a ring at each clamped end. Without a bias both rings grow, but this
+//! state (`--bias 0`) is unstable (`negative` is 1): a real cylinder has some difference between its ends, and
 //! all further shortening goes to one of them.
+//!
+//! The two ends are not mirror images in the folds: with a positive bias the planes of symmetry
+//! keep the dents of the second row equal, and the force stays too high.
 //!
 //! A long elastic cylinder has very many unstable states, with rings of dents at any height. The
 //! path winds from one to the next, and `--max-steps` ends it. `--elastic --length 100` gets
@@ -94,7 +97,8 @@ struct Options {
     thickness: f64,
     /// Amplitude relative to the thickness.
     imperfection: f64,
-    /// How much larger it is at the top than in the middle, and smaller at the bottom.
+    /// How much larger it is at the top than in the middle, and smaller at the bottom. Negative
+    /// for the other way round.
     bias: f64,
     yield_stress: Option<f64>,
     hardening: f64,
@@ -118,7 +122,7 @@ impl Options {
             length: 300.0,
             thickness: 1.0,
             imperfection: 0.1,
-            bias: 0.1,
+            bias: -0.1,
             yield_stress: Some(200.0),
             hardening: 500.0,
             shortening: 3.0,
@@ -142,7 +146,11 @@ impl Options {
                 "--length" => o.length = number(false)?,
                 "--thickness" => o.thickness = number(false)?,
                 "--imperfection" => o.imperfection = number(false)?,
-                "--bias" => o.bias = number(true)?,
+                "--bias" => {
+                    let v = args.next().and_then(|v| v.parse::<f64>().ok());
+                    o.bias = (v.filter(|v| v.abs() < 1.0))
+                        .ok_or("--bias needs a number between -1 and 1")?;
+                }
                 "--yield" => {
                     o.yield_stress = Some(number(false)?);
                     plastic = true;
@@ -168,9 +176,6 @@ impl Options {
         }
         if !(2..=4).contains(&o.degree) {
             return Err("--degree must be 2, 3 or 4".into());
-        }
-        if o.bias >= 1.0 {
-            return Err("--bias must be below 1".into());
         }
         if elastic && plastic {
             return Err("--elastic has no --yield and --hardening".into());
@@ -583,7 +588,7 @@ fn follow(
     println!(
         "
 2. Imperfect cylinder, with dents of {} mm = {} of the thickness in this shape,
-   {} times more at the top and less at the bottom
+   {}
 element   : {name}, Kirchhoff-Love, 3 dofs per control point
 strain    : {}
 assembly  : {} in f64
@@ -602,7 +607,11 @@ Newton's method then corrects displacement and shortening together.
   cuts         how often the step was halved and tried again",
         opts.imperfection * opts.thickness,
         opts.imperfection,
-        opts.bias,
+        match opts.bias {
+            0.0 => "the same at both ends".to_string(),
+            b if b > 0.0 => format!("{b} times more at the top and less at the bottom"),
+            b => format!("{} times more at the bottom and less at the top", -b),
+        },
         opts.strain.describe(),
         (ctx.as_ref()).map_or("CPU".into(), |c| c.describe()),
         match (opts.minres, &ctx) {
