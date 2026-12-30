@@ -60,6 +60,8 @@
 //! points of the surface instead of the control points, and prints a scale for
 //! *Warp By Vector* in ParaView. The folder is `output/shell` or that of `--out`.
 
+#[path = "../common/host.rs"]
+mod host;
 mod kirchhoff_love;
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;

@@ -71,6 +71,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
 #[path = "common/series.rs"]
@@ -313,6 +315,7 @@ fn main() -> Result<()> {
         "device    : {} [{precision:?}]",
         (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe())
     );
+    host::print(10);
     println!(
         "mesh      : {} {kernel} elements over {height} m, {} dofs",
         data.num_elements(),

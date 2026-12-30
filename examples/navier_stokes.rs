@@ -90,6 +90,8 @@
 //! The GPU assembles and solves the linear systems; without one, or with `--cpu`, the
 //! CPU does both, with another solver.
 
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
 
@@ -1037,6 +1039,7 @@ fn main() -> Result<()> {
         Some(ctx) => println!("device    : {}  [{precision:?}]", ctx.describe()),
         None => println!("device    : CPU  [F64]"),
     }
+    host::print(10);
     println!(
         "model     : {} at Mach {}{}, {kernel}, {} elems, {} dofs",
         a.name,

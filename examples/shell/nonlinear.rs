@@ -63,6 +63,7 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
         "assembly  : {} in f64",
         (ctx.as_ref()).map_or("CPU".into(), |c| c.describe())
     );
+    crate::host::print(10);
     println!(
         "solver    : {}",
         match (opts.minres, &ctx) {

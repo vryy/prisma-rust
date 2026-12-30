@@ -1,6 +1,8 @@
 //! What the arc-length examples share: command line, assembly on the GPU or the CPU,
 //! and the output of a path.
 
+#[path = "host.rs"]
+mod host;
 #[path = "lagrangian.rs"]
 mod lagrangian;
 #[path = "mesh_args.rs"]
@@ -188,6 +190,7 @@ pub fn follow(
     );
     println!("strain    : {}", args.strain.describe());
     println!("assembly  : {device}");
+    host::print(10);
     println!(
         "solver    : {}",
         match (args.minres, &ctx) {

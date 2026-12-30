@@ -126,6 +126,8 @@
 mod amg_pcg;
 #[path = "common/cylinder.rs"]
 mod cylinder;
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
 #[path = "common/mesh_args.rs"]
@@ -711,6 +713,7 @@ fn main() -> Result<()> {
 
     let device = (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe());
     println!("device    : {device} [{precision:?}]");
+    host::print(10);
     let (elements, dofs) = (data.num_elements(), data.num_dofs());
     println!("mesh      : {elements} {kernel} elements, {dofs} dofs");
     println!("strain    : {}", shape.strain.describe());

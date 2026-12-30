@@ -106,6 +106,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
 #[path = "common/mesh_args.rs"]
@@ -1228,6 +1230,7 @@ fn main() -> Result<()> {
         ctx.describe(),
         ctx.supports_f64()
     );
+    host::print(8);
     let t = Instant::now();
     let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, precision)?;
     println!(

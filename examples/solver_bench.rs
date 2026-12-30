@@ -17,6 +17,8 @@
 //! f64 round-off floor (about 1e-10 on these beams); GPU solves then report
 //! `converged = false` at that floor.
 
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
 #[path = "common/output.rs"]
@@ -129,7 +131,7 @@ fn main() -> Result<()> {
     solver::apply_dirichlet(&mut k, &mut rhs, &bc);
     let n = k.nrows();
     println!("device : {}  (f64: {})", ctx.describe(), ctx.supports_f64());
-    println!("host   : {} rayon threads", rayon::current_num_threads());
+    host::print(7);
     println!(
         "problem: {} {name} cantilever, {n} dofs, nnz(K) = {}, K assembled on GPU in {asm_prec:?}, rtol {rtol:e}\n",
         cells[..dim]

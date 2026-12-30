@@ -24,6 +24,9 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+#[path = "../examples/common/host.rs"]
+mod host;
+
 const HELP: &str = "\
 Usage: cargo bench -- [group ...] [options]
 
@@ -741,11 +744,13 @@ fn run(opt: Options) -> Result<bool> {
             );
         }
     }
+    let (cpu, host) = host::describe();
     let threads = opt.threads.iter().map(|n| n.to_string());
     println!(
-        "CPU: f64, {} thread(s)",
+        "CPU: {cpu}; f64 on {} thread(s)",
         threads.collect::<Vec<_>>().join(" and ")
     );
+    println!("Host: {host}");
     let pool = |&n: &usize| ThreadPoolBuilder::new().num_threads(n).build().unwrap();
     let mut b = Bench {
         pools: opt.threads.iter().map(pool).collect(),
