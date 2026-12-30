@@ -214,6 +214,39 @@ impl CsrMatrix {
         m
     }
 
+    /// Add `(row, column, value)`, also where the pattern has no entry yet.
+    pub fn add_entries(&mut self, entries: &[(u32, u32, f64)]) {
+        let mut missing: Vec<Vec<u32>> = vec![Vec::new(); self.nrows()];
+        for &(i, j, _) in entries {
+            if self.pattern.find(i as usize, j as usize).is_none() {
+                missing[i as usize].push(j);
+            }
+        }
+        if missing.iter().any(|m| !m.is_empty()) {
+            let p = &self.pattern;
+            let (mut row_ptr, mut col_idx, mut values) = (vec![0u32], Vec::new(), Vec::new());
+            for (i, new) in missing.iter_mut().enumerate() {
+                new.sort_unstable();
+                new.dedup();
+                let row = p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize;
+                let mut all: Vec<(u32, f64)> =
+                    row.map(|s| (p.col_idx[s], self.values[s])).collect();
+                all.extend(new.iter().map(|&j| (j, 0.0)));
+                all.sort_unstable_by_key(|e| e.0);
+                col_idx.extend(all.iter().map(|e| e.0));
+                values.extend(all.iter().map(|e| e.1));
+                row_ptr.push(col_idx.len() as u32);
+            }
+            self.pattern.row_ptr = row_ptr;
+            self.pattern.col_idx = col_idx;
+            self.values = values;
+        }
+        for &(i, j, v) in entries {
+            let s = self.pattern.find(i as usize, j as usize);
+            self.values[s.expect("added above")] += v;
+        }
+    }
+
     pub fn diagonal(&self) -> Vec<f64> {
         (0..self.nrows()).map(|i| self.get(i, i)).collect()
     }

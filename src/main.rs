@@ -199,21 +199,6 @@ impl<'c> Assembler<'c> {
     }
 }
 
-/// The field `von_mises` of shells: the larger value of the two faces.
-fn shell_von_mises(data: &mut GlobalData) -> Result<()> {
-    let face = |name: &str| -> Result<Vec<f64>> {
-        let mises = |s: &[f64]| {
-            let d = (s[0] - s[1]).powi(2) + (s[1] - s[2]).powi(2) + (s[2] - s[0]).powi(2);
-            (0.5 * d + 3.0 * (s[3] * s[3] + s[4] * s[4] + s[5] * s[5])).sqrt()
-        };
-        Ok(data.field(name)?.data.chunks(6).map(mises).collect())
-    };
-    let (top, bottom) = (face("stress_top")?, face("stress_bottom")?);
-    data.register_field(FieldSpec::element("von_mises", 1))?;
-    data.field_mut("von_mises")?.data = top.iter().zip(&bottom).map(|(a, b)| a.max(*b)).collect();
-    Ok(())
-}
-
 fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |m, x| m.max(x.abs()))
 }
@@ -553,7 +538,7 @@ fn run(args: &Args) -> Result<()> {
 
     asm.post_process(&mut data, &plugins)?;
     if shells {
-        shell_von_mises(&mut data)?;
+        elements::shell::add_von_mises(&mut data)?;
     }
     let u = &data.field(names::DISPLACEMENT)?.data;
     let largest = u

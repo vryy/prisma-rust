@@ -571,6 +571,30 @@ fn matrix_bytes(k: &CsrMatrix) -> usize {
     k.memory_report("K").total(MemSpace::Host)
 }
 
+/// What an [`Interaction`] adds to the equations.
+#[derive(Clone, Debug, Default)]
+pub struct Reaction {
+    /// To `R`, for every dof: the derivative of an energy by the displacement.
+    pub r: Vec<f64>,
+    /// To `K`, as `(row, column, value)`: the derivative of `r`. Entries for the same place are
+    /// added.
+    pub k: Vec<(u32, u32, f64)>,
+}
+
+/// Forces between parts of a model that no element has, such as
+/// [contact](crate::contact::shell). For [`LoadPath::interaction`].
+pub trait Interaction {
+    /// At this `displacement`. After an error the step is halved.
+    fn evaluate(&mut self, displacement: &[f64]) -> Result<Reaction>;
+}
+
+/// To look at it between the steps, while the path has it.
+impl<T: Interaction> Interaction for &std::cell::RefCell<T> {
+    fn evaluate(&mut self, displacement: &[f64]) -> Result<Reaction> {
+        self.borrow_mut().evaluate(displacement)
+    }
+}
+
 /// The equilibrium path of a solid under loads that grow in proportion to a load factor
 /// `λ`, stable or not. Follows it through snap-through, where the load falls, and
 /// snap-back, where the displacement of the load falls too.
@@ -607,6 +631,11 @@ struct PathEquilibrium<'a> {
     cpu: Option<cpu::CpuAssembler>,
     gpu: Option<&'a GpuAssembler<'a>>,
     linear_solver: Option<&'a mut PathSolver<'a>>,
+    interaction: Option<&'a mut dyn Interaction>,
+    /// Its part of `K` at the last residual.
+    interaction_k: Vec<(u32, u32, f64)>,
+    /// The last residual, with the forces at supports and tied dofs.
+    reactions: Vec<f64>,
     /// Largest so far, in bytes: `K` for the linear solver, and the memory of the solver
     /// on the host and on the GPU.
     memory: [usize; 3],
@@ -634,6 +663,9 @@ impl<'a> LoadPath<'a> {
                 cpu: None,
                 gpu: None,
                 linear_solver: None,
+                interaction: None,
+                interaction_k: Vec::new(),
+                reactions: Vec::new(),
                 memory: [0; 3],
                 preconditioner: Default::default(),
             },
@@ -666,6 +698,18 @@ impl<'a> LoadPath<'a> {
         self
     }
 
+    /// Forces that no element has, such as [contact](crate::contact::shell). `K` gets entries
+    /// where the parts of the model touch, which [`tie_dofs`](solver::tie_dofs) does not see.
+    pub fn interaction(mut self, interaction: &'a mut dyn Interaction) -> Self {
+        self.problem.interaction = Some(interaction);
+        self
+    }
+
+    /// `R` for every dof after a step, zero but for the forces of the supports, and those between
+    /// tied dofs. With the forces of [`Self::interaction`].
+    pub fn reactions(&self) -> &[f64] {
+        &self.problem.reactions
+    }
     /// Load factor of the current point.
     pub fn load(&self) -> f64 {
         self.path.load()
@@ -766,6 +810,13 @@ impl PathProblem for PathEquilibrium<'_> {
             }
         };
         r.copy_from_slice(&values);
+        if let Some(interaction) = &mut self.interaction {
+            let add = interaction.evaluate(x)?;
+            r.iter_mut().zip(&add.r).for_each(|(r, a)| *r += a);
+            self.interaction_k = add.k;
+        }
+        self.reactions.clear();
+        self.reactions.extend_from_slice(r);
         gather_ties(r, &self.masters);
         for &(d, v) in self.prescribed {
             r[d] = x[d] - load * v;
@@ -787,6 +838,16 @@ impl PathProblem for PathEquilibrium<'_> {
         };
         let mut load = self.force.clone();
         solver::tie_dofs(&mut k, &mut load, self.ties)?;
+        if !self.interaction_k.is_empty() {
+            let mut entries = self.interaction_k.clone();
+            if !self.masters.is_empty() {
+                for (i, j, _) in &mut entries {
+                    *i = self.masters[*i as usize] as u32;
+                    *j = self.masters[*j as usize] as u32;
+                }
+            }
+            k.add_entries(&entries);
+        }
         // The elimination of the prescribed dofs changes K, so their part of the second
         // right-hand side comes first.
         let mut rhs = Vec::new();

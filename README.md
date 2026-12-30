@@ -28,6 +28,7 @@ src/
   statics.rs      Statics                            – equilibrium of a solid under one load increment
                   LoadPath                           – equilibrium path beyond limit points
   contact/        Contact, Surface                   – contact of non-matching meshes with friction, mortar method
+                  ShellSelfContact                   – folds of a thin shell on each other, penalty method
   dynamics/       solid: Dynamics, Newmark           – explicit and implicit solid dynamics with adaptive steps
   cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
   flow.rs         NavierStokes                       – fluid dynamics: time steps, steady flow, boundary conditions, forces
@@ -1005,7 +1006,7 @@ plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;               
 
 `K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
 
-The examples with finite strain (`cantilever`, `necking`, `perforated_sheet`, `upsetting`, `ironing`, `self_contact`, `overload_stop`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`) take `--total-lagrangian` or `--updated-lagrangian`. `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing` also take `--fbar` with them, and `--bbar` with `--small-strain`; the others have incompatible modes, quadratic elements or shells.
+The examples with finite strain (`cantilever`, `necking`, `perforated_sheet`, `upsetting`, `ironing`, `self_contact`, `overload_stop`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`, `cylinder_buckling`) take `--total-lagrangian` or `--updated-lagrangian`. `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing` also take `--fbar` with them, and `--bbar` with `--small-strain`; the others have incompatible modes, quadratic elements or shells.
 
 #### Notes
 
@@ -1049,7 +1050,7 @@ while path.load() < 1.0 {
 
 * **Method.** `|Δu| = Δs` (Crisfield's cylindrical form; `load_weight` adds the load). Each step starts along the tangent of the path in the direction of the last one. The step length adapts to the number of corrections, and a step that fails, or that turns by more than `max_turn`, is halved.
 * **Limit loads.** `step.limit` is the load factor at a limit point within the step, interpolated. For a finer path, reduce `max_step`, in units of the first step.
-* **Stability.** `step.negative` is the number of negative eigenvalues of `K`: 0 for a stable state. If it changes without a limit point, another path branches off there. `LoadPath` does not switch to it. For buckling, give the mesh or the load a small imperfection.
+* **Stability.** `step.negative` is the number of negative eigenvalues of `K`: 0 for a stable state. If it changes without a limit point, another path branches off there. `LoadPath` does not switch to it. For buckling, give the mesh or the load a small imperfection, as in the [example below](#buckling-of-a-cylinder).
 * **Linear solver.** `K` is indefinite on unstable parts of the path, so conjugate gradients cannot be used. Two solvers for symmetric `K` are included, and `linear_solver` takes any other. The second one also runs on the GPU, with the AMG setup on the CPU: `statics::solve_amg_minres_gpu(&ctx, Precision::F64)`. The times are for 2 CPU threads:
 
 | | `statics::solve_direct` (default) | `statics::solve_amg_minres` |
@@ -1078,6 +1079,65 @@ Three classic benchmarks are included. They write the path to `output/<example>/
 | `cylindrical_roof --shape t3`: shell triangles, 16×16 cells | 2216 N, 511 N | as above |
 | `snap_back --shape t3`, 480 cells in 8 rows for each bar | 1.956, −0.954 | as above. Linear elements are too stiff in bending; `--rows` and the number of cells refine them |
 | `snap_through --shape t3`, 400 cells in 8 rows | 55.25 lb, 32.90 lb | as above |
+
+#### Buckling of a cylinder
+
+`examples/cylinder_buckling.rs` pushes a thin cylinder down along its axis, as a can on which somebody steps, with the [Kirchhoff–Love shell](#kirchhofflove-shells). Both ends are clamped in stiff plates. It shows how to get from the perfect structure, where the path goes straight on, to the buckled one:
+
+1. **Perfect cylinder:** push it down with `Statics` until `K` has a negative eigenvalue (`SparseLdl::negative`), and find its eigenvector by inverse iteration. That is the shape of the buckles.
+2. **Imperfect cylinder:** add this shape to the undeformed surface, `--imperfection` times the thickness (default 0.1), and follow it with `LoadPath`. The upper plate is prescribed, and it springs back after the largest force.
+
+Radius 100 mm, length 300 mm = 1.5 diameters, thickness 1 mm, `E` = 70000 MPa, yield stress 200 MPa and hardening modulus 500 MPa; a quarter with 46×24 elements of degree 3 (3,969 dofs). Forces relative to the classical buckling load `2π E t² / √(3 (1 − ν²))` = 266 kN, which is that of an elastic, perfect cylinder without clamped ends:
+
+| `--length 300` (default), `--press 5.5` | largest force | then falls to |
+|---|---|---|
+| Perfect and elastic, 8 waves around the cylinder | 0.921 | |
+| Imperfect, plastic | 0.450 | 0.137 at a shortening of 5.5 mm |
+| The same with `--bias 0.1` | 0.451 | 0.167 |
+| The same with `--bias 0` | 0.452 | 0.174 |
+
+The buckles start as a ring of dents at each clamped end. With `--bias 0` both rings grow; that state has one negative eigenvalue and is unstable. The default `--bias -0.1` makes the imperfection a tenth larger at the bottom and smaller at the top: the upper ring disappears after the largest force, the lower one takes all further shortening, and dents of a second row form above it, only at every second place, four around the cylinder. This state is stable.
+
+**`--bias 0.1` is not the mirror image.** It is up to a shortening of about 1.5 mm. There the dents of the second row lie between the planes of symmetry, which force them to be equal, so that all eight grow and the cylinder carries more. With the default they lie on these planes and are free to differ. The lower force is the one to trust, and a model of the whole circumference might find a still lower one.
+
+**`--press <mm>` controls how far the plate goes,** by default 80 mm. The folds then lie on each other and on the lower plate, with [contact](#folds-of-a-thin-shell) unless `--no-contact` is given:
+
+| shortening | force with contact | without |
+|---|---|---|
+| 40 mm | 14 kN | 14 kN |
+| 60 mm | 26 kN | 18 kN |
+| 70 mm | 24 kN | 19 kN |
+| 80 mm | 23 kN | 20 kN |
+
+They touch from 52 mm on. Without contact the same folds go on closing, through each other and 9 mm into the lower plate; with it, new dents form above them. The whole run takes 10 to 15 minutes on 2 CPU threads. **The folds depend on the mesh:** with 16, 24 and 32 elements around the quarter they touch at 64, 52 and 43 mm, and the mean force from 5.5 to 50 mm is 25, 17 and 20 kN.
+
+A shorter cylinder with `--length 100 --elastic --bias 0 --press 1.8`:
+
+| | largest force | then falls to |
+|---|---|---|
+| Perfect, 8 waves around the cylinder | 0.910 | |
+| `--imperfection 0.03` | 0.794 | 0.523 |
+| `--imperfection 0.1` | 0.672 | 0.520 |
+| `--imperfection 0.3` | 0.501 | 0.500 |
+
+* **Mesh:** 32 instead of 24 elements around the quarter change the largest forces by 0.3 % or less, but the force of the plastic cylinder in the folds is 8 % lower at a shortening of 1.7 mm. Refine for the crushing force.
+* **Check:** the perfect cylinder of 100 mm buckles at 0.924 and 0.911 with 30×48 and 46×72 of the four-node Reissner–Mindlin shells, which is not part of the example.
+* **Even numbers of waves only,** and dents that are mirror images at the planes of symmetry, because a quarter of the circumference is modelled.
+* **Long elastic cylinders** have very many unstable states, with rings of dents at any height. The path winds from one to the next and does not reach the end: `--elastic` with 300 mm reaches 0.676 and is still at a shortening of about 1 mm after 150 steps. The same happens with `--length 100 --bias 0 --imperfection 0.01`. `--max-steps` ends it.
+
+**Results in the VTK files** (`path.vtk`, and `step_*.vtk` with `--vtk`), on the undeformed quarter; use *Warp By Vector* with `displacement` in ParaView:
+
+| variable | |
+|---|---|
+| `displacement` | mm; in `mode.vtk` the shape of the buckles, with a largest value of 1 |
+| `von_mises` | MPa, from the Cauchy stress at the centre of the element, the larger value of the two faces |
+| `stress_top`, `stress_bottom` | MPa, Cauchy stress on the inner and the outer face, as xx yy zz xy yz xz in global axes |
+| `equivalent_plastic_strain` | accumulated plastic strain, mean of the element; the faces have more where the shell bends |
+| `youngs_modulus`, `poisson_ratio`, `yield_stress`, `hardening_modulus`, `hardening_strain`, `thickness` | input; `hardening_strain` is the plastic strain at which `yield_stress` holds, 0 here |
+
+With `--total-lagrangian` the stresses are second Piola–Kirchhoff stresses, for which there is no `von_mises`. `elements::shell::add_von_mises` computes it for any shell.
+
+`scripts/plot/cylinder_buckling.py` runs the example with several imperfections and plots the force and the buckled cylinder. It needs Python with matplotlib and numpy.
 
 ## Contact
 
@@ -1109,7 +1169,7 @@ let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?
 * **Results** are the nodal fields `contact_pressure`, `contact_gap`, `contact_friction` and `contact_status` (0 open, 1 stick, 2 slip), and `contact.force()`.
 * **On the CPU** in any case: the mortar integrals, the elimination, and the setup of the AMG.
 * **Sliding** may be large: the surfaces are integrated again in the deformed state, each time contact and friction have settled. This takes about two to three times as many linear systems as `contact.small_sliding()`, which keeps the integrals of the undeformed bodies and is right only as long as sliding is much smaller than an element. Use f64 for long slides: in f32 the round-off of the internal forces grows with the displacement (0.5 % of the forces after 2 mm in the example below).
-* **Self-contact** works between two parts of the surface of one body that are named beforehand and share no nodes, see the examples `self_contact` and `overload_stop` below. `Contact::new_apart` is for parts that do not face each other yet. There is no search for contact of a surface with itself, so folds whose place is not known in advance are not covered.
+* **Self-contact** works between two parts of the surface of one body that are named beforehand and share no nodes, see the examples `self_contact` and `overload_stop` below. `Contact::new_apart` is for parts that do not face each other yet. `Contact` has no search for contact of a surface with itself. Thin shells have one, see below.
 * **Not included:** quadratic and axisymmetric elements, several pairs of surfaces.
 
 `examples/contact/hertz_contact.rs` presses a steel cylinder, or with `--dim 3` a sphere, onto an aluminium block and compares it with the solution of Hertz. It writes VTK files and the pressure distribution, and prints a summary of the solver and the memory. The load is given by the contact radius in mm that it has according to Hertz (`--radius`), or as the distance in mm by which the top is moved down (`--press`). At the end of the load, largest pressure and rms error of the pressure relative to Hertz:
@@ -1217,6 +1277,24 @@ cargo run --release --example self_contact -- --turns 6
 cargo run --release --example overload_stop
 cargo run --release --example overload_stop -- --refinement 2 --friction 0.3 --swap
 ```
+
+### Folds of a thin shell
+
+`contact::shell::ShellSelfContact` finds by itself where a [Kirchhoff–Love shell](#kirchhofflove-shells) touches itself, or a rigid plate. It is given to `LoadPath`:
+
+```rust
+let mut contact = ShellSelfContact::new(&mesh, thickness, 0.1 * young / thickness)?    // `mesh`: the undeformed NURBS
+    .mirrored(0)                 // the model ends at the plane of symmetry x = 0
+    .plate(dof, true);           // optional: a rigid plate that moves with this dof, the shell on its positive side
+let mut path = LoadPath::new(&mut data, &plugins, &prescribed)?.interaction(&mut contact);
+```
+
+* **Method.** 4×4 points in each element look for the closest points of the rest of the smooth surface. Where the faces overlap, a penalty pushes them apart. Forces and stiffness are exact derivatives of one energy, so `K` stays symmetric.
+* **Stiffness.** The third argument is the pressure for an overlap of 1 mm. Check `contact.overlap()`: with `0.1 E / t` the cylinder below overlaps by less than a tenth of the thickness.
+* **Too large steps** could carry one wall through another. An overlap of more than half of the thickness is an error, and `LoadPath` then halves the step.
+* **Neighbours:** points closer than three times the thickness in the undeformed shell do not touch.
+* **Limits:** no friction, one shell, no contact at its free edges, and only `LoadPath`, not `Statics`. The search runs on the CPU.
+* **Any other force** that no element has can be added in the same way, with the trait `statics::Interaction`. `path.reactions()` gives the forces of the supports.
 
 ## Cahn–Hilliard phase field
 
@@ -1462,6 +1540,7 @@ cargo run --release --example strip_footing -- --hardening-soil  # the same on h
 cargo run --release --example snap_through         # slender frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
 cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; --cells per edge, --shape h27|h20|t10, or q4|t3 for shells, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
 cargo run --release --example snap_back            # Lee's frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
+cargo run --release --example cylinder_buckling    # a thin cylinder is pushed down until it buckles, Kirchhoff-Love shell (--imperfection, --bias, --cells around the quarter, --degree, --radius, --length, --thickness, --yield and --hardening, or --elastic, --press for the way of the plate in mm, --no-contact, --step, --max-steps, --total-lagrangian or --updated-lagrangian, --cpu, --minres, --vtk)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock
@@ -1490,7 +1569,7 @@ All arguments of the examples are named and come after `--`, which separates the
 
 | option | examples |
 |---|---|
-| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `shell` |
+| `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `cylinder_buckling`, `shell` |
 | `--refinement`, factor on the number of elements in each direction | `hertz_contact`, `frictional_contact`, `ironing`, `self_contact`, `overload_stop` |
 | `--size`, of the elements in mm | `beam_crack`, `l_panel_crack` |
 
@@ -1506,7 +1585,7 @@ cpu       : Intel(R) Xeon(R) Processor @ 2.10GHz, 2 cores, 2 threads
 host      : Linux (Ubuntu 24.04), x86_64, RAM 7.84 GiB
 ```
 
-Every example takes `--shape`. `t3` is one of its values in all of them but `consolidation` and `triaxial`, where the pore water needs quadratic elements, as also in `strip_footing --permeability`:
+Every example but `cylinder_buckling`, which is on NURBS, takes `--shape`. `t3` is one of its values in all of them but `consolidation` and `triaxial`, where the pore water needs quadratic elements, as also in `strip_footing --permeability`:
 
 | example | with `t3` |
 |---|---|
@@ -1921,6 +2000,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Large bending (`cantilever --load tip --updated-lagrangian`, 80×4×4, PL²/EI = 10) | tip deflection 0.8221 L; beam theory with axial stretch and shear 0.8225 L, elastica 0.8106 L |
 | Nonlinear statics (`tests/statics_tests.rs`, `tests/inp_cli_tests.rs`) | bending by 0.8 L in one increment with line search equals 40 increments of full steps (1e-7), also from an input file; GPU matches CPU (1e-3 in f32, 1e-7 in f64); linear problems take the same steps as without; stretching by 10 % with prescribed displacements gives the same in 1 and 5 increments |
 | Arc-length method (`tests/arc_length_tests.rs`, `src/arc_length.rs`) | truss with a spring: closed form of the path and its limit loads, snap-through and snap-back; Williams' toggle: limit loads within 1 % of the beam; Lee's frame: limit loads within 1 % and 2.5 % of a geometrically exact beam, one negative eigenvalue exactly where the load falls; arch: every state equals the one `Statics` finds with the displacement prescribed (1e-6), and the reaction is the load; same limit loads for other step lengths, constraints and MINRES (0.2 %); GPU matches CPU (1.5e-3 in f32, 1e-12 in f64); a failed step restores the state |
+| Folds of a thin shell (`tests/shell_contact_tests.rs`) | forces against the energy and K against the forces by finite differences, with images and a plate; a flat fold: pressure of the overlap (3 %) and balance (1e-9); a clamped beam pressed on its own image: contact and supports carry the load (2 %) |
 | Indefinite solvers (`src/ldl.rs`, `tests/arc_length_tests.rs`) | number of negative eigenvalues; MINRES equals LDLᵀ where PCG breaks down; bit-identical on 1 and 3 threads |
 | Finite strain patch test (`tests/patch_test.rs`: large affine deformation, distorted hexes, perturbed interior) | Newton recovers the affine field to 1e-10 (f64) and 1e-5 (f32), uniform exact stress; total and updated Lagrangian, CPU and GPU |
 | Constitutive laws (`tests/constitutive_tests.rs`) | K matches finite differences of R for an unsymmetric anisotropic law and J2 plasticity; J2 shear cycle matches the closed form; quadratic Newton convergence; GPU matches CPU including history |

@@ -104,6 +104,7 @@
 //!   elements do not work, as the integrals lack the radius.
 
 pub mod mortar;
+pub mod shell;
 
 pub use mortar::{SlaveNode, Surface};
 
