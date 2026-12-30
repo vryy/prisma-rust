@@ -1109,7 +1109,7 @@ The buckles start as a ring of dents at each clamped end. With `--bias 0` both r
 | 70 mm | 24 kN | 19 kN |
 | 80 mm | 23 kN | 20 kN |
 
-They touch from 52 mm on. Without contact the same folds go on closing, through each other and 3 mm into the lower plate; with it, new dents form above them. The whole run takes 10 to 15 minutes on 2 CPU threads. **The folds depend on the mesh:** with 16, 24 and 32 elements around the quarter they touch at 64, 52 and 43 mm, and the mean force from 5.5 to 50 mm is 25, 17 and 20 kN.
+They touch from 52 mm on. Without contact the same folds go on closing, through each other and 9 mm into the lower plate; with it, new dents form above them. The whole run takes 10 to 15 minutes on 2 CPU threads. **The folds depend on the mesh:** with 16, 24 and 32 elements around the quarter they touch at 64, 52 and 43 mm, and the mean force from 5.5 to 50 mm is 25, 17 and 20 kN.
 
 A shorter cylinder with `--length 100 --elastic --bias 0 --press 1.8`:
 

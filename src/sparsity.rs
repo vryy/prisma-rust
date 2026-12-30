@@ -229,7 +229,8 @@ impl CsrMatrix {
                 new.sort_unstable();
                 new.dedup();
                 let row = p.row_ptr[i] as usize..p.row_ptr[i + 1] as usize;
-                let mut all: Vec<(u32, f64)> = row.map(|s| (p.col_idx[s], self.values[s])).collect();
+                let mut all: Vec<(u32, f64)> =
+                    row.map(|s| (p.col_idx[s], self.values[s])).collect();
                 all.extend(new.iter().map(|&j| (j, 0.0)));
                 all.sort_unstable_by_key(|e| e.0);
                 col_idx.extend(all.iter().map(|e| e.0));
