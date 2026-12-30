@@ -684,8 +684,12 @@ fn plane_stress_at_large_strain() {
 
         let ctx = match GpuContext::new() {
             Ok(c) if c.supports_f64() => c,
-            _ => {
-                eprintln!("skipping the GPU");
+            Ok(_) => {
+                eprintln!("no f64 on this device");
+                continue;
+            }
+            Err(e) => {
+                eprintln!("skipping the GPU: {e}");
                 continue;
             }
         };

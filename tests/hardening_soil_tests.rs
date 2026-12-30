@@ -963,7 +963,8 @@ fn gpu_matches_cpu() {
 fn gpu_returns_for_huge_strains() {
     let ctx = match GpuContext::new() {
         Ok(c) if c.supports_f64() => c,
-        _ => return eprintln!("skipping GPU test"),
+        Ok(_) => return eprintln!("no f64 on this device"),
+        Err(e) => return eprintln!("skipping GPU test: {e}"),
     };
     let soil = HardeningSoilParameters {
         power: 1.0,
