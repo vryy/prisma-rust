@@ -499,8 +499,10 @@ fn fracture_does_not_depend_on_the_mesh() {
     let change = |length: Option<f64>, n: usize| rel_err(&run(length, n), &run(length, 2 * n));
     let (coarse, fine) = (change(Some(0.2), 8), change(Some(0.2), 16));
     assert!(coarse < 1e-2 && fine < 0.35 * coarse, "{coarse:e} {fine:e}");
+    // Without the gradient the path after the peak is not unique, and round-off decides which one
+    // is found: the change is between 0.4 and 10, depending on the platform.
     let local = change(None, 8);
-    assert!(local > 0.5, "{local:e}");
+    assert!(local > 0.1, "{local:e}");
 }
 
 /// What it does not do is an error, not a wrong result.
