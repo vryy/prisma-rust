@@ -2,6 +2,7 @@
 
 use super::shell::KIRCHHOFF_LOVE;
 use super::{TYPES, element_type};
+use crate::dynamics::LoadHistory;
 use crate::error::{Error, Result};
 use crate::materials::{GtnParameters, JohnsonCookParameters};
 use crate::model::{
@@ -475,7 +476,12 @@ impl Writer<'_> {
         later: &[&(u32, usize, f64)],
     ) -> Result<()> {
         let (step, more) = (name(&s.name)?, self.nlgeom(s.nlgeom));
-        self.line(format!("*STEP, NAME={step}{more}"));
+        let amplitude = match s.load_history {
+            None => "",
+            Some(LoadHistory::Ramp) => ", AMPLITUDE=RAMP",
+            Some(LoadHistory::Step) => ", AMPLITUDE=STEP",
+        };
+        self.line(format!("*STEP, NAME={step}{more}{amplitude}"));
         let i = s.increments;
         let times = numbers([i.initial, i.period, i.min, i.max]);
         self.line(match s.procedure {

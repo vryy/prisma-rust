@@ -31,7 +31,7 @@
 //! The simulation is quasi-static. The speed enters through the yield stress
 //! only, there is no inertia. The heat stays where it is produced (adiabatic).
 //!
-//! Run: `cargo run --release --example upsetting -- [--cells <n>] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu] [--out <folder>]`
+//! Run: `cargo run --release --example upsetting -- [--cells <n>] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu] [--out <folder>] [--e <file>]`
 //!
 //! `--cells` are those along the radius, default 8, in 3-D 3, and twice that for linear elements.
 //! `--rate` is the nominal strain rate, plate speed over height; default 1000.
@@ -39,6 +39,9 @@
 //! `--isothermal` turns the heating off. `--mises` uses classical von Mises
 //! plasticity instead, with a table of the Johnson-Cook curve at the reference
 //! rate and temperature.
+//!
+//! `--e <file>` only exports the model as an Abaqus input file, which `prisma --i <file>` runs.
+//! Input files have no heating, so this needs `--isothermal` or `--mises`.
 //!
 //! Increments are solved with Newton's method with line search (turned off by
 //! `--no-line-search`) and SA-AMG-preconditioned CG, assembled and solved on the GPU,
@@ -51,6 +54,8 @@
 mod amg_pcg;
 #[path = "common/cylinder.rs"]
 mod cylinder;
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/lagrangian.rs"]
@@ -69,6 +74,7 @@ use newton_log::NewtonLog;
 use prisma::elements::SolidPlugin;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters};
+use prisma::model::{Increments, Law, Material, Plasticity, Step, StepProcedure};
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use std::time::Instant;
@@ -106,7 +112,14 @@ fn option(name: &str, default: f64) -> Result<f64> {
 }
 /// The number of cells, if given. Fails for options that do not exist.
 fn cells() -> Result<Option<usize>> {
-    let values = ["--shape", "--rate", "--reduction", "--steps", "--out"];
+    let values = [
+        "--shape",
+        "--rate",
+        "--reduction",
+        "--steps",
+        "--out",
+        "--e",
+    ];
     let flags = [
         "--slide",
         "--isothermal",
@@ -137,6 +150,89 @@ fn max(data: &GlobalData, field: &str) -> f64 {
         .map_or(0.0, |f| f.data.iter().copied().fold(0.0, f64::max))
 }
 
+/// Points of the table for `--mises`: yield stress and plastic strain at the reference rate and
+/// temperature, closely spaced at the start, where the curve is steep.
+const POINTS: usize = 40;
+fn curve() -> Vec<(f64, f64)> {
+    (0..POINTS)
+        .map(|i| 3.0 * (i as f64 / (POINTS - 1) as f64).powi(5))
+        .map(|p| (STEEL.a + STEEL.b * p.powf(STEEL.n), p))
+        .collect()
+}
+
+/// The cylinder as a model for an input file (`--e`), compressed in `period` seconds. `fixed`
+/// are the dofs that stay zero, and `plate` the nodes that move.
+fn model(
+    shape: Element,
+    data: &GlobalData,
+    [fixed, plate]: [&[usize]; 2],
+    [reduction, period]: [f64; 2],
+    steps: usize,
+) -> Result<Model> {
+    let mises = flag("--mises");
+    if !mises && !flag("--isothermal") {
+        let m = "--e: input files have no heating; add --isothermal or --mises";
+        return Err(Error::Input(m.into()));
+    }
+    let steel = Material {
+        law: Some(Law::Elastic {
+            young: YOUNG,
+            poisson: POISSON,
+        }),
+        plasticity: Some(match mises {
+            true => Plasticity::Mises(curve()),
+            // no effect of temperature
+            false => Plasticity::JohnsonCook(JohnsonCookParameters {
+                m: 1.0,
+                reference_temperature: 0.0,
+                melting_temperature: 0.0,
+                ..STEEL
+            }),
+        }),
+        ..Default::default()
+    };
+    let (dim, x) = (shape.dim(), &data.coords().data);
+    let element = shape.element_type();
+    let steel = ("STEEL", steel);
+    let mut m = export::model(element, x, &data.connectivity, "CYLINDER", steel, 1.0);
+    for c in 0..dim {
+        let nodes = fixed.iter().filter(|&d| d % dim == c);
+        let nodes = nodes.map(|d| (d / dim) as u32).collect();
+        export::prescribe(&mut m, &format!("FIX{}", c + 1), nodes, c, 0.0);
+    }
+    let nodes = plate.iter().map(|&i| i as u32).collect();
+    export::prescribe(&mut m, "PLATE", nodes, dim - 1, -reduction * HEIGHT);
+    let option = if mises { "--mises" } else { "--isothermal" };
+    let part = match dim {
+        2 => "Upper half, axisymmetric. The force is the vertical reaction of the plate.",
+        _ => {
+            "A quarter of the upper half. The force is 4 times the vertical reaction of the plate."
+        }
+    };
+    let size = period / steps as f64;
+    Ok(Model {
+        title: format!(
+            "Upsetting of a steel cylinder (mm, N, s, MPa)\n{part}\n\
+             Written by the example upsetting with {option} --e"
+        ),
+        step: Some(Step {
+            name: "STEP-1".into(),
+            procedure: StepProcedure::Static,
+            nlgeom: !shape.strain.is_small(),
+            increments: Increments {
+                initial: size,
+                period,
+                min: 1e-3 * size,
+                max: size,
+            },
+            load_history: None,
+            point_loads: Vec::new(),
+            gravity: Vec::new(),
+        }),
+        ..m
+    })
+}
+
 fn main() -> Result<()> {
     let shape = Element::from_args()?;
     let n = cells()?.unwrap_or(match (shape.dim(), shape.default_cells()) {
@@ -151,10 +247,8 @@ fn main() -> Result<()> {
     if reduction >= 1.0 || steps == 0 {
         return Err(Error::Input("no steps, or nothing left".into()));
     }
-    let file = output::folder("upsetting")?.join("upsetting.vtk");
 
     // material and element
-    const POINTS: usize = 40;
     let table = IsotropicHardening::table(POINTS);
     let element = match mises {
         true => shape.build(table)?,
@@ -183,12 +277,7 @@ fn main() -> Result<()> {
     data.field_mut("poisson_ratio")?.fill(POISSON);
     let dt = reduction / steps as f64 / rate;
     if mises {
-        // closely spaced at the start, where the curve is steep
-        let curve: Vec<(f64, f64)> = (0..POINTS)
-            .map(|i| 3.0 * (i as f64 / (POINTS - 1) as f64).powi(5))
-            .map(|p| (STEEL.a + STEEL.b * p.powf(STEEL.n), p))
-            .collect();
-        table.set_curve(&mut data, elems, &curve)?;
+        table.set_curve(&mut data, elems, &curve())?;
     } else {
         STEEL.apply(&mut data, elems)?;
         data.field_mut("temperature")?
@@ -199,6 +288,36 @@ fn main() -> Result<()> {
         let beta = if flag("--isothermal") { 0.0 } else { 0.9 };
         data.field_mut("inelastic_heat_fraction")?.fill(beta);
     }
+
+    // symmetry plane and plate
+    let on = |c: usize, x: f64| {
+        let coords = data.coords();
+        (0..data.num_nodes())
+            .filter(|&i| (coords.get(i, c) - x).abs() < 1e-9)
+            .collect::<Vec<_>>()
+    };
+    let up = dim - 1; // direction of the axis
+    let (middle, plate) = (on(up, 0.0), on(up, HEIGHT));
+    // dofs that stay zero
+    let mut fixed = shape.symmetry(&data);
+    fixed.extend(middle.iter().map(|&i| dim * i + up));
+    if !slide {
+        fixed.extend((plate.iter()).flat_map(|&i| (0..up).map(move |c| dim * i + c)));
+        fixed.sort_unstable();
+        fixed.dedup();
+    }
+
+    if let Some(file) = export::file()? {
+        let model = model(
+            shape,
+            &data,
+            [&fixed, &plate],
+            [reduction, reduction / rate],
+            steps,
+        )?;
+        return export::write(&model, &file);
+    }
+    let file = output::folder("upsetting")?.join("upsetting.vtk");
 
     // device
     let ctx = match flag("--cpu") {
@@ -239,24 +358,6 @@ fn main() -> Result<()> {
         line_search,
         ..Default::default()
     };
-
-    // symmetry plane and plate
-    let on = |c: usize, x: f64| {
-        let coords = data.coords();
-        (0..data.num_nodes())
-            .filter(|&i| (coords.get(i, c) - x).abs() < 1e-9)
-            .collect::<Vec<_>>()
-    };
-    let up = dim - 1; // direction of the axis
-    let (middle, plate) = (on(up, 0.0), on(up, HEIGHT));
-    // dofs that stay zero
-    let mut fixed = shape.symmetry(&data);
-    fixed.extend(middle.iter().map(|&i| dim * i + up));
-    if !slide {
-        fixed.extend((plate.iter()).flat_map(|&i| (0..up).map(move |c| dim * i + c)));
-        fixed.sort_unstable();
-        fixed.dedup();
-    }
 
     println!(
         "solver  : Newton, line search {}, SA-AMG-PCG on the {}",

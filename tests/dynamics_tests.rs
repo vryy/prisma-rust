@@ -349,6 +349,34 @@ fn loads_that_abaqus_applies_at_once_give_a_warning() {
     assert!(warned(DECK));
     assert!(!warned(&DECK.replace("*DYNAMIC\n", "*STATIC\n")));
     assert!(!warned(&DECK.replace("*CLOAD\n7, 2, 100.\n", "")));
+    assert!(!warned(&with_amplitude("RAMP")));
+    assert!(!warned(&with_amplitude("STEP")));
+}
+
+fn with_amplitude(value: &str) -> String {
+    let step = DECK.lines().find(|l| l.starts_with("*STEP")).unwrap();
+    DECK.replace(step, &format!("{step}, AMPLITUDE={value}"))
+}
+
+#[test]
+fn amplitude_of_the_step_is_kept_and_checked() {
+    let parse = |deck: &str| io::abaqus::parse(deck).unwrap();
+    for (value, history) in [("RAMP", LoadHistory::Ramp), ("STEP", LoadHistory::Step)] {
+        let model = parse(&with_amplitude(value));
+        assert_eq!(model.step.as_ref().unwrap().load_history, Some(history));
+        let again = parse(&io::abaqus::to_text(&model).unwrap());
+        assert_eq!(again.step, model.step);
+    }
+    assert_eq!(parse(DECK).step.unwrap().load_history, None);
+    assert!(io::abaqus::parse(&with_amplitude("A")).is_err());
+
+    let error = |deck: &str| parse(deck).build().err().unwrap().to_string();
+    let at_once = with_amplitude("STEP");
+    assert!(error(&at_once.replace("*DYNAMIC\n", "*STATIC\n")).contains("only for *DYNAMIC"));
+    let mut moved = parse(&at_once);
+    moved.constraints.push((6, 0, 1e-3));
+    let e = moved.build().err().unwrap().to_string();
+    assert!(e.contains("cannot act at once"), "{e}");
 }
 
 #[test]

@@ -70,9 +70,10 @@
 //!
 //! # Dynamics
 //!
-//! Dynamic loads and prescribed displacements are ramped linearly from zero
-//! to their input values over the step, where Abaqus applies them at once unless the step
-//! has `AMPLITUDE=RAMP`; a warning says so. Dynamic solves use CPU assembly.
+//! `*STEP, AMPLITUDE=STEP` applies the loads at once and `AMPLITUDE=RAMP` lets them grow
+//! linearly from zero over the step. Without it they grow, too, where Abaqus applies them at
+//! once; a warning says so. Prescribed displacements always grow; other than zero they are an
+//! error with `AMPLITUDE=STEP`. Dynamic solves use CPU assembly.
 //!
 //! # B-bar and F-bar
 //!
@@ -150,6 +151,7 @@ mod writer;
 
 pub use writer::{to_text, write};
 
+use crate::dynamics::LoadHistory;
 use crate::elements::{Integration, Shape, StressState};
 use crate::error::{Error, Result};
 use crate::materials::{
@@ -1155,7 +1157,7 @@ impl Parser {
     }
 
     fn step(&mut self, b: &Block) -> Result<()> {
-        b.allow(&["NAME", "NLGEOM", "INC", "UNSYMM"])?;
+        b.allow(&["NAME", "NLGEOM", "INC", "UNSYMM", "AMPLITUDE"])?;
         // the materials decide which solver is used
         if let Some(v) = b.get("UNSYMM")?
             && !matches!(v.as_str(), "YES" | "NO")
@@ -1176,6 +1178,12 @@ impl Parser {
                 Some(v) => return b.err(format!("NLGEOM={v} is not supported")),
             },
         };
+        let load_history = match b.get("AMPLITUDE")?.as_deref() {
+            None => None,
+            Some("RAMP") => Some(LoadHistory::Ramp),
+            Some("STEP") => Some(LoadHistory::Step),
+            Some(v) => return b.err(format!("AMPLITUDE={v} is not supported")),
+        };
         // data lines are a subtitle
         self.model.step = Some(Step {
             name: b.get("NAME")?.unwrap_or_else(|| "STEP-1".into()),
@@ -1187,6 +1195,7 @@ impl Parser {
                 min: 1e-5,
                 max: 1.0,
             },
+            load_history,
             point_loads: Vec::new(),
             gravity: Vec::new(),
         });

@@ -1,7 +1,7 @@
 *HEADING
 Steel cantilever under self-weight and a tip load (N, m, kg)
 ** 10 x 1 x 1 m, clamped at x = 0. Run with
-**   cargo run --release -- -i examples/decks/cantilever.inp
+**   cargo run --release -- --i examples/decks/cantilever.inp
 *NODE
    1,   0.0,  0.0,  0.0
    2,   1.0,  0.0,  0.0

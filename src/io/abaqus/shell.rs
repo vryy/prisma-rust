@@ -114,7 +114,7 @@
 //!
 //! Besides the two above, `examples/decks/scordelis_lo_roof.inp` has `S4`, and
 //! `examples/decks/hemisphere_kirchhoff_love.inp` a surface with weights, symmetry and `NLGEOM`.
-//! `cargo run --release --example shell -- --inp <file>` writes one of the problems of the
+//! `cargo run --release --example shell -- --e <file>` writes one of the problems of the
 //! example (`--problem`), with `S4` or with `--kirchhoff-love`.
 
 use super::reader::Block;
@@ -211,6 +211,7 @@ pub fn model(
             min: 1e-5,
             max: 1.0,
         },
+        load_history: None,
         point_loads: point_loads.collect(),
         gravity: vec![],
     });

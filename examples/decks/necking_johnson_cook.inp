@@ -1,7 +1,7 @@
 *HEADING
 Necking of a round steel bar, Johnson-Cook plasticity (mm, N, s, MPa)
 Upper half, axisymmetric. The force is the vertical reaction at the end.
-Written by the example necking with --johnson-cook --inp
+Written by the example necking with --johnson-cook --e
 *NODE
 1, 0.0, 0.0
 2, 0.6297566, 0.0

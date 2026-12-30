@@ -1,7 +1,7 @@
 *HEADING
 Rigid strip footing on Mohr-Coulomb soil (kN, m, kPa)
 One half in plane strain, 2 m wide footing.
-Written by the example strip_footing with --mohr-coulomb --inp.
+Written by the example strip_footing with --mohr-coulomb --e.
 Pressure below the footing: minus its vertical force, divided by 1 m2.
 *NODE
 1, 0.0, -8.0

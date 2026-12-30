@@ -32,7 +32,7 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example perforated_sheet -- [--cells <n>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--f0 <porosity>] [--fN <porosity>] [--no-coalescence] [--no-voids] [--amg] [--f32] [--cpu] [--out <folder>]`
+//! `cargo run --release --example perforated_sheet -- [--cells <n>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--f0 <porosity>] [--fN <porosity>] [--no-coalescence] [--no-voids] [--amg] [--f32] [--cpu] [--out <folder>] [--e <file>]`
 //!
 //! * `--cells`: along an eighth of the hole, twice as many from the hole to the edge. Default 6,
 //!   for linear elements 12.
@@ -42,6 +42,8 @@
 //!   (`--steps`).
 //! * `--f0`: porosity at the start, default 0. `--fN`: porosity that nucleates, default 0.04.
 //!   `--no-coalescence`: voids do not join. `--no-voids`: for comparison.
+//!
+//! `--e <file>` only exports the model as an Abaqus input file, which `prisma --i <file>` runs.
 //!
 //! `K` is unsymmetric and, once the sheet softens, indefinite. The linear systems are solved
 //! with GMRES on the CPU, preconditioned by an incomplete LU, or with `--amg` by SA-AMG. The
@@ -53,6 +55,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/lagrangian.rs"]
@@ -64,10 +68,11 @@ mod series;
 
 use amg_pcg::Solver;
 use lagrangian::Strain;
-use prisma::elements::{Shape, SolidPlugin};
+use prisma::elements::{Integration, Shape, SolidPlugin, StressState};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{Gtn, GtnParameters, IsotropicHardening};
 use prisma::mesh_gen::{convert, extrude_q4, midpoint, on_circles};
+use prisma::model::{ElementType, Increments, Law, Material, Plasticity, Step, StepProcedure};
 use prisma::newton::Criterion;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
@@ -139,6 +144,7 @@ fn cells() -> Result<Option<usize>> {
         "--f0",
         "--fN",
         "--out",
+        "--e",
     ];
     let mut flags = vec!["--no-coalescence", "--no-voids", "--amg", "--f32", "--cpu"];
     flags.extend(Strain::FLAGS);
@@ -244,6 +250,84 @@ fn mesh(shape: Shape, n: usize) -> (Vec<f64>, Vec<u32>) {
     })
 }
 
+/// Yield stress and plastic strain, as a table. Beyond it the slope is [`H`].
+fn curve() -> Vec<(f64, f64)> {
+    (0..POINTS)
+        .map(|i| (i as f64 / (POINTS - 1) as f64).powi(2))
+        .map(|p| (yield_stress(p), p))
+        .collect()
+}
+
+/// The sheet as a model for an input file (`--e`). `end` are the nodes that move.
+fn model(
+    data: &GlobalData,
+    (shape, reduced): (Shape, bool),
+    strain: Strain,
+    voids: GtnParameters,
+    end: Vec<u32>,
+    (elongation, steps): (f64, usize),
+) -> Model {
+    let dim = shape.dim();
+    let mut element = ElementType::solid(shape);
+    if reduced {
+        element = element.with_integration(Integration::Reduced);
+    }
+    if dim == 2 {
+        element = element.with_stress_state(StressState::PlaneStress);
+    }
+    // the curve goes on as a straight line after the table
+    let far = 10.0;
+    let curve = curve().into_iter().chain([(yield_stress(far), far)]);
+    let steel = Material {
+        law: Some(Law::Elastic {
+            young: YOUNG,
+            poisson: POISSON,
+        }),
+        plasticity: Some(Plasticity::Mises(curve.collect())),
+        voids: Some(voids),
+        ..Default::default()
+    };
+    let (thickness, part) = match dim {
+        2 => (THICKNESS, "A quarter, plane stress. The force is 2 times"),
+        _ => (
+            1.0,
+            "A quarter, half the thickness in 3-D. The force is 4 times",
+        ),
+    };
+    let x = data.coords();
+    let (conn, steel) = (&data.connectivity, ("STEEL", steel));
+    let mut m = export::model(element, &x.data, conn, "SHEET", steel, thickness);
+    for c in 0..dim {
+        let on_plane = |i: &u32| x.get(*i as usize, c).abs() < 1e-9;
+        let nodes = (0..data.num_nodes() as u32).filter(on_plane).collect();
+        export::prescribe(&mut m, &format!("SYMMETRY{}", c + 1), nodes, c, 0.0);
+    }
+    export::prescribe(&mut m, "END", end, 1, 0.5 * elongation);
+    let size = 1.0 / steps as f64;
+    Model {
+        title: format!(
+            "Tearing of a perforated steel sheet, GTN (mm, N, MPa)\n\
+             {part} the reaction at the end in direction 2.\n\
+             Written by the example perforated_sheet with --e"
+        ),
+        step: Some(Step {
+            name: "STEP-1".into(),
+            procedure: StepProcedure::Static,
+            nlgeom: !strain.is_small(),
+            increments: Increments {
+                initial: size,
+                period: 1.0,
+                min: 1e-3 * size,
+                max: size,
+            },
+            load_history: None,
+            point_loads: Vec::new(),
+            gravity: Vec::new(),
+        }),
+        ..m
+    }
+}
+
 fn largest(data: &GlobalData, field: &str) -> Result<f64> {
     let values = &data.field(field)?.data;
     Ok(values.iter().copied().fold(0.0, f64::max))
@@ -294,11 +378,7 @@ fn main() -> Result<()> {
     plugins.setup(&mut data)?;
     data.field_mut("youngs_modulus")?.fill(YOUNG);
     data.field_mut("poisson_ratio")?.fill(POISSON);
-    let curve: Vec<(f64, f64)> = (0..POINTS)
-        .map(|i| (i as f64 / (POINTS - 1) as f64).powi(2))
-        .map(|p| (yield_stress(p), p))
-        .collect();
-    table.set_curve(&mut data, elems.clone(), &curve)?;
+    table.set_curve(&mut data, elems.clone(), &curve())?;
     data.field_mut("hardening_modulus")?.fill(H); // beyond the table
     voids.apply(&mut data, elems)?;
     if dim == 2 {
@@ -312,6 +392,12 @@ fn main() -> Result<()> {
             .collect()
     };
     let end: Vec<usize> = on(1, HALF_LENGTH).iter().map(|i| dim * i + 1).collect();
+    if let Some(file) = export::file()? {
+        let end = end.iter().map(|d| (d / dim) as u32).collect();
+        let load = (elongation, steps);
+        let model = model(&data, (shape, reduced), strain, voids, end, load);
+        return export::write(&model, &file);
+    }
     let mut fixed = Vec::new();
     for c in 0..dim {
         fixed.extend(on(c, 0.0).iter().map(|i| (dim * i + c, 0.0)));

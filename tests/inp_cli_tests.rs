@@ -63,13 +63,14 @@ fn max_u(stdout: &str) -> f64 {
 fn output_name() {
     let dir = folder("output_name");
     for args in [
-        &["-i", DECK, "--cpu"][..], // named after the input
-        &["-o", "xxx", "-i", DECK, "--cpu"],
+        &["--i", DECK, "--cpu"][..], // named after the input
+        &["--o", "xxx", "--i", DECK, "--cpu"],
         &["--input", DECK, "--output", "y.VTK", "--cpu"],
-        &["-i", DECK, "-o", "run.1", "--cpu"],
-        &["-i", DECK, "-o", "new/sub/z", "--cpu"], // creates folders
-        &["-i", DECK, "-o", "new", "--cpu"],       // an existing folder
-        &["-i", DECK, "-o", "other/", "--cpu"],
+        &["-i", DECK, "-o", "short", "--cpu"],
+        &["--i", DECK, "--o", "run.1", "--cpu"],
+        &["--i", DECK, "--o", "new/sub/z", "--cpu"], // creates folders
+        &["--i", DECK, "--o", "new", "--cpu"],       // an existing folder
+        &["--i", DECK, "--o", "other/", "--cpu"],
     ] {
         succeeds(&dir, args);
     }
@@ -79,6 +80,7 @@ fn output_name() {
         "new/sub/z.vtk",
         "other/cantilever.vtk",
         "run.1.vtk",
+            "short.vtk",
         "xxx.vtk",
         "y.VTK",
     ];
@@ -98,11 +100,11 @@ fn output_name() {
 fn cpu_and_default_device_agree() {
     let dir = folder("devices");
     // CalculiX: tip deflection 3.94373e-3
-    let cpu = succeeds(&dir, &["-i", DECK, "-o", "cpu", "--cpu"]);
+    let cpu = succeeds(&dir, &["--i", DECK, "--o", "cpu", "--cpu"]);
     assert!(cpu.contains("CPU [F64]"), "{cpu}");
     assert!((max_u(&cpu) / 3.94373e-3 - 1.0).abs() < 1e-5);
     // the GPU if there is one; f32 only has a few digits
-    let default = succeeds(&dir, &["-i", DECK, "-o", "default"]);
+    let default = succeeds(&dir, &["--i", DECK, "--o", "default"]);
     assert!(
         (max_u(&default) / max_u(&cpu) - 1.0).abs() < 1e-3,
         "{default}"
@@ -113,7 +115,7 @@ fn cpu_and_default_device_agree() {
 fn falls_back_to_the_cpu_without_a_gpu() {
     let dir = folder("no_gpu");
     let o = Command::new(env!("CARGO_BIN_EXE_prisma"))
-        .args(["-i", DECK, "-o", "a"])
+        .args(["--i", DECK, "--o", "a"])
         .env("WGPU_ADAPTER_NAME", "no such adapter")
         .env("WGPU_BACKEND", "noop") // not available
         .current_dir(&dir)
@@ -138,7 +140,7 @@ fn nonlinear_deck_runs_in_increments() {
         .replace("NLGEOM=NO", "NLGEOM")
         .replace("1.0, 1.0\n", "0.1, 1.0\n");
     std::fs::write(dir.join("a.inp"), &deck).unwrap();
-    let out = succeeds(&dir, &["-i", "a.inp", "-o", "xxx", "--cpu"]);
+    let out = succeeds(&dir, &["--i", "a.inp", "--o", "xxx", "--cpu"]);
     assert!(out.contains("increment 10/10"), "{out}");
     assert!((max_u(&out) / 6.53796 - 1.0).abs() < 1e-5, "{out}"); // CalculiX
 
@@ -147,14 +149,14 @@ fn nonlinear_deck_runs_in_increments() {
         .replace("0.1, 1.0\n", "1.0, 1.0\n")
         .replace("-0.2\n", "-5000.\n");
     std::fs::write(dir.join("b.inp"), hard).unwrap();
-    fails(&dir, &["-i", "b.inp", "--cpu"], 1, "increment 1 of 1");
+    fails(&dir, &["--i", "b.inp", "--cpu"], 1, "increment 1 of 1");
     assert_eq!(files(&dir), ["a.inp", "b.inp", "xxx.vtk"]);
 }
 
 #[test]
 fn dynamic_decks_run_in_the_cli() {
     let dir = folder("dynamics");
-    let implicit = succeeds(&dir, &["-i", DYNAMICS_DECK, "-o", "implicit", "--cpu"]);
+    let implicit = succeeds(&dir, &["--i", DYNAMICS_DECK, "--o", "implicit", "--cpu"]);
     for summary in [
         "solver summary",
         "Newton iterations",
@@ -175,7 +177,7 @@ fn dynamic_decks_run_in_the_cli() {
         .replace("*DYNAMIC\n", "*DYNAMIC, EXPLICIT\n")
         .replace("0.0001, 0.001, 0.000001, 0.0002", ", 0.001");
     std::fs::write(dir.join("explicit.inp"), explicit_deck).unwrap();
-    let explicit = succeeds(&dir, &["-i", "explicit.inp", "-o", "explicit"]);
+    let explicit = succeeds(&dir, &["--i", "explicit.inp", "--o", "explicit"]);
     assert!(explicit.contains("solver summary"), "{explicit}");
     assert!(explicit.contains("accepted time steps"), "{explicit}");
     assert!(explicit.contains("memory footprint"), "{explicit}");
@@ -189,12 +191,12 @@ fn dynamic_decks_run_in_the_cli() {
 fn wrong_arguments() {
     let dir = folder("arguments");
     fails(&dir, &[], 2, "no input file");
-    fails(&dir, &["-o", "x"], 2, "no input file");
-    fails(&dir, &["-i"], 2, "-i needs a value");
-    fails(&dir, &["-i", "-o", "x"], 2, "-i needs a value");
-    fails(&dir, &["-i", DECK, "-i", DECK], 2, "given twice");
-    fails(&dir, &["-i", DECK, "extra"], 2, "unknown argument 'extra'");
-    assert!(succeeds(&dir, &["--help"]).contains("Usage: prisma -i"));
+    fails(&dir, &["--o", "x"], 2, "no input file");
+    fails(&dir, &["--i"], 2, "--i needs a value");
+    fails(&dir, &["--i", "--o", "x"], 2, "--i needs a value");
+    fails(&dir, &["--i", DECK, "--i", DECK], 2, "given twice");
+    fails(&dir, &["--i", DECK, "extra"], 2, "unknown argument 'extra'");
+    assert!(succeeds(&dir, &["--help"]).contains("Usage: prisma --i"));
     assert_eq!(
         succeeds(&dir, &["-V"]).trim(),
         concat!("prisma ", env!("CARGO_PKG_VERSION"))
@@ -205,13 +207,13 @@ fn wrong_arguments() {
 #[test]
 fn errors_leave_no_output_behind() {
     let dir = folder("errors");
-    fails(&dir, &["-i", "missing.inp", "-o", "x"], 1, "missing.inp");
+    fails(&dir, &["--i", "missing.inp", "--o", "x"], 1, "missing.inp");
     std::fs::write(dir.join("bad.inp"), "*NODE\n1, zero\n").unwrap();
-    fails(&dir, &["-i", "bad.inp", "-o", "x"], 1, "bad.inp:2:");
+    fails(&dir, &["--i", "bad.inp", "--o", "x"], 1, "bad.inp:2:");
     // the output folder would have to be created below a file
     fails(
         &dir,
-        &["-i", DECK, "-o", "bad.inp/x", "--cpu"],
+        &["--i", DECK, "--o", "bad.inp/x", "--cpu"],
         1,
         "cannot write",
     );
@@ -253,7 +255,7 @@ fn large_bending_uses_the_line_search() {
     };
     let run = |initial: f64| {
         std::fs::write(dir.join("a.inp"), deck(initial)).unwrap();
-        succeeds(&dir, &["-i", "a.inp", "--cpu"])
+        succeeds(&dir, &["--i", "a.inp", "--cpu"])
     };
     let (one, many) = (run(1.0), run(0.05));
     assert!(one.contains("with line search"), "{one}");
@@ -306,7 +308,7 @@ fn plastic_deck_keeps_its_history() {
         ),
     ] {
         std::fs::write(dir.join("a.inp"), deck).unwrap();
-        for args in [&["-i", "a.inp", "--cpu"][..], &["-i", "a.inp"]] {
+        for args in [&["--i", "a.inp", "--cpu"][..], &["--i", "a.inp"]] {
             let out = succeeds(&dir, args);
             assert!((mises(&out) / expected - 1.0).abs() < 1e-3, "{name}: {out}");
             assert!(out.contains("max equivalent plastic strain"), "{out}");
@@ -321,7 +323,7 @@ fn plastic_deck_keeps_its_history() {
     }
 }
 
-/// The deck written by the example `strip_footing 4 --inp`, with the result of the
+/// The deck written by the example `strip_footing --cells 4 --e`, with the result of the
 /// example. An increment that is too large must be halved without changing much.
 #[test]
 fn strip_footing() {
@@ -333,7 +335,7 @@ fn strip_footing() {
         let line = out.lines().rfind(|l| l.starts_with("solve ")).expect(out);
         line.split_whitespace().last().unwrap().parse().unwrap()
     };
-    for args in [&["-i", "a.inp", "--cpu"][..], &["-i", "a.inp"]] {
+    for args in [&["--i", "a.inp", "--cpu"][..], &["--i", "a.inp"]] {
         let out = succeeds(&dir, args);
         assert!(out.contains("increment 60/60"), "{out}");
         assert!((force(&out) / -153.11 - 1.0).abs() < 1e-3, "{out}");
@@ -344,7 +346,7 @@ fn strip_footing() {
     // the example with --updated-lagrangian
     let finite = deck.replace("NLGEOM=NO", "NLGEOM=YES");
     std::fs::write(dir.join("d.inp"), finite).unwrap();
-    for args in [&["-i", "d.inp", "--cpu"][..], &["-i", "d.inp"]] {
+    for args in [&["--i", "d.inp", "--cpu"][..], &["--i", "d.inp"]] {
         let out = succeeds(&dir, args);
         assert!((force(&out) / -158.69 - 1.0).abs() < 1e-3, "{out}");
     }
@@ -354,17 +356,17 @@ fn strip_footing() {
     let coarse = format!("{}*STATIC\n0.1, 1.\n{}", &deck[..i], &deck[j..]);
     let coarse = coarse.replace("\n20.0, 10.0\n", "\n20.0, 20.0\n");
     std::fs::write(dir.join("b.inp"), &coarse).unwrap();
-    let out = succeeds(&dir, &["-i", "b.inp", "--cpu"]);
+    let out = succeeds(&dir, &["--i", "b.inp", "--cpu"]);
     assert!(out.contains("halved"), "{out}");
     assert!((force(&out) / -154.0 - 1.0).abs() < 2e-3, "{out}");
 
     // no smaller increment allowed
     let coarse = coarse.replace("\n0.1, 1.\n", "\n0.1, 1., 0.1\n");
     std::fs::write(dir.join("c.inp"), coarse).unwrap();
-    fails(&dir, &["-i", "c.inp", "--cpu"], 1, "minimum increment");
+    fails(&dir, &["--i", "c.inp", "--cpu"], 1, "minimum increment");
 }
 
-/// The decks written by the example `necking --inp`, with the results of the example. The
+/// The decks written by the example `necking --e`, with the results of the example. The
 /// first is the bar with voids, which breaks at the end.
 #[test]
 fn necking() {
@@ -389,7 +391,7 @@ fn necking() {
         ),
     ] {
         std::fs::write(dir.join("a.inp"), deck).unwrap();
-        for args in [&["-i", "a.inp", "--cpu"][..], &["-i", "a.inp"]] {
+        for args in [&["--i", "a.inp", "--cpu"][..], &["--i", "a.inp"]] {
             let out = succeeds(&dir, args);
             for (increment, expected) in expected {
                 let f = force(&out, increment);
@@ -414,7 +416,7 @@ fn necking() {
     std::fs::write(dir.join("b.inp"), format!("{}{}", &gtn[..i], &gtn[j..])).unwrap();
     fails(
         &dir,
-        &["-i", "b.inp", "--cpu"],
+        &["--i", "b.inp", "--cpu"],
         1,
         "needs isotropic hardening",
     );
@@ -426,7 +428,7 @@ fn footing_force(out: &str) -> f64 {
     line.split_whitespace().last().unwrap().parse().unwrap()
 }
 
-/// The deck written by the example `strip_footing --hardening-soil 4 --inp`, up to a tenth of
+/// The deck written by the example `strip_footing --hardening-soil --cells 4 --e`, up to a tenth of
 /// the settlement, with the result of the example.
 #[test]
 fn strip_footing_on_hardening_soil() {
@@ -437,7 +439,7 @@ fn strip_footing_on_hardening_soil() {
         .replace(", 0.01\n", ", 0.1\n");
     let dir = folder("strip_footing_hardening_soil");
     std::fs::write(dir.join("a.inp"), &short).unwrap();
-    for args in [&["-i", "a.inp", "--cpu"][..], &["-i", "a.inp"]] {
+    for args in [&["--i", "a.inp", "--cpu"][..], &["--i", "a.inp"]] {
         let out = succeeds(&dir, args);
         assert!(out.contains("increment 10/10"), "{out}");
         assert!(!out.contains("balanced in"), "{out}");
@@ -452,7 +454,7 @@ fn strip_footing_on_hardening_soil() {
     let large = short.replace("NLGEOM=NO", "NLGEOM=YES");
     let large = large.replace("FOOTING, 2, 2, -0.02\n", "FOOTING, 2, 2, -0.1\n");
     std::fs::write(dir.join("c.inp"), large).unwrap();
-    for args in [&["-i", "c.inp", "--cpu"][..], &["-i", "c.inp"]] {
+    for args in [&["--i", "c.inp", "--cpu"][..], &["--i", "c.inp"]] {
         let out = succeeds(&dir, args);
         assert!(
             (footing_force(&out) / -177.1751 - 1.0).abs() < 1e-3,
@@ -464,7 +466,7 @@ fn strip_footing_on_hardening_soil() {
     // footing starts from there
     let loose = short.replace("SOIL, -20.0, -8.0, -20.0,", "SOIL, -22.0, -8.0, -22.0,");
     std::fs::write(dir.join("b.inp"), loose).unwrap();
-    for args in [&["-i", "b.inp", "--cpu"][..], &["-i", "b.inp"]] {
+    for args in [&["--i", "b.inp", "--cpu"][..], &["--i", "b.inp"]] {
         let out = succeeds(&dir, args);
         assert!(out.contains("balanced in"), "{out}");
         // more pressure in the past makes it a little stiffer
@@ -487,7 +489,7 @@ fn geostatic_loads_stay() {
     let dir = folder("geostatic");
     let [a, b] = [("a.inp", one), ("b.inp", two)].map(|(name, steps)| {
         std::fs::write(dir.join(name), format!("{mesh}{steps}")).unwrap();
-        max_u(&succeeds(&dir, &["-i", name, "--cpu"]))
+        max_u(&succeeds(&dir, &["--i", name, "--cpu"]))
     });
     assert!((a / b - 1.0).abs() < 1e-6, "{a} {b}");
 }
@@ -509,7 +511,7 @@ fn shells() {
     std::fs::write(dir.join("hemisphere.inp"), linear).unwrap();
 
     for device in [&["--cpu"][..], &[]] {
-        let run = |name: &str| succeeds(&dir, &[&["-i", name], device].concat());
+        let run = |name: &str| succeeds(&dir, &[&["--i", name], device].concat());
         let u = max_u(&run("roof.inp"));
         assert!((u / 0.299159 - 1.0).abs() < 1e-4, "{u}");
         let u = max_u(&run("hemisphere.inp"));
