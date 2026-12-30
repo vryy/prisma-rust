@@ -1389,7 +1389,7 @@ dκ = √((f_t dλ₁ / G_I)² + (c dλ₂ / G_II)²)     one variable: bond los
 
 ### Example
 
-`examples/masonry_wall.rs` is a shear wall of 18 courses, that of the tests J4D to J7D of Raijmakers and Vermeltfoort. It is compressed, then its upper edge is held at this height and pushed sideways. The horizontal force under a pressure of 0.3 N/mm²:
+`examples/masonry_wall.rs` is a shear wall of 18 courses, that of the tests J4D to J7D of Raijmakers and Vermeltfoort (Eindhoven, 1992), which Lourenço calculated in his thesis (Delft, 1996). It is compressed, then its upper edge is held at this height and pushed sideways. The horizontal force under a pressure of 0.3 N/mm²:
 
 | displacement | 0.2 mm | 0.4 mm | 0.75 mm | 1 mm | 1.5 mm | 2 mm |
 |---|---|---|---|---|---|---|

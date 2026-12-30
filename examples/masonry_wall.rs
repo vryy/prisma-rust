@@ -1,8 +1,8 @@
 //! Shear wall of brick masonry as a detailed micro-model: bricks, mortar, and the bond between
 //! them as interface elements with tension cut-off, Coulomb friction and softening.
 //!
-//! The wall is that of the tests J4D to J7D of Raijmakers and Vermeltfoort, which Lourenço
-//! (1996) and many others calculated. Bricks of 210 x 52 x 100 mm in running bond, joints of
+//! The wall is that of the tests J4D to J7D of Raijmakers and Vermeltfoort (Eindhoven, 1992),
+//! which Lourenço calculated in his thesis (Delft, 1996), and many others after him. Bricks of 210 x 52 x 100 mm in running bond, joints of
 //! 10 mm, 18 courses. The first and the last one are clamped in steel beams. The wall is
 //! compressed first; then the upper beam is held at this height without turning and is pushed
 //! sideways.
@@ -68,6 +68,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
 #[path = "common/series.rs"]
@@ -467,6 +469,7 @@ fn main() -> Result<()> {
 
     let device = (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe());
     println!("device    : {device} [{precision:?}]");
+    host::print(10);
     println!(
         "mesh      : {} {solid}, {} {joint} on bricks and mortar, {} in bricks, {} dofs",
         solids.len(),
