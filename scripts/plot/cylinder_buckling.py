@@ -10,6 +10,9 @@ Usage, from any folder:
                                                             # options after -- go to the example
     python3 scripts/plot/cylinder_buckling.py --no-run      # plot the last run again
 
+Without --press after --, the plate moves by 5.5 mm, not as far as in the example by default, to
+save time.
+
 Writes cylinder_buckling.png to output/cylinder_buckling_plot or the folder of --out, next to
 the results of the runs. On the left the force of the plate over the shortening, both relative to
 the classical buckling load; on the right the whole cylinder at the end of the path with the
@@ -45,6 +48,8 @@ def arguments():
         if name in a.example:
             p.error(f"{name} is set by this script and cannot follow --")
     a.imperfection = sorted(set(a.imperfection))
+    if "--press" not in a.example:
+        a.example += ["--press", "5.5"]
     a.out = (a.out or Path("output") / "cylinder_buckling_plot").resolve()
     return a
 

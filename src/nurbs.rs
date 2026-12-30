@@ -283,6 +283,91 @@ impl NurbsMesh {
     }
 }
 
+/// Shape functions of a [`NurbsMesh`] at a point.
+#[derive(Clone, Debug)]
+pub struct ShapeAt {
+    pub element: usize,
+    /// Control points of the element.
+    pub nodes: Vec<usize>,
+    /// For each of them the value and the derivatives by the parameters: `u`, `v`, `uu`, `uv`, `vv`.
+    pub values: Vec<[f64; 6]>,
+}
+
+impl ShapeAt {
+    /// Value (0) or derivative (1 to 5) of a field with three components for each control point.
+    pub fn sum(&self, field: &[f64], derivative: usize) -> [f64; 3] {
+        let mut sum = [0.0; 3];
+        for (&a, n) in self.nodes.iter().zip(&self.values) {
+            (0..3).for_each(|c| sum[c] += n[derivative] * field[3 * a + c]);
+        }
+        sum
+    }
+}
+
+impl NurbsMesh {
+    /// Shape functions and their first and second derivatives at the parameters `at`, from 0 to
+    /// 1.
+    pub fn shape_at(&self, at: [f64; 2]) -> ShapeAt {
+        let p = self.degree;
+        let along = |dir: usize| {
+            let n = self.n[dir];
+            let e = ((at[dir] * n as f64) as usize).min(n - 1);
+            let b = bernstein(p, at[dir] * n as f64 - e as f64);
+            let c = &self.extraction[dir][e];
+            let f: Vec<[f64; 3]> = (0..=p)
+                .map(|a| {
+                    std::array::from_fn(|d| {
+                        let sum: f64 = (0..=p).map(|m| c[a * (p + 1) + m] * b[m][d]).sum();
+                        sum * (n as f64).powi(d as i32)
+                    })
+                })
+                .collect();
+            (e, f)
+        };
+        let ((ei, fi), (ej, fj)) = (along(0), along(1));
+        let element = ei + ej * self.n[0];
+        let nn = self.nodes_per_element();
+        let nodes: Vec<usize> = (self.conn[element * nn..(element + 1) * nn].iter())
+            .map(|&a| a as usize)
+            .collect();
+        let mut values: Vec<[f64; 6]> = Vec::with_capacity(nn);
+        let mut w = [0.0; 6];
+        for (k, &a) in nodes.iter().enumerate() {
+            let (f, g) = (fi[k % (p + 1)], fj[k / (p + 1)]);
+            let all = [
+                f[0] * g[0],
+                f[1] * g[0],
+                f[0] * g[1],
+                f[2] * g[0],
+                f[1] * g[1],
+                f[0] * g[2],
+            ];
+            let all = all.map(|n| n * self.weights[a]);
+            (0..6).for_each(|d| w[d] += all[d]);
+            values.push(all);
+        }
+        // quotient rule
+        for n in &mut values {
+            let v = n[0] / w[0];
+            let u1 = (n[1] - v * w[1]) / w[0];
+            let v1 = (n[2] - v * w[2]) / w[0];
+            *n = [
+                v,
+                u1,
+                v1,
+                (n[3] - 2.0 * u1 * w[1] - v * w[3]) / w[0],
+                (n[4] - u1 * w[2] - v1 * w[1] - v * w[4]) / w[0],
+                (n[5] - 2.0 * v1 * w[2] - v * w[5]) / w[0],
+            ];
+        }
+        ShapeAt {
+            element,
+            nodes,
+            values,
+        }
+    }
+}
+
 /// A NURBS surface within a model with other elements.
 #[derive(Clone, Debug)]
 pub struct NurbsPart {

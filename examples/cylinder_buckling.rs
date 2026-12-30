@@ -45,19 +45,35 @@
 //! path winds from one to the next, and `--max-steps` ends it. `--elastic --length 100` gets
 //! through.
 //!
-//! There is no contact: folds that touch would go through each other.
+//! # How far it is pushed
+//!
+//! **`--press <mm>` is the way of the upper plate**, by default 80 mm of the 300 mm. It is where
+//! the path ends, not a load: the force is a result. On the way the plate can move up again for a
+//! while, where the cylinder springs back. `--step` is the first step, relative to the
+//! shortening at the classical load, 1.8 mm by default; the longest step is twice that, measured by
+//! the displacement of the whole shell. `--max-steps` stops earlier.
+//!
+//! | `--press` | |
+//! |---|---|
+//! | 1 | over the largest force, at about 0.8 mm |
+//! | 5.5 | a ring of dents, and the first of a second row |
+//! | 80 | folds that lie on each other |
+//!
+//! # Contact
+//!
+//! Folds that touch each other or a plate push each other apart, without friction, see
+//! [`prisma::contact::shell`]; `--no-contact` lets them go through each other.
 //!
 //! [1] Timoshenko and Gere, Theory of elastic stability (1961)
 //!
 //! Run: `cargo run --release --example cylinder_buckling -- [--cells <n>] [--degree <p>]
 //! [--radius <mm>] [--length <mm>] [--thickness <mm>] [--imperfection <part of the thickness>]
 //! [--bias <part>] [--yield <MPa>] [--hardening <MPa>] [--elastic]
-//! [--shortening <factor>] [--step <part>] [--max-steps <n>]
+//! [--press <mm>] [--no-contact] [--step <part>] [--max-steps <n>]
 //! [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
 //!
 //! `--cells` is the number of elements around the quarter; along the axis they are as long
-//! as they are wide. `--shortening` is where the path ends and `--step` the first step, both
-//! relative to the shortening at the classical load.
+//! as they are wide.
 //!
 //! Writes to `output/cylinder_buckling` or the folder of `--out`: `path.csv` with force,
 //! shortening and dent, `mode.vtk` with the shape of the buckles, `path.vtk` with the last
@@ -72,6 +88,7 @@ mod output;
 
 use lagrangian::Strain;
 use prisma::arc_length::{ArcLengthOptions, PathStep};
+use prisma::contact::shell::ShellSelfContact;
 use prisma::elements::{KirchhoffLove, KirchhoffLovePlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::ldl::SparseLdl;
@@ -81,6 +98,7 @@ use prisma::nurbs::{NurbsMesh, NurbsPart, Patch, arc};
 use prisma::sparsity::CsrMatrix;
 use prisma::statics::{self, LoadPath, PathSolver, Statics, StaticsOptions};
 use prisma::*;
+use std::cell::RefCell;
 use std::f64::consts::{FRAC_PI_2, PI};
 use std::io::Write;
 use std::path::Path;
@@ -88,6 +106,8 @@ use std::time::Instant;
 
 const YOUNG: f64 = 70000.0;
 const POISSON: f64 = 0.3;
+/// Pressure for an overlap of the faces by the thickness, relative to Young's modulus.
+const CONTACT_STIFFNESS: f64 = 0.1;
 
 struct Options {
     cells: usize,
@@ -102,11 +122,13 @@ struct Options {
     bias: f64,
     yield_stress: Option<f64>,
     hardening: f64,
-    /// End of the path and first step, relative to the classical shortening.
-    shortening: f64,
+    /// How far the upper plate moves down, in mm.
+    press: f64,
+    /// First step, relative to the classical shortening.
     step: f64,
     max_steps: usize,
     strain: Strain,
+    contact: bool,
     cpu: bool,
     minres: bool,
     vtk: bool,
@@ -125,10 +147,11 @@ impl Options {
             bias: -0.1,
             yield_stress: Some(200.0),
             hardening: 500.0,
-            shortening: 3.0,
-            step: 0.1,
+            press: 80.0,
+            step: 0.3,
             max_steps: 400,
             strain: strain.map_err(|e| e.to_string())?,
+            contact: true,
             cpu: false,
             minres: false,
             vtk: false,
@@ -160,7 +183,8 @@ impl Options {
                     plastic = true;
                 }
                 "--elastic" => elastic = true,
-                "--shortening" => o.shortening = number(false)?,
+                "--press" => o.press = number(false)?,
+                "--no-contact" => o.contact = false,
                 "--step" => o.step = number(false)?,
                 "--cells" => o.cells = mesh_args::count(&a, &mut args)?,
                 "--degree" => o.degree = mesh_args::count(&a, &mut args)?,
@@ -176,6 +200,9 @@ impl Options {
         }
         if !(2..=4).contains(&o.degree) {
             return Err("--degree must be 2, 3 or 4".into());
+        }
+        if o.press >= o.length {
+            return Err("--press must be less than the length".into());
         }
         if elastic && plastic {
             return Err("--elastic has no --yield and --hardening".into());
@@ -578,8 +605,19 @@ fn follow(
         )?),
         None => None,
     };
+    let contact = match opts.contact {
+        true => {
+            let stiffness = CONTACT_STIFFNESS * YOUNG / opts.thickness;
+            // the planes of symmetry, so that opposite walls can touch as well
+            let contact = ShellSelfContact::new(mesh, opts.thickness, stiffness)?
+                .plate(3 * mesh.node(0, 0) + 2, true)
+                .plate(supports.top[0], false);
+            Some(RefCell::new(contact.mirrored(0).mirrored(1)))
+        }
+        false => None,
+    };
     let options = ArcLengthOptions {
-        first_load: opts.step / opts.shortening,
+        first_load: opts.step * unit / opts.press,
         // a thin shell is limited by round-off, about 1e-16 (radius / thickness)^2
         tol: 1e-7,
         max_step: 2.0,
@@ -601,6 +639,7 @@ Newton's method then corrects displacement and shortening together.
   force        of the plate on the whole cylinder in N
   / classical  the same relative to the classical buckling load
   dent         largest displacement towards the axis in mm
+  contacts     points at which the shell touches itself or a plate, of {}
   negative     negative eigenvalues of K: 0 is stable while the plate is held, 1 or more
                unstable; `-` if the solver does not count them
   corrections  Newton corrections until the last one is below {:.0e} of the displacement
@@ -619,6 +658,7 @@ Newton's method then corrects displacement and shortening together.
             (true, None) => "MINRES with SA-AMG on the CPU",
             (false, _) => "direct (LDL) on the CPU",
         },
+        contact.as_ref().map_or(0, |c| c.borrow().points()),
         options.tol,
     );
     if opts.minres {
@@ -629,7 +669,7 @@ Newton's method then corrects displacement and shortening together.
     }
     let minres = if opts.minres { "  minres" } else { "" };
     println!(
-        "\nstep  shortening       force  / classical        dent  negative  corrections  cuts{minres}"
+        "\nstep  shortening       force  / classical        dent  contacts  negative  corrections  cuts{minres}"
     );
 
     let csv_path = folder.join("path.csv");
@@ -637,7 +677,7 @@ Newton's method then corrects displacement and shortening together.
     let mut csv = std::fs::File::create(&csv_path).map_err(failed)?;
     writeln!(
         csv,
-        "shortening,force,shortening_over_classical,force_over_classical,dent,negative_eigenvalues,minres_iterations\n0,0,0,0,0,0,0"
+        "shortening,force,shortening_over_classical,force_over_classical,dent,contacts,negative_eigenvalues,minres_iterations\n0,0,0,0,0,0,0,0"
     )
     .map_err(failed)?;
 
@@ -647,21 +687,22 @@ Newton's method then corrects displacement and shortening together.
         (true, None) => Box::new(statics::solve_amg_minres),
         (false, _) => Box::new(statics::solve_direct),
     };
-    let prescribed = supports.at(opts.shortening * unit);
+    let prescribed = supports.at(opts.press);
+    // shared, to count the points in contact after each step
+    let mut shared = contact.as_ref();
     let mut path = LoadPath::new(&mut data, &plugins, &prescribed)?
         .ties(&supports.ties)?
         .gpu(asm.as_ref())
         .linear_solver(&mut *solver);
+    if let Some(contact) = &mut shared {
+        path = path.interaction(contact);
+    }
+    let (mut touched, mut overlap): (Option<f64>, f64) = (None, 0.0);
     let mut steps: Vec<PathStep> = Vec::new();
     // shortening, force
     let mut points = vec![[0.0; 2]];
     while path.load() < 1.0 && steps.len() < opts.max_steps {
         let s = path.step(&options)?;
-        // the force is a reaction, so it comes from the residual at the new point
-        let residual = match &asm {
-            Some(asm) => asm.download_residual()?,
-            None => cpu::assemble(path.data_mut(), &plugins)?.1,
-        };
         if opts.yield_stress.is_some() {
             match &asm {
                 Some(asm) => asm.run_stage(COMMIT_STATE),
@@ -671,15 +712,22 @@ Newton's method then corrects displacement and shortening together.
             }
         }
         steps.push(s);
-        let (down, force) = (s.load * opts.shortening * unit, supports.force(&residual));
+        let (down, force) = (s.load * opts.press, supports.force(path.reactions()));
         points.push([down, force]);
         let u = &path.data().field(names::DISPLACEMENT)?.data;
         let dent = radial(mesh, u)
             .into_iter()
             .fold(0.0, |m: f64, w| if -w > m { -w } else { m });
+        let touching = contact.as_ref().map_or(0, |c| c.borrow().contacts());
+        if let Some(contact) = &contact {
+            overlap = contact.borrow().overlap().max(overlap);
+        }
+        if touching > 0 {
+            touched.get_or_insert(down);
+        }
         let negative = s.negative.map_or("-".into(), |n| n.to_string());
         print!(
-            "{:4}  {down:10.5}  {force:10.1}  {:11.4}  {dent:10.4}  {negative:>8}  {:11}  {:4}",
+            "{:4}  {down:10.5}  {force:10.1}  {:11.4}  {dent:10.4}  {touching:>8}  {negative:>8}  {:11}  {:4}",
             steps.len(),
             force / classical,
             s.iterations,
@@ -692,7 +740,7 @@ Newton's method then corrects displacement and shortening together.
         println!();
         writeln!(
             csv,
-            "{down},{force},{},{},{dent},{negative},{its}",
+            "{down},{force},{},{},{dent},{touching},{negative},{its}",
             down / unit,
             force / classical
         )
@@ -745,6 +793,16 @@ Newton's method then corrects displacement and shortening together.
             );
         }
         None => println!("imperfect : the force has no maximum up to here"),
+    }
+    if let Some(contact) = &contact {
+        let first = touched.map_or("the folds touch nothing".into(), |mm| {
+            format!("folds touch from a shortening of {mm:.1} mm")
+        });
+        println!(
+            "contact   : {first}; largest overlap of the faces {:.1} % of the thickness, now {} points",
+            100.0 * overlap / opts.thickness,
+            contact.borrow().contacts()
+        );
     }
     if let Some((count, seconds, report)) = path.preconditioner_report() {
         println!("AMG       : {count} setups, {seconds:.2} s in total. The last one:");
