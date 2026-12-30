@@ -1885,7 +1885,7 @@ The last mesh of the first column has 3 million Hex8 and 9.3 million dofs. This 
 * **Units.** `gb` and `mb` are powers of 1000, `gib` and `mib` powers of 1024. A "6 GB" card has 6 GiB, so `6gb` leaves 0.4 GiB for the driver and the desktop. Give less if other programs use the GPU.
 * **What counts.** All buffers that exist at the same time, with those that wgpu needs for transfers. The latter are in GPU memory only if the CPU can access all of it (Resizable BAR, integrated GPUs).
 * **Estimate.** The assembler and K are computed exactly. The AMG hierarchy is only known after its setup, so an upper bound is used, which was checked for up to 341,000 Hex8. At the end the program prints the memory really used (Vulkan and DirectX 12), and fails if it is above `--mem`.
-* **Time.** The CPU solves the same problem, once for each number of threads. For large meshes, `--threads 16 --reps 1` leaves out the run with one thread and the repetitions.
+* **Time.** The CPU solves the same problem, once for each number of threads. For large meshes, `--gpu-only` leaves that out, and `--threads 16 --reps 1` only the run with one thread and the repetitions.
 
 ### Is the host memory enough?
 
@@ -1928,6 +1928,8 @@ Host memory: needs about 92.89 GiB, 480.12 GiB available: enough
 | f32 | 1e-4 | 1e-3 | 1e-5 | 1e-3 |
 | f64 | 1e-10 | 1e-10 | 1e-5 | 1e-5 |
 
+With `--gpu-only` there is no result from the CPU. Then f32 is compared with f64 on the GPU, with the limits for f32, and f64 is not checked. The CPU still prepares the runs: meshes, sparsity, K for `solver`, the AMG setup. The host therefore needs as much memory as before. In `analysis`, the boundary conditions and the AMG setup on the CPU are part of the time of the GPU, with as many threads as the largest of `--threads`.
+
 If a result deviates more, or a GPU run fails, the program names it and exits with 1.
 
 ### Reading the output
@@ -1956,6 +1958,7 @@ One table per group, in Markdown, with times in milliseconds. This row shows the
 | `--threads 1,4,8` | CPU thread counts, default 1 and all |
 | `--reps N` | number of timed runs |
 | `--cpu-only` | do not use a GPU, which also happens, with a message, if none is found |
+| `--gpu-only` | do not time the CPU |
 | `--csv FILE` | also write the results to a file |
 
 Values can be given as `--mem 6gb` or `--mem=6gb`.

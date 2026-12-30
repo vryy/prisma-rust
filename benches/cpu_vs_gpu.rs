@@ -6,7 +6,7 @@
 //! * `analysis`: a complete linear analysis, from assembly to displacements.
 //!
 //! Every GPU result is compared with that of the CPU; the program fails if they
-//! do not agree. Times are medians after one warm-up run.
+//! do not agree. With `--gpu-only`, f32 is compared with f64. Times are medians after one warm-up run.
 //!
 //! `--mem=6gb` runs a single mesh instead, the largest that fits into the memory.
 //!
@@ -48,6 +48,7 @@ Options:
   --threads 1,4,8   CPU thread counts (default: 1 and all)
   --reps N          timed runs per entry (default: 3 to 50, for about 1 s)
   --cpu-only        do not use a GPU
+  --gpu-only        do not time the CPU; f32 is then compared with f64 on the GPU
   --csv FILE        also write the results to FILE
 
 Values can also be given as --mem=6gb.";
@@ -65,6 +66,7 @@ struct Options {
     threads: Vec<usize>,
     reps: Option<usize>,
     cpu_only: bool,
+    gpu_only: bool,
     csv: Option<String>,
 }
 
@@ -81,6 +83,7 @@ impl Options {
             threads: vec![1, all],
             reps: None,
             cpu_only: false,
+            gpu_only: false,
             csv: None,
         };
         let mut args = std::env::args().skip(1);
@@ -102,6 +105,7 @@ impl Options {
                 "--check" => o.check = true,
                 "--ignore-host-memory" => o.ignore_host_memory = true,
                 "--cpu-only" => o.cpu_only = true,
+                "--gpu-only" => o.gpu_only = true,
                 "--mem" => o.mem = Some(parse_bytes(&value()?)?),
                 "--threads" => {
                     o.threads = value()?
@@ -121,6 +125,9 @@ impl Options {
             if let Some(v) = inline {
                 return Err(format!("{a} takes no value, but got '{v}'"));
             }
+        }
+        if o.cpu_only && o.gpu_only {
+            return Err("--cpu-only and --gpu-only exclude each other".into());
         }
         if o.mem.is_some() && (o.quick || o.large) {
             return Err("--mem chooses the mesh, so it excludes --quick and --large".into());
@@ -433,7 +440,8 @@ struct Row {
     dofs: usize,
     /// One per CPU thread count, then one per GPU precision.
     times: Vec<Time>,
-    /// Largest deviation of the GPU from the CPU, per precision.
+    /// Largest deviation of the GPU from the CPU, or of f32 from f64 without the
+    /// CPU, per precision.
     errors: Vec<Option<f64>>,
 }
 
@@ -510,47 +518,63 @@ impl Bench {
         eprint!("{group}: {} ... ", model.label);
         let start = Instant::now();
         let mut times: Vec<Time> = Vec::new();
-        let mut reference = Vec::new();
-        for pool in &self.pools {
+        // the result to compare with, and where it is from
+        let mut reference: Option<(Vec<f64>, String)> = None;
+        let cpu_pools = match self.opt.gpu_only {
+            true => &[],
+            false => &self.pools[..],
+        };
+        for pool in cpu_pools {
             let (t, result) = pool.install(|| cpu(self, beam.build()?))?;
             times.push(Ok(t));
-            reference = result;
+            reference = Some((result, "the CPU".into()));
         }
         let mut errors = Vec::new();
+        let mut gpu_times: Vec<Time> = Vec::new();
         let mut failures = Vec::new();
-        for &p in &self.precisions {
+        // f64 first, because it is the reference if there is none from the CPU
+        for &p in self.precisions.iter().rev() {
             let (Some(ctx), Some(pool)) = (&self.gpu, self.pools.last()) else {
                 break;
             };
             match pool.install(|| gpu(self, beam.build()?, ctx, p)) {
                 Ok((t, result)) => {
-                    let e = deviation(&result, &reference);
-                    let tol = tol[(p == Precision::F64) as usize];
-                    if e.is_nan() || e > tol {
-                        failures.push(format!(
-                            "{group}, {}, {}: deviates by {e:.1e} from the CPU, allowed is {tol:.0e}",
-                            model.label,
-                            column(p),
-                        ));
+                    let run = format!("{group}, {}, {}", model.label, column(p));
+                    if let Some((reference, from)) = &reference {
+                        let e = deviation(&result, reference);
+                        let tol = tol[(p == Precision::F64) as usize];
+                        if e.is_nan() || e > tol {
+                            failures.push(format!(
+                                "{run}: deviates by {e:.1e} from {from}, allowed is {tol:.0e}"
+                            ));
+                        }
+                        errors.push(Some(e));
+                    } else {
+                        if result.iter().any(|v| !v.is_finite()) {
+                            failures.push(format!("{run}: the result is not finite"));
+                        }
+                        errors.push(None);
+                        reference = Some((result, column(p)));
                     }
-                    times.push(Ok(t));
-                    errors.push(Some(e));
+                    gpu_times.push(Ok(t));
                 }
                 // a buffer above the limit of the device is no failure
                 Err(Error::Gpu(m))
                     if m.contains("storage buffer limit")
                         || m.contains("storage binding limit") =>
                 {
-                    times.push(Err("too large".into()));
+                    gpu_times.push(Err("too large".into()));
                     errors.push(None);
                 }
                 Err(e) => {
                     failures.push(format!("{group}, {}, {}: {e}", model.label, column(p)));
-                    times.push(Err("failed".into()));
+                    gpu_times.push(Err("failed".into()));
                     errors.push(None);
                 }
             }
         }
+        times.extend(gpu_times.into_iter().rev());
+        errors.reverse();
         eprintln!("{:.1} s", start.elapsed().as_secs_f64());
         self.failures.extend(failures);
         self.rows.push(Row {
@@ -698,23 +722,33 @@ impl Bench {
 
     // ---- output ----
 
+    /// Thread counts of the timed CPU runs.
+    fn cpu_threads(&self) -> &[usize] {
+        match self.opt.gpu_only {
+            true => &[],
+            false => &self.opt.threads,
+        }
+    }
+
     fn columns(&self) -> Vec<String> {
-        let cpu = self.opt.threads.iter().map(|n| format!("CPU {n} thr"));
+        let cpu = self.cpu_threads().iter().map(|n| format!("CPU {n} thr"));
         let gpu = self.precisions.iter().map(|&p| column(p));
         cpu.chain(gpu).collect()
     }
 
     /// Markdown, so that it can be pasted into an issue or the README.
     fn table(&self) -> String {
-        let num_cpu = self.opt.threads.len();
-        let most = self.opt.threads[num_cpu - 1];
+        let threads = self.cpu_threads();
+        let num_cpu = threads.len();
         let mut head = vec!["elements".to_string(), "   dofs".into()];
         head.extend(self.columns().iter().map(|c| format!("{c} [ms]")));
         if num_cpu > 1 {
-            head.push(format!("{most} thr vs {}", self.opt.threads[0]));
+            head.push(format!("{} thr vs {}", threads[num_cpu - 1], threads[0]));
         }
-        for &p in &self.precisions {
-            head.push(format!("{} vs {most} thr", column(p)));
+        if let Some(most) = threads.last() {
+            for &p in &self.precisions {
+                head.push(format!("{} vs {most} thr", column(p)));
+            }
         }
         let mut out = String::new();
         for group in GROUPS {
@@ -743,7 +777,9 @@ impl Bench {
                 if num_cpu > 1 {
                     cells.push(ratio(&cpu[0], &cpu[num_cpu - 1]));
                 }
-                cells.extend(gpu.iter().map(|t| ratio(&cpu[num_cpu - 1], t)));
+                if let Some(cpu) = cpu.last() {
+                    cells.extend(gpu.iter().map(|t| ratio(cpu, t)));
+                }
                 let _ = write!(out, "\n| {:<width$} |", r.label);
                 for (c, h) in cells.iter().zip(&head) {
                     let _ = write!(out, " {c:>w$} |", w = h.len());
@@ -758,7 +794,7 @@ impl Bench {
         let mut out = String::from("group,case,elements,dofs,backend,seconds,deviation\n");
         for r in &self.rows {
             for (i, (column, t)) in self.columns().iter().zip(&r.times).enumerate() {
-                let gpu = i.checked_sub(self.opt.threads.len());
+                let gpu = i.checked_sub(self.cpu_threads().len());
                 let e = gpu.and_then(|i| r.errors[i]);
                 let _ = writeln!(
                     out,
@@ -791,6 +827,11 @@ fn run(opt: Options) -> Result<bool> {
             .inspect_err(|e| println!("skipping GPU: {e}"))
             .ok()
     };
+    if opt.gpu_only && gpu.is_none() {
+        return Err(Error::Input(
+            "--gpu-only needs a GPU, and there is none".into(),
+        ));
+    }
     let mut precisions = Vec::new();
     if let Some(ctx) = &gpu {
         println!("GPU: {}", ctx.describe());
@@ -806,11 +847,21 @@ fn run(opt: Options) -> Result<bool> {
         }
     }
     let (cpu, host) = host::describe();
-    let threads = opt.threads.iter().map(|n| n.to_string());
-    println!(
-        "CPU: {cpu}; f64 on {} thread(s)",
-        threads.collect::<Vec<_>>().join(" and ")
-    );
+    if opt.gpu_only {
+        let most = opt.threads.last().unwrap_or(&1);
+        println!("CPU: {cpu}; not timed, prepares the GPU runs with {most} thread(s)");
+        if precisions.len() < 2 {
+            println!(
+                "     NOTE: without f64 on the GPU, there is nothing to compare the results with."
+            );
+        }
+    } else {
+        let threads = opt.threads.iter().map(|n| n.to_string());
+        println!(
+            "CPU: {cpu}; f64 on {} thread(s)",
+            threads.collect::<Vec<_>>().join(" and ")
+        );
+    }
     println!("Host: {host}");
     let pool = |&n: &usize| ThreadPoolBuilder::new().num_threads(n).build().unwrap();
     let mut b = Bench {
@@ -882,7 +933,15 @@ fn run(opt: Options) -> Result<bool> {
     }
 
     println!("{}", b.table());
-    println!("Medians; the last columns are speed-ups. The CPU always computes in f64.");
+    if b.opt.gpu_only {
+        let compared = match b.precisions.len() {
+            2.. => "f32 was compared with f64 on the GPU",
+            _ => "the results were not compared",
+        };
+        println!("Medians. The CPU was not timed; {compared}.");
+    } else {
+        println!("Medians; the last columns are speed-ups. The CPU always computes in f64.");
+    }
     let used = b.memory.load(Relaxed);
     if let (Some(budget), 1..) = (b.opt.mem, used) {
         let size = |b: u64| memory::fmt_bytes(b as usize);
