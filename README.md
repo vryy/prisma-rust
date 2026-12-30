@@ -1744,6 +1744,7 @@ let stats = g.solve(&k, &rhs, &mut du, 1e-8, 1000)?;          // iteration: GPU
 cargo bench                                 # everything
 cargo bench -- --quick                      # small meshes, one to two minutes
 cargo bench -- assembly solver --large      # some groups, with a mesh of 256,000 Hex8
+cargo bench -- --mem=6gb                    # one mesh only, the largest that fits into 6 GB of GPU memory
 cargo bench -- --threads 1,4,8,16 --csv results.csv
 ```
 
@@ -1760,6 +1761,23 @@ A steel beam of 10 × 1 × 1 m (E = 210 GPa, ν = 0.3), clamped at x = 0, with i
 | 160×40×40 | 256,000 | 811,923 | 563 MiB | `--large` |
 
 `--large` can be combined with `--quick`. The scatter map must fit into one buffer of the device; see `too large` below.
+
+### A mesh for a given GPU memory
+
+`--mem=6gb` replaces these meshes by a single one of 4n × n × n Hex8, the largest whose GPU memory stays below the given size, and runs the chosen groups on it. The other elements of `assembly` are left out.
+
+| `--mem` | all groups, or `analysis` | `solver` | `assembly`, `stress` |
+|---|---|---|---|
+| `4gb` | 156×39×39 | 172×43×43 | 208×52×52 |
+| `6gb` | 180×45×45 | 200×50×50 | 236×59×59 |
+| `8gb` | 196×49×49 | 220×55×55 | 260×65×65 |
+
+This is for a GPU with f64, which needs more memory than f32 and therefore decides; without f64 the meshes are larger. The mesh can also be smaller, because no buffer may exceed the limit of the device. The program says so if that is the reason.
+
+* **Units.** `gb` and `mb` are powers of 1000, `gib` and `mib` powers of 1024. A "6 GB" card has 6 GiB, so `6gb` leaves 0.4 GiB for the driver and the desktop. Give less if other programs use the GPU.
+* **What counts.** All buffers that exist at the same time, with those that wgpu needs for the upload. The latter are in GPU memory only if the CPU can access all of it (Resizable BAR, integrated GPUs); otherwise about a third stays free.
+* **Estimate.** The assembler and K are computed exactly. The AMG hierarchy is only known after its setup, so an upper bound is used, which was checked for up to 341,000 Hex8. At the end the program prints the memory really used (Vulkan and DirectX 12), and fails if it is above `--mem`.
+* **Host memory** is not limited. Allow 2.5 times the value of `--mem`, i.e. 15 GB for `6gb`.
 
 ### What is measured
 
@@ -1810,10 +1828,13 @@ One table per group, in Markdown, with times in milliseconds. This row shows the
 | `assembly`, `stress`, `solver`, `analysis` | run only these groups |
 | `--quick` | only the two smallest meshes |
 | `--large` | adds 160×40×40; needs 4.3 GiB of memory on the CPU alone, more with a GPU |
+| `--mem 6gb` | only the largest mesh that fits into this much GPU memory; excludes `--quick` and `--large` |
 | `--threads 1,4,8` | CPU thread counts, default 1 and all |
 | `--reps N` | number of timed runs |
 | `--cpu-only` | do not use a GPU, which also happens, with a message, if none is found |
 | `--csv FILE` | also write the results to a file |
+
+Values can be given as `--mem 6gb` or `--mem=6gb`.
 
 `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` select the device, which is printed first. For timings that mean something:
 
