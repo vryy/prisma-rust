@@ -1,0 +1,353 @@
+//! The option `--e` of the examples: the problem is solved twice, by the example itself and by
+//! the program `prisma` with the exported input file, and both must give the same results in
+//! every node and element.
+
+use prisma::gpu::GpuContext;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Once;
+
+/// Largest difference relative to the largest value of a field. Newton's method stops at 1e-8
+/// or 1e-7, and input files have 13 digits.
+const TOL: f64 = 1e-6;
+
+/// The folder of the examples. `cargo test --tests` does not build them, and with `--test` they
+/// may be out of date, so this does.
+fn examples() -> PathBuf {
+    static BUILD: Once = Once::new();
+    let program = Path::new(env!("CARGO_BIN_EXE_prisma"));
+    let folder = program.parent().unwrap();
+    BUILD.call_once(|| {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.current_dir(env!("CARGO_MANIFEST_DIR")).arg("build");
+        if folder.file_name().unwrap() == "release" {
+            cargo.arg("--release");
+        }
+        for name in [
+            "cantilever",
+            "necking",
+            "perforated_sheet",
+            "shell",
+            "strip_footing",
+            "upsetting",
+        ] {
+            cargo.args(["--example", name]);
+        }
+        assert!(cargo.status().unwrap().success(), "cannot build examples");
+    });
+    folder.join("examples")
+}
+
+#[track_caller]
+fn run(program: &Path, folder: &Path, args: &[&str]) -> String {
+    let o = Command::new(program)
+        .args(args)
+        .current_dir(folder)
+        .output()
+        .unwrap();
+    let (out, err) = (
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr),
+    );
+    assert!(o.status.success(), "{program:?} {args:?}:\n{out}\n{err}");
+    out.into_owned()
+}
+
+/// The values of a field in a VTK file.
+#[track_caller]
+fn field(file: &Path, name: &str) -> Vec<f64> {
+    let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+    // `VECTORS name double`, or `FIELD name 1` and a line with its size
+    let vectors = format!("VECTORS {name} double");
+    let other = format!("FIELD {name} 1");
+    let mut lines = text.lines();
+    match lines.find(|l| *l == vectors || *l == other) {
+        Some(l) if l == other => _ = lines.next(),
+        Some(_) => {}
+        None => panic!("{file:?} has no {name}"),
+    }
+    lines
+        .map_while(|l| {
+            let values = l.split_whitespace().map(|v| v.parse().ok());
+            values.collect::<Option<Vec<f64>>>()
+        })
+        .flatten()
+        .collect()
+}
+
+/// Largest difference of a field between two files, over its largest value.
+#[track_caller]
+fn difference(a: &Path, b: &Path, name: &str) -> f64 {
+    let (a, b) = (field(a, name), field(b, name));
+    assert_eq!(a.len(), b.len(), "{name}");
+    let size = a.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+    assert!(size > 0.0 && size.is_finite(), "{name} is zero");
+    let d = (a.iter().zip(&b)).fold(0.0f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(!b.iter().any(|x| x.is_nan()), "{name}");
+    d / size
+}
+
+/// Results of both runs.
+struct Runs {
+    native: PathBuf,
+    exported: PathBuf,
+    /// What the program printed.
+    log: String,
+}
+
+/// Run the example with `options`, whose result is `file`, then export the same problem and run
+/// that. For a series, `file` is empty and the last step counts. Compares `fields`.
+#[track_caller]
+fn same(example: &str, options: &str, file: &str, fields: &[&str], tol: f64) -> Runs {
+    same_as(example, options, options, file, fields, tol)
+}
+/// The same with other options for the export.
+#[track_caller]
+fn same_as(
+    example: &str,
+    options: &str,
+    export: &str,
+    file: &str,
+    fields: &[&str],
+    tol: f64,
+) -> Runs {
+    let program = examples().join(format!("{example}{}", std::env::consts::EXE_SUFFIX));
+    let name = format!("{example} {options}").replace([' ', '.'], "_");
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("export")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let options: Vec<&str> = options.split(' ').collect();
+    let export: Vec<&str> = export.split(' ').collect();
+    run(
+        &program,
+        &folder,
+        &[&options[..], &["--out", "native"]].concat(),
+    );
+    run(
+        &program,
+        &folder,
+        &[&export[..], &["--e", "job.inp"]].concat(),
+    );
+    let prisma = Path::new(env!("CARGO_BIN_EXE_prisma"));
+    let args = ["--i", "job.inp", "--o", "exported", "--cpu"];
+    let log = run(prisma, &folder, &args);
+
+    let native = match file {
+        "" => {
+            let steps = std::fs::read_dir(folder.join("native")).unwrap();
+            let steps = steps.map(|f| f.unwrap().path());
+            steps
+                .filter(|f| f.extension().is_some_and(|e| e == "vtk"))
+                .max()
+                .expect("the example writes a series")
+        }
+        file => folder.join("native").join(file),
+    };
+    let exported = folder.join("exported.vtk");
+    for name in fields {
+        let d = difference(&native, &exported, name);
+        println!("{example} {}: {name} {d:.1e}", options.join(" "));
+        assert!(d < tol, "{example} {options:?}: {name} differs by {d:.1e}");
+    }
+    Runs {
+        native,
+        exported,
+        log,
+    }
+}
+
+const ELASTIC: [&str; 3] = ["displacement", "stress", "von_mises"];
+const PLASTIC: [&str; 3] = ["displacement", "stress", "equivalent_plastic_strain"];
+const POROUS: [&str; 4] = [
+    "displacement",
+    "stress",
+    "equivalent_plastic_strain",
+    "porosity",
+];
+
+/// This example always assembles on the GPU. In f32 its round-off is up to 1 %.
+#[track_caller]
+fn cantilever(options: &str, fields: &[&str]) {
+    let ctx = match GpuContext::new() {
+        Ok(c) => c,
+        Err(e) => return eprintln!("skipping GPU test: {e}"),
+    };
+    let (precision, tol) = match ctx.supports_f64() {
+        true => (" --f64", TOL),
+        false => ("", 0.05),
+    };
+    let options = format!("{options}{precision}");
+    same("cantilever", &options, "cantilever.vtk", fields, tol);
+}
+
+#[test]
+fn cantilever_small_strain() {
+    cantilever("--cells 12 2 2", &ELASTIC);
+    cantilever("--load tip --shape h20r --cells 6 1 2", &ELASTIC);
+    cantilever("--shape t10 --cells 6 1 1", &ELASTIC);
+    cantilever("--shape q8 --cells 8 1 2", &ELASTIC);
+    cantilever("--shape h8 --bbar --cells 12 2 2", &ELASTIC);
+}
+#[test]
+fn cantilever_finite_strain() {
+    cantilever(
+        "--load tip --updated-lagrangian --shape h20 --cells 8 1 1",
+        &ELASTIC,
+    );
+    cantilever("--updated-lagrangian --shape h8r --cells 12 2 4", &ELASTIC);
+    // the other stress
+    cantilever(
+        "--load tip --total-lagrangian --shape q8r --cells 8 1 2",
+        &["displacement"],
+    );
+}
+/// With the load at once, growing, and explicit.
+#[test]
+fn cantilever_dynamics() {
+    let fields = ["displacement", "velocity", "acceleration", "stress"];
+    cantilever("--dynamics --cells 10 2 2 --t 0.05 --dt 0.002", &fields);
+    cantilever(
+        "--dynamics --shape h20 --cells 5 1 1 --t 0.05 --dt 0.002",
+        &fields,
+    );
+    cantilever(
+        "--dynamics --load tip --updated-lagrangian --cells 10 2 2 --t 2 --dt 0.05",
+        &fields,
+    );
+    cantilever("--dynamics --explicit --cells 10 2 2 --t 0.002", &fields);
+}
+
+/// The force of the example in the last line of its table, and that of the program.
+#[track_caller]
+fn same_force(runs: &Runs, table: &str, component: usize, factor: f64) {
+    let csv = std::fs::read_to_string(runs.native.with_file_name(table)).unwrap();
+    let last = csv.lines().last().unwrap();
+    let native: f64 = last.split(',').nth(1).unwrap().parse().unwrap();
+    let force = runs.log.rsplit(", force ").next().unwrap();
+    let force = force.split_whitespace().nth(component).unwrap();
+    let exported = factor * force.parse::<f64>().unwrap();
+    // the program prints five digits
+    assert!(
+        (native / exported - 1.0).abs() < 1e-4,
+        "{native} {exported}"
+    );
+    assert!(runs.exported.exists());
+}
+
+#[test]
+fn necking_mises() {
+    let options = "--cpu --cells 3 --elongation 4 --steps 20";
+    let runs = same("necking", options, "necking.vtk", &PLASTIC, TOL);
+    same_force(&runs, "necking.csv", 1, 1e-3);
+    let options = "--cpu --shape h20r --cells 2 --elongation 1 --steps 5";
+    same("necking", options, "necking.vtk", &PLASTIC, TOL);
+    let options = "--cpu --fbar --cells 4 --elongation 2 --steps 10";
+    same("necking", options, "necking.vtk", &PLASTIC, TOL);
+    let options = "--cpu --small-strain --cells 3 --elongation 4 --steps 10";
+    same("necking", options, "necking.vtk", &PLASTIC, TOL);
+}
+#[test]
+fn necking_johnson_cook() {
+    let options =
+        "--cpu --johnson-cook --isothermal --rate 500 --cells 3 --elongation 2 --steps 10";
+    let file = "necking_johnson_cook.vtk";
+    same("necking", options, file, &PLASTIC, TOL);
+}
+#[test]
+fn necking_gtn() {
+    let options = "--cpu --gtn --f0 0.002 --cells 3 --elongation 4 --steps 20";
+    let runs = same("necking", options, "necking_gtn.vtk", &POROUS, TOL);
+    same_force(&runs, "necking_gtn.csv", 1, 1e-3);
+}
+
+#[test]
+fn upsetting() {
+    for options in [
+        "--isothermal",
+        "--isothermal --slide --rate 10 --shape h20r",
+        "--mises --small-strain",
+    ] {
+        let options = format!("--cpu --cells 3 --reduction 0.1 --steps 10 {options}");
+        same("upsetting", &options, "upsetting.vtk", &PLASTIC, TOL);
+    }
+}
+
+#[test]
+fn perforated_sheet() {
+    let options = "--cpu --cells 3 --elongation 2 --steps 20";
+    let runs = same("perforated_sheet", options, "", &POROUS, TOL);
+    same_force(&runs, "perforated_sheet.csv", 1, 2e-3);
+    let options = "--cpu --cells 2 --shape h20r --elongation 0.5 --steps 5";
+    same("perforated_sheet", options, "", &POROUS, TOL);
+}
+
+#[test]
+fn strip_footing() {
+    let fields = ["displacement", "stress"];
+    let options = "--cpu --cells 2 --settlement 20 --steps 10";
+    same("strip_footing", options, "", &fields, TOL);
+    let options = "--cpu --hardening-soil --weight 18 --cells 2 --settlement 20 --steps 10";
+    same("strip_footing", options, "", &fields, TOL);
+}
+
+#[test]
+fn shells() {
+    let u = ["displacement"];
+    let file = "shell_reissner_mindlin.vtk";
+    same("shell", "--cpu --cells 12", file, &u, TOL);
+    let options = "--cpu --cells 8 --kirchhoff-love --problem cylinder";
+    same("shell", options, "shell_kirchhoff_love.vtk", &u, TOL);
+}
+
+/// The arc-length method of the example goes a little beyond `--load`. The file gets the load
+/// that it reached, which is printed with four decimals.
+#[test]
+fn shells_finite_strain() {
+    let base = "--cpu --updated-lagrangian --problem hemisphere";
+    for (theory, file) in [
+        ("--cells 6", "shell_reissner_mindlin.vtk"),
+        ("--cells 4 --kirchhoff-love", "shell_kirchhoff_love.vtk"),
+    ] {
+        let options = format!("{base} {theory} --load 20");
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let args: Vec<&str> = options.split(' ').chain(["--out", "shell_load"]).collect();
+        let log = run(&examples().join("shell"), folder, &args);
+        let table = log.lines().skip_while(|l| !l.starts_with("step "));
+        let last = table.take_while(|l| !l.is_empty()).last().unwrap();
+        let load = last.split_whitespace().nth(1).unwrap();
+        let export = format!("{base} {theory} --load {load}");
+        same_as("shell", &options, &export, file, &["displacement"], 1e-5);
+    }
+}
+
+/// What input files cannot hold is an error, and nothing is written.
+#[test]
+fn what_cannot_be_exported_is_an_error() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/errors");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    for (example, options, part) in [
+        ("upsetting", "--e a.inp", "--isothermal"),
+        ("necking", "--johnson-cook --e a.inp", "--isothermal"),
+        ("necking", "--gtn --length 0.5 --e a.inp", "nonlocal"),
+        ("cantilever", "--dynamics --gamma 0.6 --e a.inp", "--gamma"),
+        ("cantilever", "--shape t10r --e a.inp", "Abaqus has no"),
+        ("perforated_sheet", "--e --cpu", "--e needs a file name"),
+        ("shell", "--shape t3 --e a.inp", "three nodes"),
+        ("strip_footing", "--unload --e a.inp", "--unload"),
+        ("necking", "--inp a.inp", "--inp"), // the former name
+    ] {
+        let o = Command::new(examples().join(example))
+            .args(options.split(' '))
+            .current_dir(&folder)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{example} {options}");
+        assert!(err.contains(part), "{example} {options}: {err}");
+        assert!(!folder.join("a.inp").exists(), "{example} {options}");
+    }
+}

@@ -8,6 +8,7 @@
 
 use crate::constitutive::ConstitutiveLaw;
 use crate::data::{GlobalData, names};
+use crate::dynamics::LoadHistory;
 use crate::elements::shell::reissner_mindlin::nodal_areas;
 use crate::elements::{
     Integration, KirchhoffLove, KirchhoffLovePlugin, Shape, Shell, ShellPlugin, Solid, SolidPlugin,
@@ -252,6 +253,9 @@ pub struct Step {
     /// Finite strain and rotation.
     pub nlgeom: bool,
     pub increments: Increments,
+    /// How the loads of a dynamic step act over time. `None` is [`LoadHistory::Ramp`] with a
+    /// warning, because Abaqus applies them at once.
+    pub load_history: Option<LoadHistory>,
     /// `(node, component, force)`, at most one entry per node and component.
     pub point_loads: Vec<(u32, usize, f64)>,
     pub gravity: Vec<Gravity>,
@@ -602,6 +606,12 @@ impl Model {
         if shells && self.shell_points.is_some_and(|n| !(2..=20).contains(&n)) {
             return err("shells need 2 to 20 points through the thickness".into());
         }
+        if let Some(step) = &self.step
+            && step.procedure == StepProcedure::Static
+            && step.load_history == Some(LoadHistory::Step)
+        {
+            return err("AMPLITUDE=STEP is only for *DYNAMIC".into());
+        }
         let mut warnings = self.warnings.clone();
         if let Some(step) = &self.step
             && step.procedure != StepProcedure::Static
@@ -613,7 +623,11 @@ impl Model {
                 return err("*DYNAMIC is not supported together with *EQUATION".into());
             }
             let moved = self.constraints.iter().any(|c| c.2 != 0.0);
-            if moved || !step.point_loads.is_empty() || !step.gravity.is_empty() {
+            if moved && step.load_history == Some(LoadHistory::Step) {
+                return err("AMPLITUDE=STEP: a prescribed displacement cannot act at once".into());
+            }
+            let loaded = moved || !step.point_loads.is_empty() || !step.gravity.is_empty();
+            if loaded && step.load_history.is_none() {
                 warnings.push(
                     "*DYNAMIC: loads and prescribed displacements grow linearly from zero over \
                      the step. Abaqus applies them at once by default, and like this only with \

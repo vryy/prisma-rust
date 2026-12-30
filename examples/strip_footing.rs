@@ -84,7 +84,7 @@
 //! The pressure of the water is that in excess of the hydrostatic one, so `--weight` is the weight
 //! under buoyancy. The pressure below the footing includes that of the water. The footing itself,
 //! the sides and the base are impermeable. Needs a quadratic `--shape` and small strain, and has no
-//! `--inp` and `--amg`.
+//! `--e` and `--amg`.
 //!
 //! ## Fields in the VTK files
 //!
@@ -165,7 +165,7 @@
 //! | `--shape <name>` | shape functions, see below | `q8r` |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
-//! | `--inp <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; `--bbar`, `--fbar`: for `prisma` only; hardening soil: for `prisma` only, 2-D shapes | |
+//! | `--e <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; `--bbar`, `--fbar`: for `prisma` only; hardening soil: for `prisma` only, 2-D shapes | |
 //! | `--out <folder>` | for all results | `output/strip_footing` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!
@@ -192,6 +192,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/lagrangian.rs"]
@@ -213,15 +215,13 @@ use prisma::materials::{
     MohrCoulombParameters,
 };
 use prisma::model::{
-    ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Plasticity, Section, Step,
-    StressField,
+    ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Plasticity, Step, StressField,
 };
 use prisma::newton::Criterion;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
 use series::Series;
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::Instant;
 
@@ -231,7 +231,7 @@ const SIDE: f64 = 6.0 * WIDTH;
 const DEPTH: f64 = 4.0 * WIDTH;
 /// Every cell is larger than its neighbour by this factor, away from the footing.
 const GROWTH: f64 = 1.12;
-/// m/s2, to split the weight for `--inp`.
+/// m/s2, to split the weight for `--e`.
 const GRAVITY: f64 = 9.81;
 /// Unit weight of water, kN/m3.
 const WATER: f64 = 9.81;
@@ -419,7 +419,7 @@ fn arguments() -> Result<(bool, usize)> {
     }
     // options with a value, and those without
     let common = [
-        "--inp",
+        "--e",
         "--friction",
         "--dilatancy",
         "--dilation",
@@ -557,7 +557,7 @@ fn element_type(kernel: &str, shape: Shape, soil: &Soil) -> Result<ElementType> 
     let ends = |c| kernel.split('_').next().is_some_and(|e| e.ends_with(c));
     let reduced = ends('r');
     if shape.dim() == 3 && matches!(soil, Soil::Hardening { .. }) {
-        let e = "--inp needs a 2-D --shape for hardening soil";
+        let e = "--e needs a 2-D --shape for hardening soil";
         return Err(Error::Input(e.into()));
     }
     Ok(match (shape, reduced) {
@@ -616,17 +616,19 @@ impl Deck<'_> {
     fn model(&self) -> Model {
         let dim = self.data.dim;
         let dofs = |d: &usize| ((d / dim) as u32, d % dim);
-        let mut constraints: Vec<(u32, usize, f64)> = Vec::new();
-        let mut node_sets = BTreeMap::new();
+        let soil = model::Material {
+            density: (self.weight > 0.0).then_some(self.weight / GRAVITY),
+            ..self.soil.material()
+        };
+        let x = &self.data.coords().data;
+        let conn = &self.data.connectivity;
+        let mut m = export::model(self.element, x, conn, "SOIL", ("SOIL", soil), 1.0);
         for c in 0..dim {
             let nodes = self.fixed.iter().map(|b| dofs(&b.0)).filter(|d| d.1 == c);
-            let mut nodes: Vec<u32> = nodes.map(|d| d.0).collect();
-            nodes.sort_unstable();
-            constraints.extend(nodes.iter().map(|&n| (n, c, 0.0)));
-            node_sets.insert(format!("FIX{}", c + 1), nodes);
+            let nodes = nodes.map(|d| d.0).collect();
+            export::prescribe(&mut m, &format!("FIX{}", c + 1), nodes, c, 0.0);
         }
-        let mut footing: Vec<u32> = self.footing.iter().map(|d| dofs(d).0).collect();
-        footing.sort_unstable();
+        let footing: Vec<u32> = self.footing.iter().map(|d| dofs(d).0).collect();
         let geostatic = self.hardening().map(|_| Geostatic {
             point_loads: match self.surcharge > 0.0 {
                 true => self.surcharge_forces(),
@@ -639,16 +641,13 @@ impl Deck<'_> {
                 }],
                 false => Vec::new(),
             },
-            fixed: (constraints.iter().map(|c| (c.0, c.1)))
+            fixed: (m.constraints.iter().map(|c| (c.0, c.1)))
                 .chain(footing.iter().map(|&n| (n, 1)))
                 .collect(),
         });
-        constraints.extend(footing.iter().map(|&n| (n, 1, -self.settlement)));
-        node_sets.insert("FOOTING".into(), footing);
+        export::prescribe(&mut m, "FOOTING", footing, 1, -self.settlement);
 
-        let count = self.data.num_elements();
-        let all: Vec<u32> = (0..count as u32).collect();
-        let x = self.data.coords();
+        let all: Vec<u32> = (0..self.data.num_elements() as u32).collect();
         let (name, option, note) = match self.soil {
             Soil::MohrCoulomb { .. } => ("Mohr-Coulomb soil", "--mohr-coulomb", ""),
             Soil::Hardening { .. } => (
@@ -662,34 +661,10 @@ impl Deck<'_> {
             title: format!(
                 "Rigid strip footing on {name} (kN, m, kPa)\n\
                  One half in plane strain, {WIDTH} m wide footing.\n\
-                 Written by the example strip_footing with {option} --inp.\n{note}\
+                 Written by the example strip_footing with {option} --e.\n{note}\
                  Pressure below the footing: minus its vertical force, divided by {} m2.",
                 footing_area(dim, self.data)
             ),
-            coords: (0..self.data.num_nodes())
-                .map(|i| [0, 1, 2].map(|c| if c < dim { x.get(i, c) } else { 0.0 }))
-                .collect(),
-            node_labels: (1..=self.data.num_nodes() as u32).collect(),
-            elements: (0..count)
-                .map(|e| self.data.element_nodes(e).to_vec())
-                .collect(),
-            elem_types: vec![self.element; count],
-            elem_labels: (1..=count as u32).collect(),
-            node_sets,
-            elem_sets: BTreeMap::from([("SOIL".into(), all.clone())]),
-            materials: BTreeMap::from([(
-                "SOIL".into(),
-                model::Material {
-                    density: (self.weight > 0.0).then_some(self.weight / GRAVITY),
-                    ..self.soil.material()
-                },
-            )]),
-            sections: vec![Section {
-                elem_set: "SOIL".into(),
-                material: "SOIL".into(),
-                thickness: 1.0,
-            }],
-            constraints,
             initial_stress: (self.hardening().into_iter())
                 .map(|soil| InitialStress {
                     elements: all.clone(),
@@ -712,11 +687,12 @@ impl Deck<'_> {
                     min: 1e-6,
                     max: 1.0 / self.steps,
                 },
+                load_history: None,
                 point_loads: loads.point_loads,
                 gravity: loads.gravity,
             }),
             geostatic,
-            ..Default::default()
+            ..m
         }
     }
 }
@@ -757,7 +733,7 @@ fn main() -> Result<()> {
     let permeability = option("--permeability", 0.0)?;
     let duration = option("--duration", 1.0)? * DAY;
     if wet {
-        let dry_only = ["--amg", "--inp"].into_iter().find(|f| flag(f));
+        let dry_only = ["--amg", "--e"].into_iter().find(|f| flag(f));
         if let Some(f) = dry_only.or((!strain.is_small()).then_some("finite strain")) {
             let e = format!("--permeability does not work with {f}");
             return Err(Error::Input(e));
@@ -847,11 +823,7 @@ fn main() -> Result<()> {
         fixed.dedup_by_key(|b| b.0);
     }
 
-    let mut args = std::env::args().skip_while(|a| a != "--inp");
-    if args.next().is_some() {
-        let file = args
-            .next()
-            .ok_or_else(|| Error::Input("--inp needs a file name".into()))?;
+    if let Some(file) = export::file()? {
         if flag("--unload") {
             return Err(Error::Input("an input file has no --unload".into()));
         }
@@ -867,9 +839,7 @@ fn main() -> Result<()> {
             fixed: &fixed,
             footing: &footing,
         };
-        io::abaqus::write(&deck.model(), &file)?;
-        println!("output  : {file}");
-        return Ok(());
+        return export::write(&deck.model(), &file);
     }
 
     // The forces that hold the initial stress are the surcharge, the weight and the reactions.

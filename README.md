@@ -66,7 +66,7 @@ benches/
 ```
 scripts/install.sh --prefix /opt/prisma      # Linux and macOS, default ~/.local
 cd /opt/prisma/bin
-./prisma -i a.inp -o xxx                     # writes xxx.vtk
+./prisma --i a.inp --o xxx                     # writes xxx.vtk
 ```
 
 `-i` takes an [Abaqus input file](#abaqus-input-files). `-o` is the name of the result, with or without `.vtk`; it may be a folder, and without it the result is named after the input file and written to the current folder. `--cpu` assembles on the CPU, which also happens, with a warning, if no GPU is found. `prisma --help` lists everything. The exit code is 0 on success, 1 if the analysis fails and 2 for wrong arguments.
@@ -83,7 +83,7 @@ cd /opt/prisma/bin
 * **`libprisma.so`** has a Rust interface. Other programs can link to it only with the same compiler version; there is no C interface.
 * **Windows:** `cargo install --path . --root <folder>` installs a single `bin\prisma.exe` without separate libraries. This works on the other systems too.
 
-From the source tree, `cargo run --release -- -i a.inp -o xxx` does the same without installing.
+From the source tree, `cargo run --release -- --i a.inp --o xxx` does the same without installing.
 
 ## Global data
 
@@ -234,7 +234,7 @@ plugins.add(SolidPlugin::from(e.mean_dilatation()?))?;                          
 * **Not for** plane stress, which does not lock, or other shapes.
 * **Soil failure:** `strip_footing --bbar` is better than `q4`, but remains less accurate than `q8r` on the same cells: 1.19 × the exact pressure with 4 cells, against 1.33 and 1.03.
 * **In the examples:** `--bbar` with small strain, `--fbar` with `--updated-lagrangian` or `--total-lagrangian`, in `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing`.
-* **In [input files](#abaqus-input-files):** `*ELEMENT, TYPE=C3D8, BBAR`, or `FBAR` with `NLGEOM`; also for `CPE4` and `CAX4`. `necking` and `strip_footing` write such files with `--inp`.
+* **In [input files](#abaqus-input-files):** `*ELEMENT, TYPE=C3D8, BBAR`, or `FBAR` with `NLGEOM`; also for `CPE4` and `CAX4`. `necking` and `strip_footing` write such files with `--e`.
 
 ### Shells
 
@@ -264,7 +264,7 @@ add_area_load(&mut data, elems, [0.0, 0.0, -90.0])?;        // force per area
 * **Material:** any law for small strain, in plane stress, see below. `stress_top` and `stress_bottom` hold the stress on both faces at the centre of the element; the top is on the side of the normal.
 * **Folds.** Normals are averaged between elements that meet at less than 30°. Neighbours must be numbered in the same sense.
 * **Rotation about the normal** has a small artificial stiffness, `drilling_stiffness` (default 1e-3 of the shear modulus). Without it `K` would be singular on flat parts. Smaller values cost iterations, and 1 instead of 1e-3 makes the hemisphere 3 % stiffer on 16×16 elements.
-* **Input files:** `S4` and `*SHELL SECTION`, see [below](#shells-in-input-files). `--inp <file>` writes the problem of the example as such a file.
+* **Input files:** `S4` and `*SHELL SECTION`, see [below](#shells-in-input-files). `--e <file>` writes the problem of the example as such a file.
 * **Not covered:** a thickness that changes in bending, layers, and shells and solids in one model.
 
 #### Triangles
@@ -514,7 +514,7 @@ GtnParameters { initial_porosity: 0.001, ..Default::default() }.apply(&mut data,
 * **Increments:** with 400 instead of 100, 63.33 kN at 8.4 mm, and broken at 9.96 mm.
 * **In f32** the results are the same to 0.1 % until the first element fails. After that round-off changes how the bar breaks: at 9.80 mm it still carries between 0.9 and 4.5 kN.
 * **Small strain** (`--small-strain`): the bar also necks, but only because of the voids, with the largest force of 91.2 kN at 10.6 mm, and it fails at 21.1 mm. During that fracture also tiny increments fail and the run stops. How far it gets, between a half and a fiftieth of the largest force in our runs, already changes with round-off.
-* **Input files:** `*POROUS METAL PLASTICITY`, `*VOID NUCLEATION` and `*POROUS FAILURE CRITERIA`, see [below](#abaqus-input-files). `necking --gtn --inp <file>` writes the bar as such a file. With `examples/decks/necking_gtn.inp`, up to 9.8 mm, the program `prisma` gives the forces of the table. `--mises` and `--johnson-cook --isothermal` work too.
+* **Input files:** `*POROUS METAL PLASTICITY`, `*VOID NUCLEATION` and `*POROUS FAILURE CRITERIA`, see [below](#abaqus-input-files). `necking --gtn --e <file>` writes the bar as such a file. With `examples/decks/necking_gtn.inp`, up to 9.8 mm, the program `prisma` gives the forces of the table. `--mises` and `--johnson-cook --isothermal` work too.
 
 ### Nonlocal version by gradient theory
 
@@ -633,7 +633,7 @@ The error falls in proportion to the cell size. `--friction`, `--dilatancy`, `--
 | 10° (default) | 1.014 | 95 |
 | 0° | 0.972 | 101 |
 
-`--inp <file>` writes the model as an Abaqus input file for any of these options, with the elements that Abaqus has. `examples/decks/strip_footing.inp` is that of `strip_footing 4 --inp`; the program `prisma` gives the same force with it as the example.
+`--e <file>` writes the model as an Abaqus input file for any of these options, with the elements that Abaqus has. `examples/decks/strip_footing.inp` is that of `strip_footing --cells 4 --e`; the program `prisma` gives the same force with it as the example.
 
 With `φ = 25°` and `ψ = 0`, 6 cells, it stopped with an error at 0.83 of that pressure. Close to failure the pressure for `ψ < φ` depends a little on the increments, too.
 
@@ -728,7 +728,7 @@ let element = Solid::with_kinematics(Shape::Q8, TotalLagrangian, PullBack(Finite
 
 ### Hardening soil footing as an input file
 
-`--inp <file>` writes the model as an [input file](#hardening-soil-in-input-files) for the program `prisma`, for the 2-D shapes and without `--unload`. `examples/decks/strip_footing_hardening_soil.inp` is that of `strip_footing --hardening-soil 4 --inp`; the program gives the same force with it as the example.
+`--e <file>` writes the model as an [input file](#hardening-soil-in-input-files) for the program `prisma`, for the 2-D shapes and without `--unload`. `examples/decks/strip_footing_hardening_soil.inp` is that of `strip_footing --hardening-soil --cells 4 --e`; the program gives the same force with it as the example.
 
 ## Soils: Modified Cam Clay
 
@@ -1445,13 +1445,14 @@ cargo run --release --example cantilever -- --shape h20  # another element, see 
 cargo run --release --example cantilever -- --total-lagrangian  # finite strain, or --updated-lagrangian; the same here, because it hardly bends
 cargo run --release --example cantilever -- --load tip --updated-lagrangian  # large bending of a soft beam, Newton with adaptive load steps and AMG-PCG on the GPU (or --total-lagrangian, --small-strain; --fbar, or --bbar with small strain; --cpu-solve, --no-line-search, --one-step)
 cargo run --release --example cantilever -- --dynamics --shape h20  # swings under its weight, which acts at once, by Newmark's method (--newmark, --beta, --gamma) or --explicit; --load-history, --t, --dt, any load and strain
+cargo run --release --example cantilever -- --e cantilever.inp  # export the problem as an input file instead of solving it, also upsetting, perforated_sheet, necking, strip_footing, shell
 python3 scripts/plot/cantilever.py                  # runs it with both methods and plots them
-cargo run --release --example necking              # necking of a bar in tension, against CalculiX (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --inp, --no-line-search, --f32, --cpu)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --e, --no-line-search, --f32, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --length for the nonlocal version, --no-coalescence, --no-voids, --amg)
-cargo run --release --example perforated_sheet     # a sheet with a hole tears, GTN in plane stress (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --elongation, --steps, --f0, --fN, --no-coalescence, --no-voids, --amg, --f32, --cpu)
-cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --no-line-search, --f32, --cpu)
-cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --inp, --out, --f32, --cpu)
+cargo run --release --example perforated_sheet     # a sheet with a hole tears, GTN in plane stress (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --elongation, --steps, --f0, --fN, --no-coalescence, --no-voids, --amg, --e, --f32, --cpu)
+cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --e, --no-line-search, --f32, --cpu)
+cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --e, --out, --f32, --cpu)
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
 cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (--cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32, --cpu)
 cargo run --release --example triaxial            # triaxial test, undrained or --drained, and oedometer test, against the exact solutions, on Modified Cam Clay (--cells, --triaxial, --oedometer, --undrained, --drained, --path, --permeability, --duration, --stage-duration, --bulk-modulus, --m, --lambda, --kappa, --ocr, --void-ratio, --poisson, --cell-pressure, --strain, --steps, --rough, --pressures, --stage-steps, --shape, --out, --f32, --cpu)
@@ -1480,8 +1481,8 @@ cargo run --release --example shell -- --problem hemisphere --total-lagrangian  
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above, also --total-lagrangian and --yield)
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--size, --crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
-cargo run --release -- -i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
-cargo run --release -- -i examples/decks/dynamics.inp -o dynamics.vtk  # the same with a dynamic step
+cargo run --release -- --i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
+cargo run --release -- --i examples/decks/dynamics.inp --o dynamics.vtk  # the same with a dynamic step
 cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi)
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
@@ -1532,14 +1533,25 @@ io::abaqus::write(&model, "copy.inp")?;              // the same model as an inp
 ```
 
 ```
-cargo run --release -- -i examples/decks/cantilever.inp -o cantilever
-cargo run --release -- -i examples/decks/strip_footing.inp -o strip_footing
-cargo run --release -- -i examples/decks/necking_gtn.inp -o necking_gtn      # also necking.inp, necking_johnson_cook.inp
-cargo run --release -- -i examples/decks/strip_footing_hardening_soil.inp -o hardening_soil
-cargo run --release -- -i examples/decks/scordelis_lo_roof.inp -o roof       # shell, S4; also hemisphere_kirchhoff_love.inp
+cargo run --release -- --i examples/decks/cantilever.inp --o cantilever
+cargo run --release -- --i examples/decks/strip_footing.inp --o strip_footing
+cargo run --release -- --i examples/decks/necking_gtn.inp --o necking_gtn      # also necking.inp, necking_johnson_cook.inp
+cargo run --release -- --i examples/decks/strip_footing_hardening_soil.inp --o hardening_soil
+cargo run --release -- --i examples/decks/scordelis_lo_roof.inp --o roof       # shell, S4; also hemisphere_kirchhoff_love.inp
 ```
 
-* **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --inp`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
+**Export.** `--e <file>` makes an example write its problem as an input file instead of solving it. The program then gives the same results:
+
+```
+cargo run --release --example necking -- --e necking.inp
+cargo run --release -- --i necking.inp --o necking
+```
+
+* **Examples:** `cantilever` (also with `--dynamics`), `upsetting`, `perforated_sheet`, `necking`, `strip_footing` and `shell`, with the options of the example. What an input file cannot hold is an error: heating (`--isothermal` leaves it out), nonlocal GTN, pore water, `--beta` and `--gamma`, and elements that Abaqus does not have.
+* **Tested** in `tests/inp_export_tests.rs`: displacement, stress and history of both runs agree within 1e-6 in f64.
+* **End of the run.** `necking` and `perforated_sheet` stop when the part is broken, and `shell` in finite strain goes a little beyond `--load`. The program goes to the end that the file gives.
+
+* **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --e`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
 * **Increments** have the initial size given on `*STATIC`. One that does not converge is halved, up to eight times in a row and down to the minimum size given there.
 * **Forces.** With prescribed displacements other than zero, every increment prints the sum of the reaction forces there. The result has them as the field `reaction_force`.
 * **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB`, `*HARDENING SOIL` and `*POROUS METAL PLASTICITY`, whose stiffness is unsymmetric. Its summary and the memory footprint are printed at the end.
@@ -1570,7 +1582,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*GEOSTATIC` | the procedure of a first step before that with `*STATIC` | `Analysis::geostatic`: loads and constraints that act in full from the start |
 | `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
 | `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
-| `*STEP`, `*DYNAMIC` | one implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time as second and the largest increment as fourth value, as in Abaqus: `, 0.1, , 1e-5` | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density; not after `*GEOSTATIC` |
+| `*STEP`, `*DYNAMIC` | `AMPLITUDE=STEP` (the loads act at once) or `AMPLITUDE=RAMP` (they grow over the step, the default with a warning). One implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time as second and the largest increment as fourth value, as in Abaqus: `, 0.1, , 1e-5` | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density; not after `*GEOSTATIC` |
 | `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |
 | `*HEADING`, `*INCLUDE` | | |
 
@@ -1600,7 +1612,7 @@ python3 scripts/plot/cantilever.py --no-run      # plot the last run again
 ```
 
 * **Flat decks only.** `*PART`, `*INSTANCE` and `*ASSEMBLY` are rejected. In Abaqus/CAE, set *Do not use parts and assemblies in input files* in the model attributes.
-* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does so only with `BBAR` or `FBAR`, which Abaqus does not know; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; `S4` and `S4R` are both the MITC4 [`Shell`](#shells), where Abaqus has other elements; the loads of `*DYNAMIC` grow linearly over the step, which Abaqus does only with `AMPLITUDE=RAMP`; and the two neo-Hookean energies differ at large volume change.
+* **Known differences** from Abaqus are reported in `warnings`: Abaqus integrates the volumetric strain of `C3D8`, `CPE4` and `CAX4` at reduced order and Prisma does so only with `BBAR` or `FBAR`, which Abaqus does not know; it has additional volumetric modes in `C3D8I`, `CPE4I` and `CAX4I`; the hourglass control of `C3D8R` is similar but not identical; `C3D27R` uses 2×2×2 points and hourglass control; `*ELASTIC` with `NLGEOM` uses another strain measure (same at small strain, any rotation); `*PLASTIC` with `NLGEOM` refers to the Kirchhoff instead of the Cauchy stress; `*POROUS METAL PLASTICITY` with `NLGEOM` has the yield stress of Abaqus, but relates the elastic strain to the Kirchhoff stress, and failed elements are not removed; `*MOHR COULOMB` has the yield surface of Abaqus, but a plastic potential with edges and an apex, where that of Abaqus is smooth; `S4` and `S4R` are both the MITC4 [`Shell`](#shells), where Abaqus has other elements; the loads of `*DYNAMIC` grow linearly over the step, as with `AMPLITUDE=RAMP`, unless `*STEP` has `AMPLITUDE=STEP`; and the two neo-Hookean energies differ at large volume change.
 * **Temperature** is not read. It is zero everywhere and stays so, also with `HARDENING=JOHNSON COOK`.
 * **`*HYPERELASTIC` without `NLGEOM`** is rejected, because the material is finite strain only.
 * **After `*GEOSTATIC`** loads and constraints stay in the static step. There, a `*CLOAD` on the same degree of freedom and `GRAV` on the same element replace them, `OP=NEW` removes all loads, and the change is linear in time.
@@ -1633,7 +1645,7 @@ Abaqus has no elements on NURBS. `*NURBS SURFACE` is an extension that takes the
 * **The full description** is in the documentation of `io::abaqus::shell` ([source](src/io/abaqus/shell.rs), or `cargo doc --open`): all parameters, the numbering of the elements, normals, and supports.
 * **Edges of Kirchhoff–Love shells:** there are no rotations, so `XSYMM` or `ENCASTRE` are errors. Hold two rows of control points for a clamped edge, and tie the first row to the second with `*EQUATION` for symmetry.
 * **Section:** the points through the thickness are always those of Gauss; without `SECTION INTEGRATION=GAUSS`, a number of points gives a warning. All materials but `*HARDENING SOIL` can be used, with and without `NLGEOM`.
-* **Writing:** `io::abaqus::shell::model` turns the shell of your program into a `Model` for `io::abaqus::write`. The example does so with `--inp <file>`.
+* **Writing:** `io::abaqus::shell::model` turns the shell of your program into a `Model` for `io::abaqus::write`. The example does so with `--e <file>`.
 * **Results:** stress on both faces, `stress_top` and `stress_bottom`, and as `von_mises` the larger of the two. Kirchhoff–Love shells are written as points of the surface, not as control points.
 * **Not covered:** `S3` and other shell elements, pressure, `OFFSET`, `*SHELL GENERAL SECTION`, layers, and shells of both kinds or shells and solids in one model.
 
@@ -1935,6 +1947,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Pore water (`tests/pore_water_tests.rs`) | K matches finite differences of R for twelve elements, symmetric with an elastic solid; GPU matches CPU (2e-5 in f32, 1e-12 in f64); a solid gives the same K and R with and without the dof of the pressure; column against Terzaghi (0.007 of the load), first order in time; pressure in a cylinder against the coupled solution, which first rises (Mandel and Cryer); undrained and drained strength in plane strain against the closed form (1e-6); steady and hydrostatic flow; volume of the water that leaves equals the settlement; independent of the units |
 | Kinematics (`tests/kinematics_tests.rs`) | total and updated Lagrangian, neo-Hookean: K matches finite differences of R; same K and R as each other and as an independent incremental formulation (1e-12); stress matches the closed form for J from 0.06 to 24; rigid rotation is stress free; K at u = 0 is that of linear elasticity; GPU matches CPU, in f32 also at 1e-6 strain; cantilever under PL²/EI = 2 bends to within 0.3 % (deflection) and 0.6 % (shortening) of the elastica; incremental update converges to the log strain |
 | Abaqus input (`tests/inp_parser_tests.rs`, `tests/inp_model_tests.rs`) | every keyword, its defaults and its errors; same K as the generated mesh; displacement patch test, uniaxial tension (small and finite strain) and gravity against closed forms; displacements of the example deck within 2e-6 of CalculiX 2.21 |
+| Export with `--e` (`tests/inp_export_tests.rs`) | six examples solved by themselves and by the program from the exported file: statics in small and finite strain, dynamics, plasticity, GTN, soil and shells; same displacement, velocity, stress, plastic strain and porosity in every node and element (1e-6 in f64, 1e-5 for shells in finite strain, 5 % on a GPU with f32 only) |
 | Shells in input files (`tests/inp_shell_tests.rs`, `tests/inp_cli_tests.rs`) | `S4` strip under force, moment and weight against beam theory (0.3 %), rolled up to a half circle by an end moment (0.5 %), plastic bending against the closed form (1.5 %); NURBS strip against beam theory and the elastica (0.2 %), same K as the element used directly for degrees 2 to 4; symmetry with `S4` and with `*EQUATION`; errors; decks written and read again are the same. Not compared with Abaqus |
 | Reduced integration, St. Venant-Kirchhoff (`tests/hex8r_tests.rs`) | exactly 6 zero-energy modes with hourglass control, 18 without; homogeneous deformation of a distorted mesh exact; invariant under rigid rotation; K matches finite differences of R; GPU matches CPU. Both elements within 2e-6 of CalculiX 2.21 for a cantilever that bends by up to 0.8 L (with CalculiX's hourglass coefficient) |
 | T3, Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE3`, `CPE4`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |

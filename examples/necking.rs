@@ -111,7 +111,7 @@
 //! in 3-D 3, and twice that for linear elements. The default elongation is 14 mm, for
 //! `--gtn` in small strain 24 mm, in 100 increments.
 //!
-//! `--inp <file>` only writes the model as an Abaqus input file (with `--fbar` or `--bbar` for
+//! `--e <file>` only writes the model as an Abaqus input file (with `--fbar` or `--bbar` for
 //! the program `prisma` only), for example
 //! `examples/decks/necking_gtn.inp`. Johnson-Cook needs `--isothermal` for that.
 //!
@@ -126,6 +126,8 @@
 mod amg_pcg;
 #[path = "common/cylinder.rs"]
 mod cylinder;
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/lagrangian.rs"]
@@ -146,7 +148,7 @@ use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{
     Gtn, GtnParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters,
 };
-use prisma::model::{Increments, Law, Plasticity, Section, Step};
+use prisma::model::{Increments, Law, Plasticity, Step};
 use prisma::newton::Criterion;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
@@ -233,7 +235,7 @@ fn arguments() -> Result<(Material, Option<usize>)> {
         _ => return bad("choose one of --mises, --johnson-cook and --gtn".into()),
     };
     // options with a value, and those without
-    let mut values = vec!["--shape", "--elongation", "--steps", "--inp", "--out"];
+    let mut values = vec!["--shape", "--elongation", "--steps", "--e", "--out"];
     let mut flags = vec!["--mises", "--johnson-cook", "--gtn", "--f32", "--cpu"];
     flags.extend(Strain::FLAGS);
     flags.extend(Strain::MEAN_DILATATION_FLAGS);
@@ -409,7 +411,7 @@ fn voids() -> Result<GtnParameters> {
     Ok(voids)
 }
 
-/// The bar as a model for an input file (`--inp`): `n` cells along the radius, pulled to
+/// The bar as a model for an input file (`--e`): `n` cells along the radius, pulled to
 /// `elongation` in `steps` increments. `rate` is that of Johnson-Cook.
 fn model(
     shape: Element,
@@ -420,7 +422,7 @@ fn model(
 ) -> Result<Model> {
     let johnson_cook = material == Material::JohnsonCook;
     if johnson_cook && !flag("--isothermal") {
-        let m = "--inp: input files have no heating; add --isothermal";
+        let m = "--e: input files have no heating; add --isothermal";
         return Err(Error::Input(m.into()));
     }
     let (rows, dim) = (4 * n, shape.dim());
@@ -435,19 +437,6 @@ fn model(
     };
     let at = |x: f64| nodes(&|i| (data.coords().get(i, up) - x).abs() < 1e-9);
     let symmetry = shape.symmetry(&data);
-
-    // sets with their direction and displacement
-    let mut sets = vec![
-        ("MIDDLE".to_string(), at(0.0), up, 0.0),
-        ("END".to_string(), at(HALF_LENGTH), up, 0.5 * elongation),
-    ];
-    for c in 0..up {
-        let nodes = nodes(&|i| symmetry.contains(&(dim * i + c)));
-        sets.push((format!("SYMMETRY{}", c + 1), nodes, c, 0.0));
-    }
-    let constraints = (sets.iter())
-        .flat_map(|(_, nodes, c, u)| nodes.iter().map(|&i| (i, *c, *u)))
-        .collect();
 
     let steel = match johnson_cook {
         true => model::Material {
@@ -493,40 +482,26 @@ fn model(
         2 => "Upper half, axisymmetric. The force is the vertical reaction at the end.",
         _ => "A quarter of the upper half. The force is 4 times the vertical reaction at the end.",
     };
-    let elements: Vec<Vec<u32>> = conn
-        .chunks(shape.num_nodes())
-        .map(<[u32]>::to_vec)
-        .collect();
-    let count = elements.len();
+    let bar = ("STEEL", steel);
+    let mut m = export::model(
+        shape.element_type(),
+        &data.coords().data,
+        &conn,
+        "BAR",
+        bar,
+        1.0,
+    );
+    export::prescribe(&mut m, "MIDDLE", at(0.0), up, 0.0);
+    export::prescribe(&mut m, "END", at(HALF_LENGTH), up, 0.5 * elongation);
+    for c in 0..up {
+        let nodes = nodes(&|i| symmetry.contains(&(dim * i + c)));
+        export::prescribe(&mut m, &format!("SYMMETRY{}", c + 1), nodes, c, 0.0);
+    }
     Ok(Model {
         title: format!(
             "Necking of a round steel bar, {name} (mm, N, s, MPa)\n{part}\n\
-             Written by the example necking with {option} --inp"
+             Written by the example necking with {option} --e"
         ),
-        coords: (0..data.num_nodes())
-            .map(|i| {
-                [0, 1, 2].map(|c| {
-                    if c < dim {
-                        data.coords().get(i, c)
-                    } else {
-                        0.0
-                    }
-                })
-            })
-            .collect(),
-        node_labels: (1..=data.num_nodes() as u32).collect(),
-        elements,
-        elem_types: vec![shape.element_type(); count],
-        elem_labels: (1..=count as u32).collect(),
-        elem_sets: [("BAR".to_string(), (0..count as u32).collect())].into(),
-        node_sets: sets.into_iter().map(|s| (s.0, s.1)).collect(),
-        materials: [("STEEL".to_string(), steel)].into(),
-        sections: vec![Section {
-            elem_set: "BAR".into(),
-            material: "STEEL".into(),
-            thickness: 1.0,
-        }],
-        constraints,
         step: Some(Step {
             name: "STEP-1".into(),
             procedure: model::StepProcedure::Static,
@@ -537,11 +512,11 @@ fn model(
                 min: 1e-3 * size,
                 max: size,
             },
+            load_history: None,
             point_loads: Vec::new(),
             gravity: Vec::new(),
         }),
-        warnings: Vec::new(),
-        ..Default::default()
+        ..m
     })
 }
 
@@ -567,18 +542,13 @@ fn main() -> Result<()> {
         true => Some(option("--length", 0.0)?),
         false => None,
     };
-    let mut args = std::env::args().skip_while(|a| a != "--inp");
-    if args.next().is_some() {
+    if let Some(file) = export::file()? {
         if length.is_some() {
-            let m = "--inp: input files have no nonlocal materials; leave out --length";
+            let m = "--e: input files have no nonlocal materials; leave out --length";
             return Err(Error::Input(m.into()));
         }
-        let file = (args.next().filter(|f| !f.starts_with("--")))
-            .ok_or_else(|| Error::Input("--inp needs a file name".into()))?;
         let model = model(shape, n, material, [elongation, rate], steps)?;
-        io::abaqus::write(&model, &file)?;
-        println!("wrote {file}: {} elements", model.elements.len());
-        return Ok(());
+        return export::write(&model, &file);
     }
     let folder = output::folder("necking")?;
     let [johnson_cook, gtn] = [Material::JohnsonCook, Material::Gtn].map(|m| m == material);

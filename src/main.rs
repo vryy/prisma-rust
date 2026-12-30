@@ -1,4 +1,4 @@
-//! Command line program: `prisma -i job.inp -o result` runs an Abaqus input
+//! Command line program: `prisma --i job.inp --o result` runs an Abaqus input
 //! file and writes every field to `result.vtk`.
 //!
 //! The load of a `*STATIC` step is applied in equal increments of the size given there,
@@ -28,15 +28,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-Usage: prisma -i <file.inp> [-o <name>] [--cpu]
+Usage: prisma --i <file.inp> [--o <name>] [--cpu]
 
-  -i, --input <file>   Abaqus input file
-  -o, --output <name>  result file, `.vtk` is added if missing; a folder is
+  --i, --input <file>  Abaqus input file to run
+  --o, --output <name> result file, `.vtk` is added if missing; a folder is
                        possible too [default: name of the input file, in the
                        current folder]
       --cpu            assemble on the CPU even if there is a GPU
   -h, --help           show this help
   -V, --version        show the version
+
+-i and -o mean the same as --i and --o.
 
 The GPU is chosen automatically. WGPU_BACKEND (vulkan, metal, dx12, gl) and
 WGPU_ADAPTER_NAME select another one.";
@@ -55,8 +57,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
     while let Some(a) = args.next() {
         let a = a.to_string_lossy().into_owned();
         let slot = match a.as_str() {
-            "-i" | "--input" => &mut input,
-            "-o" | "--output" => &mut output,
+            "--i" | "-i" | "--input" => &mut input,
+            "--o" | "-o" | "--output" => &mut output,
             "--cpu" => {
                 cpu = true;
                 continue;
@@ -80,12 +82,12 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             _ => return Err(format!("{a} needs a value")),
         }
     }
-    let input = input.ok_or("no input file, use -i <file.inp>")?;
+    let input = input.ok_or("no input file, use --i <file.inp>")?;
     let output = output_path(&input, output);
     Ok(Some(Args { input, output, cpu }))
 }
 
-/// Result file for `-o`. Dots in the name are kept: `run.1` gives `run.1.vtk`.
+/// Result file for `--o`. Dots in the name are kept: `run.1` gives `run.1.vtk`.
 fn output_path(input: &Path, output: Option<PathBuf>) -> PathBuf {
     let mut path = output.unwrap_or_default();
     let is_folder = path.as_os_str().is_empty()
@@ -260,6 +262,7 @@ fn run(args: &Args) -> Result<()> {
         println!("device  : CPU [F64] (dynamics assembly)");
         let options = DynamicsOptions {
             method,
+            load: step.load_history.unwrap_or_default(),
             increments: step.increments,
             newton: newton::NewtonOptions {
                 tol: 1e-8,

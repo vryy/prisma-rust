@@ -94,7 +94,7 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>]`
+//! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>] [--e <file>]`
 //!
 //! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--load-history <step | ramp>] [--t <s>] [--dt <s>] [--vtk | --vtk-every <n>] [...]`
 //!
@@ -103,9 +103,16 @@
 //! integration. `--cells` are those along the length, width and height; a cell
 //! has six tetrahedra or two triangles, and 2-D ignores `ny`. `t3` and `t4` are too stiff
 //! in bending. Writes `cantilever.vtk` to `output/cantilever` or the folder of `--out`.
+//!
+//! `--e <file>` only exports the model as an Abaqus input file, which `prisma --i <file>` runs.
+//! `--total-lagrangian` gives the same file as `--updated-lagrangian`. In dynamics the weight is
+//! exported as the forces at the nodes that the example uses, and `--beta` and `--gamma` cannot
+//! be exported.
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/lagrangian.rs"]
@@ -120,11 +127,11 @@ mod series;
 use amg_pcg::Solver;
 use lagrangian::Strain;
 use prisma::dynamics::{Dynamics, DynamicsMethod, DynamicsOptions, LoadHistory, Newmark};
-use prisma::elements::{Shape, Solid, SolidPlugin};
+use prisma::elements::{Integration, Shape, Solid, SolidPlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{LinearElastic, NeoHookean};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
-use prisma::model::Increments;
+use prisma::model::{ElementType, Gravity, Increments, Law, Material, Step, StepProcedure};
 use prisma::newton::NewtonOptions;
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
 use prisma::*;
@@ -270,6 +277,25 @@ impl TimeStepping {
     }
 }
 
+impl TimeStepping {
+    fn increments(&self, vibration: &Vibration) -> Increments {
+        let period = self.end.unwrap_or(2.0 * vibration.period());
+        let dt = (self.dt.unwrap_or(0.01 * vibration.period())).min(period);
+        Increments {
+            initial: dt,
+            period,
+            min: 1e-6 * dt,
+            max: dt,
+        }
+    }
+    fn load_history(&self, load: Load) -> LoadHistory {
+        self.history.unwrap_or(match load {
+            Load::Weight => LoadHistory::Step,
+            Load::Tip => LoadHistory::Ramp,
+        })
+    }
+}
+
 impl Args {
     fn parse() -> Result<Self> {
         let bad = |m: String| Err(Error::Input(m));
@@ -302,7 +328,7 @@ impl Args {
                     cells = mesh_args::counts(&arg, &mut args).map_err(Error::Input)?;
                 }
                 "--shape" => a.element = Element::parse(&args.next().unwrap_or_default())?,
-                "--out" => _ = args.next(), // read by `output::folder`
+                "--out" | "--e" => _ = args.next(), // read by `output::folder`, `export::file`
                 "--f64" => a.precision = Precision::F64,
                 "--jacobi" => a.jacobi = true,
                 "--cpu-solve" | "--gpu-solve" => {
@@ -400,6 +426,16 @@ impl Element {
             self.shape.name(),
             if self.reduced { "r" } else { "" }
         )
+    }
+    /// The element for a [`Model`].
+    fn element_type(self) -> ElementType {
+        match (self.shape, self.reduced, self.mean_dilatation) {
+            (Shape::H8, true, _) => ElementType::Hex8Reduced,
+            (Shape::H8, _, false) => ElementType::Hex8,
+            (s, true, _) => ElementType::solid(s).with_integration(Integration::Reduced),
+            (s, _, true) => ElementType::solid(s).mean_dilatation(),
+            (s, ..) => ElementType::solid(s),
+        }
     }
     fn build(self, strain: Strain) -> Result<Solid> {
         let s = self.shape;
@@ -887,8 +923,8 @@ impl Beam<'_> {
     ) -> Result<()> {
         let io = |e: std::io::Error| Error::Input(format!("cannot write {}: {e}", csv.display()));
         let vibration = Vibration::new(self.load, self.bending);
-        let end = stepping.end.unwrap_or(2.0 * vibration.period());
-        let dt = (stepping.dt.unwrap_or(0.01 * vibration.period())).min(end);
+        let increments = stepping.increments(&vibration);
+        let (dt, end) = (increments.initial, increments.period);
         let explicit = stepping.method == DynamicsMethod::Explicit;
         // beam theory is linear
         let small = strain.is_small() || self.load == Load::Weight;
@@ -902,10 +938,7 @@ impl Beam<'_> {
                 }
             })
             .collect();
-        let history = stepping.history.unwrap_or(match self.load {
-            Load::Weight => LoadHistory::Step,
-            Load::Tip => LoadHistory::Ramp,
-        });
+        let history = stepping.load_history(self.load);
         let static_at = |t: f64| {
             let x = 100.0 * history.factor(t, end);
             let i = (x as usize).min(99);
@@ -1025,12 +1058,7 @@ impl Beam<'_> {
             method: stepping.method,
             newmark: stepping.newmark,
             load: history,
-            increments: Increments {
-                initial: dt,
-                period: end,
-                min: 1e-6 * dt,
-                max: dt,
-            },
+            increments,
             newton: NewtonOptions {
                 tol,
                 ..Default::default()
@@ -1170,10 +1198,116 @@ impl Beam<'_> {
     }
 }
 
+// ----------------------------------------------------------- input file ---
+/// The beam as a model for an input file (`--e`).
+fn model(args: &Args, data: &GlobalData) -> Result<Model> {
+    let Args { load, element, .. } = *args;
+    let (dim, small, bending) = (
+        data.dim,
+        args.strain.is_small(),
+        element.bending(load.young()),
+    );
+    let up = dim - 1;
+    let (young, poisson) = (load.young(), POISSON);
+    let material = Material {
+        law: Some(match small {
+            true => Law::Elastic { young, poisson },
+            false => Law::NeoHooke { young, poisson },
+        }),
+        density: (load == Load::Weight || args.dynamics.is_some()).then_some(DENSITY),
+        ..Default::default()
+    };
+    let (x, conn) = (data.coords(), &data.connectivity);
+    let material = ("MATERIAL", material);
+    let mut m = export::model(
+        element.element_type(),
+        &x.data,
+        conn,
+        "BEAM",
+        material,
+        WIDTH,
+    );
+    let clamped: Vec<u32> = (0..data.num_nodes() as u32)
+        .filter(|&n| x.get(n as usize, 0) < 1e-9)
+        .collect();
+    for c in 0..dim {
+        export::prescribe(&mut m, "CLAMP", clamped.clone(), c, 0.0);
+    }
+
+    let mut procedure = StepProcedure::Static;
+    let mut load_history = None;
+    let (mut point_loads, mut gravity) = (Vec::new(), Vec::new());
+    // the weight, and all in small strain, in one increment
+    let first = match load.force(bending) / bending {
+        k if small || args.one_step || k <= FIRST_STEP => 1.0,
+        _ => 0.1,
+    };
+    let mut increments = Increments {
+        initial: first,
+        period: 1.0,
+        min: 1e-3 * first,
+        max: first,
+    };
+    if let Some(stepping) = args.dynamics {
+        if stepping.newmark != Newmark::default() {
+            let m = "--e: input files have no --beta and --gamma";
+            return Err(Error::Input(m.into()));
+        }
+        procedure = match stepping.method {
+            DynamicsMethod::Implicit => StepProcedure::DynamicImplicit,
+            DynamicsMethod::Explicit => StepProcedure::DynamicExplicit,
+        };
+        load_history = Some(stepping.load_history(load));
+        increments = stepping.increments(&Vibration::new(load, bending));
+    }
+    match load {
+        Load::Tip => {
+            let tip = end_face(data, element, args.cells).into_iter();
+            let force = load.force(bending);
+            point_loads.extend(tip.map(|(n, share)| (n as u32, up, -share * force)));
+        }
+        // as in `solve_dynamics`: `GRAV` would spread it differently in quadratic elements
+        Load::Weight if args.dynamics.is_some() => {
+            let mass = lumped_mass(data, element)?.into_iter().enumerate();
+            let vertical = mass.filter(|(dof, _)| dof % dim == up);
+            point_loads.extend(vertical.map(|(dof, m)| ((dof / dim) as u32, up, -GRAVITY * m)));
+        }
+        Load::Weight => {
+            let mut acceleration = [0.0; 3];
+            acceleration[up] = -GRAVITY;
+            gravity.push(Gravity {
+                elements: (0..data.num_elements() as u32).collect(),
+                acceleration,
+            });
+        }
+    }
+    point_loads.retain(|p| p.2 != 0.0);
+    Ok(Model {
+        title: format!(
+            "Cantilever under {} (m, N, s, kg)\n\
+             Written by the example cantilever with --e",
+            match load {
+                Load::Weight => "its own weight",
+                Load::Tip => "a load at its tip",
+            }
+        ),
+        step: Some(Step {
+            name: "LOAD".into(),
+            procedure,
+            nlgeom: !small,
+            increments,
+            load_history,
+            point_loads,
+            gravity,
+        }),
+        ..m
+    })
+}
+
 // ------------------------------------------------------------------- main ---
 fn main() -> Result<()> {
     let args = Args::parse()?;
-    let folder = output::folder("cantilever")?;
+    let export = export::file()?;
     let (load, strain, element, precision) = (args.load, args.strain, args.element, args.precision);
     // of the Cauchy stress, which the total Lagrangian formulation does not have
     let von_mises = strain != Strain::Total;
@@ -1217,6 +1351,10 @@ fn main() -> Result<()> {
             bc.extend((0..dim).map(|c| (data.dof(n, c), 0.0)));
         }
     }
+    if let Some(file) = export {
+        return export::write(&model(&args, &data)?, &file);
+    }
+    let folder = output::folder("cantilever")?;
     let names: Vec<_> = (data.fields.iter())
         .map(|(_, f)| format!("{}({:?}x{})", f.spec.name, f.spec.location, f.ncomp()))
         .collect();

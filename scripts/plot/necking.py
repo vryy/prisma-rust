@@ -45,7 +45,7 @@ def arguments():
     a = p.parse_args()
     if (a.no_run or a.compare) and a.example:
         p.error("--no-run and --compare take no options for the example")
-    for name in ("--cells", "--length", "--out", "--gtn", "--mises", "--johnson-cook", "--inp"):
+    for name in ("--cells", "--length", "--out", "--gtn", "--mises", "--johnson-cook", "--e"):
         if name in a.example:
             p.error(f"{name} cannot follow --")
     if min(a.cells) < 1 or min(a.length) <= 0:

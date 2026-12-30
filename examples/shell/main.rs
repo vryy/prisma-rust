@@ -38,7 +38,7 @@
 //!
 //! The load is raised with the arc-length method. There are no reference values for these.
 //!
-//! Run: `cargo run --release --example shell -- [--cells <n>] [--reissner-mindlin | --kirchhoff-love] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve] [--out <folder>] [--inp <file>]`
+//! Run: `cargo run --release --example shell -- [--cells <n>] [--reissner-mindlin | --kirchhoff-love] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve] [--out <folder>] [--e <file>]`
 //!
 //! `--shape` is `q4` (default) or `t3`, two triangles for each quadrilateral. On the same
 //! nodes they are a little stiffer.
@@ -51,10 +51,12 @@
 //! `--jacobi` replaces the SA-AMG preconditioner, and `--gpu-solve` runs the PCG
 //! iteration on the GPU.
 //!
-//! `--inp <file>` writes the problem as an Abaqus input file for the program `prisma`
+//! `--e <file>` writes the problem as an Abaqus input file for the program `prisma`
 //! instead of solving it: `S4` for Reissner-Mindlin,
 //! `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE` for the other, see
 //! [`prisma::io::abaqus::shell`].
+//! The arc-length method ends a little beyond `--load`, the file exactly there. With plasticity
+//! the results also depend a little on the increments, which the program chooses differently.
 //!
 //! Writes `shell_reissner_mindlin.vtk` or `shell_kirchhoff_love.vtk`, the latter with
 //! points of the surface instead of the control points, and prints a scale for
@@ -79,7 +81,7 @@ use prisma::nurbs::NurbsMesh;
 use prisma::*;
 use solve::{Model, Options, Theory, run};
 
-/// For `--inp`: the problem as an Abaqus input file.
+/// For `--e`: the problem as an Abaqus input file.
 fn write_deck(
     opts: &Options,
     shell: &Model,
@@ -125,7 +127,7 @@ fn main() -> Result<()> {
     let written = match opts.theory {
         Theory::ReissnerMindlin => {
             let model = reissner_mindlin::model(&opts)?;
-            if let Some(file) = &opts.inp {
+            if let Some(file) = &opts.export {
                 return write_deck(&opts, &model, None, file);
             }
             let data = solve(model)?;
@@ -134,7 +136,7 @@ fn main() -> Result<()> {
         Theory::KirchhoffLove { degree } => {
             let mesh = kirchhoff_love::mesh(opts.problem, degree, opts.n)?;
             let model = kirchhoff_love::model(&opts, degree, &mesh)?;
-            if let Some(file) = &opts.inp {
+            if let Some(file) = &opts.export {
                 return write_deck(&opts, &model, Some(&mesh), file);
             }
             let data = solve(model)?;

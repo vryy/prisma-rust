@@ -1,7 +1,7 @@
 *HEADING
 Necking of a round steel bar, plasticity with voids (GTN) (mm, N, s, MPa)
 Upper half, axisymmetric. The force is the vertical reaction at the end.
-Written by the example necking with --gtn --inp
+Written by the example necking with --gtn --e
 *NODE
 1, 0.0, 0.0
 2, 0.6297566, 0.0

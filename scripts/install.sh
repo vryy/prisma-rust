@@ -87,4 +87,4 @@ fi
 "$prefix/bin/prisma" --version >/dev/null || fail "the installed program does not start"
 echo "installed:"
 (cd "$prefix" && ls -1 bin/prisma lib/prisma/*)
-echo "run: $prefix/bin/prisma -i job.inp -o result"
+echo "run: $prefix/bin/prisma --i job.inp --o result"
