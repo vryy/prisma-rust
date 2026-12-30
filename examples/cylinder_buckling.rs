@@ -5,7 +5,7 @@
 //! ```text
 //!        | | | |  pushed down
 //!      ===========               radius    100 mm      E  = 70000 MPa
-//!       |       |                length    100 mm      nu = 0.3
+//!       |       |                length    300 mm      nu = 0.3
 //!       |       |  length        thickness 1 mm
 //!       |       |
 //!      ===========               both ends clamped in stiff plates
@@ -24,17 +24,23 @@
 //! 1. **Perfect cylinder.** It is pushed down until `K` gets its first negative eigenvalue.
 //!    There buckles branch off from the smooth shape. The eigenvector is their shape.
 //! 2. **Imperfect cylinder.** The undeformed surface gets this shape with a small amplitude,
-//!    `--imperfection` times the thickness. The arc-length method follows it over the
-//!    largest force and beyond, where the buckles grow.
+//!    `--imperfection` times the thickness, and `--bias` times more at the top and less at the
+//!    bottom. The arc-length method follows it over the largest force and beyond, where the
+//!    buckles grow.
 //!
 //! The plates move without tilting and one quarter of the circumference is modelled, so the
 //! number of waves around the cylinder is even. The strain is finite (total Lagrangian, or
-//! with `--updated-lagrangian` updated Lagrangian, which gives the same path). The material is
-//! St. Venant-Kirchhoff, or von Mises plasticity with `--yield`. The first step is always
-//! elastic.
+//! with `--updated-lagrangian` updated Lagrangian, which gives the same path). The material has
+//! von Mises plasticity, `--yield` and `--hardening`, or with `--elastic` it is
+//! St. Venant-Kirchhoff. The perfect cylinder is always elastic.
 //!
-//! With very small imperfections, 0.01 for the default cylinder, the path winds around the
-//! unstable states after the largest force and `--max-steps` ends it.
+//! The buckles start in a ring at each clamped end. Without `--bias` both rings grow, but this
+//! state is unstable (`negative` is 1): a real cylinder has some difference between its ends, and
+//! all further shortening goes to one of them.
+//!
+//! A long elastic cylinder has very many unstable states, with rings of dents at any height. The
+//! path winds from one to the next, and `--max-steps` ends it. `--elastic --length 100` gets
+//! through.
 //!
 //! There is no contact: folds that touch would go through each other.
 //!
@@ -42,7 +48,8 @@
 //!
 //! Run: `cargo run --release --example cylinder_buckling -- [--cells <n>] [--degree <p>]
 //! [--radius <mm>] [--length <mm>] [--thickness <mm>] [--imperfection <part of the thickness>]
-//! [--yield <MPa>] [--hardening <MPa>] [--shortening <factor>] [--step <part>] [--max-steps <n>]
+//! [--bias <part>] [--yield <MPa>] [--hardening <MPa>] [--elastic]
+//! [--shortening <factor>] [--step <part>] [--max-steps <n>]
 //! [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
 //!
 //! `--cells` is the number of elements around the quarter; along the axis they are as long
@@ -87,6 +94,8 @@ struct Options {
     thickness: f64,
     /// Amplitude relative to the thickness.
     imperfection: f64,
+    /// How much larger it is at the top than in the middle, and smaller at the bottom.
+    bias: f64,
     yield_stress: Option<f64>,
     hardening: f64,
     /// End of the path and first step, relative to the classical shortening.
@@ -106,11 +115,12 @@ impl Options {
             cells: 24,
             degree: 3,
             radius: 100.0,
-            length: 100.0,
+            length: 300.0,
             thickness: 1.0,
             imperfection: 0.1,
-            yield_stress: None,
-            hardening: 0.0,
+            bias: 0.1,
+            yield_stress: Some(200.0),
+            hardening: 500.0,
             shortening: 3.0,
             step: 0.1,
             max_steps: 400,
@@ -119,6 +129,7 @@ impl Options {
             minres: false,
             vtk: false,
         };
+        let (mut elastic, mut plastic) = (false, false);
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             let mut number = |zero: bool| {
@@ -131,8 +142,16 @@ impl Options {
                 "--length" => o.length = number(false)?,
                 "--thickness" => o.thickness = number(false)?,
                 "--imperfection" => o.imperfection = number(false)?,
-                "--yield" => o.yield_stress = Some(number(false)?),
-                "--hardening" => o.hardening = number(true)?,
+                "--bias" => o.bias = number(true)?,
+                "--yield" => {
+                    o.yield_stress = Some(number(false)?);
+                    plastic = true;
+                }
+                "--hardening" => {
+                    o.hardening = number(true)?;
+                    plastic = true;
+                }
+                "--elastic" => elastic = true,
                 "--shortening" => o.shortening = number(false)?,
                 "--step" => o.step = number(false)?,
                 "--cells" => o.cells = mesh_args::count(&a, &mut args)?,
@@ -150,8 +169,14 @@ impl Options {
         if !(2..=4).contains(&o.degree) {
             return Err("--degree must be 2, 3 or 4".into());
         }
-        if o.hardening > 0.0 && o.yield_stress.is_none() {
-            return Err("--hardening needs --yield".into());
+        if o.bias >= 1.0 {
+            return Err("--bias must be below 1".into());
+        }
+        if elastic && plastic {
+            return Err("--elastic has no --yield and --hardening".into());
+        }
+        if elastic {
+            o.yield_stress = None;
         }
         Ok(o)
     }
@@ -511,7 +536,10 @@ shape     : {around} waves around the cylinder, {along} half waves along it",
 
     let mut mesh = perfect.clone();
     let amplitude = opts.imperfection * opts.thickness;
-    (mesh.coords.iter_mut().zip(&b.mode)).for_each(|(x, m)| *x += amplitude * m);
+    for (x, m) in mesh.coords.chunks_mut(3).zip(b.mode.chunks(3)) {
+        let part = 1.0 + opts.bias * (2.0 * x[2] / opts.length - 1.0);
+        (x.iter_mut().zip(m)).for_each(|(x, m)| *x += amplitude * part * m);
+    }
     let model = Model::new(&opts, &mesh, opts.yield_stress.is_some())?;
     follow(&opts, &mesh, model, &supports, &b, &folder)
 }
@@ -554,7 +582,8 @@ fn follow(
     };
     println!(
         "
-2. Imperfect cylinder, with dents of {} mm = {} of the thickness in this shape
+2. Imperfect cylinder, with dents of {} mm = {} of the thickness in this shape,
+   {} times more at the top and less at the bottom
 element   : {name}, Kirchhoff-Love, 3 dofs per control point
 strain    : {}
 assembly  : {} in f64
@@ -573,6 +602,7 @@ Newton's method then corrects displacement and shortening together.
   cuts         how often the step was halved and tried again",
         opts.imperfection * opts.thickness,
         opts.imperfection,
+        opts.bias,
         opts.strain.describe(),
         (ctx.as_ref()).map_or("CPU".into(), |c| c.describe()),
         match (opts.minres, &ctx) {

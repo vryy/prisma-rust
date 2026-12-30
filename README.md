@@ -1086,19 +1086,29 @@ Three classic benchmarks are included. They write the path to `output/<example>/
 1. **Perfect cylinder:** push it down with `Statics` until `K` has a negative eigenvalue (`SparseLdl::negative`), and find its eigenvector by inverse iteration. That is the shape of the buckles.
 2. **Imperfect cylinder:** add this shape to the undeformed surface, `--imperfection` times the thickness (default 0.1), and follow it with `LoadPath`. The upper plate is prescribed, and it springs back after the largest force.
 
-Radius and length 100 mm, thickness 1 mm, `E` = 70000 MPa, a quarter with 15×24 elements of degree 3 (1,458 dofs). Forces relative to the classical buckling load `2π E t² / √(3 (1 − ν²))` = 266 kN, which is that of a perfect cylinder without clamped ends:
+Radius 100 mm, length 300 mm = 1.5 diameters, thickness 1 mm, `E` = 70000 MPa, yield stress 200 MPa and hardening modulus 500 MPa; a quarter with 46×24 elements of degree 3 (3,969 dofs, about 6 minutes on 2 CPU threads). Forces relative to the classical buckling load `2π E t² / √(3 (1 − ν²))` = 266 kN, which is that of an elastic, perfect cylinder without clamped ends:
+
+| `--length 300` (default) | largest force | then falls to |
+|---|---|---|
+| Perfect and elastic, 8 waves around the cylinder | 0.921 | |
+| Imperfect, plastic | 0.451 | 0.167 at a shortening of 5.5 mm |
+| The same with `--bias 0` | 0.452 | 0.174 |
+
+The buckles start as a ring of dents at each clamped end. Without `--bias`, which makes the imperfection larger at the top than at the bottom (default 0.1), both rings grow; that state has one negative eigenvalue and is unstable. With it, the lower ring disappears after the largest force, the upper one takes all further shortening, and a second row of dents forms below it. This state is stable.
+
+A shorter cylinder with `--length 100 --elastic --bias 0`:
 
 | | largest force | then falls to |
 |---|---|---|
-| Perfect, 8 waves around the cylinder | 0.910 (32 elements around the quarter: 0.909) | |
+| Perfect, 8 waves around the cylinder | 0.910 | |
 | `--imperfection 0.03` | 0.794 | 0.523 |
 | `--imperfection 0.1` | 0.672 | 0.520 |
 | `--imperfection 0.3` | 0.501 | 0.500 |
-| `--imperfection 0.1 --yield 200 --hardening 500 --shortening 10` | 0.448 | 0.133 |
 
-* **Check:** the perfect cylinder buckles at 0.924 and 0.911 with 30×48 and 46×72 of the four-node Reissner–Mindlin shells, which is not part of the example.
+* **Mesh:** 32 instead of 24 elements around the quarter change the largest forces by 0.3 % or less, but the force of the plastic cylinder in the folds is 10 % lower at a shortening of 1.7 mm. Refine for the crushing force.
+* **Check:** the perfect cylinder of 100 mm buckles at 0.924 and 0.911 with 30×48 and 46×72 of the four-node Reissner–Mindlin shells, which is not part of the example.
 * **Even numbers of waves only,** because a quarter of the circumference is modelled.
-* **Very small imperfections:** with 0.01 the largest force is 0.852, but the path then winds around the unstable states and does not reach the end within 400 steps (`--max-steps`).
+* **Long elastic cylinders** have very many unstable states, with rings of dents at any height. The path winds from one to the next and does not reach the end: `--elastic` with 300 mm reaches 0.676 and is still at a shortening of about 1 mm after 150 steps. The same happens with `--length 100 --bias 0 --imperfection 0.01`. `--max-steps` ends it.
 * **No contact:** folds that touch would go through each other.
 
 `scripts/plot/cylinder_buckling.py` runs the example with several imperfections and plots the force and the buckled cylinder. It needs Python with matplotlib and numpy.
@@ -1486,7 +1496,7 @@ cargo run --release --example strip_footing -- --hardening-soil  # the same on h
 cargo run --release --example snap_through         # slender frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
 cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; --cells per edge, --shape h27|h20|t10, or q4|t3 for shells, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
 cargo run --release --example snap_back            # Lee's frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
-cargo run --release --example cylinder_buckling    # a thin cylinder is pushed down until it buckles, Kirchhoff-Love shell (--imperfection, --cells around the quarter, --degree, --radius, --length, --thickness, --yield and --hardening for plasticity, --shortening, --step, --max-steps, --total-lagrangian or --updated-lagrangian, --cpu, --minres, --vtk)
+cargo run --release --example cylinder_buckling    # a thin cylinder is pushed down until it buckles, Kirchhoff-Love shell (--imperfection, --bias, --cells around the quarter, --degree, --radius, --length, --thickness, --yield and --hardening, or --elastic, --shortening, --step, --max-steps, --total-lagrangian or --updated-lagrangian, --cpu, --minres, --vtk)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock

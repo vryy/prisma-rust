@@ -6,7 +6,7 @@ Usage, from any folder:
     python3 scripts/plot/cylinder_buckling.py
     python3 scripts/plot/cylinder_buckling.py --imperfection 0.05 0.1    # parts of the thickness
     python3 scripts/plot/cylinder_buckling.py --format pdf
-    python3 scripts/plot/cylinder_buckling.py -- --yield 200 --hardening 500
+    python3 scripts/plot/cylinder_buckling.py -- --elastic --length 100
                                                             # options after -- go to the example
     python3 scripts/plot/cylinder_buckling.py --no-run      # plot the last run again
 
@@ -37,7 +37,7 @@ def arguments():
     p.add_argument("--format", choices=["png", "pdf", "svg"], default="png")
     p.add_argument("--no-run", action="store_true", help="plot what is in the folder")
     p.add_argument("example", nargs="*", metavar="-- option",
-                   help="options for the example, such as --thickness 0.5")
+                   help="options for the example, such as --length 100")
     a = p.parse_args()
     if a.no_run and a.example:
         p.error("--no-run takes no options for the example")
