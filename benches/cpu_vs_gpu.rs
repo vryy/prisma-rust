@@ -8,6 +8,8 @@
 //! Every GPU result is compared with that of the CPU; the program fails if they
 //! do not agree. Times are medians after one warm-up run.
 //!
+//! `--mem=6gb` runs a single mesh instead, the largest that fits into the memory.
+//!
 //! Run: `cargo bench -- [group ...] [options]`, see `--help`.
 
 use prisma::amg::{Amg, AmgOptions};
@@ -19,6 +21,7 @@ use prisma::plugins::VonMisesPlugin;
 use prisma::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 const HELP: &str = "\
@@ -33,10 +36,15 @@ Groups (default: all):
 Options:
   --quick           small meshes only, one to two minutes
   --large           adds a mesh of 256,000 Hex8 (4.3 GiB of memory without GPU)
+  --mem 6gb         run only one mesh, the largest whose GPU memory stays below
+                    this (gb, mb: powers of 1000; gib, mib: powers of 1024);
+                    the host needs about 2.5 times as much
   --threads 1,4,8   CPU thread counts (default: 1 and all)
   --reps N          timed runs per entry (default: 3 to 50, for about 1 s)
   --cpu-only        do not use a GPU
-  --csv FILE        also write the results to FILE";
+  --csv FILE        also write the results to FILE
+
+Values can also be given as --mem=6gb.";
 
 const GROUPS: [&str; 4] = ["assembly", "stress", "solver", "analysis"];
 const RTOL: f64 = 1e-8;
@@ -45,6 +53,7 @@ struct Options {
     groups: Vec<String>,
     quick: bool,
     large: bool,
+    mem: Option<u64>,
     threads: Vec<usize>,
     reps: Option<usize>,
     cpu_only: bool,
@@ -58,6 +67,7 @@ impl Options {
             groups: Vec::new(),
             quick: false,
             large: false,
+            mem: None,
             threads: vec![1, all],
             reps: None,
             cpu_only: false,
@@ -65,7 +75,12 @@ impl Options {
         };
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
-            let mut value = || args.next().ok_or(format!("{a} needs a value"));
+            let (a, mut inline) = match a.split_once('=') {
+                Some((name, v)) => (name.to_string(), Some(v.to_string())),
+                None => (a, None),
+            };
+            let mut value =
+                || (inline.take().or_else(|| args.next())).ok_or(format!("{a} needs a value"));
             let count = |s: &str| match s.trim().parse() {
                 Ok(n) if n > 0 => Ok(n),
                 _ => Err(format!("{a}: '{s}' is not a positive number")),
@@ -75,6 +90,7 @@ impl Options {
                 "--quick" => o.quick = true,
                 "--large" => o.large = true,
                 "--cpu-only" => o.cpu_only = true,
+                "--mem" => o.mem = Some(parse_bytes(&value()?)?),
                 "--threads" => {
                     o.threads = value()?
                         .split(',')
@@ -87,9 +103,15 @@ impl Options {
                     println!("{HELP}");
                     std::process::exit(0);
                 }
-                g if GROUPS.contains(&g) => o.groups.push(a),
+                g if GROUPS.contains(&g) => o.groups.push(g.into()),
                 _ => return Err(format!("unknown argument '{a}'\n\n{HELP}")),
             }
+            if let Some(v) = inline {
+                return Err(format!("{a} takes no value, but got '{v}'"));
+            }
+        }
+        if o.mem.is_some() && (o.quick || o.large) {
+            return Err("--mem chooses the mesh, so it excludes --quick and --large".into());
         }
         if o.groups.is_empty() {
             o.groups = GROUPS.map(String::from).to_vec();
@@ -97,6 +119,23 @@ impl Options {
         o.threads.sort_unstable();
         o.threads.dedup();
         Ok(o)
+    }
+}
+
+/// Bytes of e.g. `6gb`, `5.5GiB` or `800mb`.
+fn parse_bytes(s: &str) -> std::result::Result<u64, String> {
+    let lower = s.trim().to_lowercase();
+    let digits = lower.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = match &lower[digits.len()..] {
+        "gb" | "g" => 1e9,
+        "mb" | "m" => 1e6,
+        "gib" => (1u64 << 30) as f64,
+        "mib" => (1u64 << 20) as f64,
+        _ => 0.0,
+    };
+    match digits.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() && n * unit > 0.0 => Ok((n * unit) as u64),
+        _ => Err(format!("--mem: '{s}' is not a size such as 6gb or 800mb")),
     }
 }
 
@@ -187,6 +226,137 @@ impl Model {
     }
 }
 
+// ---- choosing a mesh for --mem ----
+
+/// Device memory in bytes that a group needs on one mesh.
+struct DeviceMemory {
+    /// All buffers that exist at the same time, with those for the upload.
+    peak: u64,
+    /// The largest single buffer.
+    largest: u64,
+}
+
+/// Upper bound of the device memory for a beam of `cells` Hex8, without
+/// building it. `small` is the same model on any mesh, for its fields.
+///
+/// The assembler and K are exact. The size of the AMG hierarchy is only known
+/// after its setup; the bounds hold for 4n x n x n cells with n = 2 to 44.
+fn device_memory(small: &GlobalData, cells: [usize; 3], group: &str, p: Precision) -> DeviceMemory {
+    let real = match p {
+        Precision::F32 => 4,
+        Precision::F64 => 8,
+    };
+    let [x, y, z] = cells.map(|n| n as u64);
+    let elements = x * y * z;
+    let nodes = (x + 1) * (y + 1) * (z + 1);
+    let dofs = 3 * nodes;
+    // a node is coupled with itself and its neighbours: 3 per direction, 2 at the ends
+    let nnz = 9 * (3 * x + 1) * (3 * y + 1) * (3 * z + 1);
+
+    // GpuAssembler: elem_ptr, connectivity, color list and map_ptr in one buffer
+    let index = 4 * (11 * elements + 2);
+    let map = 4 * 24 * 24 * elements;
+    let fields = small.fields.iter().map(|(_, f)| {
+        let entities = match f.spec.location {
+            Location::Node => nodes,
+            Location::Element => elements,
+            Location::Global => 1,
+        };
+        real * entities * f.spec.ncomp as u64
+    });
+    let fields = fields.sum::<u64>();
+    let assembler = index + map + fields + real * (nnz + dofs);
+    // wgpu fills a buffer through a second one, which is in the memory of the
+    // GPU, too, if the CPU can access all of it (Resizable BAR, integrated GPUs)
+    let assembler_upload = index + map + fields;
+
+    // GpuPcg: K and the AMG hierarchy, whose coarsest level is a dense inverse
+    let entries = nnz + nnz * 95 / 100;
+    let coarse = AmgOptions::default().max_coarse as u64;
+    let solver_index = 4 * (entries + dofs + 1);
+    let solver_values = real * (entries + coarse * coarse);
+    let vectors = real * (dofs * 17 / 2 + 2 * coarse);
+    let solver_upload = solver_index + solver_values;
+    let solver = solver_upload + vectors;
+
+    let small_buffers = 1 << 20; // dispatch tables, scalars, 512 KiB of wgpu itself
+    let of_assembler = map.max(fields).max(real * nnz);
+    let of_solver = solver_index.max(solver_values);
+    let (peak, largest) = match group {
+        "solver" => (solver + solver_upload, of_solver),
+        "analysis" => (
+            assembler + (solver + solver_upload).max(assembler_upload),
+            of_assembler.max(of_solver),
+        ),
+        // K is downloaded for the comparison
+        "assembly" => (assembler + assembler_upload.max(real * nnz), of_assembler),
+        _ => (assembler + assembler_upload, of_assembler),
+    };
+    DeviceMemory {
+        peak: peak + small_buffers,
+        largest,
+    }
+}
+
+/// The largest beam that all chosen groups can run in `budget` bytes of device
+/// memory, and in f64 if the device supports it.
+fn mesh_for_memory(
+    budget: u64,
+    groups: &[String],
+    precision: Precision,
+    ctx: Option<&GpuContext>,
+) -> Result<[usize; 3]> {
+    let cells = |n: usize| [4 * n, n, n];
+    let small = Beam {
+        element: Element::Hex8,
+        cells: cells(1),
+        bent: false,
+    };
+    let small = small.build()?.data;
+    let need = |n: usize| {
+        let all = groups
+            .iter()
+            .map(|g| device_memory(&small, cells(n), g, precision));
+        all.fold((0, 0), |(p, l), m| (m.peak.max(p), m.largest.max(l)))
+    };
+    let limit = ctx.map_or(u64::MAX, |ctx| {
+        let l = ctx.device.limits();
+        l.max_storage_buffer_binding_size.min(l.max_buffer_size)
+    });
+    let size = |b: u64| memory::fmt_bytes(b as usize);
+
+    const MIN: usize = 2;
+    let (peak, largest) = need(MIN);
+    if peak > budget || largest > limit {
+        return Err(Error::Input(format!(
+            "--mem: the smallest mesh needs {} of GPU memory",
+            size(peak)
+        )));
+    }
+    let mut n = MIN;
+    while need(n + 1).0 <= budget && need(n + 1).1 <= limit {
+        n += 1;
+    }
+    let c = cells(n);
+    println!(
+        "Mesh: {}x{}x{} Hex8, needs at most {} of GPU memory (--mem: {})",
+        c[0],
+        c[1],
+        c[2],
+        size(need(n).0),
+        size(budget)
+    );
+    if need(n + 1).0 <= budget {
+        println!(
+            "      NOTE: more would fit, but the device allows only {} per buffer, and the next \
+             mesh needs {}.",
+            size(limit),
+            size(need(n + 1).1)
+        );
+    }
+    Ok(c)
+}
+
 // ---- measuring ----
 
 /// One entry of the table: seconds, or why there are none.
@@ -210,6 +380,8 @@ struct Bench {
     precisions: Vec<Precision>,
     rows: Vec<Row>,
     failures: Vec<String>,
+    /// Largest device memory seen by [`Bench::note_memory`].
+    memory: AtomicU64,
 }
 
 /// Largest deviation relative to the largest entry; NaN if there is any.
@@ -246,6 +418,16 @@ impl Bench {
         }
         t.sort_by(f64::total_cmp);
         Ok((t[(t.len() - 1) / 2] + t[t.len() / 2]) / 2.0)
+    }
+
+    /// With `--mem`, record the device memory in use. Called where it peaks: when
+    /// new buffers are filled, but their upload buffers not yet released.
+    fn note_memory(&self, ctx: &GpuContext) {
+        if self.opt.mem.is_some()
+            && let Some(r) = ctx.device.generate_allocator_report()
+        {
+            self.memory.fetch_max(r.total_allocated_bytes, Relaxed);
+        }
     }
 
     /// Measure one model. `cpu` runs in the pool of each thread count, `gpu` in
@@ -334,6 +516,7 @@ impl Bench {
             },
             |b, m, ctx, p| {
                 let asm = GpuAssembler::with_precision(ctx, &m.data, &m.plugins, p)?;
+                b.note_memory(ctx);
                 let t = b.time(|| {
                     asm.assemble();
                     asm.sync()
@@ -358,6 +541,7 @@ impl Bench {
             |b, m, ctx, p| {
                 let mut data = m.data.clone();
                 let asm = GpuAssembler::with_precision(ctx, &data, &m.plugins, p)?;
+                b.note_memory(ctx);
                 asm.assemble();
                 let t = b.time(|| {
                     asm.run_stage(Stage::PostProcess);
@@ -392,6 +576,7 @@ impl Bench {
             |b, _, ctx, p| {
                 let amg = Amg::for_model(&k, &data, &AmgOptions::default())?;
                 let pcg = GpuPcg::new(ctx, &k, GpuPreconditioner::Amg(&amg), p)?;
+                b.note_memory(ctx);
                 let mut u = vec![0.0; rhs.len()];
                 let t = b.time(|| {
                     u.fill(0.0);
@@ -425,6 +610,7 @@ impl Bench {
             |b, m, ctx, p| {
                 let asm = GpuAssembler::with_precision(ctx, &m.data, &m.plugins, p)?;
                 let mut u = vec![0.0; m.data.num_dofs()];
+                let mut warm_up = true;
                 let t = b.time(|| {
                     asm.assemble();
                     let mut k = asm.download_stiffness()?;
@@ -435,6 +621,9 @@ impl Bench {
                     let (k, rhs) = system(&m, k, asm.download_residual()?);
                     let amg = Amg::for_model(&k, &m.data, &AmgOptions::default())?;
                     let pcg = GpuPcg::new(ctx, &k, GpuPreconditioner::Amg(&amg), p)?;
+                    if std::mem::take(&mut warm_up) {
+                        b.note_memory(ctx);
+                    }
                     u.fill(0.0);
                     pcg.solve(&k, &rhs, &mut u, RTOL, 1000).map(|_| ())
                 })?;
@@ -565,6 +754,7 @@ fn run(opt: Options) -> Result<bool> {
         precisions,
         rows: Vec::new(),
         failures: Vec::new(),
+        memory: AtomicU64::new(0),
     };
 
     use Element::*;
@@ -574,6 +764,11 @@ fn run(opt: Options) -> Result<bool> {
     }
     if b.opt.large {
         sizes.push([160, 40, 40]);
+    }
+    if let Some(budget) = b.opt.mem {
+        // f64 needs more, so it decides; without a GPU, take the mesh of one with f64
+        let p = b.precisions.last().copied().unwrap_or(Precision::F64);
+        sizes = vec![mesh_for_memory(budget, &b.opt.groups, p, b.gpu.as_ref())?];
     }
     for group in GROUPS {
         if !b.opt.groups.iter().any(|g| g == group) {
@@ -593,7 +788,7 @@ fn run(opt: Options) -> Result<bool> {
                 _ => b.analysis(m)?,
             }
         }
-        if group == "assembly" {
+        if group == "assembly" && b.opt.mem.is_none() {
             // the other elements on one mesh, about as many nodes as Hex8
             let n = sizes[1];
             let half = n.map(|n| n / 2);
@@ -609,6 +804,15 @@ fn run(opt: Options) -> Result<bool> {
 
     println!("{}", b.table());
     println!("Medians; the last columns are speed-ups. The CPU always computes in f64.");
+    let used = b.memory.load(Relaxed);
+    if let (Some(budget), 1..) = (b.opt.mem, used) {
+        let size = |b: u64| memory::fmt_bytes(b as usize);
+        println!("GPU memory used: {} of {}", size(used), size(budget));
+        if used > budget {
+            b.failures
+                .push("more GPU memory used than --mem allows".into());
+        }
+    }
     if let Some(file) = &b.opt.csv {
         std::fs::write(file, b.csv()).map_err(|e| Error::Input(format!("{file}: {e}")))?;
         println!("Written to {file}");
