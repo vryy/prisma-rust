@@ -29,8 +29,9 @@
 //!    arc-length method follows it over the largest force and beyond, where the buckles grow.
 //!
 //! The plates move without tilting and one quarter of the circumference is modelled, so the
-//! number of waves around the cylinder is even. The strain is finite (total Lagrangian, or
-//! with `--updated-lagrangian` updated Lagrangian, which gives the same path). The material has
+//! number of waves around the cylinder is even. The strain is finite (updated Lagrangian, or
+//! with `--total-lagrangian` total Lagrangian, which gives the same path but another stress in the
+//! output, see below). The material has
 //! von Mises plasticity, `--yield` and `--hardening`, or with `--elastic` it is
 //! St. Venant-Kirchhoff. The perfect cylinder is always elastic.
 //!
@@ -70,7 +71,7 @@
 //! [--radius <mm>] [--length <mm>] [--thickness <mm>] [--imperfection <part of the thickness>]
 //! [--bias <part>] [--yield <MPa>] [--hardening <MPa>] [--elastic]
 //! [--press <mm>] [--no-contact] [--step <part>] [--max-steps <n>]
-//! [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//! [--updated-lagrangian | --total-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
 //!
 //! `--cells` is the number of elements around the quarter; along the axis they are as long
 //! as they are wide.
@@ -78,6 +79,26 @@
 //! Writes to `output/cylinder_buckling` or the folder of `--out`: `path.csv` with force,
 //! shortening and dent, `mode.vtk` with the shape of the buckles, `path.vtk` with the last
 //! point, and with `--vtk` a file for every step. `scripts/plot/cylinder_buckling.py` plots them.
+//!
+//! # What is in the VTK files
+//!
+//! The surface is the undeformed middle surface of the quarter, in mm, with the imperfection
+//! (`mode.vtk`: without). In ParaView, *Warp By Vector* with `displacement` and a factor of 1
+//! shows the deformed shell, and *Reflect* the other quarters. Every element of the mesh is drawn
+//! as 2x2 cells with the same values.
+//!
+//! | variable | at | |
+//! |---|---|---|
+//! | `displacement` | points | mm, x and y sideways, z along the axis. In `mode.vtk` the shape of the buckles, with a largest value of 1 inwards |
+//! | `von_mises` | cells | MPa, von Mises stress of the Cauchy stress at the centre of the element, the larger value of the two faces. Not with `--total-lagrangian` |
+//! | `stress_top`, `stress_bottom` | cells | MPa, stress on the inner (top) and the outer face (bottom) at the centre of the element, as xx, yy, zz, xy, yz, xz in the global axes. Cauchy stress; with `--total-lagrangian` the second Piola-Kirchhoff stress |
+//! | `equivalent_plastic_strain` | cells | plastic strain that has accumulated, without unit: the mean over the volume of the element. The faces have more where the shell bends |
+//! | `youngs_modulus`, `poisson_ratio`, `yield_stress`, `hardening_modulus`, `thickness` | cells | input, MPa and mm; the thickness is that of the undeformed shell |
+//! | `hardening_strain` | cells | input, the plastic strain at which `yield_stress` holds: 0 |
+//!
+//! Where the material yields, `von_mises` is about `yield_stress + hardening_modulus *` the plastic
+//! strain *on that face*, so it can be larger than the yield stress. `mode.vtk` has only the
+//! displacement; the stresses there are zero.
 
 #[path = "common/host.rs"]
 mod host;
@@ -91,6 +112,7 @@ mod output;
 use lagrangian::Strain;
 use prisma::arc_length::{ArcLengthOptions, PathStep};
 use prisma::contact::shell::ShellSelfContact;
+use prisma::elements::shell::add_von_mises;
 use prisma::elements::{KirchhoffLove, KirchhoffLovePlugin};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::ldl::SparseLdl;
@@ -138,7 +160,7 @@ struct Options {
 
 impl Options {
     fn from_args() -> std::result::Result<Self, String> {
-        let strain = Strain::from_args(&[Strain::Total, Strain::Updated]);
+        let strain = Strain::from_args(&[Strain::Updated, Strain::Total]);
         let mut o = Self {
             cells: 24,
             degree: 3,
@@ -270,6 +292,10 @@ impl Model {
         let mut data = GlobalData::new(3, 3, mesh.coords.clone())?;
         let elems = shell.add_block(&mut data, "cylinder", mesh)?;
         plugins.setup(&mut data)?;
+        if opts.strain == Strain::Updated {
+            // now, because the GPU assembler does not accept new fields later
+            data.register_field(FieldSpec::element("von_mises", 1))?;
+        }
         shell.init_block(&mut data, elems, mesh)?;
         data.field_mut("youngs_modulus")?.fill(YOUNG);
         data.field_mut("poisson_ratio")?.fill(POISSON);
@@ -498,6 +524,27 @@ fn waves(mesh: &NurbsMesh, mode: &[f64]) -> (usize, usize) {
     let start = deepest / row * row;
     let along = changes(&mut w[start..start + row].iter().copied());
     (2 * around, along + 1)
+}
+
+fn max(values: &[f64]) -> f64 {
+    values.iter().fold(0.0, |m, v| m.max(*v))
+}
+
+/// Get the stresses and the plastic strain of the last assembly into `data`, and add the von
+/// Mises stress.
+fn results(opts: &Options, asm: Option<&GpuAssembler>, data: &mut GlobalData) -> Result<()> {
+    if let Some(asm) = asm {
+        let mut fields = vec!["stress_top", "stress_bottom"];
+        fields.extend(opts.yield_stress.map(|_| "equivalent_plastic_strain"));
+        for name in fields {
+            asm.download_field(data, name)?;
+        }
+    }
+    match opts.strain {
+        Strain::Updated => add_von_mises(data),
+        // it makes sense only for the Cauchy stress
+        _ => Ok(()),
+    }
 }
 
 fn write_vtk(mesh: &NurbsMesh, data: &GlobalData, path: &Path) -> Result<()> {
@@ -752,6 +799,7 @@ Newton's method then corrects displacement and shortening together.
         .map_err(failed)?;
         if opts.vtk {
             let file = folder.join(format!("step_{:04}.vtk", steps.len()));
+            results(opts, asm.as_ref(), path.data_mut())?;
             write_vtk(mesh, path.data(), &file)?;
         }
     }
@@ -815,22 +863,39 @@ Newton's method then corrects displacement and shortening together.
     }
     let memory = path.memory_report();
     drop(path);
-    if let Some(asm) = &asm {
-        let mut fields = vec!["stress_top", "stress_bottom"];
-        fields.extend(opts.yield_stress.map(|_| "equivalent_plastic_strain"));
-        for name in fields {
-            asm.download_field(&mut data, name)?;
-        }
+    results(opts, asm.as_ref(), &mut data)?;
+    if opts.strain == Strain::Updated {
+        let largest = max(&data.field("von_mises")?.data);
+        println!(
+            "stress    : largest von Mises stress {largest:.1} MPa, at the faces of the shell"
+        );
     }
     if opts.yield_stress.is_some() {
         let p = &data.field("equivalent_plastic_strain")?.data;
         println!(
             "plastic   : largest equivalent plastic strain {:.3e} (mean of an element)",
-            p.iter().fold(0.0, |m: f64, p| m.max(*p))
+            max(p)
         );
     }
     write_vtk(mesh, &data, &folder.join("path.vtk"))?;
     println!("output    : {}", folder.display());
+    println!(
+        "            path.vtk and mode.vtk hold the undeformed quarter with
+              displacement               mm
+              von_mises                  MPa, larger value of both faces{}
+              stress_top, stress_bottom  MPa, {} stress on the inner and outer face,
+                                         xx yy zz xy yz xz
+              equivalent_plastic_strain  mean of the element (with plasticity)
+              and the input of the material. mode.vtk has only the displacement.",
+        match opts.strain {
+            Strain::Updated => "",
+            _ => " (only with --updated-lagrangian)",
+        },
+        match opts.strain {
+            Strain::Updated => "Cauchy",
+            _ => "2nd Piola-Kirchhoff",
+        }
+    );
     print!("\n{memory}");
     let per_dof = |space| fmt_bytes(memory.total(space) / data.num_dofs());
     print!("  per dof: host {}", per_dof(MemSpace::Host));

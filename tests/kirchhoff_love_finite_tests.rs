@@ -639,3 +639,23 @@ fn laws_and_names() {
     assert!(KirchhoffLove::finite_strain(5, mises()).is_err());
     assert!(finite(3, mises()).thickness_points(1).is_err());
 }
+
+/// Uniaxial tension on one face, shear on the other: the larger von Mises stress counts.
+#[test]
+fn von_mises_of_both_faces() {
+    let mut data = GlobalData::new(3, 3, vec![0.0; 12]).unwrap();
+    (data.add_block("shell", 4, &[0, 1, 2, 3, 0, 1, 2, 3], &["none"])).unwrap();
+    for (name, values) in [
+        ("stress_top", [[5.0, 0., 0., 0., 0., 0.], [1.0; 6]]),
+        ("stress_bottom", [[0., 0., 0., 0., 2.0, 0.], [0.0; 6]]),
+    ] {
+        data.register_field(FieldSpec::element(name, 6)).unwrap();
+        data.field_mut(name).unwrap().data = values.concat();
+    }
+    prisma::elements::shell::add_von_mises(&mut data).unwrap();
+    let v = &data.field("von_mises").unwrap().data;
+    assert!(
+        (v[0] - 5.0).abs() < 1e-14 && (v[1] - 3.0).abs() < 1e-14,
+        "{v:?}"
+    );
+}

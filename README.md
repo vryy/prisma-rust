@@ -1125,6 +1125,18 @@ A shorter cylinder with `--length 100 --elastic --bias 0 --press 1.8`:
 * **Even numbers of waves only,** and dents that are mirror images at the planes of symmetry, because a quarter of the circumference is modelled.
 * **Long elastic cylinders** have very many unstable states, with rings of dents at any height. The path winds from one to the next and does not reach the end: `--elastic` with 300 mm reaches 0.676 and is still at a shortening of about 1 mm after 150 steps. The same happens with `--length 100 --bias 0 --imperfection 0.01`. `--max-steps` ends it.
 
+**Results in the VTK files** (`path.vtk`, and `step_*.vtk` with `--vtk`), on the undeformed quarter; use *Warp By Vector* with `displacement` in ParaView:
+
+| variable | |
+|---|---|
+| `displacement` | mm; in `mode.vtk` the shape of the buckles, with a largest value of 1 |
+| `von_mises` | MPa, from the Cauchy stress at the centre of the element, the larger value of the two faces |
+| `stress_top`, `stress_bottom` | MPa, Cauchy stress on the inner and the outer face, as xx yy zz xy yz xz in global axes |
+| `equivalent_plastic_strain` | accumulated plastic strain, mean of the element; the faces have more where the shell bends |
+| `youngs_modulus`, `poisson_ratio`, `yield_stress`, `hardening_modulus`, `hardening_strain`, `thickness` | input; `hardening_strain` is the plastic strain at which `yield_stress` holds, 0 here |
+
+With `--total-lagrangian` the stresses are second Piola–Kirchhoff stresses, for which there is no `von_mises`. `elements::shell::add_von_mises` computes it for any shell.
+
 `scripts/plot/cylinder_buckling.py` runs the example with several imperfections and plots the force and the buckled cylinder. It needs Python with matplotlib and numpy.
 
 ## Contact
