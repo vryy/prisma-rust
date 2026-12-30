@@ -117,10 +117,13 @@ def draw_cylinder(np, plt, fig, ax, path, scale):
     light = np.array([0.35, -0.75, 0.55]) / np.linalg.norm([0.35, -0.75, 0.55])
     shade = 0.62 + 0.38 * np.clip(normal @ light, 0, 1)
     colours[:, :3] *= shade[:, None]
-    ax.add_collection3d(Poly3DCollection(faces, facecolors=colours, edgecolors=colours, lw=0.2))
+    surface = Poly3DCollection(faces, facecolors=colours, edgecolors=colours, lw=0.2)
+    ax.add_collection3d(surface)
     lo, hi = faces.min(axis=(0, 1)), faces.max(axis=(0, 1))
     ax.set(xlim=(lo[0], hi[0]), ylim=(lo[1], hi[1]), zlim=(lo[2], hi[2]))
-    ax.set_box_aspect(hi - lo, zoom=1.25)
+    # a tall cylinder would not fit into the axes with the zoom for a short one
+    size = hi - lo
+    ax.set_box_aspect(size, zoom=1.25 if size[2] < size[0] else 1.0)
     ax.view_init(elev=22, azim=-60)
     ax.set_axis_off()
     bar = fig.colorbar(plt.cm.ScalarMappable(norm, "RdBu"), ax=ax, shrink=0.55, pad=0.02)
