@@ -84,6 +84,8 @@
 
 #[path = "common/crack.rs"]
 mod crack;
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
 
@@ -526,6 +528,7 @@ fn main() -> Result<()> {
     let (ctx, precision) = device(args.cpu, args.f32);
     let name = ctx.as_ref().map_or("CPU".into(), GpuContext::describe);
     println!("device    : {name}  [{precision:?}]");
+    host::print(10);
     println!(
         "model     : notched beam, h = {} mm, {} {}, {} dofs",
         args.h,

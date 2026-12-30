@@ -139,6 +139,8 @@
 
 #[path = "common/crack.rs"]
 mod crack;
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
 
@@ -646,6 +648,7 @@ fn main() -> Result<()> {
     let (ctx, precision) = device(args.cpu, args.f32);
     let device = ctx.as_ref().map_or("CPU".into(), GpuContext::describe);
     println!("device    : {device}  [{precision:?}]");
+    host::print(10);
     println!(
         "model     : L-shaped panel, h = {} mm, {} {elements}, {} dofs",
         args.h,

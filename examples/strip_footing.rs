@@ -192,6 +192,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
 #[path = "common/mesh_args.rs"]
@@ -924,6 +926,7 @@ fn main() -> Result<()> {
         "device    : {} [{precision:?}]",
         (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe())
     );
+    host::print(10);
     println!(
         "mesh      : {} {kernel} elements, {} dofs, {n} cells below half the footing",
         data.num_elements(),

@@ -80,6 +80,8 @@ use std::time::Instant;
 
 #[path = "../common/hertz.rs"]
 mod hertz;
+#[path = "../common/host.rs"]
+mod host;
 #[path = "../common/mesh_args.rs"]
 mod mesh_args;
 use hertz::{explain_newton, print_newton};
@@ -399,11 +401,9 @@ fn main() -> Result<()> {
 
     match &ctx {
         Some(ctx) => println!("device    : {}, f64", ctx.describe()),
-        None => println!(
-            "device    : CPU, {} threads",
-            std::thread::available_parallelism().map_or(1, |n| n.get())
-        ),
+        None => println!("device    : CPU, f64"),
     }
+    host::print(10);
     println!(
         "mesh      : one body, {} {name} elements, {} dofs",
         data.num_elements(),

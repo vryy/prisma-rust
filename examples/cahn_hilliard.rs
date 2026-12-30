@@ -78,6 +78,8 @@
 //! `history.csv` with a row for every accepted time step.
 //! Results of an earlier run are replaced. `--out` sets another folder.
 
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
 
@@ -242,6 +244,7 @@ fn main() -> Result<()> {
         Some(ctx) => println!("device    : {}  [{precision:?}]", ctx.describe()),
         None => println!("device    : CPU  [F64]"),
     }
+    host::print(10);
     println!(
         "model     : {kernel}, {} elems, {} dofs",
         data.num_elements(),

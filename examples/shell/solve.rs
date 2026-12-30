@@ -411,6 +411,7 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
         None if opts.cpu => println!("device    : CPU (--cpu)"),
         None => println!("device    : CPU, no GPU found"),
     }
+    crate::host::print(10);
     let why = match &ctx {
         _ if on_gpu && precision == Precision::F32 => " (--f32: wrong for thin shells)",
         Some(c) if !opts.cpu && !c.supports_f64() => ", because the GPU has none",

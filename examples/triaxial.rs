@@ -266,6 +266,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
 #[path = "common/series.rs"]
@@ -2346,6 +2348,7 @@ fn main() -> Result<()> {
             .inspect_err(|e| println!("{e}; using the CPU"))
             .ok(),
     };
+    host::print(10);
     if let (Some(file), Some(path)) = (&file, &path) {
         return along_path(ctx.as_ref(), n, &soil, &water, (file, path));
     }

@@ -43,3 +43,6 @@ path = "examples/contact/overload_stop.rs"
 [[example]]
 name = "self_contact"
 path = "examples/contact/self_contact.rs"
+
+[dev-dependencies]
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }

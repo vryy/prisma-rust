@@ -1498,6 +1498,14 @@ A number without an option, which used to give the mesh, is an error that names 
 
 Every example writes its results to `output/<example>` in the current folder, or to the folder given with `--out <folder>`. The one exception to the name is `l_panel_crack --shape q4`, which writes to `output/l_panel_crack_q4`.
 
+Every example also prints the computer it runs on, below the line of the device: the processor with its cores and threads, the operating system and the installed RAM. The processor matters on a GPU, too, because the AMG setup and the direct solvers run on it. The lines come from `examples/common/host.rs`, for example:
+
+```
+device    : llvmpipe (LLVM 20.1.2, 256 bits) (Vulkan, Cpu) [F64]
+cpu       : Intel(R) Xeon(R) Processor @ 2.10GHz, 2 cores, 2 threads
+host      : Linux (Ubuntu 24.04), x86_64, RAM 7.84 GiB
+```
+
 Every example takes `--shape`. `t3` is one of its values in all of them but `consolidation` and `triaxial`, where the pore water needs quadratic elements, as also in `strip_footing --permeability`:
 
 | example | with `t3` |
@@ -1836,7 +1844,7 @@ One table per group, in Markdown, with times in milliseconds. This row shows the
 
 Values can be given as `--mem 6gb` or `--mem=6gb`.
 
-`WGPU_BACKEND` and `WGPU_ADAPTER_NAME` select the device, which is printed first. For timings that mean something:
+`WGPU_BACKEND` and `WGPU_ADAPTER_NAME` select the device, which is printed first, followed by the processor, the operating system and the RAM. For timings that mean something:
 
 * **Use a real GPU.** Software renderers such as lavapipe run the "GPU" kernels on the CPU. The program warns about that.
 * **Leave the machine idle,** and on a laptop plug it in. Repeat the run to see how much the times vary.
