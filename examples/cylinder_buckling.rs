@@ -79,6 +79,8 @@
 //! shortening and dent, `mode.vtk` with the shape of the buckles, `path.vtk` with the last
 //! point, and with `--vtk` a file for every step. `scripts/plot/cylinder_buckling.py` plots them.
 
+#[path = "common/host.rs"]
+mod host;
 #[path = "common/lagrangian.rs"]
 mod lagrangian;
 #[path = "common/mesh_args.rs"]
@@ -629,8 +631,20 @@ fn follow(
    {}
 element   : {name}, Kirchhoff-Love, 3 dofs per control point
 strain    : {}
-assembly  : {} in f64
-solver    : {}
+assembly  : {} in f64",
+        opts.imperfection * opts.thickness,
+        opts.imperfection,
+        match opts.bias {
+            0.0 => "the same at both ends".to_string(),
+            b if b > 0.0 => format!("{b} times more at the top and less at the bottom"),
+            b => format!("{} times more at the bottom and less at the top", -b),
+        },
+        opts.strain.describe(),
+        (ctx.as_ref()).map_or("CPU".into(), |c| c.describe()),
+    );
+    host::print(10);
+    println!(
+        "solver    : {}
 
 The upper plate is moved down with the arc-length method, which also follows the cylinder
 where it springs back. Every step starts along the tangent of the path, with a given length.
@@ -644,15 +658,6 @@ Newton's method then corrects displacement and shortening together.
                unstable; `-` if the solver does not count them
   corrections  Newton corrections until the last one is below {:.0e} of the displacement
   cuts         how often the step was halved and tried again",
-        opts.imperfection * opts.thickness,
-        opts.imperfection,
-        match opts.bias {
-            0.0 => "the same at both ends".to_string(),
-            b if b > 0.0 => format!("{b} times more at the top and less at the bottom"),
-            b => format!("{} times more at the bottom and less at the top", -b),
-        },
-        opts.strain.describe(),
-        (ctx.as_ref()).map_or("CPU".into(), |c| c.describe()),
         match (opts.minres, &ctx) {
             (true, Some(_)) => "MINRES with SA-AMG on the GPU, AMG setup on the CPU",
             (true, None) => "MINRES with SA-AMG on the CPU",
