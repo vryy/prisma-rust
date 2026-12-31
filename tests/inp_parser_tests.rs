@@ -943,6 +943,7 @@ fn porous_metal_plasticity() {
     );
     for (option, line) in [
         ("*VOID NUCLEATION", "0.3, 0.1, 0.04"),
+        ("*VOID NUCLEATION", "0.183115, 0.119, 0.0"),
         ("*POROUS FAILURE CRITERIA", "0.25, 0.15"),
     ] {
         let one = format!("{option}\n{line}");
@@ -951,6 +952,13 @@ fn porous_metal_plasticity() {
         fails(&twice, &["<input>:8:", "already has"]);
     }
     let after = |s: &str| porous(&format!("1.5, 1., 2.25\n{s}"));
+    let m = parse(&after("*VOID NUCLEATION\n0.183115, 0.119, 0.0")).unwrap();
+    let v = m.materials["M"].voids.unwrap();
+    assert_eq!(v.nucleated_porosity, 0.0);
+    assert_eq!(v.nucleation_strain, 0.183115);
+    assert_eq!(v.nucleation_deviation, 0.119);
+    fails(&after("*VOID NUCLEATION\n0.3, 0.1, -0.01"), &["volume"]);
+    fails(&after("*VOID NUCLEATION\n0.3, 0.1"), &["volume"]);
     fails(&after("*VOID NUCLEATION\n0.3, 0., 0.04"), &["deviation"]);
     fails(&after("*VOID NUCLEATION\n0.3, 0.1, 1."), &["volume"]);
     // critical porosity first

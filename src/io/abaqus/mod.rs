@@ -325,6 +325,7 @@ struct Parser {
     averaged: Vec<(&'static str, Loc)>,
     /// Material that `*ELASTIC` etc. belong to.
     material: Option<String>,
+    has_void_nucleation: bool,
     constraints: Vec<Constraint>,
     /// Of the steps, the first of which may be geostatic.
     loads: [Loads; 2],
@@ -673,6 +674,7 @@ impl Parser {
             return b.err(format!("material '{n}' is defined twice"));
         }
         self.material = Some(n);
+        self.has_void_nucleation = false;
         Ok(())
     }
 
@@ -952,18 +954,22 @@ impl Parser {
                 .loc
                 .err("the mean strain must not be negative and the standard deviation positive");
         }
+        if f.get(2).is_none_or(|value| value.is_empty()) {
+            return l.loc.err("the nucleating volume fraction is required");
+        }
+        if self.has_void_nucleation {
+            return b.err("the material already has a void nucleation");
+        }
         let v = self.voids(b)?;
-        if !(volume > 0.0 && volume + v.initial_porosity < 1.0) {
+        if !(volume >= 0.0 && volume + v.initial_porosity < 1.0) {
             return l
                 .loc
-                .err("the volume fraction must be positive and leave some material");
-        }
-        if v.nucleated_porosity > 0.0 {
-            return b.err("the material already has a void nucleation");
+                .err("the volume fraction must be nonnegative and leave some material");
         }
         v.nucleation_strain = mean;
         v.nucleation_deviation = deviation;
         v.nucleated_porosity = volume;
+        self.has_void_nucleation = true;
         Ok(())
     }
 
