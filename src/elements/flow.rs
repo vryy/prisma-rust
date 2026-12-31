@@ -652,7 +652,7 @@ pub(crate) fn volume(data: &GlobalData, e: usize) -> f64 {
 /// outward normal in natural coordinates, times the weight.
 fn faces(shape: Shape) -> Vec<Vec<([f64; 3], [f64; 3])>> {
     let unit = |k: usize, v: f64| [0, 1, 2].map(|i| if i == k { v } else { 0.0 });
-    if is_tetrahedron(shape) {
+    if shape.is_tetrahedron() {
         let triangle = triangle_points();
         let side = |k: usize| {
             let place = move |[a, b]: [f64; 2]| match k {
@@ -671,7 +671,7 @@ fn faces(shape: Shape) -> Vec<Vec<([f64; 3], [f64; 3])>> {
     }
     let g = 0.6f64.sqrt();
     let line = [(-g, 5.0 / 9.0), (0.0, 8.0 / 9.0), (g, 5.0 / 9.0)];
-    if shape == Shape::T3 {
+    if shape.is_triangle() {
         let edge = |place: fn(f64) -> [f64; 3], normal: [f64; 3]| {
             line.map(|(a, w)| (place(0.5 * (1.0 + a)), normal.map(|n| 0.5 * w * n)))
                 .to_vec()
@@ -862,7 +862,7 @@ impl ElementKernel for Flow {
             self.shape.num_nodes(),
             self.shape.mass_quadrature().len(),
             self.shape.is_quadratic(),
-            is_simplex(self.shape),
+            self.shape.is_simplex(),
             metric_factor(self.shape),
             self.law.wgsl(),
             WGSL.replace("SHAPE", &format!("{}_flow", self.shape.name())),
@@ -1096,16 +1096,9 @@ impl CpuElementKernel for Flow {
 
 /// Factor for natural coordinates that are not from -1 to 1 or have nodes between.
 fn metric_factor(shape: Shape) -> f64 {
-    let simplex = if is_simplex(shape) { 2.0 } else { 1.0 };
+    let simplex = if shape.is_simplex() { 2.0 } else { 1.0 };
     let quadratic = if shape.is_quadratic() { 4.0 } else { 1.0 };
     simplex * quadratic
-}
-fn is_tetrahedron(shape: Shape) -> bool {
-    matches!(shape, Shape::T4 | Shape::T10)
-}
-/// Triangle or tetrahedron.
-fn is_simplex(shape: Shape) -> bool {
-    shape == Shape::T3 || is_tetrahedron(shape)
 }
 
 /// `sum_k dxi_k/dx_i dxi_k/dx_j` over the natural coordinates, or all barycentric
@@ -1123,7 +1116,7 @@ fn metric(shape: Shape, x: &[[f64; 3]], dn: &[[f64; 3]]) -> [[f64; 3]; 3] {
     }
     gradients(dim, &columns, &unit, &mut inverse);
     let mut rows = inverse[..dim].to_vec();
-    if is_simplex(shape) {
+    if shape.is_simplex() {
         rows.push([0, 1, 2].map(|i| inverse.iter().map(|r| r[i]).sum()));
     }
     let mut m = [[0.0; 3]; 3];
@@ -1165,7 +1158,12 @@ mod tests {
     #[test]
     fn triangles_and_tetrahedra_are_integrated_exactly() {
         let factorial = |n: i32| (1..=n).map(f64::from).product::<f64>();
-        for (shape, order) in [(Shape::T3, 2), (Shape::T4, 2), (Shape::T10, 5)] {
+        for (shape, order) in [
+            (Shape::T3, 2),
+            (Shape::T6, 5),
+            (Shape::T4, 2),
+            (Shape::T10, 5),
+        ] {
             for i in 0..=order {
                 for j in 0..=order - i {
                     for k in 0..=if shape.dim() == 3 { order - i - j } else { 0 } {

@@ -54,6 +54,20 @@ pub fn box_mesh(shape: Shape, n: [usize; 3], l: [f64; 3]) -> (Vec<f64>, Vec<u32>
         let (coords, quads) = box_mesh(Shape::Q4, n, l);
         return (coords, triangles(&quads));
     }
+    if shape == Shape::T6 {
+        // the nodes of Q9: the middle of a diagonal is the centre of the cell
+        let coords = box_mesh(Shape::Q9, n, l).0;
+        let (row, fine) = (n[0] as u32 + 1, 2 * n[0] as u32 + 1);
+        let conn = (box_mesh(Shape::T3, n, l).1.chunks(3))
+            .flat_map(|t| {
+                let [a, b, c] = [t[0], t[1], t[2]].map(|p| [2 * (p % row), 2 * (p / row)]);
+                let mid = |a: [u32; 2], b: [u32; 2]| [0, 1].map(|i| (a[i] + b[i]) / 2);
+                [a, b, c, mid(a, b), mid(b, c), mid(c, a)]
+            })
+            .map(|[i, j]| i + fine * j)
+            .collect();
+        return (coords, conn);
+    }
     let dim = shape.dim();
     let n = if dim == 2 { [n[0], n[1], 0] } else { n };
     let size = n.map(|n| 2 * n + 1); // lattice with midside nodes
@@ -410,7 +424,7 @@ pub fn convert(
 ) -> (Vec<f64>, Vec<u32>) {
     let dim = shape.dim();
     let (corners, conn) = match shape {
-        Shape::T3 => (Shape::T3, triangles(&conn)),
+        Shape::T3 | Shape::T6 => (Shape::T3, triangles(&conn)),
         Shape::T4 | Shape::T10 => (Shape::T4, tetrahedra(&coords, &conn)),
         Shape::H8 | Shape::H20 | Shape::H27 => (Shape::H8, conn),
         _ => (Shape::Q4, conn),
@@ -587,7 +601,7 @@ mod tests {
     /// Faces that belong to one element only must be on the boundary.
     fn is_conforming(shape: Shape, (x, conn): &(Vec<f64>, Vec<u32>), on: &dyn Fn(&[f64]) -> bool) {
         let faces: &[&[usize]] = match shape {
-            Shape::T3 => &[&[0, 1], &[1, 2], &[2, 0]],
+            Shape::T3 | Shape::T6 => &[&[0, 1], &[1, 2], &[2, 0]],
             Shape::Q4 | Shape::Q8 | Shape::Q9 => &[&[0, 1], &[1, 2], &[2, 3], &[3, 0]],
             Shape::T4 | Shape::T10 => &[&[0, 1, 2], &[0, 1, 3], &[1, 2, 3], &[0, 2, 3]],
             _ => &[

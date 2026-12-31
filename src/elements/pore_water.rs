@@ -33,7 +33,7 @@
 //! The model has one more dof per node than coordinates: `GlobalData::new(dim, dim + 1, coords)`.
 //! The last one, [`pressure_dof`], is the pressure.
 //!
-//! The pressure is linear (Q8, Q9: bilinear, T10: linear, H20, H27: trilinear), one order less than
+//! The pressure is linear (Q8, Q9: bilinear, T6, T10: linear, H20, H27: trilinear), one order less than
 //! the displacement (Taylor and Hood). With equal orders it would oscillate where the soil is
 //! undrained, so linear elements are refused. **Only corner nodes have a
 //! pressure.** That of the other nodes is not used and has no equation: prescribe
@@ -341,14 +341,14 @@ impl PoreWater {
     pub fn new(shape: Shape) -> Result<Self> {
         if !shape.is_quadratic() {
             return Err(Error::Mesh(format!(
-                "pore water needs a quadratic element (q8, q9, t10, h20 or h27), not {}: with \
+                "pore water needs a quadratic element (t6, q8, q9, t10, h20 or h27), not {}: with \
                  linear displacements the pressure would oscillate",
                 shape.name()
             )));
         }
         // Two points per direction integrate all terms exactly on parallelograms, as the pressure is linear.
         let rule = match shape {
-            Shape::T10 => shape.quadrature(),
+            Shape::T6 | Shape::T10 => shape.quadrature(),
             _ => shape.reduced_quadrature().expect("quadratic"),
         };
         let point = |(xi, weight)| {

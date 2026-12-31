@@ -36,7 +36,7 @@
 //!
 //! * `--cells`: along an eighth of the hole, twice as many from the hole to the edge. Default 6,
 //!   for linear elements 12.
-//! * `--shape`: `q8r` (default), `t3`, `q4`, `q8`, `q9`, `q9r` in plane stress, or `h20r` in 3-D.
+//! * `--shape`: `q8r` (default), `t3`, `t6`, `q4`, `q8`, `q9`, `q9r` in plane stress, or `h20r` in 3-D.
 //!   `r` is reduced integration.
 //! * `--elongation`: of the sheet, default 9 mm, in small strain 6 mm, in 90 increments
 //!   (`--steps`).
@@ -108,9 +108,10 @@ const STRAIN: &str = "equivalent_plastic_strain";
 const POROSITY: &str = "porosity";
 
 /// Name, shape and reduced integration.
-const SHAPES: [(&str, Shape, bool); 7] = [
+const SHAPES: [(&str, Shape, bool); 8] = [
     ("q8r", Shape::Q8, true),
     ("t3", Shape::T3, false),
+    ("t6", Shape::T6, false),
     ("q4", Shape::Q4, false),
     ("q8", Shape::Q8, false),
     ("q9", Shape::Q9, false),

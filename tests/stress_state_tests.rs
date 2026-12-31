@@ -19,7 +19,7 @@ const AX: StressState = StressState::Axisymmetric;
 const R0: f64 = 0.5;
 
 /// Every 2-D element.
-const KINDS: [(Shape, Integration); 7] = [
+const KINDS: [(Shape, Integration); 8] = [
     (Shape::Q4, Integration::Full),
     (Shape::Q4, Integration::Incompatible),
     (Shape::Q8, Integration::Full),
@@ -27,6 +27,7 @@ const KINDS: [(Shape, Integration); 7] = [
     (Shape::Q9, Integration::Full),
     (Shape::Q9, Integration::Reduced),
     (Shape::T3, Integration::Full),
+    (Shape::T6, Integration::Full),
 ];
 type Kind = ((Shape, Integration), StressState);
 fn kinds() -> impl Iterator<Item = Kind> {
@@ -81,12 +82,13 @@ fn close(a: &[f64], b: &[f64], tol: f64, what: &str) {
 /// moved by up to `distort`; midside nodes keep to their edges.
 fn model(n: usize, distort: f64, element: Solid) -> (GlobalData, PluginManager) {
     let s = element.shape();
+    let corners = s.corners();
     let (mut coords, conn) = box_mesh(s, [n; 3], [1.0; 3]);
     coords.chunks_mut(2).for_each(|x| x[0] += R0);
     for c in conn.chunks(s.num_nodes()) {
         for (i, x) in c
             .iter()
-            .take(4)
+            .take(corners.num_nodes())
             .flat_map(|&a| [2 * a, 2 * a + 1])
             .enumerate()
         {
@@ -98,11 +100,12 @@ fn model(n: usize, distort: f64, element: Solid) -> (GlobalData, PluginManager) 
         }
     }
     for c in conn.chunks(s.num_nodes()) {
-        for (a, xi) in s.node_coords().iter().enumerate().skip(4) {
-            let weights = Shape::Q4.eval(*xi).0;
+        for (a, xi) in s.node_coords().iter().enumerate().skip(corners.num_nodes()) {
+            let weights = corners.eval(*xi).0;
             for i in 0..2 {
                 let at = |b: usize| coords[2 * c[b] as usize + i];
-                coords[2 * c[a] as usize + i] = (0..4).map(|b| weights[b] * at(b)).sum();
+                coords[2 * c[a] as usize + i] =
+                    (0..weights.len()).map(|b| weights[b] * at(b)).sum();
             }
         }
     }
@@ -322,10 +325,12 @@ fn axisymmetric_patch_test() {
             let (mut d, p) = model(3, 0.0, e);
             let inside = interior(kind.0, 3);
             // corner nodes inside, so that the ends stay flat
+            let linear = kind.0.corners();
+            let nc = linear.num_nodes();
             let corners = Vec::from_iter(
                 d.connectivity
                     .chunks(kind.0.num_nodes())
-                    .flat_map(|c| c.iter().take(4).map(|&n| n as usize).collect::<Vec<_>>()),
+                    .flat_map(|c| c.iter().take(nc).map(|&n| n as usize).collect::<Vec<_>>()),
             );
             let conn = d.connectivity.clone();
             let x = &mut d.field_mut(names::COORDS).unwrap().data;
@@ -334,11 +339,11 @@ fn axisymmetric_patch_test() {
                 x[2 * n + 1] += 0.05 * rnd(n + 100);
             }
             for c in conn.chunks(kind.0.num_nodes()) {
-                for (a, xi) in kind.0.node_coords().iter().enumerate().skip(4) {
-                    let w = Shape::Q4.eval(*xi).0;
+                for (a, xi) in kind.0.node_coords().iter().enumerate().skip(nc) {
+                    let w = linear.eval(*xi).0;
                     for i in 0..2 {
                         let at = |b: usize| x[2 * c[b] as usize + i];
-                        x[2 * c[a] as usize + i] = (0..4).map(|b| w[b] * at(b)).sum();
+                        x[2 * c[a] as usize + i] = (0..nc).map(|b| w[b] * at(b)).sum();
                     }
                 }
             }

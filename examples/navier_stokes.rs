@@ -27,11 +27,11 @@
 //! | `--shape` | element |
 //! |---|---|
 //! | `q4` (default), `q8`, `q9` | quadrilaterals |
-//! | `t3` | triangles, two for each quadrilateral |
+//! | `t3`, `t6` | triangles, two for each quadrilateral |
 //! | `h8` (default with `--dim 3`), `h20`, `h27` | hexahedra |
 //! | `t4`, `t10` | tetrahedra, six for each hexahedron |
 //!
-//! The shape implies `--dim`. The quadratic ones (`q8`, `q9`, `h20`, `h27` and `t10`) have by
+//! The shape implies `--dim`. The quadratic ones (`t6`, `q8`, `q9`, `h20`, `h27` and `t10`) have by
 //! default half as many cells in each direction, so about as many nodes. They are more
 //! accurate in smooth flow, but overshoot more at a shock.
 //!

@@ -1,4 +1,4 @@
-//! The `Solid` elements (T3, Q4, Q8, Q9, T4, T10, H8, H20, H27), with full and
+//! The `Solid` elements (T3, T6, Q4, Q8, Q9, T4, T10, H8, H20, H27), with full and
 //! reduced integration, incompatible modes and mean dilatation (B-bar and F-bar), at element
 //! level. Plane stress
 //! and axisymmetry are in `stress_state_tests.rs`.
@@ -164,13 +164,13 @@ fn names_and_generated_meshes() {
     assert_eq!(small(Kind(Shape::T10, RED)).name(), "t10r_elastic");
     let twice = neo_ul(Kind(Shape::H20, RED)).reduced_with(0.1).unwrap();
     assert_eq!(twice.name(), "h20r_ul_neo_hooke");
-    for s in [Shape::T3, Shape::Q4, Shape::T4] {
+    for s in [Shape::T3, Shape::T6, Shape::Q4, Shape::T4] {
         assert!(Solid::new(s, LinearElastic).reduced().is_err());
     }
     assert_eq!(small(Kind(Shape::H8, FULL)).name(), "h8_elastic");
     assert_eq!(small(Kind(Shape::H8, RED)).name(), "h8r_elastic");
     assert_eq!(neo_ul(Kind(Shape::H8, INC)).name(), "h8i_ul_neo_hooke");
-    for s in [Shape::T3, Shape::Q8, Shape::T4, Shape::H20] {
+    for s in [Shape::T3, Shape::T6, Shape::Q8, Shape::T4, Shape::H20] {
         assert!(Solid::new(s, LinearElastic).incompatible().is_err());
         assert!(Solid::new(s, LinearElastic).mean_dilatation().is_err());
     }
@@ -178,6 +178,7 @@ fn names_and_generated_meshes() {
     assert_eq!(neo_tl(Kind(Shape::H8, BAR)).name(), "h8b_tl_neo_hooke");
     let nodes = |s: Shape| box_mesh(s, [2, 3, 4], [1.0; 3]).0.len() / s.dim();
     assert_eq!(nodes(Shape::T3), 3 * 4);
+    assert_eq!(nodes(Shape::T6), 5 * 7);
     assert_eq!(nodes(Shape::Q4), 3 * 4);
     assert_eq!(nodes(Shape::Q9), 5 * 7);
     assert_eq!(nodes(Shape::Q8), 5 * 7 - 6);
