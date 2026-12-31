@@ -118,6 +118,7 @@ impl Problem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theory {
     ReissnerMindlin,
+    DiscreteKirchhoff,
     /// On NURBS of this degree.
     KirchhoffLove {
         degree: usize,
@@ -129,6 +130,7 @@ impl Theory {
     pub fn file(self) -> &'static str {
         match self {
             Self::ReissnerMindlin => "shell_reissner_mindlin.vtk",
+            Self::DiscreteKirchhoff => "shell_discrete_kirchhoff.vtk",
             Self::KirchhoffLove { .. } => "shell_kirchhoff_love.vtk",
         }
     }
@@ -173,7 +175,8 @@ impl Options {
             jacobi: false,
             gpu_solve: false,
         };
-        let (mut reissner_mindlin, mut kirchhoff_love) = (false, false);
+        let (mut reissner_mindlin, mut kirchhoff_love, mut discrete_kirchhoff) =
+            (false, false, false);
         let (mut degree, mut shape) = (None, None);
         let (mut yield_stress, mut hardening) = (None, None);
         let mut args = std::env::args().skip(1);
@@ -186,6 +189,7 @@ impl Options {
             match arg.as_str() {
                 "--reissner-mindlin" => reissner_mindlin = true,
                 "--kirchhoff-love" => kirchhoff_love = true,
+                "--discrete-kirchhoff" => discrete_kirchhoff = true,
                 a if Strain::FLAGS.contains(&a) => {}
                 "--cells" => o.n = mesh_args::count(&arg, &mut args).map_err(Error::Input)?,
                 "--yield" => yield_stress = Some(positive()?),
@@ -222,26 +226,49 @@ impl Options {
                 _ => return error(&mesh_args::unknown(&arg, "--cells <n>")),
             }
         }
-        if reissner_mindlin && kirchhoff_love {
-            return error("choose either --reissner-mindlin or --kirchhoff-love");
+        if [reissner_mindlin, kirchhoff_love, discrete_kirchhoff]
+            .into_iter()
+            .filter(|&selected| selected)
+            .count()
+            > 1
+        {
+            return error(
+                "choose only one of --reissner-mindlin, --kirchhoff-love or --discrete-kirchhoff",
+            );
         }
         if kirchhoff_love {
             let degree = degree.unwrap_or(3);
             o.theory = Theory::KirchhoffLove { degree };
+        } else if discrete_kirchhoff {
+            o.theory = Theory::DiscreteKirchhoff;
         } else if degree.is_some() {
             return error("--degree needs --kirchhoff-love");
         }
         if kirchhoff_love && shape.is_some() {
-            return error("--shape needs --reissner-mindlin; the other theory is on NURBS");
+            return error(
+                "--shape is for Reissner-Mindlin or discrete Kirchhoff; Kirchhoff-Love uses NURBS",
+            );
+        }
+        if discrete_kirchhoff && degree.is_some() {
+            return error("--degree needs --kirchhoff-love");
         }
         o.triangles = shape.unwrap_or(false);
+        if discrete_kirchhoff && o.triangles {
+            return error("--discrete-kirchhoff needs --shape q4");
+        }
         if o.triangles && o.export.is_some() {
             return error("--e needs --shape q4; input files have no shells with three nodes");
+        }
+        if discrete_kirchhoff && o.export.is_some() {
+            return error("--e does not support the discrete Kirchhoff shell");
         }
         if yield_stress.is_none() && hardening.is_some() {
             return error("--hardening needs --yield");
         }
         o.plasticity = yield_stress.map(|y| [y, hardening.unwrap_or(0.0)]);
+        if discrete_kirchhoff && (o.nonlinear() || o.f32 || o.gpu_solve) {
+            return error("--discrete-kirchhoff supports small-strain CPU assembly only");
+        }
         if o.nonlinear() {
             if o.f32 || o.jacobi || o.gpu_solve {
                 return error("--f32, --jacobi and --gpu-solve are for the linear problem");
@@ -259,7 +286,13 @@ impl Options {
             o.n = 16;
         }
         if o.n == 0 {
-            o.n = if kirchhoff_love { 32 } else { 64 };
+            o.n = if kirchhoff_love {
+                32
+            } else if discrete_kirchhoff {
+                16
+            } else {
+                64
+            };
         }
         Ok(o)
     }
@@ -380,10 +413,15 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
 
     // f64 on the GPU if possible, otherwise on the CPU
-    let ctx = match (opts.cpu, opts.gpu_solve || opts.f32) {
-        (true, false) => None,
-        (_, true) => Some(GpuContext::new()?),
-        _ => GpuContext::new().ok(),
+    let ctx = match (
+        opts.theory == Theory::DiscreteKirchhoff,
+        opts.cpu,
+        opts.gpu_solve || opts.f32,
+    ) {
+        (true, _, _) => None,
+        (false, true, false) => None,
+        (false, _, true) => Some(GpuContext::new()?),
+        (false, false, false) => GpuContext::new().ok(),
     };
     let precision = match (&ctx, opts.f32) {
         (Some(c), false) if c.supports_f64() => Precision::F64,
@@ -409,6 +447,9 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
             if c.supports_f64() { "with" } else { "without" }
         ),
         None if opts.cpu => println!("device    : CPU (--cpu)"),
+        None if opts.theory == Theory::DiscreteKirchhoff => {
+            println!("device    : CPU (discrete Kirchhoff assembly)")
+        }
         None => println!("device    : CPU, no GPU found"),
     }
     crate::host::print(10);

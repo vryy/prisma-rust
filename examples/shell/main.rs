@@ -1,10 +1,12 @@
-//! The three shells of the "obstacle course" of Belytschko et al. (1985) with two
-//! theories, assembled in f64 on the GPU, or on the CPU if the GPU has no f64.
+//! The three shells of the "obstacle course" of Belytschko et al. (1985) with three
+//! theories. The Reissner-Mindlin and NURBS Kirchhoff-Love elements assemble on the
+//! GPU in f64 when available; the Q4 discrete Kirchhoff element assembles on the CPU.
 //!
 //! | | element | |
 //! |---|---|---|
 //! | `--reissner-mindlin` (default) | [`prisma::elements::Shell`], four nodes, or three with `--shape t3` | transverse shear, six dofs per node |
 //! | `--kirchhoff-love` | [`prisma::elements::KirchhoffLove`], NURBS | no transverse shear, no rotations, three dofs per node |
+//! | `--discrete-kirchhoff` | [`prisma::elements::DiscreteKirchhoff`], flat-facet Q4 | no transverse shear, six dofs per node |
 //!
 //! | `--problem` | | model | deflection |
 //! |---|---|---|---|
@@ -17,13 +19,16 @@
 //! almost without strain of the surface while large parts of it rotate rigidly.
 //! An element that locks fails at least one. The reference values are those usually
 //! quoted; those of the roof and the hemisphere are known to about 1 %.
+//! At 16 x 16 cells, the discrete Kirchhoff Q4 gives ratios 0.988 for the roof and
+//! 1.014 for the pinched cylinder.
 //!
 //! It first prints the problem, the element, the mesh and the devices, and at the end a
 //! summary of the result, the solver and the memory.
 //!
 //! # Finite strain and plasticity
 //!
-//! With both elements the same shells can be loaded far beyond the linear range:
+//! With Reissner-Mindlin and NURBS Kirchhoff-Love, the same shells can be loaded far
+//! beyond the linear range:
 //!
 //! | | |
 //! |---|---|
@@ -38,10 +43,10 @@
 //!
 //! The load is raised with the arc-length method. There are no reference values for these.
 //!
-//! Run: `cargo run --release --example shell -- [--cells <n>] [--reissner-mindlin | --kirchhoff-love] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve] [--out <folder>] [--e <file>]`
+//! Run: `cargo run --release --example shell -- [--cells <n>] [--reissner-mindlin | --kirchhoff-love | --discrete-kirchhoff] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve] [--out <folder>] [--e <file>]`
 //!
 //! `--shape` is `q4` (default) or `t3`, two triangles for each quadrilateral. On the same
-//! nodes they are a little stiffer.
+//! nodes they are a little stiffer. The discrete Kirchhoff option only supports Q4.
 //!
 //! `--cells` is the number of elements along each side, by default 64, 32 with
 //! `--kirchhoff-love`, or 16 with finite strain or plasticity. `--degree` is that of the
@@ -51,17 +56,21 @@
 //! `--jacobi` replaces the SA-AMG preconditioner, and `--gpu-solve` runs the PCG
 //! iteration on the GPU.
 //!
+//! `--discrete-kirchhoff` is a small-strain, CPU-only flat-facet Q4 formulation.
+//! Its curved benchmark surfaces are approximated by planar quadrilateral facets.
 //! `--e <file>` writes the problem as an Abaqus input file for the program `prisma`
 //! instead of solving it: `S4` for Reissner-Mindlin,
-//! `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE` for the other, see
+//! `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE` for the NURBS element; the discrete Kirchhoff
+//! element has no matching Abaqus export, see
 //! [`prisma::io::abaqus::shell`].
 //! The arc-length method ends a little beyond `--load`, the file exactly there. With plasticity
 //! the results also depend a little on the increments, which the program chooses differently.
 //!
-//! Writes `shell_reissner_mindlin.vtk` or `shell_kirchhoff_love.vtk`, the latter with
+//! Writes the VTK file for the selected element, with the NURBS version having
 //! points of the surface instead of the control points, and prints a scale for
 //! *Warp By Vector* in ParaView. The folder is `output/shell` or that of `--out`.
 
+mod discrete_kirchhoff;
 #[path = "../common/host.rs"]
 mod host;
 mod kirchhoff_love;
@@ -141,6 +150,11 @@ fn main() -> Result<()> {
             }
             let data = solve(model)?;
             kirchhoff_love::write(&mesh, &data, &path)
+        }
+        Theory::DiscreteKirchhoff => {
+            let model = discrete_kirchhoff::model(&opts)?;
+            let data = solve(model)?;
+            discrete_kirchhoff::write(&data, &path)
         }
     };
     let path = path.display();
