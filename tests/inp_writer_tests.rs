@@ -144,16 +144,22 @@ fn materials_sets_and_loads() {
         *PLASTIC, HARDENING=JOHNSON COOK\n7., 5., 0.26, 1.03, 1500., 20.\n\
         *RATE DEPENDENT, TYPE=JOHNSON COOK\n0.014, 2.\n\
         *BOUNDARY\n\"Two nodes\", 1, 2\n11, 2\n\
-        *STEP, NAME=\"Pull it\", NLGEOM\n*STATIC\n0.07, 0.3, 1e-7, 0.1\n\
+        *STEP, NAME=\"Pull it\", NLGEOM\n*STATIC, DIRECT\n0.1, 0.3, 1e-7, 0.1\n\
         *BOUNDARY\n12, 1, 1, 0.123456789\n\"Two nodes\", 2, 2, -1e-3\n\
         *CLOAD\n8, 2, -12.5\n3, 1, 1e-9\n\
-        *DLOAD\nLEFT, GRAV, 9.81, 1., 2., 0.\n*END STEP\n";
+        *DLOAD\nLEFT, GRAV, 9.81, 1., 2., 0.\n\
+        *NODE PRINT, NSET=\"Two nodes\", TOTALS=YES\nRF\n*END STEP\n";
     let text = round_trip(&parse(deck).unwrap());
     // sets are used where they fit
     assert!(text.contains("\"Two nodes\", 1, 1\n"), "{text}");
     assert!(text.contains("\"Two nodes\", 2, 2, -0.001\n"), "{text}");
     assert!(text.contains("NSET=\"Two nodes\", TOTALS=YES"), "{text}");
     assert!(text.contains("LEFT, GRAV, 9.81"), "{text}");
+    assert!(text.contains("*STATIC, DIRECT\n"), "{text}");
+    assert!(
+        text.contains("*NODE PRINT, NSET=\"Two nodes\", TOTALS=YES\nRF"),
+        "{text}"
+    );
 
     // no step
     let i = deck.find("*STEP").unwrap();

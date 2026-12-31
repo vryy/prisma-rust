@@ -404,7 +404,9 @@ impl Writer<'_> {
             for t in &group {
                 self.line(format!("{t}, {0}, {0}{value}", c + 1));
             }
-            targets.extend(set.is_some().then(|| group[0].clone()));
+            if let Some((set, _)) = set {
+                targets.push(set.clone());
+            }
         }
         Ok(targets)
     }
@@ -485,6 +487,7 @@ impl Writer<'_> {
         let i = s.increments;
         let times = numbers([i.initial, i.period, i.min, i.max]);
         self.line(match s.procedure {
+            StepProcedure::Static if s.fixed_increments => format!("*STATIC, DIRECT\n{times}"),
             StepProcedure::Static => format!("*STATIC\n{times}"),
             StepProcedure::DynamicImplicit => format!("*DYNAMIC\n{times}"),
             // the program chooses the other increments
@@ -497,7 +500,7 @@ impl Writer<'_> {
             }
         });
         self.boundary(later)?;
-        let mut moved = self.boundary(moved)?;
+        let moved = self.boundary(moved)?;
         // the loads of the geostatic step stay, unless they are removed
         let (mut op, model) = ("", self.model);
         let mut same = false;
@@ -508,10 +511,11 @@ impl Writer<'_> {
         if !same {
             self.loads(&s.point_loads, &s.gravity, op)?;
         }
-        moved.sort();
-        moved.dedup();
-        for set in moved {
-            self.line(format!("*NODE PRINT, NSET={set}, TOTALS=YES\nRF"));
+        let mut reaction_sets: BTreeSet<String> =
+            self.model.reaction_force_sets.iter().cloned().collect();
+        reaction_sets.extend(moved);
+        for set in reaction_sets {
+            self.line(format!("*NODE PRINT, NSET={}, TOTALS=YES\nRF", name(&set)?));
         }
         self.line("*OUTPUT, FIELD, VARIABLE=PRESELECT\n*END STEP");
         Ok(())

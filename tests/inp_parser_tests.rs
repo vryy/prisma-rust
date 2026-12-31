@@ -202,6 +202,26 @@ fn output_requests_are_ignored() {
     assert!(m.step.unwrap().point_loads.is_empty());
 }
 
+#[test]
+fn node_print_reaction_totals() {
+    let m = cube(
+        "*NSET, NSET=SUPPORT\n1, 2\n*STEP\n*STATIC\n\
+         *NODE PRINT, NSET=SUPPORT, TOTALS=YES\nRF\n*END STEP\n",
+    );
+    assert_eq!(m.reaction_force_sets, ["SUPPORT"]);
+
+    cube_fails(
+        "*NSET, NSET=SUPPORT\n1\n*STEP\n*STATIC\n\
+         *NODE PRINT, NSET=MISSING, TOTALS=YES\nRF\n*END STEP\n",
+        &["node set 'MISSING' is not defined"],
+    );
+    cube_fails(
+        "*NSET, NSET=SUPPORT\n1\n*STEP\n*STATIC\n\
+         *NODE PRINT, NSET=SUPPORT, TOTALS=YES\nU\n*END STEP\n",
+        &["supports only the RF variable"],
+    );
+}
+
 // ------------------------------------------------------ *HEADING, *INCLUDE ---
 
 #[test]
@@ -745,7 +765,20 @@ fn step_and_static() {
     assert!(cube("").step.is_none());
     let s = parse("*STEP\n*STATIC\n*END STEP\n").unwrap().step.unwrap();
     assert!(!s.nlgeom);
+    assert!(!s.fixed_increments);
     assert_eq!((s.increments.initial, s.increments.period), (1., 1.));
+
+    let s = parse("*STEP\n*STATIC, DIRECT\n*END STEP\n")
+        .unwrap()
+        .step
+        .unwrap();
+    assert!(s.fixed_increments);
+    fails(
+        "*STEP\n*STATIC, DIRECT\n0.3, 1.\n*END STEP\n",
+        &["period to be a multiple"],
+    );
+    let s = parse("*STEP\n*STATIC, DIRECT, DIRECT\n*END STEP\n");
+    assert!(s.is_err());
 
     for (p, on) in [
         ("", false),

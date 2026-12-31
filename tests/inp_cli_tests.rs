@@ -112,6 +112,42 @@ fn cpu_and_default_device_agree() {
 }
 
 #[test]
+fn node_print_reaction_totals_write_csv() {
+    let dir = folder("reaction_csv");
+    let input = std::fs::read_to_string(DECK).unwrap();
+    let deck = input
+        .replace(
+            "1.0, 1.0\n*CLOAD",
+            "1.0, 1.0\n*NODE PRINT, NSET=ROOT, TOTALS=YES\nRF\n*CLOAD",
+        )
+        .replace(
+            "*STEP, NAME=LOAD",
+            "*NSET, NSET=ROOT\n1000\n*NODE\n1000, 0., 0., 0.\n*STEP, NAME=LOAD",
+        )
+        .replace("*DLOAD\nBEAM, GRAV, 9.81, 0.0, 0.0, -1.0\n", "");
+    assert_ne!(deck, input);
+    std::fs::write(dir.join("reaction.inp"), deck).unwrap();
+    let output = succeeds(
+        &dir,
+        &["--i", "reaction.inp", "--o", "reaction.vtk", "--cpu"],
+    );
+    assert!(output.contains("reaction CSV: reaction.csv"), "{output}");
+    let csv = std::fs::read_to_string(dir.join("reaction.csv")).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(lines.next(), Some("time,ROOT_RF1,ROOT_RF2,ROOT_RF3"));
+    let row: Vec<f64> = lines
+        .next()
+        .unwrap()
+        .split(',')
+        .map(|value| value.parse().unwrap())
+        .collect();
+    assert_eq!(row.len(), 4);
+    assert!((row[0] - 1.0).abs() < 1e-12);
+    assert!((row[3] - 9000.0).abs() < 1e-6, "{row:?}");
+    assert!(lines.next().is_none());
+}
+
+#[test]
 fn falls_back_to_the_cpu_without_a_gpu() {
     let dir = folder("no_gpu");
     let o = Command::new(env!("CARGO_BIN_EXE_prisma"))
@@ -150,7 +186,19 @@ fn nonlinear_deck_runs_in_increments() {
         .replace("-0.2\n", "-5000.\n");
     std::fs::write(dir.join("b.inp"), hard).unwrap();
     fails(&dir, &["--i", "b.inp", "--cpu"], 1, "increment 1 of 1");
-    assert_eq!(files(&dir), ["a.inp", "b.inp", "xxx.vtk"]);
+
+    let fixed = deck
+        .replace("*STATIC\n", "*STATIC, DIRECT\n")
+        .replace("0.1, 1.0\n", "1.0, 1.0\n")
+        .replace("-0.2\n", "-5000.\n");
+    std::fs::write(dir.join("c.inp"), fixed).unwrap();
+    fails(
+        &dir,
+        &["--i", "c.inp", "--cpu"],
+        1,
+        "fixed increment 1 of 1",
+    );
+    assert_eq!(files(&dir), ["a.inp", "b.inp", "c.inp", "xxx.vtk"]);
 }
 
 #[test]

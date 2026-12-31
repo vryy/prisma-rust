@@ -40,13 +40,14 @@
 //! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
 //! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil only |
 //! | `*GEOSTATIC` | the procedure of a first step, before that with `*STATIC`: its loads act in full from the start and hold the initial stress |
-//! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts `, period, , max increment` |
+//! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*STATIC, DIRECT` keeps the increment size fixed; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts `, period, , max increment` |
 //! | `*CLOAD` | forces, and moments on shells, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
-//! Output requests (`*OUTPUT`, `*NODE PRINT`, `*RESTART`, ...) do not affect
-//! the solution and are ignored. The deck must be flat: `*PART`, `*INSTANCE`
-//! and `*ASSEMBLY` are not supported.
+//! Output requests do not affect the solution and are ignored, except
+//! `*NODE PRINT, NSET=..., TOTALS=YES` with `RF`, which writes summed reactions
+//! to the CLI's CSV output. The deck must be flat: `*PART`, `*INSTANCE` and
+//! `*ASSEMBLY` are not supported.
 //!
 //! # Element types
 //!
@@ -183,7 +184,6 @@ const OUTPUT: &[&str] = &[
     "NODE OUTPUT",
     "ELEMENT OUTPUT",
     "ENERGY OUTPUT",
-    "NODE PRINT",
     "EL PRINT",
     "ENERGY PRINT",
     "NODE FILE",
@@ -329,6 +329,7 @@ struct Parser {
     /// Of the steps, the first of which may be geostatic.
     loads: [Loads; 2],
     initial_stress: Vec<(Target, StressField, Loc)>,
+    reaction_force_sets: Vec<(String, Loc)>,
     /// `*STEP` that has not ended yet.
     open_step: Option<Loc>,
     has_procedure: bool,
@@ -429,7 +430,9 @@ impl Parser {
             | "HARDENING SOIL"
             | "INITIAL CONDITIONS"
             | "DENSITY" => Some(false),
-            "STATIC" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "END STEP" => Some(true),
+            "STATIC" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "NODE PRINT" | "END STEP" => {
+                Some(true)
+            }
             _ => None,
         };
         match (step_option, self.open_step.is_some()) {
@@ -480,6 +483,7 @@ impl Parser {
             "DYNAMIC" => self.dynamic(b),
             "CLOAD" => self.cload(b),
             "DLOAD" => self.dload(b),
+            "NODE PRINT" => self.node_print(b),
             "END STEP" => {
                 b.allow(&[])?;
                 b.no_data()?;
@@ -1188,6 +1192,7 @@ impl Parser {
         self.model.step = Some(Step {
             name: b.get("NAME")?.unwrap_or_else(|| "STEP-1".into()),
             procedure: StepProcedure::Static,
+            fixed_increments: false,
             nlgeom,
             increments: Increments {
                 initial: 1.0,
@@ -1204,12 +1209,13 @@ impl Parser {
     }
 
     fn static_(&mut self, b: &Block) -> Result<()> {
-        b.allow(&[])?;
+        b.allow(&["DIRECT"])?;
         if std::mem::replace(&mut self.has_procedure, true) || self.in_geostatic {
             return b.err("the step already has a procedure");
         }
         let step = self.model.step.as_mut().expect("inside a step");
         step.procedure = StepProcedure::Static;
+        step.fixed_increments = b.has("DIRECT");
         if b.data.is_empty() {
             return Ok(());
         }
@@ -1231,6 +1237,14 @@ impl Parser {
         };
         if inc.initial > inc.period {
             return l.loc.err("the initial increment is longer than the step");
+        }
+        if step.fixed_increments
+            && (inc.count() as f64 * inc.initial - inc.period).abs()
+                > 1e-9 * inc.period.max(inc.initial)
+        {
+            return l.loc.err(
+                "*STATIC, DIRECT requires the period to be a multiple of the fixed increment",
+            );
         }
         step.increments = inc;
         Ok(())
@@ -1324,6 +1338,32 @@ impl Parser {
     /// Of the open step.
     fn step_index(&self) -> usize {
         usize::from(self.geostatic.is_some())
+    }
+
+    fn node_print(&mut self, b: &Block) -> Result<()> {
+        if b.get("TOTALS")?.as_deref() != Some("YES") {
+            return Ok(());
+        }
+        b.allow(&["NSET", "TOTALS"])?;
+        if self.in_geostatic {
+            return b.err("*NODE PRINT RF totals are only supported in the static step");
+        }
+        let set = b.require("NSET")?;
+        let line = b.one_line()?;
+        let fields = line.fields(1)?;
+        if name(fields[0]) != "RF" {
+            return line
+                .loc
+                .err("*NODE PRINT, TOTALS=YES supports only the RF variable");
+        }
+        if !self
+            .reaction_force_sets
+            .iter()
+            .any(|(existing, _)| existing == &set)
+        {
+            self.reaction_force_sets.push((set, b.loc.clone()));
+        }
+        Ok(())
     }
 
     fn cload(&mut self, b: &Block) -> Result<()> {
@@ -1499,6 +1539,20 @@ impl Parser {
         }
         let node_sets = resolve_sets("node", &self.node_sets, &self.node_index)?;
         let elem_sets = resolve_sets("element", &self.elem_sets, &self.elem_index)?;
+        for (set, loc) in &self.reaction_force_sets {
+            if !node_sets.contains_key(set) {
+                return loc.err(format!("node set '{set}' is not defined"));
+            }
+        }
+        if let Some((_, loc)) = self.reaction_force_sets.first()
+            && self
+                .model
+                .step
+                .as_ref()
+                .is_some_and(|s| s.procedure != StepProcedure::Static)
+        {
+            return loc.err("*NODE PRINT RF totals are only supported for *STATIC");
+        }
         for (s, loc) in self.model.sections.iter().zip(&self.section_locs) {
             if !elem_sets.contains_key(&s.elem_set) {
                 return loc.err(format!("element set '{}' is not defined", s.elem_set));
@@ -1616,6 +1670,11 @@ impl Parser {
             self.warn("*CLOAD: some nodes are loaded more than once; the forces are added");
         }
         self.model.node_sets = node_sets;
+        self.model.reaction_force_sets = self
+            .reaction_force_sets
+            .into_iter()
+            .map(|(set, _)| set)
+            .collect();
         self.model.elem_sets = elem_sets;
         Ok(self.model)
     }

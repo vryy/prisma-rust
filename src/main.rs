@@ -1,12 +1,11 @@
 //! Command line program: `prisma --i job.inp --o result` runs an Abaqus input
 //! file and writes every field to `result.vtk`.
 //!
-//! The load of a `*STATIC` step is applied in equal increments of the size given there,
-//! each solved with Newton's method, with a line search if it does not converge
-//! otherwise. An increment without convergence is halved, down to the smallest size
-//! on `*STATIC`. The linear solver is SA-AMG-PCG, or GMRES with an incomplete LU if
-//! the material has an unsymmetric tangent (Mohr-Coulomb, hardening soil, metals with
-//! voids). Assembly runs on the GPU, or on the CPU if there is none.
+//! A `*STATIC` step uses Newton's method with a line search. Without `DIRECT`, increments
+//! that do not converge are halved, down to the smallest size on `*STATIC`; `DIRECT` keeps
+//! the initial increment size fixed. The linear solver is SA-AMG-PCG, or GMRES with an
+//! incomplete LU if the material has an unsymmetric tangent (Mohr-Coulomb, hardening soil,
+//! metals with voids). Assembly runs on the GPU, or on the CPU if there is none.
 //!
 //! The loads of a step with `*GEOSTATIC` act in full from the start. If they do not balance
 //! the initial stress, that state is found first, in one increment.
@@ -24,6 +23,7 @@ use prisma::statics::{Statics, StaticsOptions};
 use prisma::*;
 use std::ffi::OsString;
 use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -117,6 +117,87 @@ fn check_writable(path: &Path) -> std::io::Result<()> {
         std::fs::remove_file(path)?;
     }
     Ok(())
+}
+
+struct ReactionCsv {
+    path: PathBuf,
+    writer: BufWriter<File>,
+}
+
+impl ReactionCsv {
+    fn new(path: PathBuf, sets: &[(String, Vec<u32>)], ndof: usize) -> Result<Self> {
+        check_writable(&path)
+            .map_err(|e| Error::Input(format!("cannot write {}: {e}", path.display())))?;
+        let file = File::create(&path)
+            .map_err(|e| Error::Input(format!("cannot write {}: {e}", path.display())))?;
+        let mut writer = BufWriter::new(file);
+        let mut header = String::from("time");
+        for (set, _) in sets {
+            for component in 1..=ndof {
+                let name = format!("{set}_RF{component}");
+                header.push(',');
+                header.push_str(&csv_field(&name));
+            }
+        }
+        header.push('\n');
+        writer
+            .write_all(header.as_bytes())
+            .map_err(|e| Error::Input(format!("cannot write {}: {e}", path.display())))?;
+        writer
+            .flush()
+            .map_err(|e| Error::Input(format!("cannot write {}: {e}", path.display())))?;
+        Ok(Self { path, writer })
+    }
+
+    fn row(
+        &mut self,
+        time: f64,
+        residual: &[f64],
+        prescribed: &[bool],
+        sets: &[(String, Vec<u32>)],
+        ndof: usize,
+    ) -> Result<()> {
+        let mut row = format!("{time:.16e}");
+        for (_, nodes) in sets {
+            for component in 0..ndof {
+                let mut total = 0.0;
+                for &node in nodes {
+                    let dof = node as usize * ndof + component;
+                    match (residual.get(dof), prescribed.get(dof)) {
+                        (Some(&force), Some(&true)) => total += force,
+                        (Some(_), Some(&false)) => {}
+                        _ => {
+                            return Err(Error::Input(
+                                "reaction output references an invalid degree of freedom".into(),
+                            ));
+                        }
+                    }
+                }
+                row.push_str(&format!(",{total:.16e}"));
+            }
+        }
+        row.push('\n');
+        self.writer
+            .write_all(row.as_bytes())
+            .map_err(|e| Error::Input(format!("cannot write {}: {e}", self.path.display())))?;
+        self.writer
+            .flush()
+            .map_err(|e| Error::Input(format!("cannot write {}: {e}", self.path.display())))
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.writer
+            .flush()
+            .map_err(|e| Error::Input(format!("cannot write {}: {e}", self.path.display())))
+    }
+}
+
+fn csv_field(value: &str) -> String {
+    if value.chars().any(|c| matches!(c, ',' | '"' | '\r' | '\n')) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
 }
 
 /// An increment is halved at most this often in a row.
@@ -214,6 +295,7 @@ fn run(args: &Args) -> Result<()> {
         ties,
         surfaces,
         geostatic,
+        node_map,
         mass,
         warnings,
         ..
@@ -233,6 +315,35 @@ fn run(args: &Args) -> Result<()> {
     let cannot_write =
         |e: std::io::Error| Error::Input(format!("cannot write {}: {e}", args.output.display()));
     check_writable(&args.output).map_err(cannot_write)?;
+    let reaction_force_sets: Vec<_> = model
+        .reaction_force_sets
+        .iter()
+        .map(|set| {
+            let input_nodes = model.node_sets.get(set).ok_or_else(|| {
+                Error::Input(format!("reaction output node set '{set}' is not defined"))
+            })?;
+            let mut nodes = Vec::with_capacity(input_nodes.len());
+            for &node in input_nodes {
+                let mapped = node_map.get(node as usize).ok_or_else(|| {
+                    Error::Input(format!(
+                        "reaction output node set '{set}' has an invalid node index"
+                    ))
+                })?;
+                if let Some(node) = mapped {
+                    nodes.push(*node);
+                }
+            }
+            Ok((set.clone(), nodes))
+        })
+        .collect::<Result<_>>()?;
+    let mut reaction_csv = if reaction_force_sets.is_empty() {
+        None
+    } else {
+        let path = args.output.with_extension("csv");
+        let csv = ReactionCsv::new(path.clone(), &reaction_force_sets, data.ndof_per_node)?;
+        println!("reaction CSV: {}", path.display());
+        Some(csv)
+    };
 
     if let Some(step) = model
         .step
@@ -357,6 +468,10 @@ fn run(args: &Args) -> Result<()> {
     // round-off limits the displacement of thin shells
     let tol = if shells { tol.max(1e-7) } else { tol };
     let unsymmetric = model.is_unsymmetric();
+    let fixed_increments = model
+        .step
+        .as_ref()
+        .is_some_and(|step| step.fixed_increments);
     let plastic = data.fields.contains(PLASTIC_STRAIN) || unsymmetric;
     let mut solver = match unsymmetric {
         true => Solver::gmres(true, prescribed.len()),
@@ -383,6 +498,10 @@ fn run(args: &Args) -> Result<()> {
     let period = step.map_or(1.0, |s| s.period);
     let smallest = step.map_or(1.0, |s| s.min / s.period);
     let (dim, ndof) = (data.dim, data.ndof_per_node);
+    let mut prescribed_dofs = vec![false; data.num_dofs()];
+    prescribed
+        .iter()
+        .for_each(|&(d, _)| prescribed_dofs[d] = true);
     let moved: Vec<usize> = (prescribed.iter())
         .filter(|(d, v)| *v != 0.0 && d % ndof < dim)
         .map(|p| p.0)
@@ -439,10 +558,16 @@ fn run(args: &Args) -> Result<()> {
 
     let mut done = 0.0; // fraction of the load
     let mut last: Option<(f64, Vec<f64>)> = None; // increment and its displacement
-    let full = 1.0 / increments as f64;
+    let full = match step {
+        Some(step) if fixed_increments => step.initial / period,
+        _ => 1.0 / increments as f64,
+    };
     let mut size = full;
     for i in 1..=increments {
-        let end = i as f64 / increments as f64;
+        let end = match fixed_increments {
+            true => (i as f64 * full).min(1.0),
+            false => i as f64 / increments as f64,
+        };
         let (mut newton, mut linear, mut searches, mut discarded) = (0, 0, 0, 0);
         let (mut shortest, mut parts, mut cuts) = (1.0f64, 0, 0);
         while done < end {
@@ -488,7 +613,25 @@ fn run(args: &Args) -> Result<()> {
                     .linear_solver(&mut linear)
                     .solve(&options);
                 match result {
-                    Ok(stats) => break (t, stats),
+                    Ok(stats) => {
+                        if let Some(csv) = &mut reaction_csv {
+                            let residual = asm.residual(&mut data, &plugins)?;
+                            csv.row(
+                                t * period,
+                                &residual,
+                                &prescribed_dofs,
+                                &reaction_force_sets,
+                                ndof,
+                            )?;
+                        }
+                        break (t, stats);
+                    }
+                    Err(e) if fixed_increments => {
+                        return Err(Error::Solver(format!(
+                            "fixed increment {i} of {increments}, time {:.4e}: {e}",
+                            t * period
+                        )));
+                    }
                     Err(e) if tries == MAX_CUTS || 0.5 * size < smallest => {
                         let hint = "use a smaller initial or minimum increment on *STATIC";
                         return Err(Error::Solver(format!(
@@ -509,7 +652,7 @@ fn run(args: &Args) -> Result<()> {
             commit = true;
             parts += 1;
             cuts += tries;
-            if tries == 0 {
+            if tries == 0 && !fixed_increments {
                 size = (2.0 * size).min(full);
             }
             newton += stats.newton.iterations;
@@ -571,6 +714,9 @@ fn run(args: &Args) -> Result<()> {
     data.register_field(FieldSpec::node("reaction_force", ndof))?;
     let reaction = &mut data.field_mut("reaction_force")?.data;
     prescribed.iter().for_each(|&(d, _)| reaction[d] = r[d]);
+    if let Some(csv) = &mut reaction_csv {
+        csv.finish()?;
+    }
     match surfaces.is_empty() {
         true => io::write_vtk(&data, &args.output),
         // instead of the control points
