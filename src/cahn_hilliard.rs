@@ -32,6 +32,7 @@ use crate::amg::{Amg, AmgOptions};
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::gpu::{GpuAssembler, GpuContext, Precision};
+use crate::memory::MemoryReport;
 use crate::newton::{self, NewtonOptions, NewtonStats, NonlinearProblem};
 use crate::plugin::PluginManager;
 use crate::solver::{Preconditioner, gmres_with};
@@ -393,6 +394,13 @@ impl<'c> CahnHilliard<'c> {
     }
     pub fn data(&self) -> &GlobalData {
         &self.data
+    }
+    /// Memory of the GPU assembler, if one is used. Returns an empty report for CPU runs.
+    pub fn gpu_memory_report(&self) -> MemoryReport {
+        self.gpu.as_ref().map_or_else(
+            || MemoryReport::new("GPU memory (none; running on CPU)"),
+            |a| a.memory_report(),
+        )
     }
     /// To change `external_force`, or the state as a whole.
     pub fn data_mut(&mut self) -> &mut GlobalData {
