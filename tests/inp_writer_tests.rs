@@ -147,7 +147,8 @@ fn materials_sets_and_loads() {
         *STEP, NAME=\"Pull it\", NLGEOM\n*STATIC, DIRECT\n0.1, 0.3, 1e-7, 0.1\n\
         *BOUNDARY\n12, 1, 1, 0.123456789\n\"Two nodes\", 2, 2, -1e-3\n\
         *CLOAD\n8, 2, -12.5\n3, 1, 1e-9\n\
-        *DLOAD\nLEFT, GRAV, 9.81, 1., 2., 0.\n*END STEP\n";
+        *DLOAD\nLEFT, GRAV, 9.81, 1., 2., 0.\n\
+        *NODE PRINT, NSET=\"Two nodes\", TOTALS=YES\nRF\n*END STEP\n";
     let text = round_trip(&parse(deck).unwrap());
     // sets are used where they fit
     assert!(text.contains("\"Two nodes\", 1, 1\n"), "{text}");
@@ -155,6 +156,10 @@ fn materials_sets_and_loads() {
     assert!(text.contains("NSET=\"Two nodes\", TOTALS=YES"), "{text}");
     assert!(text.contains("LEFT, GRAV, 9.81"), "{text}");
     assert!(text.contains("*STATIC, DIRECT\n"), "{text}");
+    assert!(
+        text.contains("*NODE PRINT, NSET=\"Two nodes\", TOTALS=YES\nRF"),
+        "{text}"
+    );
 
     // no step
     let i = deck.find("*STEP").unwrap();

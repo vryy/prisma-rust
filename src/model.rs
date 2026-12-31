@@ -331,6 +331,8 @@ pub struct Model {
     pub elem_labels: Vec<u32>,
     /// Sorted node indices.
     pub node_sets: BTreeMap<String, Vec<u32>>,
+    /// Node sets whose total reaction force is requested by `*NODE PRINT, TOTALS=YES`.
+    pub reaction_force_sets: Vec<String>,
     /// Sorted element indices.
     pub elem_sets: BTreeMap<String, Vec<u32>>,
     pub materials: BTreeMap<String, Material>,

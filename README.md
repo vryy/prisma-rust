@@ -1632,10 +1632,10 @@ cargo run --release -- --i necking.inp --o necking
 
 * **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --e`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
 * **Increments** have the initial size given on `*STATIC`. Without `DIRECT`, one that does not converge is halved, up to eight times in a row and down to the minimum size given there. With `DIRECT`, the increment size remains fixed and a failed increment is an error.
-* **Forces.** With prescribed displacements other than zero, every increment prints the sum of the reaction forces there. The result has them as the field `reaction_force`.
+* **Forces.** With prescribed displacements other than zero, every increment prints the sum of the reaction forces there. The result has them as the field `reaction_force`. `*NODE PRINT, NSET=SUPPORT, TOTALS=YES` followed by `RF` writes the summed reaction components at every static increment to a sibling `.csv` file, using the `--o` output name.
 * **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB`, `*HARDENING SOIL` and `*POROUS METAL PLASTICITY`, whose stiffness is unsymmetric. Its summary and the memory footprint are printed at the end.
 
-A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comments, continuation lines and defaults. Anything else that could change the solution is an error naming the file and line; only output requests are ignored.
+A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comments, continuation lines and defaults. Anything else that could change the solution is an error naming the file and line; other output requests are ignored.
 
 | Keyword | Supported | Becomes |
 |---|---|---|
@@ -1661,6 +1661,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*GEOSTATIC` | the procedure of a first step before that with `*STATIC` | `Analysis::geostatic`: loads and constraints that act in full from the start |
 | `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
 | `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides; `DIRECT` keeps the increment size fixed | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
+| `*NODE PRINT` | `NSET`, `TOTALS=YES`, data line `RF` | summed reaction force components in `<output>.csv`, once per accepted static increment |
 | `*STEP`, `*DYNAMIC` | `AMPLITUDE=STEP` (the loads act at once) or `AMPLITUDE=RAMP` (they grow over the step, the default with a warning). One implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time as second and the largest increment as fourth value, as in Abaqus: `, 0.1, , 1e-5` | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density; not after `*GEOSTATIC` |
 | `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |
 | `*HEADING`, `*INCLUDE` | | |
