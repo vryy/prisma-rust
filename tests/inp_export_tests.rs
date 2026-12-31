@@ -262,6 +262,10 @@ fn necking_gtn() {
     let options = "--cpu --gtn --f0 0.002 --cells 3 --elongation 4 --steps 20";
     let runs = same("necking", options, "necking_gtn.vtk", &POROUS, TOL);
     same_force(&runs, "necking_gtn.csv", 1, 1e-3);
+
+    let options = "--cpu --gtn --q1 1.6 --q2 0.9 --q3 2.4 --f0 0.002 --fN 0.04 \
+                   --eN 0.35 --sN 0.12 --cells 3 --elongation 4 --steps 20";
+    same("necking", options, "necking_gtn.vtk", &POROUS, TOL);
 }
 
 #[test]
