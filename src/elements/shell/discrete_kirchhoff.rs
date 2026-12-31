@@ -3,7 +3,7 @@
 //! The bending field is the DKQ plate interpolation: rotations are interpolated
 //! from the corner values and the Kirchhoff shear constraint is imposed on each
 //! edge. The membrane field is bilinear. This first implementation is a linear,
-//! isotropic, flat-facet CPU element with six global degrees of freedom per node.
+//! isotropic, flat-facet element with six global degrees of freedom per node.
 
 use crate::data::{GlobalData, names};
 use crate::elements::common::{cross, dot};
@@ -15,11 +15,14 @@ use std::sync::Arc;
 
 const CORNERS: [[f64; 2]; 4] = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
 const GAUSS: f64 = 0.5773502691896258;
+const OP_Q: usize = 97;
+const OP_CENTER: usize = 4 * OP_Q;
+const OP_BASIS: usize = OP_CENTER + 72;
+const OP_SIZE: usize = OP_BASIS + 9;
 
 /// Linear isotropic Q4 discrete Kirchhoff shell (DKQ), with six dofs per node.
 ///
-/// This element currently assembles on the CPU. Curved meshes are represented by
-/// flat facets. Use [`super::Shell`] for
+/// Curved meshes are represented by flat facets. Use [`super::Shell`] for
 /// moderately thick or curved shells and [`super::KirchhoffLove`] for smooth
 /// NURBS surfaces and finite strain.
 #[derive(Clone)]
@@ -48,6 +51,65 @@ impl DiscreteKirchhoff {
         self.name = "dkt3_elastic".into();
         self.nen = 3;
         self
+    }
+
+    fn operator_field(&self) -> String {
+        format!("{}_operator", self.name)
+    }
+
+    fn operators(&self, data: &GlobalData, e: usize) -> Vec<f64> {
+        let nodes = data.element_nodes(e);
+        let x: Vec<[f64; 3]> = nodes
+            .iter()
+            .map(|&node| {
+                let c = data.coords().entity(node as usize);
+                [c[0], c[1], c[2]]
+            })
+            .collect();
+        let e1 = unit(sub(x[1], x[0]));
+        let normal = unit(cross(sub(x[1], x[0]), sub(x[self.nen - 1], x[0])));
+        let e2 = cross(normal, e1);
+        let basis = [e1, e2, normal];
+        let xy: Vec<[f64; 2]> = x.iter().map(|p| [dot(*p, e1), dot(*p, e2)]).collect();
+        let xy: [[f64; 2]; 4] = if self.nen == 4 {
+            xy.try_into().unwrap()
+        } else {
+            [xy[0], xy[1], xy[2], [0., 0.]]
+        };
+        let points: Vec<(f64, f64)> = if self.nen == 4 {
+            [-GAUSS, GAUSS]
+                .into_iter()
+                .flat_map(|r| [-GAUSS, GAUSS].into_iter().map(move |s| (r, s)))
+                .collect()
+        } else {
+            vec![(2. / 3., 1. / 6.), (1. / 6., 2. / 3.), (1. / 6., 1. / 6.)]
+        };
+        let mut out = vec![0.; OP_SIZE];
+        for (q, (r, s)) in points.iter().copied().enumerate() {
+            let (bm, bb, bd, det) = if self.nen == 4 {
+                b_matrices(&xy, r, s)
+            } else {
+                dkt_matrices(&xy[..3].try_into().unwrap(), r, s)
+            };
+            let off = q * OP_Q;
+            out[off..off + 36].copy_from_slice(&bm.into_iter().flatten().collect::<Vec<_>>());
+            out[off + 36..off + 72].copy_from_slice(&bb.into_iter().flatten().collect::<Vec<_>>());
+            out[off + 72..off + 96].copy_from_slice(&bd);
+            out[off + 96] = det;
+        }
+        let (bm, bb, _, _) = if self.nen == 4 {
+            b_matrices(&xy, 0., 0.)
+        } else {
+            dkt_matrices(&xy[..3].try_into().unwrap(), 1. / 3., 1. / 3.)
+        };
+        out[OP_CENTER..OP_CENTER + 36]
+            .copy_from_slice(&bm.into_iter().flatten().collect::<Vec<_>>());
+        out[OP_CENTER + 36..OP_BASIS]
+            .copy_from_slice(&bb.into_iter().flatten().collect::<Vec<_>>());
+        for i in 0..3 {
+            out[OP_BASIS + 3 * i..OP_BASIS + 3 * i + 3].copy_from_slice(&basis[i]);
+        }
+        out
     }
 
     /// Add Q4 or T3 elements, matching this element's interpolation. `data` must
@@ -113,14 +175,161 @@ impl ElementKernel for DiscreteKirchhoff {
             FieldSpec::element("drilling_stiffness", 1).with_default(1e-3),
             FieldSpec::element("stress_top", 6),
             FieldSpec::element("stress_bottom", 6),
+            FieldSpec::element(self.operator_field(), OP_SIZE),
         ]
     }
     fn wgsl(&self) -> String {
-        String::new()
+        wgsl(self.nen, &self.operator_field())
+    }
+    fn init_fields(&self, data: &mut GlobalData) -> Result<()> {
+        let elems: Vec<usize> = data
+            .blocks
+            .iter()
+            .filter(|b| b.nodes_per_element == self.nen && b.kernels.contains(&self.name))
+            .flat_map(|b| b.elems.clone())
+            .collect();
+        let ops: Vec<_> = elems.iter().map(|&e| self.operators(data, e)).collect();
+        let field_name = self.operator_field();
+        let field = data.field_mut(&field_name)?;
+        for (&e, op) in elems.iter().zip(ops) {
+            field.entity_mut(e).copy_from_slice(&op);
+        }
+        Ok(())
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
         Some(self)
     }
+}
+
+fn wgsl(nen: usize, operator: &str) -> String {
+    let nq = if nen == 4 { 4 } else { 3 };
+    format!(
+        r#"
+const NEN: u32 = {nen}u;
+const ND: u32 = {nd}u;
+const NQ: u32 = {nq}u;
+const OP_Q: u32 = 97u;
+const OP_CENTER: u32 = 388u;
+const OP_BASIS: u32 = 460u;
+var<private> ke: array<array<real, ND>, ND>;
+fn element_kernel(e: u32) {{
+    var op: array<real, 469>;
+    for (var i = 0u; i < 469u; i++) {{ op[i] = {operator}_get(e, i); }}
+    var basis: array<array<real, 3>, 3>;
+    for (var a = 0u; a < 3u; a++) {{ for (var i = 0u; i < 3u; i++) {{ basis[a][i] = op[OP_BASIS + 3u * a + i]; }} }}
+    let young = youngs_modulus_get(e, 0u);
+    let nu = poisson_ratio_get(e, 0u);
+    let h = thickness_get(e, 0u);
+    let g = young / (2.0 * (1.0 + nu));
+    let dm = young * h / (1.0 - nu * nu);
+    let db = young * h * h * h / (12.0 * (1.0 - nu * nu));
+    let drill = drilling_stiffness_get(e, 0u) * g * h;
+    var ul: array<real, ND>;
+    for (var i = 0u; i < ND; i++) {{ ul[i] = 0.0; }}
+    for (var a = 0u; a < NEN; a++) {{
+        let node = node_of(e, a);
+        for (var c = 0u; c < 3u; c++) {{
+            for (var d = 0u; d < 3u; d++) {{
+                ul[6u * a + c] += basis[c][d] * displacement_get(node, d);
+                ul[6u * a + c + 3u] += basis[c][d] * displacement_get(node, d + 3u);
+            }}
+        }}
+    }}
+    for (var i = 0u; i < ND; i++) {{ for (var j = 0u; j < ND; j++) {{ ke[i][j] = 0.0; }} }}
+    for (var q = 0u; q < NQ; q++) {{
+        let off = q * OP_Q;
+        let det = op[off + 96u] * select(1.0 / 6.0, 1.0, NEN == 4u);
+        for (var i = 0u; i < ND; i++) {{
+            for (var j = 0u; j < ND; j++) {{
+                var v = drill * op[off + 72u + i] * op[off + 72u + j];
+                let ai = i / 6u; let ci = i % 6u;
+                let aj = j / 6u; let cj = j % 6u;
+                if (ci < 2u && cj < 2u) {{
+                    for (var k = 0u; k < 3u; k++) {{ for (var l = 0u; l < 3u; l++) {{
+                        var d = real(0.0);
+                        if (k == l && k < 2u) {{ d = dm; }}
+                        if k == 0u && l == 1u {{ d = nu * dm; }}
+                        if k == 1u && l == 0u {{ d = nu * dm; }}
+                        if k == 2u && l == 2u {{ d = g * h; }}
+                        v += op[off + 3u * ai + ci + 12u * k] * d * op[off + 3u * aj + cj + 12u * l];
+                    }} }}
+                }}
+                if ci >= 2u && ci < 5u && cj >= 2u && cj < 5u {{
+                    for (var k = 0u; k < 3u; k++) {{ for (var l = 0u; l < 3u; l++) {{
+                        var d = real(0.0);
+                        if k == l && k < 2u {{ d = db; }}
+                        if k == 0u && l == 1u {{ d = nu * db; }}
+                        if k == 1u && l == 0u {{ d = nu * db; }}
+                        if k == 2u && l == 2u {{ d = g * h * h * h / 12.0; }}
+                        v += op[off + 36u + 3u * ai + ci - 2u + 12u * k] * d * op[off + 36u + 3u * aj + cj - 2u + 12u * l];
+                    }} }}
+                }}
+                ke[i][j] += det * v;
+            }}
+        }}
+    }}
+    for (var i = 0u; i < ND; i++) {{
+        let ai = i / 6u; let ci = i % 6u;
+        var r = real(0.0);
+        for (var j = 0u; j < ND; j++) {{
+            let aj = j / 6u; let cj = j % 6u;
+            var kij = real(0.0);
+            for (var a = 0u; a < 3u; a++) {{ for (var b = 0u; b < 3u; b++) {{
+                kij += basis[a][ci % 3u] * ke[6u * ai + select(a, a + 3u, ci >= 3u)][6u * aj + select(b, b + 3u, cj >= 3u)] * basis[b][cj % 3u];
+            }} }}
+            r += kij * displacement_get(node_of(e, aj), cj);
+        }}
+        add_r(e, i, r);
+        for (var j = 0u; j < ND; j++) {{
+            let aj = j / 6u; let cj = j % 6u;
+            var v = real(0.0);
+            for (var a = 0u; a < 3u; a++) {{ for (var b = 0u; b < 3u; b++) {{
+                v += basis[a][ci % 3u] * ke[6u * ai + select(a, a + 3u, ci >= 3u)][6u * aj + select(b, b + 3u, cj >= 3u)] * basis[b][cj % 3u];
+            }} }}
+            add_k(e, i, j, v);
+        }}
+    }}
+    var eps: array<real, 3>; var curv: array<real, 3>;
+    for (var i = 0u; i < 3u; i++) {{
+        eps[i] = 0.0; curv[i] = 0.0;
+        for (var j = 0u; j < 3u * NEN; j++) {{
+            eps[i] += op[OP_CENTER + 12u * i + j] * ul[6u * (j / 3u) + j % 3u];
+            curv[i] += op[OP_CENTER + 36u + 12u * i + j] * ul[6u * (j / 3u) + j % 3u + 3u];
+        }}
+    }}
+    for (var face = 0u; face < 2u; face++) {{
+        let sign = select(real(-1.0), real(1.0), face == 0u);
+        let ex = eps[0] + sign * h * curv[0] / 2.0;
+        let ey = eps[1] + sign * h * curv[1] / 2.0;
+        let exy = eps[2] + sign * h * curv[2] / 2.0;
+        let sx = young / (1.0 - nu * nu) * (ex + nu * ey);
+        let sy = young / (1.0 - nu * nu) * (ey + nu * ex);
+        let sxy = g * exy;
+        for (var v = 0u; v < 6u; v++) {{
+            var p = 0u; var q = 0u;
+            if v == 1u {{ p = 1u; q = 1u; }}
+            if v == 2u {{ p = 2u; q = 2u; }}
+            if v == 3u {{ p = 0u; q = 1u; }}
+            if v == 4u {{ p = 1u; q = 2u; }}
+            if v == 5u {{ p = 0u; q = 2u; }}
+            var sig = real(0.0);
+            for (var a = 0u; a < 3u; a++) {{ for (var b = 0u; b < 3u; b++) {{
+                var sl = real(0.0);
+                if a == 0u && b == 0u {{ sl = sx; }}
+                if a == 1u && b == 1u {{ sl = sy; }}
+                if (a == 0u && b == 1u || a == 1u && b == 0u) {{ sl = sxy; }}
+                sig += basis[a][p] * sl * basis[b][q];
+            }} }}
+            if face == 0u {{ stress_top_set(e, v, sig); }} else {{ stress_bottom_set(e, v, sig); }}
+        }}
+    }}
+}}
+"#,
+        nen = nen,
+        nd = 6 * nen,
+        nq = nq,
+        operator = operator
+    )
 }
 
 impl CpuElementKernel for DiscreteKirchhoff {

@@ -1,6 +1,6 @@
 //! The three shells of the "obstacle course" of Belytschko et al. (1985) with three
 //! theories. The Reissner-Mindlin and NURBS Kirchhoff-Love elements assemble on the
-//! GPU in f64 when available; the Q4 discrete Kirchhoff element assembles on the CPU.
+//! GPU in f64 when available, including both shapes of the discrete Kirchhoff element.
 //!
 //! | | element | |
 //! |---|---|---|
@@ -58,7 +58,8 @@
 //! `--jacobi` replaces the SA-AMG preconditioner, and `--gpu-solve` runs the PCG
 //! iteration on the GPU.
 //!
-//! `--discrete-kirchhoff` is a small-strain, CPU-only flat-facet formulation. Its
+//! `--discrete-kirchhoff` is a small-strain flat-facet formulation. It assembles on the
+//! GPU in f64 when available, or on the CPU with `--cpu` or without a suitable GPU. Its
 //! curved benchmark surfaces are approximated by planar Q4 or T3 facets.
 //! `--e <file>` writes the problem as an Abaqus input file for the program `prisma`
 //! instead of solving it: `S4` for Reissner-Mindlin,
