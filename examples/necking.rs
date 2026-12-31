@@ -23,6 +23,9 @@
 //!   `--f0 <porosity>` at the start, default 0; `--fN <porosity>` that nucleates, default
 //!   0.04 (`--porosity` and `--nucleation` mean the same); `--no-coalescence` (voids do not
 //!   join), `--no-voids` (for comparison), `--amg` (instead of an incomplete LU).
+//!   `--q1`, `--q2`, `--q3` are the GTN factors, default 1.5, 1, 2.25; `q3` must not
+//!   exceed `q1^2`. `--eN` and `--sN` set the mean and standard deviation of nucleation strain,
+//!   default 0.3 and 0.1.
 //!   `--length <mm>` is the internal length of the nonlocal version by gradient theory, see
 //!   `materials::gurson`; the fracture then does not depend on the mesh. Without it the model
 //!   is local.
@@ -246,7 +249,18 @@ fn arguments() -> Result<(Material, Option<usize>)> {
             flags.extend(["--no-line-search", "--isothermal"]);
         }
         Material::Gtn => {
-            values.extend(["--f0", "--fN", "--porosity", "--nucleation", "--length"]);
+            values.extend([
+                "--f0",
+                "--fN",
+                "--porosity",
+                "--nucleation",
+                "--q1",
+                "--q2",
+                "--q3",
+                "--eN",
+                "--sN",
+                "--length",
+            ]);
             flags.extend(["--no-coalescence", "--no-voids", "--amg"]);
         }
     }
@@ -393,10 +407,21 @@ fn voids() -> Result<GtnParameters> {
     };
     let defaults = GtnParameters::default();
     let mut voids = GtnParameters {
+        q1: option("--q1", defaults.q1)?,
+        q2: option("--q2", defaults.q2)?,
+        q3: option("--q3", defaults.q3)?,
         initial_porosity: porosity("--f0", "--porosity", defaults.initial_porosity)?,
         nucleated_porosity: porosity("--fN", "--nucleation", defaults.nucleated_porosity)?,
+        nucleation_strain: option("--eN", defaults.nucleation_strain)?,
+        nucleation_deviation: option("--sN", defaults.nucleation_deviation)?,
         ..defaults
     };
+    if voids.q1 == 0.0 || voids.q2 == 0.0 {
+        return Err(Error::Input("--q1 and --q2 must be positive".into()));
+    }
+    if voids.q3 > voids.q1 * voids.q1 * (1.0 + 1e-12) {
+        return Err(Error::Input("--q3 must not exceed --q1 squared".into()));
+    }
     if voids.initial_porosity + voids.nucleated_porosity >= 1.0 {
         return Err(Error::Input(
             "--f0 and --fN must add up to less than 1".into(),
@@ -407,6 +432,11 @@ fn voids() -> Result<GtnParameters> {
     }
     if flag("--no-voids") {
         (voids.initial_porosity, voids.nucleated_porosity) = (0.0, 0.0);
+    }
+    if voids.nucleated_porosity > 0.0 && voids.nucleation_deviation == 0.0 {
+        return Err(Error::Input(
+            "--sN must be positive when --fN is positive".into(),
+        ));
     }
     Ok(voids)
 }
