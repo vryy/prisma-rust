@@ -42,6 +42,10 @@ impl Split {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
     pub fn parts(&self) -> usize {
         self.len.div_ceil(self.part_len).max(1)
     }
@@ -129,7 +133,8 @@ impl Split {
     }
 }
 
-/// The buffers of one array.
+/// The buffers of one array. A clone is the same array.
+#[derive(Clone)]
 pub(crate) struct SplitBuffer {
     pub split: Split,
     pub parts: Vec<wgpu::Buffer>,

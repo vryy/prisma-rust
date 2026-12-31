@@ -302,11 +302,9 @@ fn gpu_multi_block_equals_single_block() {
         let mut d = GlobalData::new(3, 3, coords.clone()).unwrap();
         let cut = split * 8;
         if cut > 0 {
-            d.add_block("a", 8, &conn[..cut], &["h8_elastic"])
-                .unwrap();
+            d.add_block("a", 8, &conn[..cut], &["h8_elastic"]).unwrap();
         }
-        d.add_block("b", 8, &conn[cut..], &["h8_elastic"])
-            .unwrap();
+        d.add_block("b", 8, &conn[cut..], &["h8_elastic"]).unwrap();
         let mut p = PluginManager::new();
         p.add(elements::ElasticityPlugin).unwrap();
         p.setup(&mut d).unwrap();
@@ -346,7 +344,7 @@ fn memory_report_matches_layout() {
         let nnz = asm.pattern().nnz();
         assert_eq!(get("K values"), nnz * pb);
         assert_eq!(get("residual R"), data.num_dofs() * pb);
-        assert_eq!(get("scatter map"), data.num_elements() * 24 * 24 * 4);
+        assert_eq!(get("scatter map"), data.num_elements() * (8 + 8 * 8) * 4);
         let fields: usize = data.fields.iter().map(|(_, f)| f.data.len() * pb).sum();
         let listed: usize = rep
             .items

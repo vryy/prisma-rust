@@ -1446,6 +1446,7 @@ fn main() -> Result<()> {
     let device = args.gpu_solve.then_some((&ctx, precision));
     let mut solver = Solver::new(device, beam.bc.capacity());
     solver.jacobi = args.jacobi;
+    solver.shared = Some(asm.stiffness_buffer());
     let tol = match precision {
         Precision::F32 => 1e-4,
         Precision::F64 => 1e-8,

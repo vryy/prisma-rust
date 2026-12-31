@@ -5,7 +5,7 @@
 //! ```text
 //! @group(0) @binding(0) uniform          dispatch_info  (dynamic offset)
 //! @group(0) @binding(1) storage, read    index_arena    u32: elem_ptr | connectivity | color list | map_ptr
-//! @group(0) @binding(2) storage, read    scatter_map    u32: element dof pair -> CSR slot
+//! @group(0) @binding(2) storage, read    scatter_map    u32: element node pair -> CSR slot
 //! @group(0) @binding(3) storage, rw      field_arena    real: every registered field, back to back
 //! @group(0) @binding(4) storage, rw      k_values       real: CSR values of global K
 //! @group(0) @binding(5) storage, rw      residual       real: global R
@@ -151,8 +151,12 @@ fn add_r(e: u32, i: u32, v: real) {
 }
 // K[global(i), global(j)] += v
 fn add_k(e: u32, i: u32, j: u32, v: real) {
-    let nd = nodes_per_elem(e) * NDOF_PER_NODE;
-    let slot = scatter_map_at(index_arena[MAP_PTR_OFS + e] + i * nd + j);
+    let nen = nodes_per_elem(e);
+    let a = i / NDOF_PER_NODE;
+    // length of the rows of node a, then the first entry of each node pair
+    let map = index_arena[MAP_PTR_OFS + e];
+    let first = scatter_map_at(map + nen * (a + 1u) + j / NDOF_PER_NODE);
+    let slot = first + i % NDOF_PER_NODE * scatter_map_at(map + a) + j % NDOF_PER_NODE;
     k_values_add(slot, v);
 }
 

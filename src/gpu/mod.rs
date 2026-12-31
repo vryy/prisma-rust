@@ -22,7 +22,7 @@ use crate::kernel::Stage;
 use crate::memory::{MemSpace, MemoryReport};
 use crate::plugin::PluginManager;
 use crate::sparsity::{CsrMatrix, CsrPattern};
-use alloc::{Matrices, Matrix, MatrixState, SharedMatrix, explain};
+use alloc::{Matrices, Matrix, MatrixState, MatrixUser, SharedMatrix, explain};
 use codegen::{FieldArenaLayout, IndexArenaLayout, WORKGROUP_SIZE};
 use split::{Split, SplitBuffer, Uploader, check_buffer_count, max_binding};
 
@@ -193,6 +193,30 @@ struct DispatchCmd {
     groups: (u32, u32),
 }
 
+/// The device's copy of `K` in a [`GpuAssembler`], for a solver to use in place of a
+/// second one, see [`GpuPcg::sharing`].
+#[derive(Clone)]
+pub struct StiffnessBuffer {
+    matrix: SharedMatrix,
+    precision: Precision,
+}
+
+impl StiffnessBuffer {
+    /// The buffers for a matrix with `len` entries. `None` if that is not the size of `K`, or
+    /// if `K` was freed. While the user exists, `K` is not freed.
+    fn take(&self, len: usize) -> Option<(SplitBuffer, MatrixUser)> {
+        let mut state = self.matrix.lock().unwrap();
+        let matrix = state.matrix.as_ref()?;
+        if matrix.k.split.len() != len {
+            return None;
+        }
+        let taken = (matrix.k.clone(), matrix.user.clone());
+        // the scatter map may be
+        state.fresh = false;
+        Some(taken)
+    }
+}
+
 /// Owns device copies of the global data and runs element kernels.
 pub struct GpuAssembler<'c> {
     ctx: &'c GpuContext,
@@ -293,7 +317,7 @@ impl<'c> GpuAssembler<'c> {
             )));
         }
         let dev = &ctx.device;
-        let block = |e| (data.element_nodes(e).len() * data.ndof_per_node).pow(2);
+        let block = |e| data.element_nodes(e).len() * (data.element_nodes(e).len() + 1);
         let entries: usize = (0..data.num_elements()).map(block).sum();
         if entries > u32::MAX as usize {
             return Err(Error::Gpu(format!(
@@ -570,6 +594,7 @@ impl<'c> GpuAssembler<'c> {
         Ok(Matrix {
             bytes: map.size() + k.size(),
             k,
+            user: MatrixUser::default(),
             bind_group,
         })
     }
@@ -592,7 +617,8 @@ impl<'c> GpuAssembler<'c> {
         }
     }
 
-    /// Bytes of the scatter map and `K` if they were freed to make room for another
+    /// Bytes of the scatter map and `K` (without a `K` that the solver
+    /// [shares](GpuPcg::sharing)) if they were freed to make room for another
     /// buffer, usually of the linear solver, and 0 if that was never necessary. The next
     /// assembly builds them again.
     pub fn freed_bytes(&self) -> usize {
@@ -742,7 +768,7 @@ impl<'c> GpuAssembler<'c> {
             "scatter map",
             MemSpace::Device,
             s.map as usize,
-            "u32: element dof pair -> CSR slot",
+            "u32: element node pair -> CSR slot",
         );
         let mut in_fields = 0;
         for f in &self.fields.slots {
@@ -845,6 +871,14 @@ impl<'c> GpuAssembler<'c> {
             (self.num_dofs * self.precision.bytes()) as u64,
         )?;
         Ok(self.precision.decode(&raw))
+    }
+
+    /// `K` on the device, for [`GpuPcg::sharing`].
+    pub fn stiffness_buffer(&self) -> StiffnessBuffer {
+        StiffnessBuffer {
+            matrix: self.matrix.clone(),
+            precision: self.precision,
+        }
     }
 
     /// Raw device buffers of `K`, `R` and the fields, for chaining a GPU linear

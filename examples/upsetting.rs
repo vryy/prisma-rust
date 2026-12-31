@@ -369,6 +369,7 @@ fn main() -> Result<()> {
     );
     let num_bc = fixed.len() + plate.len();
     let mut solver = Solver::new(ctx.as_ref().map(|c| (c, precision)), num_bc);
+    solver.shared = asm.as_ref().map(|a| a.stiffness_buffer());
     let mut newton = NewtonLog::default();
     let mut table = Vec::new(); // printed at the end
     let time = Instant::now();

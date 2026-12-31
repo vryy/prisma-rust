@@ -272,7 +272,7 @@ fn device_memory(small: &GlobalData, cells: [usize; 3], group: &str, p: Precisio
 
     // GpuAssembler: elem_ptr, connectivity, color list and map_ptr in one buffer
     let index = 4 * (11 * elements + 2);
-    let map = 24 * 24 * elements;
+    let map = (8 + 8 * 8) * elements;
     let fields = small.fields.iter().map(|(_, f)| {
         let entities = match f.spec.location {
             Location::Node => dofs / 3,
@@ -285,11 +285,14 @@ fn device_memory(small: &GlobalData, cells: [usize; 3], group: &str, p: Precisio
     let assembler = index + 4 * map + fields + real * (nnz + dofs);
 
     // GpuPcg: K and the AMG hierarchy, whose coarsest level is a dense inverse
-    let entries = nnz + nnz * 95 / 100;
+    let hierarchy = nnz * 95 / 100;
     let coarse = AmgOptions::default().max_coarse as u64;
-    let values = entries + coarse * coarse;
-    let vectors = real * (dofs * 17 / 2 + 2 * coarse);
-    let solver = 4 * (entries + dofs + 1) + real * values + vectors;
+    // one column index per block: 3x3 in K, at least 3x3 in the hierarchy, which is in f32
+    let indices = (nnz + hierarchy) / 9 + dofs + 1;
+    let values = hierarchy + dofs * 3 / 2;
+    let vectors = real * (dofs * 17 / 2 + 2 * coarse + coarse * coarse);
+    // and K, which is in the buffer of the assembler if there is one
+    let solver = 4 * (indices + values) + vectors;
 
     // K is downloaded buffer by buffer, each at most 2 GiB
     let download = (real * nnz).min(1 << 31);
@@ -297,20 +300,28 @@ fn device_memory(small: &GlobalData, cells: [usize; 3], group: &str, p: Precisio
     // 64 MiB for the assembler, the same for the solver, and its vectors b and x
     let upload = |bytes: u64| bytes.min(64 << 20);
     let assembler_upload = upload(index + 4 * map + fields);
-    let solver_upload = upload(solver - vectors) + 2 * real * dofs;
+    let solver_upload = upload(real * nnz + solver - vectors) + 2 * real * dofs;
     let small_buffers = 1 << 20; // dispatch tables, scalars, 512 KiB of wgpu itself
 
     let whole = index.max(fields);
     let (device, largest, entries) = match group {
-        "solver" => (solver + solver_upload, vectors, values),
+        "solver" => (
+            real * nnz + solver + solver_upload,
+            vectors,
+            nnz.max(values),
+        ),
         "analysis" => (
             assembler + assembler_upload + (solver + solver_upload).max(download),
             whole.max(vectors),
-            map.max(values),
+            map.max(nnz).max(values),
         ),
         // K is downloaded for the comparison
-        "assembly" => (assembler + assembler_upload.max(download), whole, map),
-        _ => (assembler + assembler_upload, whole, map),
+        "assembly" => (
+            assembler + assembler_upload.max(download),
+            whole,
+            map.max(nnz),
+        ),
+        _ => (assembler + assembler_upload, whole, map.max(nnz)),
     };
     Need {
         device: device + small_buffers,
@@ -708,7 +719,8 @@ impl Bench {
                     }
                     let (k, rhs) = system(&m, k, asm.download_residual()?);
                     let amg = Amg::for_model(&k, &m.data, &AmgOptions::default())?;
-                    let pcg = GpuPcg::new(ctx, &k, GpuPreconditioner::Amg(&amg), p)?;
+                    let pre = GpuPreconditioner::Amg(&amg);
+                    let pcg = GpuPcg::sharing(ctx, &asm.stiffness_buffer(), &k, pre)?;
                     if std::mem::take(&mut warm_up) {
                         b.note_memory(ctx);
                     }

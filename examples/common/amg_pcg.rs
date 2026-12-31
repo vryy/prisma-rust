@@ -2,7 +2,9 @@
 //! of its work and of the memory of the whole simulation.
 
 use prisma::amg::{Amg, AmgOptions};
-use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
+use prisma::gpu::{
+    GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision, StiffnessBuffer,
+};
 use prisma::ilu::{BlockIlu, IluPattern};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::*;
@@ -20,6 +22,9 @@ pub struct Solver<'a> {
     num_bc: usize,
     /// Point Jacobi instead of SA-AMG, for CG.
     pub jacobi: bool,
+    /// The assembler's `K` on the device. The linear solves use its memory, as every
+    /// one has a new `K`.
+    pub shared: Option<StiffnessBuffer>,
     /// Tolerance of the residual, relative to the right-hand side.
     pub rtol: f64,
     /// AMG hierarchy and memory of the most recent linear solve.
@@ -71,6 +76,7 @@ impl<'a> Solver<'a> {
             gpu,
             num_bc,
             jacobi: false,
+            shared: None,
             rtol: 1e-8,
             amg_report: String::new(),
             memory: MemoryReport::new(""),
@@ -142,7 +148,10 @@ impl<'a> Solver<'a> {
                 Some(amg) => GpuPreconditioner::Amg(amg),
                 None => GpuPreconditioner::Jacobi,
             };
-            let pcg = GpuPcg::new(ctx, k, pre, precision)?;
+            let pcg = match &self.shared {
+                Some(buffer) => GpuPcg::sharing(ctx, buffer, k, pre)?,
+                None => GpuPcg::new(ctx, k, pre, precision)?,
+            };
             self.totals.gpu_setup += t.elapsed().as_secs_f64();
             self.gpu_memory = Some(pcg.memory_report());
             let t = Instant::now();
@@ -306,8 +315,8 @@ impl<'a> Solver<'a> {
         print!("{all}");
         if freed > 0 {
             println!(
-                "  The GPU memory was full: the scatter map and K of the assembler ({}) were freed\n  \
-                 for the solver, and built again for the next assembly. In use at a time: {}",
+                "  The GPU memory was full: {} of the assembler (scatter map, K) were freed for the\n  \
+                 solver, and built again for the next assembly. In use at a time: {}",
                 fmt_bytes(freed),
                 fmt_bytes(peak)
             );
