@@ -10,7 +10,7 @@
 //! Run: `cargo run --release --example cahn_hilliard -- [--cells <nx> <ny> [<nz>]] [--dim <2|3>]
 //! [--shape <name>] [--mean <c>] [--interface <width>] [--end <t>]
 //! [--dt <first step>] [--f64] [--cpu] [--no-line-search] [--verbose]
-//! [--out <folder>]`
+//! [--out <folder>] [--vtk]`
 //!
 //! | `--dim` | `--shape` | `--cells` | `--interface` | `--end` |
 //! |---|---|---|---|---|
@@ -74,9 +74,8 @@
 //! being a full one. Where the line search acted, every Newton iteration is listed.
 //! `--verbose` lists all time steps and iterations.
 //!
-//! Writes `output/cahn_hilliard/ch_*.vtk`, which ParaView opens as a series, and
-//! `history.csv` with a row for every accepted time step.
-//! Results of an earlier run are replaced. `--out` sets another folder.
+//! `--vtk` requests VTK output files (`output/cahn_hilliard/ch_*.vtk`) and removal of any
+//! from earlier runs. Without it, no VTK files are written; `history.csv` is still produced.
 
 #[path = "common/host.rs"]
 mod host;
@@ -86,8 +85,9 @@ mod mesh_args;
 use prisma::cahn_hilliard::CahnHilliard;
 use prisma::elements::{CahnHilliardPlugin, Shape};
 use prisma::gpu::{GpuContext, Precision};
+use prisma::memory::{fmt_bytes, process_rss};
 use prisma::newton::NewtonStats;
-use prisma::*;
+use prisma::{MemSpace, *};
 use std::io::Write;
 use std::time::Instant;
 
@@ -109,6 +109,7 @@ struct Args {
     cpu: bool,
     line_search: bool,
     verbose: bool,
+    vtk: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
@@ -124,6 +125,7 @@ fn parse_args() -> std::result::Result<Args, String> {
         cpu: false,
         line_search: true,
         verbose: false,
+        vtk: false,
     };
     let mut cells = Vec::new();
     let (mut dim, mut shape, mut interface, mut end) = (None, None, None, None);
@@ -155,6 +157,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--cpu" => a.cpu = true,
             "--no-line-search" => a.line_search = false,
             "--verbose" => a.verbose = true,
+            "--vtk" => a.vtk = true,
             _ => return Err(mesh_args::unknown(&arg, "--cells <nx> <ny> [<nz>]")),
         }
     }
@@ -262,13 +265,15 @@ fn main() -> Result<()> {
     let dir = &args.out;
     let io_error = |e: std::io::Error| Error::Input(format!("{}: {e}", dir.display()));
     std::fs::create_dir_all(dir).map_err(io_error)?;
-    // files of a longer earlier run would continue the series of this one
-    for entry in std::fs::read_dir(dir).map_err(io_error)? {
-        let path = entry.map_err(io_error)?.path();
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let number = (name.strip_prefix("ch_")).and_then(|n| n.strip_suffix(".vtk"));
-        if number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
-            std::fs::remove_file(&path).map_err(io_error)?;
+    if args.vtk {
+        // files of a longer earlier run would continue the series of this one
+        for entry in std::fs::read_dir(dir).map_err(io_error)? {
+            let path = entry.map_err(io_error)?.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let number = (name.strip_prefix("ch_")).and_then(|n| n.strip_suffix(".vtk"));
+            if number.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+                std::fs::remove_file(&path).map_err(io_error)?;
+            }
         }
     }
     let mut history = std::fs::File::create(dir.join("history.csv")).map_err(io_error)?;
@@ -286,7 +291,9 @@ fn main() -> Result<()> {
     // of the line search, in all time steps and in the rejected ones
     let (mut taken, mut full, mut backtracks, mut in_rejected) = (0, 0, 0, 0);
     let mut next_frame = ch.unique_time_step();
-    ch.write_vtk(dir.join("ch_000.vtk"))?;
+    if args.vtk {
+        ch.write_vtk(dir.join("ch_000.vtk"))?;
+    }
     println!(
         "\n   step         t        dt  Newton  GMRES  backtracks  shortest     energy  mass change"
     );
@@ -330,16 +337,25 @@ fn main() -> Result<()> {
                     n.iterations, n.linear_iterations, n.backtracks
                 )
                 .map_err(io_error)?;
+                let mut wrote_vtk = false;
                 if t >= next_frame || t >= args.end * (1.0 - 1e-9) {
                     frame += 1;
-                    ch.write_vtk(dir.join(format!("ch_{frame:03}.vtk")))?;
-                    println!("{line}  -> ch_{frame:03}.vtk");
                     while next_frame <= t {
                         next_frame *= 1.5;
                     }
-                } else if details {
-                    println!("{line}");
+                    if args.vtk {
+                        ch.write_vtk(dir.join(format!("ch_{frame:03}.vtk")))?;
+                        wrote_vtk = true;
+                    }
                 }
+                println!(
+                    "{line}{}",
+                    if wrote_vtk {
+                        format!("  -> ch_{frame:03}.vtk")
+                    } else {
+                        String::new()
+                    }
+                );
                 if details {
                     print_newton(n);
                 }
@@ -374,6 +390,48 @@ fn main() -> Result<()> {
          ({in_rejected} in rejected time steps)",
         if args.line_search { "on" } else { "off" }
     );
+    // ---- solver summary (always printed) ----
+    let n = ch.last_newton();
+    println!(
+        "\n=== solver summary ==="
+    );
+    println!(
+        "final Newton iteration: {iters} iterations, {li} GMRES total, residual {res:.2e}",
+        iters = n.iterations,
+        li = n.linear_iterations,
+        res = n.residuals.last().copied().unwrap_or(f64::INFINITY)
+    );
+    if !n.steps.is_empty() {
+        println!(
+            "  step lengths: {} shortest {:.3}",
+            n.steps.len(),
+            n.steps.iter().fold(f64::INFINITY, |m, &s| f64::min(m, s))
+        );
+    }
+    // ---- memory footprint (always printed) ----
+    let _ne = ch.data().num_elements();
+    let _ndof = ch.data().num_dofs();
+    let reports = vec![ch.data().memory_report(), ch.gpu_memory_report()];
+    println!(
+        "\n================ memory footprint ================"
+    );
+    for report in &reports {
+        println!("{report}");
+    }
+    for (space, name) in [(MemSpace::Host, "host"), (MemSpace::Device, "GPU")] {
+        let total: usize = reports.iter().map(|r| r.total(space)).sum();
+        if total > 0 {
+            println!("  {name}      {}", fmt_bytes(total));
+        }
+    }
+    if let Some((rss, peak)) = process_rss() {
+        println!(
+            "  process   {} now, {} at most",
+            fmt_bytes(rss),
+            fmt_bytes(peak)
+        );
+    }
+    // ---- final output (always printed) ----
     let c = ch.concentration();
     let (lo, hi) = (c.iter()).fold((f64::MAX, f64::MIN), |(l, h), &c| (l.min(c), h.max(c)));
     println!("c from {lo:.3} to {hi:.3}; results in {}", dir.display());
