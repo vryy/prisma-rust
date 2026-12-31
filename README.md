@@ -1631,7 +1631,7 @@ cargo run --release -- --i necking.inp --o necking
 * **End of the run.** `necking` and `perforated_sheet` stop when the part is broken, and `shell` in finite strain goes a little beyond `--load`. The program goes to the end that the file gives.
 
 * **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --e`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
-* **Increments** have the initial size given on `*STATIC`. One that does not converge is halved, up to eight times in a row and down to the minimum size given there.
+* **Increments** have the initial size given on `*STATIC`. Without `DIRECT`, one that does not converge is halved, up to eight times in a row and down to the minimum size given there. With `DIRECT`, the increment size remains fixed and a failed increment is an error.
 * **Forces.** With prescribed displacements other than zero, every increment prints the sum of the reaction forces there. The result has them as the field `reaction_force`.
 * **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB`, `*HARDENING SOIL` and `*POROUS METAL PLASTICITY`, whose stiffness is unsymmetric. Its summary and the memory footprint are printed at the end.
 
@@ -1660,7 +1660,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; hardening soil only | history of the elements |
 | `*GEOSTATIC` | the procedure of a first step before that with `*STATIC` | `Analysis::geostatic`: loads and constraints that act in full from the start |
 | `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
-| `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
+| `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides; `DIRECT` keeps the increment size fixed | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
 | `*STEP`, `*DYNAMIC` | `AMPLITUDE=STEP` (the loads act at once) or `AMPLITUDE=RAMP` (they grow over the step, the default with a warning). One implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time as second and the largest increment as fourth value, as in Abaqus: `, 0.1, , 1e-5` | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density; not after `*GEOSTATIC` |
 | `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |
 | `*HEADING`, `*INCLUDE` | | |

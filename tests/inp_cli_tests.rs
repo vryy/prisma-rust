@@ -150,7 +150,19 @@ fn nonlinear_deck_runs_in_increments() {
         .replace("-0.2\n", "-5000.\n");
     std::fs::write(dir.join("b.inp"), hard).unwrap();
     fails(&dir, &["--i", "b.inp", "--cpu"], 1, "increment 1 of 1");
-    assert_eq!(files(&dir), ["a.inp", "b.inp", "xxx.vtk"]);
+
+    let fixed = deck
+        .replace("*STATIC\n", "*STATIC, DIRECT\n")
+        .replace("0.1, 1.0\n", "1.0, 1.0\n")
+        .replace("-0.2\n", "-5000.\n");
+    std::fs::write(dir.join("c.inp"), fixed).unwrap();
+    fails(
+        &dir,
+        &["--i", "c.inp", "--cpu"],
+        1,
+        "fixed increment 1 of 1",
+    );
+    assert_eq!(files(&dir), ["a.inp", "b.inp", "c.inp", "xxx.vtk"]);
 }
 
 #[test]

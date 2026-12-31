@@ -40,7 +40,7 @@
 //! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
 //! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil only |
 //! | `*GEOSTATIC` | the procedure of a first step, before that with `*STATIC`: its loads act in full from the start and hold the initial stress |
-//! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts `, period, , max increment` |
+//! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*STATIC, DIRECT` keeps the increment size fixed; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts `, period, , max increment` |
 //! | `*CLOAD` | forces, and moments on shells, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
@@ -1188,6 +1188,7 @@ impl Parser {
         self.model.step = Some(Step {
             name: b.get("NAME")?.unwrap_or_else(|| "STEP-1".into()),
             procedure: StepProcedure::Static,
+            fixed_increments: false,
             nlgeom,
             increments: Increments {
                 initial: 1.0,
@@ -1204,12 +1205,13 @@ impl Parser {
     }
 
     fn static_(&mut self, b: &Block) -> Result<()> {
-        b.allow(&[])?;
+        b.allow(&["DIRECT"])?;
         if std::mem::replace(&mut self.has_procedure, true) || self.in_geostatic {
             return b.err("the step already has a procedure");
         }
         let step = self.model.step.as_mut().expect("inside a step");
         step.procedure = StepProcedure::Static;
+        step.fixed_increments = b.has("DIRECT");
         if b.data.is_empty() {
             return Ok(());
         }
@@ -1231,6 +1233,14 @@ impl Parser {
         };
         if inc.initial > inc.period {
             return l.loc.err("the initial increment is longer than the step");
+        }
+        if step.fixed_increments
+            && (inc.count() as f64 * inc.initial - inc.period).abs()
+                > 1e-9 * inc.period.max(inc.initial)
+        {
+            return l.loc.err(
+                "*STATIC, DIRECT requires the period to be a multiple of the fixed increment",
+            );
         }
         step.increments = inc;
         Ok(())

@@ -485,6 +485,7 @@ impl Writer<'_> {
         let i = s.increments;
         let times = numbers([i.initial, i.period, i.min, i.max]);
         self.line(match s.procedure {
+            StepProcedure::Static if s.fixed_increments => format!("*STATIC, DIRECT\n{times}"),
             StepProcedure::Static => format!("*STATIC\n{times}"),
             StepProcedure::DynamicImplicit => format!("*DYNAMIC\n{times}"),
             // the program chooses the other increments

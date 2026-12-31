@@ -250,6 +250,8 @@ pub struct Gravity {
 pub struct Step {
     pub name: String,
     pub procedure: StepProcedure,
+    /// Keep the time increment fixed, as with `*STATIC, DIRECT`.
+    pub fixed_increments: bool,
     /// Finite strain and rotation.
     pub nlgeom: bool,
     pub increments: Increments,

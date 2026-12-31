@@ -745,7 +745,20 @@ fn step_and_static() {
     assert!(cube("").step.is_none());
     let s = parse("*STEP\n*STATIC\n*END STEP\n").unwrap().step.unwrap();
     assert!(!s.nlgeom);
+    assert!(!s.fixed_increments);
     assert_eq!((s.increments.initial, s.increments.period), (1., 1.));
+
+    let s = parse("*STEP\n*STATIC, DIRECT\n*END STEP\n")
+        .unwrap()
+        .step
+        .unwrap();
+    assert!(s.fixed_increments);
+    fails(
+        "*STEP\n*STATIC, DIRECT\n0.3, 1.\n*END STEP\n",
+        &["period to be a multiple"],
+    );
+    let s = parse("*STEP\n*STATIC, DIRECT, DIRECT\n*END STEP\n");
+    assert!(s.is_err());
 
     for (p, on) in [
         ("", false),
