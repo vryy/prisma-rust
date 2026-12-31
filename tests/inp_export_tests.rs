@@ -27,10 +27,12 @@ fn examples() -> PathBuf {
         }
         for name in [
             "cantilever",
+            "cylinder_buckling",
             "necking",
             "perforated_sheet",
             "shell",
             "strip_footing",
+            "triaxial",
             "upsetting",
         ] {
             cargo.args(["--example", name]);
@@ -98,7 +100,8 @@ struct Runs {
 }
 
 /// Run the example with `options`, whose result is `file`, then export the same problem and run
-/// that. For a series, `file` is empty and the last step counts. Compares `fields`.
+/// that. For a series, `file` is its folder within the results, empty or with a `/` at the end, and
+/// the last step counts. Compares `fields`.
 #[track_caller]
 fn same(example: &str, options: &str, file: &str, fields: &[&str], tol: f64) -> Runs {
     same_as(example, options, options, file, fields, tol)
@@ -138,8 +141,8 @@ fn same_as(
     let log = run(prisma, &folder, &args);
 
     let native = match file {
-        "" => {
-            let steps = std::fs::read_dir(folder.join("native")).unwrap();
+        file if file.is_empty() || file.ends_with('/') => {
+            let steps = std::fs::read_dir(folder.join("native").join(file)).unwrap();
             let steps = steps.map(|f| f.unwrap().path());
             steps
                 .filter(|f| f.extension().is_some_and(|e| e == "vtk"))
@@ -413,6 +416,159 @@ fn shells_finite_strain() {
     }
 }
 
+const SOIL: [&str; 4] = ["displacement", "stress", "pore_pressure", "pressure"];
+
+/// Undrained, drained at once, and with water that needs time. Only up to where the even state is
+/// the only solution: beyond that round-off decides, also from run to run of the example.
+#[test]
+fn triaxial_test() {
+    let base = "--cpu --triaxial --cells 2 --steps 10";
+    let clay = "displacement,stress,pore_pressure,pressure,preconsolidation_pressure";
+    let clay: Vec<&str> = clay.split(',').collect();
+    for options in [
+        "--strain 10",
+        "--strain 10 --ocr 1.5 --bulk-modulus 2000",
+        "--strain 3 --casm",
+        "--strain 10 --shape t6",
+        "--strain 5 --rough --drained --permeability 1e-10 --bulk-modulus 20000",
+        "--strain 5 --rough --permeability 1e-10 --shape q9r",
+    ] {
+        same(
+            "triaxial",
+            &format!("{base} {options}"),
+            "triaxial/",
+            &clay,
+            TOL,
+        );
+    }
+    let drained = ["displacement", "stress"]; // no pressure
+    let options = format!("{base} --strain 3 --ocr 2 --drained");
+    same("triaxial", &options, "triaxial/", &drained, TOL);
+    // these laws are solved less accurately, see the example
+    for options in [
+        "--strain 5 --mohr-coulomb --dilatancy 5",
+        "--strain 3 --hardening-soil",
+    ] {
+        same(
+            "triaxial",
+            &format!("{base} {options}"),
+            "triaxial/",
+            &SOIL,
+            1e-4,
+        );
+    }
+}
+#[test]
+fn oedometer_test() {
+    let base = "--cpu --oedometer --cells 2 --stage-steps 5";
+    let drained = ["displacement", "stress"];
+    for options in ["", " --casm"] {
+        same(
+            "triaxial",
+            &format!("{base}{options}"),
+            "oedometer/",
+            &drained,
+            TOL,
+        );
+    }
+    for options in [" --hardening-soil", " --mohr-coulomb --poisson 0.1"] {
+        let options = format!("{base}{options}");
+        same("triaxial", &options, "oedometer/", &drained, 1e-5);
+    }
+    let options = format!("{base} --permeability 1e-10 --stage-duration 0.5");
+    same("triaxial", &options, "oedometer/", &SOIL, TOL);
+}
+/// Both pressures change, at different rates.
+#[test]
+fn triaxial_path() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export_path.csv");
+    std::fs::write(&path, "100, 0\n150, 0, 5, 2\n150, 40, 8, 0.5\n120, 10, 4\n").unwrap();
+    let base = format!("--cpu --cells 2 --path {}", path.display());
+    let options = format!("{base} --drained");
+    same(
+        "triaxial",
+        &options,
+        "path/",
+        &["displacement", "stress"],
+        TOL,
+    );
+    let options = format!("{base} --drained --permeability 1e-10");
+    same("triaxial", &options, "path/", &SOIL, TOL);
+    same("triaxial", &base, "path/", &SOIL, TOL);
+}
+/// A file holds one test, so two of them become two files.
+#[test]
+fn both_soil_tests_are_two_files() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/both");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    run(&examples().join("triaxial"), &folder, &["--e", "soil.inp"]);
+    let mut files: Vec<_> = (std::fs::read_dir(&folder).unwrap())
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["soil_oedometer.inp", "soil_triaxial.inp"]);
+}
+
+/// The arc-length method, over the largest force and into the folds.
+#[test]
+fn cylinder_buckling() {
+    let base = "--cpu --cells 8";
+    let plastic = [
+        "displacement",
+        "stress_top",
+        "stress_bottom",
+        "von_mises",
+        "equivalent_plastic_strain",
+    ];
+    let options = format!("{base} --press 2");
+    let runs = same("cylinder_buckling", &options, "path.vtk", &plastic, TOL);
+    // force on the quarter in the last step
+    let csv = std::fs::read_to_string(runs.native.with_file_name("path.csv")).unwrap();
+    let native: Vec<f64> = (csv.lines().last().unwrap().split(',').take(2))
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let table = runs.log.lines().skip_while(|l| !l.starts_with(" step "));
+    let last = table.skip(1).take_while(|l| !l.is_empty()).last().unwrap();
+    let last: Vec<&str> = last.split_whitespace().collect();
+    let force: f64 = last[last.len() - 1].parse().unwrap();
+    let factor: f64 = last[1].parse().unwrap();
+    assert!(
+        (-4.0 * force / native[1] - 1.0).abs() < 1e-5,
+        "{native:?} {force}"
+    );
+    assert!(
+        (2.0 * factor / native[0] - 1.0).abs() < 1e-5,
+        "{native:?} {factor}"
+    );
+
+    // the program writes the force of the plate after each step, too
+    let forces = std::fs::read_to_string(runs.exported.with_file_name("exported.csv")).unwrap();
+    assert_eq!(
+        forces.lines().next(),
+        Some("time,PLATE_RF1,PLATE_RF2,PLATE_RF3")
+    );
+    assert_eq!(forces.lines().count(), csv.lines().count() - 1); // no line for the start
+    let last = forces
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .next_back()
+        .unwrap();
+    let force: f64 = last.parse().unwrap();
+    assert!(
+        (-4.0 * force / native[1] - 1.0).abs() < 1e-8,
+        "{native:?} {force}"
+    );
+
+    // stopped by the number of steps, elastic and without contact
+    let options = format!("{base} --length 100 --elastic --no-contact --max-steps 12");
+    let elastic = ["displacement", "stress_top", "von_mises"];
+    let runs = same("cylinder_buckling", &options, "path.vtk", &elastic, TOL);
+    assert!(runs.log.contains("stopped after 12 steps"), "{}", runs.log);
+}
+
 /// What input files cannot hold is an error, and nothing is written.
 #[test]
 fn what_cannot_be_exported_is_an_error() {
@@ -420,6 +576,7 @@ fn what_cannot_be_exported_is_an_error() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/errors");
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("strain.csv"), "100, 0\nstrain, 5, 3\n").unwrap();
     for (example, options, part) in [
         ("upsetting", "--e a.inp", "--isothermal"),
         ("necking", "--johnson-cook --e a.inp", "--isothermal"),
@@ -429,6 +586,11 @@ fn what_cannot_be_exported_is_an_error() {
         ("perforated_sheet", "--e --cpu", "--e needs a file name"),
         ("shell", "--shape t3 --e a.inp", "three nodes"),
         ("strip_footing", "--unload --e a.inp", "--unload"),
+        (
+            "triaxial",
+            "--path strain.csv --e a.inp",
+            "driven by the strain",
+        ),
         ("necking", "--inp a.inp", "--inp"), // the former name
     ] {
         let o = Command::new(examples().join(example))

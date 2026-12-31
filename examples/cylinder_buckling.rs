@@ -71,7 +71,8 @@
 //! [--radius <mm>] [--length <mm>] [--thickness <mm>] [--imperfection <part of the thickness>]
 //! [--bias <part>] [--yield <MPa>] [--hardening <MPa>] [--elastic]
 //! [--press <mm>] [--no-contact] [--step <part>] [--max-steps <n>]
-//! [--updated-lagrangian | --total-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//! [--updated-lagrangian | --total-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>]
+//! [--e <file>]`
 //!
 //! `--cells` is the number of elements around the quarter; along the axis they are as long
 //! as they are wide.
@@ -82,6 +83,11 @@
 //! Writes to `output/cylinder_buckling` or the folder of `--out`: `path.csv` with force,
 //! shortening and dent, `mode.vtk` with the shape of the buckles, `path.vtk` with the last
 //! point, and with `--vtk` a file for every step. `scripts/plot/cylinder_buckling.py` plots them.
+//!
+//! `--e <file>` writes the second step, the cylinder with its imperfection, as an input file, which
+//! `prisma --i <file>` runs with `*STATIC, RIKS` and `*SHELL SELF CONTACT`. The buckling mode is computed
+//! for it, but the path is not followed. Plates that are pushed far make the path sensitive to round-off: the file has 13
+//! digits of each number, and beyond the first folds small differences can grow.
 //!
 //! # What is in the VTK files
 //!
@@ -103,6 +109,8 @@
 //! strain *on that face*, so it can be larger than the yield stress. `mode.vtk` has only the
 //! displacement; the stresses there are zero.
 
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/lagrangian.rs"]
@@ -123,6 +131,7 @@ use prisma::gpu::GpuAssembler;
 use prisma::ldl::SparseLdl;
 use prisma::materials::{IsotropicHardening, MetalPlasticity, StVenantKirchhoff};
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
+use prisma::model::{Law, Material, Plasticity, ShellContact, StepProcedure};
 use prisma::nurbs::{NurbsMesh, NurbsPart, Patch, arc};
 use prisma::sparsity::CsrMatrix;
 use prisma::statics::{self, LoadPath, PathSolver, Statics, StaticsOptions};
@@ -137,6 +146,8 @@ const YOUNG: f64 = 70000.0;
 const POISSON: f64 = 0.3;
 /// Pressure for an overlap of the faces by the thickness, relative to Young's modulus.
 const CONTACT_STIFFNESS: f64 = 0.1;
+/// Longest step, relative to the first.
+const MAX_STEP: f64 = 2.0;
 
 struct Options {
     cells: usize,
@@ -221,8 +232,8 @@ impl Options {
                 "--cpu" => o.cpu = true,
                 "--minres" => o.minres = true,
                 "--vtk" => o.vtk = true,
-                // read by `output::folder`
-                "--out" => drop(args.next()),
+                // read by `output::folder` and `export::file`
+                "--out" | "--e" => drop(args.next()),
                 _ if Strain::FLAGS.contains(&a.as_str()) => {}
                 _ if precision::FLAGS.contains(&a.as_str()) => _ = precision::wanted()?,
                 _ => return Err(mesh_args::unknown(&a, "--cells <n>")),
@@ -571,7 +582,7 @@ fn main() -> Result<()> {
         eprintln!("error: {e}");
         std::process::exit(2);
     });
-    let folder = output::folder("cylinder_buckling")?;
+    let file = export::file()?;
     let perfect = opts.mesh()?;
     let supports = Supports::new(&perfect);
     let (unit, classical) = (opts.classical_shortening(), opts.classical_force());
@@ -617,9 +628,16 @@ shape     : {around} waves around the cylinder, {along} half waves along it",
         b.shortening,
         b.shortening / unit
     );
+    // the results of this example are not needed for a file
+    let folder = match &file {
+        Some(_) => None,
+        None => Some(output::folder("cylinder_buckling")?),
+    };
     let mut shape = Model::new(&opts, &perfect, false)?.data;
     (shape.field_mut(names::DISPLACEMENT)?.data).copy_from_slice(&b.mode);
-    write_vtk(&perfect, &shape, &folder.join("mode.vtk"))?;
+    if let Some(folder) = &folder {
+        write_vtk(&perfect, &shape, &folder.join("mode.vtk"))?;
+    }
 
     let mut mesh = perfect.clone();
     let amplitude = opts.imperfection * opts.thickness;
@@ -628,7 +646,67 @@ shape     : {around} waves around the cylinder, {along} half waves along it",
         (x.iter_mut().zip(m)).for_each(|(x, m)| *x += amplitude * part * m);
     }
     let model = Model::new(&opts, &mesh, opts.yield_stress.is_some())?;
-    follow(&opts, &mesh, model, &supports, &b, &folder)
+    match (file, folder) {
+        (None, Some(folder)) => follow(&opts, &mesh, model, &supports, &b, &folder),
+        (Some(file), _) => export::write(&deck(&opts, &mesh, &model.data, &supports)?, &file),
+        (None, None) => unreachable!("one of them is given"),
+    }
+}
+
+/// The path of the imperfect cylinder as a model for an input file (`--e`).
+fn deck(
+    opts: &Options,
+    mesh: &NurbsMesh,
+    data: &GlobalData,
+    supports: &Supports,
+) -> Result<prisma::model::Model> {
+    let material = Material {
+        law: Some(Law::Elastic {
+            young: YOUNG,
+            poisson: POISSON,
+        }),
+        // a straight line, far beyond the strain that is reached
+        plasticity: opts.yield_stress.map(|y| {
+            let far = 10.0;
+            Plasticity::Mises(match opts.hardening > 0.0 {
+                true => vec![(y, 0.0), (y + far * opts.hardening, far)],
+                false => vec![(y, 0.0)],
+            })
+        }),
+        ..Default::default()
+    };
+    let (prescribed, ties) = (supports.at(opts.press), &supports.ties);
+    let mut m = io::abaqus::shell::model(data, Some(mesh), material, &prescribed, ties)?;
+    m.title = "Buckling of a thin cylinder (mm, N, MPa)\n\
+         A quarter. The force on the whole cylinder is 4 times that of the upper plate.\n\
+         The dents of the imperfection are in the coordinates.\n\
+         Written by the example cylinder_buckling with --e"
+        .into();
+    if opts.contact {
+        let node = |dof: usize| ((dof / 3) as u32, dof % 3);
+        let bottom = 3 * mesh.node(0, 0) + 2;
+        m.contact = Some(ShellContact {
+            stiffness: CONTACT_STIFFNESS * YOUNG / opts.thickness,
+            mirrored: [true, true, false],
+            plates: vec![(node(bottom), true), (node(supports.top[0]), false)],
+        });
+    }
+    // its force is among the results of the program
+    let plate = supports.top.iter().map(|d| (d / 3) as u32).collect();
+    m.node_sets.insert("PLATE".into(), plate);
+    let step = m.step.as_mut().expect("the shell model has a step");
+    step.name = "PRESS".into();
+    step.procedure = StepProcedure::Riks;
+    step.nlgeom = true;
+    step.max_increments = Some(opts.max_steps);
+    let first = opts.step * opts.classical_shortening() / opts.press;
+    step.increments = prisma::model::Increments {
+        initial: first,
+        period: 1.0,
+        min: 1e-4 * first,
+        max: MAX_STEP * first,
+    };
+    Ok(m)
 }
 
 /// The path of the imperfect cylinder, with a table, a summary and the files.
@@ -668,7 +746,7 @@ fn follow(
         first_load: opts.step * unit / opts.press,
         // a thin shell is limited by round-off, about 1e-16 (radius / thickness)^2
         tol: precision::tolerance(precision, 1e-7, 1e-4),
-        max_step: 2.0,
+        max_step: MAX_STEP,
         ..Default::default()
     };
     println!(

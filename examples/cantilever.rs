@@ -1388,6 +1388,7 @@ fn model(args: &Args, data: &GlobalData) -> Result<Model> {
             load_history,
             point_loads,
             gravity,
+            ..Default::default()
         }),
         ..m
     })

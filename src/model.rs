@@ -7,8 +7,10 @@
 //! the numbers used in the input file are kept as labels.
 
 use crate::constitutive::ConstitutiveLaw;
+use crate::contact::shell::ShellSelfContact;
 use crate::data::{GlobalData, names};
 use crate::dynamics::LoadHistory;
+use crate::elements::pore_water::{PoreWater, PoreWaterParameters, PoreWaterPlugin, idle_dofs};
 use crate::elements::shell::reissner_mindlin::nodal_areas;
 use crate::elements::{
     Integration, KirchhoffLove, KirchhoffLovePlugin, Shape, Shell, ShellPlugin, Solid, SolidPlugin,
@@ -18,10 +20,10 @@ use crate::error::{Error, Result};
 use crate::field::FieldSpec;
 use crate::kinematics::UpdatedLagrangian;
 use crate::materials::{
-    FiniteHardeningSoil, FiniteMohrCoulomb, FlowStress, Gtn, GtnParameters, HardeningSoil,
-    HardeningSoilParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic,
-    MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean, StVenantKirchhoff, Umat,
-    UserLibrary, UserMaterial,
+    Casm, CasmParameters, FiniteHardeningSoil, FiniteMohrCoulomb, FlowStress, Gtn, GtnParameters,
+    HardeningSoil, HardeningSoilParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters,
+    LinearElastic, MetalPlasticity, ModifiedCamClay, ModifiedCamClayParameters, MohrCoulomb,
+    MohrCoulombParameters, NeoHookean, StVenantKirchhoff, Umat, UserLibrary, UserMaterial,
 };
 use crate::nurbs::{NurbsMesh, NurbsPart};
 use crate::plugin::{Plugin, PluginManager};
@@ -172,6 +174,34 @@ pub enum Law {
         soil: HardeningSoilParameters,
         ocr: f64,
     },
+    /// [`ModifiedCamClay`], small strain only. `ocr` is the size of the yield surface over that
+    /// through the [`InitialStress`], which it needs.
+    CamClay {
+        clay: ModifiedCamClayParameters,
+        ocr: f64,
+    },
+    /// The same for [`Casm`].
+    Casm { soil: CasmParameters, ocr: f64 },
+}
+
+impl Law {
+    /// Whether it is one of the laws with a cap, for soil.
+    fn is_soil(&self) -> bool {
+        matches!(
+            self,
+            Self::HardeningSoil { .. } | Self::CamClay { .. } | Self::Casm { .. }
+        )
+    }
+}
+
+/// Water in the pores of a material, for [`Model::pore_pressure`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Water {
+    /// Hydraulic conductivity, a velocity.
+    pub permeability: f64,
+    pub unit_weight: f64,
+    /// Of the water. Infinite if it is incompressible; otherwise [`Model::void_ratio`] is needed.
+    pub bulk_modulus: f64,
 }
 
 /// Plasticity on top of [`Law::Elastic`]: von Mises ([`MetalPlasticity`]) or Mohr-Coulomb.
@@ -194,6 +224,7 @@ pub struct Material {
     /// A user subroutine in place of `law`: [`Umat`], with [`Model::user_library`].
     pub user: Option<UserMaterial>,
     pub density: Option<f64>,
+    pub water: Option<Water>,
 }
 
 /// Assigns a material to an element set.
@@ -239,6 +270,17 @@ pub struct Increments {
     pub max: f64,
 }
 
+impl Default for Increments {
+    fn default() -> Self {
+        Self {
+            initial: 1.0,
+            period: 1.0,
+            min: 1e-5,
+            max: 1.0,
+        }
+    }
+}
+
 impl Increments {
     /// Number of equal increments of (about) the `initial` size.
     pub fn count(&self) -> usize {
@@ -252,6 +294,14 @@ impl Increments {
 pub enum StepProcedure {
     #[default]
     Static,
+    /// Static, and water flows through the pores in the time of the step. In a [`Self::Static`]
+    /// step no time passes for the water, so that it cannot move.
+    Consolidation,
+    /// Static with the arc-length method ([`LoadPath`](crate::statics::LoadPath)): loads and
+    /// prescribed displacements grow together, by a factor that may also fall, until it is 1.
+    /// `initial / period` of the [`Increments`] is the change of the factor in the first step;
+    /// `min` and `max` limit the length of the others, in the unit of `initial`.
+    Riks,
     DynamicImplicit,
     DynamicExplicit,
 }
@@ -263,7 +313,7 @@ pub struct Gravity {
     pub acceleration: [f64; 3],
 }
 
-/// How a prescribed displacement follows the time in the step: a factor on its value.
+/// How a prescribed displacement or a load follows the time in the step: a factor on its value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Amplitude {
     /// `(time, factor)` with increasing times; linear in between, constant outside.
@@ -311,6 +361,16 @@ impl Amplitude {
     }
 }
 
+/// Forces that follow a curve over the time of the step instead of growing linearly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadCurve {
+    /// One of [`Model::amplitudes`].
+    pub amplitude: String,
+    /// `(node, component, force)`, for the factor 1. They replace those of [`Geostatic`] from
+    /// the start of the step on.
+    pub loads: Vec<(u32, usize, f64)>,
+}
+
 /// A static or dynamic analysis step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
@@ -327,6 +387,81 @@ pub struct Step {
     /// `(node, component, force)`, at most one entry per node and component.
     pub point_loads: Vec<(u32, usize, f64)>,
     pub gravity: Vec<Gravity>,
+    /// Only in static steps; no node and component may be in `point_loads`, too.
+    pub load_curves: Vec<LoadCurve>,
+    /// Times at which an increment has to end, increasing. Between two of them there are as few
+    /// equal increments as `initial` of the [`Increments`] allows.
+    pub time_points: Vec<f64>,
+    /// Number of steps after which the arc-length method ([`StepProcedure::Riks`]) stops.
+    pub max_increments: Option<usize>,
+}
+
+impl Default for Step {
+    fn default() -> Self {
+        Self {
+            name: "STEP-1".into(),
+            procedure: StepProcedure::Static,
+            fixed_increments: false,
+            nlgeom: false,
+            increments: Increments::default(),
+            load_history: None,
+            point_loads: Vec::new(),
+            gravity: Vec::new(),
+            load_curves: Vec::new(),
+            time_points: Vec::new(),
+            max_increments: None,
+        }
+    }
+}
+
+impl Step {
+    /// The ends of the increments, as fractions of the period.
+    pub fn increment_ends(&self) -> Vec<f64> {
+        let period = self.increments.period;
+        if self.time_points.is_empty() {
+            let n = self.increments.count();
+            // the last fixed increment may be shorter
+            let size = match self.fixed_increments {
+                true => self.increments.initial / period,
+                false => 1.0 / n as f64,
+            };
+            return (1..=n)
+                .map(|i| match i == n {
+                    true => 1.0,
+                    false => i as f64 * size,
+                })
+                .collect();
+        }
+        let inside = |t: &f64| *t > 0.0 && *t < period * (1.0 - 1e-9);
+        let points = self.time_points.iter().copied().filter(inside);
+        let (mut ends, mut last) = (Vec::new(), 0.0);
+        for t in points.chain([period]) {
+            let part = Increments {
+                period: t - last,
+                ..self.increments
+            };
+            let n = part.count().max(1);
+            ends.extend((1..=n).map(|i| match i == n {
+                true => t / period,
+                false => (last + (t - last) * i as f64 / n as f64) / period,
+            }));
+            last = t;
+        }
+        ends
+    }
+}
+
+/// Contact of a shell on one NURBS surface with itself, see [`ShellSelfContact`]. Only with
+/// [`StepProcedure::Riks`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellContact {
+    /// Pressure per overlap.
+    pub stiffness: f64,
+    /// Whether the plane through the origin normal to each axis is a plane of symmetry.
+    pub mirrored: [bool; 3],
+    /// Rigid plates: `(node, component)` that holds one, normal to that axis, and whether the
+    /// shell is on its positive side.
+    pub plates: Vec<((u32, usize), bool)>,
 }
 
 /// What holds the [`InitialStress`]: loads and constraints that act in full before the
@@ -376,8 +511,9 @@ impl StressField {
     }
 }
 
-/// Stress of some elements at the start. Only [`Law::HardeningSoil`] and user materials
-/// support it.
+/// Stress of some elements at the start. Only soils and user materials support it:
+/// [`Law::HardeningSoil`], [`Law::CamClay`], [`Law::Casm`] and, in small strain,
+/// [`Plasticity::MohrCoulomb`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct InitialStress {
     pub elements: Vec<u32>,
@@ -428,6 +564,13 @@ pub struct Model {
     /// A later entry replaces an earlier one for the same element.
     pub initial_stress: Vec<InitialStress>,
     pub geostatic: Option<Geostatic>,
+    /// All elements have water in their pores ([`PoreWater`]), and their nodes its pressure as
+    /// the last component, after the displacements. Only quadratic solids; nodes that are no
+    /// corners have no pressure of their own.
+    pub pore_pressure: bool,
+    /// Void ratio at the start, the same everywhere, for the porosity of [`Water`].
+    pub void_ratio: Option<f64>,
+    pub contact: Option<ShellContact>,
     pub step: Option<Step>,
     /// Things the reader accepted but that behave differently from the
     /// program the file was written for. Show them to the user.
@@ -454,6 +597,11 @@ pub struct Analysis {
     pub surfaces: Vec<NurbsPart>,
     /// What acts before the step, from [`Model::geostatic`].
     pub geostatic: Option<Preload>,
+    /// From [`Step::load_curves`], in place of `external_force`, which is without them.
+    pub load_curves: Vec<ForceCurve>,
+    /// From [`Model::contact`], for
+    /// [`LoadPath::interaction`](crate::statics::LoadPath::interaction).
+    pub contact: Option<ShellSelfContact>,
     /// Node in `data` of each model node; `None` if no element uses it.
     pub node_map: Vec<Option<u32>>,
     /// Element in `data` of each model element.
@@ -472,6 +620,59 @@ pub struct Preload {
     pub external_force: Vec<f64>,
     /// Dofs held in place.
     pub fixed: Vec<usize>,
+}
+
+/// A [`LoadCurve`] in terms of [`Analysis::data`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForceCurve {
+    pub amplitude: Amplitude,
+    /// `(dof, force)` for the factor 1.
+    pub forces: Vec<(usize, f64)>,
+}
+
+/// Parameters of soil that can have an initial stress.
+enum Soil {
+    Hardening(HardeningSoilParameters, f64),
+    CamClay(ModifiedCamClayParameters, f64),
+    Casm(CasmParameters, f64),
+    /// Its parameters are set already.
+    MohrCoulomb(MohrCoulombParameters),
+}
+
+impl Soil {
+    fn apply(&self, data: &mut GlobalData, elems: Range<usize>) -> Result<()> {
+        match self {
+            Self::Hardening(s, _) => s.apply(data, elems),
+            Self::CamClay(s, _) => s.apply(data, elems),
+            Self::Casm(s, _) => s.apply(data, elems),
+            Self::MohrCoulomb(_) => Ok(()),
+        }
+    }
+    fn set_initial_stress(
+        &self,
+        data: &mut GlobalData,
+        element: &Solid,
+        elems: Range<usize>,
+        stress: impl Fn([f64; 3]) -> [f64; 6],
+    ) -> Result<()> {
+        match self {
+            Self::Hardening(s, ocr) => s.set_initial_stress(data, element, elems, *ocr, stress),
+            Self::CamClay(s, ocr) => s.set_initial_stress(data, element, elems, *ocr, stress),
+            Self::Casm(s, ocr) => s.set_initial_stress(data, element, elems, *ocr, stress),
+            Self::MohrCoulomb(s) => s.set_initial_stress(data, element, elems, stress),
+        }
+    }
+    /// The material that cannot do without an initial stress, if it is such a one.
+    fn needs_stress(&self) -> Option<&'static str> {
+        match self {
+            Self::Hardening(s, ocr) if s.cohesion == 0.0 || *ocr != 1.0 => {
+                Some("hardening soil without cohesion or with OCR")
+            }
+            Self::CamClay(..) => Some("Modified Cam Clay"),
+            Self::Casm(..) => Some("CASM"),
+            _ => None,
+        }
+    }
 }
 
 fn err<T>(m: String) -> Result<T> {
@@ -576,6 +777,11 @@ fn element<B: Build>(
         (Law::Elastic { .. }, None, true) => build.finite(StVenantKirchhoff::Spatial),
         (Law::HardeningSoil { .. }, None, false) => build.small(HardeningSoil),
         (Law::HardeningSoil { .. }, None, true) => build.finite(FiniteHardeningSoil),
+        (Law::CamClay { .. }, None, false) => build.small(ModifiedCamClay),
+        (Law::Casm { .. }, None, false) => build.small(Casm),
+        (Law::CamClay { .. } | Law::Casm { .. }, None, true) => {
+            err("Modified Cam Clay and CASM are for small strain, without NLGEOM".into())
+        }
         (Law::NeoHooke { .. }, None, _) => build.finite(NeoHookean::Spatial),
     }
 }
@@ -634,14 +840,16 @@ impl Model {
     /// Whether `K` is unsymmetric, so that conjugate gradients cannot be used. See
     /// [`solve_ilu_gmres`](crate::statics::solve_ilu_gmres).
     pub fn is_unsymmetric(&self) -> bool {
-        (self.sections.iter())
-            .filter_map(|s| self.materials.get(&s.material))
-            .any(|m| {
-                m.voids.is_some()
-                    || m.user.as_ref().is_some_and(|u| u.unsymmetric)
-                    || matches!(m.law, Some(Law::HardeningSoil { .. }))
-                    || matches!(m.plasticity, Some(Plasticity::MohrCoulomb(_)))
-            })
+        // with water it is symmetric for some materials, but always indefinite
+        self.pore_pressure
+            || (self.sections.iter())
+                .filter_map(|s| self.materials.get(&s.material))
+                .any(|m| {
+                    m.voids.is_some()
+                        || m.user.as_ref().is_some_and(|u| u.unsymmetric)
+                        || m.law.is_some_and(|l| l.is_soil())
+                        || matches!(m.plasticity, Some(Plasticity::MohrCoulomb(_)))
+                })
     }
 
     /// Create the global data, plugins and boundary conditions.
@@ -676,8 +884,10 @@ impl Model {
             return err("axisymmetric and plane elements cannot be used in the same model".into());
         }
         let shells = self.elem_types.first().is_some_and(|t| t.is_shell());
-        let ndof = self.elem_types.first().map_or(3, |t| t.dofs_per_node());
-        if (self.elem_types.iter()).any(|t| t.is_shell() != shells || t.dofs_per_node() != ndof) {
+        let first = self.elem_types.first().map_or(3, |t| t.dofs_per_node());
+        // the pressure of the water is the last one
+        let ndof = first + usize::from(self.pore_pressure);
+        if (self.elem_types.iter()).any(|t| t.is_shell() != shells || t.dofs_per_node() != first) {
             return err(
                 "shells cannot be used in the same model with solids, nor shells with \
                  rotations together with NURBS shells"
@@ -688,14 +898,24 @@ impl Model {
             return err("shells need 2 to 20 points through the thickness".into());
         }
         if let Some(step) = &self.step
-            && step.procedure == StepProcedure::Static
+            && !matches!(
+                step.procedure,
+                StepProcedure::DynamicImplicit | StepProcedure::DynamicExplicit
+            )
             && step.load_history == Some(LoadHistory::Step)
         {
             return err("AMPLITUDE=STEP is only for *DYNAMIC".into());
         }
+        self.check_procedure()?;
         if !self.constraint_amplitudes.is_empty() {
-            if self.step.as_ref().map(|s| s.procedure) != Some(StepProcedure::Static) {
-                return err("*BOUNDARY with AMPLITUDE is only supported in a *STATIC step".into());
+            let procedure = self.step.as_ref().map(|s| s.procedure);
+            if !matches!(
+                procedure,
+                Some(StepProcedure::Static | StepProcedure::Consolidation)
+            ) {
+                return err(
+                    "*BOUNDARY with AMPLITUDE is only supported in a *STATIC or *SOILS step".into(),
+                );
             }
             if !self.ties.is_empty() {
                 return err("*BOUNDARY with AMPLITUDE cannot be combined with *EQUATION".into());
@@ -703,7 +923,10 @@ impl Model {
         }
         let mut warnings = self.warnings.clone();
         if let Some(step) = &self.step
-            && step.procedure != StepProcedure::Static
+            && matches!(
+                step.procedure,
+                StepProcedure::DynamicImplicit | StepProcedure::DynamicExplicit
+            )
         {
             if shells {
                 return err("*DYNAMIC is not supported for shells".into());
@@ -793,6 +1016,7 @@ impl Model {
         let mut soils = Vec::new(); // elements, their formulation and parameters
         let users = self.user_materials(nlgeom, shells)?;
         let mut user_blocks = Vec::new(); // elements, their formulation and law
+        let mut wet = Vec::new(); // elements and their water
         let mut nurbs = Vec::new(); // elements with their Kirchhoff-Love formulation
         let points = (self.sections.iter())
             .filter_map(|s| match &self.materials.get(&s.material)?.plasticity {
@@ -822,6 +1046,9 @@ impl Model {
                     (young, poisson)
                 }
                 Law::HardeningSoil { soil, .. } => (soil.eur, soil.poisson_ur),
+                // the stiffness depends on the pressure
+                Law::CamClay { clay, .. } => (0.0, clay.poisson),
+                Law::Casm { soil, .. } => (0.0, soil.poisson),
             };
             if matches!(law, Law::NeoHooke { .. }) && !nlgeom {
                 return err(format!(
@@ -857,9 +1084,9 @@ impl Model {
                     types.push(ty);
                 }
             }
-            if shells && matches!(law, Law::HardeningSoil { .. }) {
+            if shells && law.is_soil() {
                 return err(format!(
-                    "material '{name}': hardening soil is not supported for shells"
+                    "material '{name}': this soil is not supported for shells"
                 ));
             }
             if shells && (s.thickness.is_nan() || s.thickness <= 0.0) {
@@ -915,23 +1142,27 @@ impl Model {
                          incompatible modes fails beyond a few percent of strain"
                     ));
                 }
-                if let (
-                    Law::HardeningSoil { ocr, .. },
-                    ElementType::Solid {
-                        shape,
-                        integration,
-                        state,
-                    },
-                ) = (law, ty)
+                if let ElementType::Solid {
+                    shape,
+                    integration,
+                    state,
+                } = ty
+                    && law.is_soil()
                 {
                     if integration == Integration::Incompatible || state == StressState::PlaneStress
                     {
                         return err(format!(
-                            "material '{name}': hardening soil is not supported in plane stress or \
-                             with incompatible modes"
+                            "material '{name}': {} is not supported in plane stress or \
+                             with incompatible modes",
+                            match law {
+                                Law::CamClay { .. } => "Modified Cam Clay",
+                                Law::Casm { .. } => "CASM",
+                                _ => "hardening soil",
+                            }
                         ));
                     }
-                    if (shape, integration) == (Shape::H20, Integration::Reduced) && ocr == 1.0 {
+                    let normally = matches!(law, Law::HardeningSoil { ocr, .. } if ocr == 1.0);
+                    if (shape, integration) == (Shape::H20, Integration::Reduced) && normally {
                         warnings.push(format!(
                             "material '{name}': C3D20R has modes without strain that normally \
                              consolidated hardening soil (OCR = 1) does not hold. If the linear \
@@ -969,6 +1200,11 @@ impl Model {
                         solid = Some(e.clone());
                         let mut kernels = add_element(&mut plugins, SolidPlugin::from(e))?;
                         kernels.push("von_mises".into());
+                        if self.pore_pressure {
+                            let pores = self.pore_water(shape, ty)?;
+                            kernels.push(pores.name().to_string());
+                            add_element(&mut plugins, PoreWaterPlugin::from(pores))?;
+                        }
                         kernels
                     }
                     (ElementType::KirchhoffLove { degree }, _) => {
@@ -991,9 +1227,24 @@ impl Model {
                     user_blocks.push((elems.clone(), solid, umat));
                 }
                 porous.extend(mat.voids.map(|v| (elems.clone(), v)));
-                if let Law::HardeningSoil { soil, ocr } = law {
-                    let solid = solid.expect("not supported for shells");
-                    soils.push((elems.clone(), solid, soil, ocr, name));
+                if self.pore_pressure {
+                    let Some(water) = &mat.water else {
+                        return err(format!(
+                            "material '{name}' has no *PERMEABILITY, which elements with pore \
+                             pressure need"
+                        ));
+                    };
+                    wet.push((elems.clone(), self.water_parameters(water)?));
+                }
+                let soil = match (law, plasticity) {
+                    (Law::HardeningSoil { soil, ocr }, _) => Some(Soil::Hardening(soil, ocr)),
+                    (Law::CamClay { clay, ocr }, _) => Some(Soil::CamClay(clay, ocr)),
+                    (Law::Casm { soil, ocr }, _) => Some(Soil::Casm(soil, ocr)),
+                    (_, Some(Plasticity::MohrCoulomb(p))) => Some(Soil::MohrCoulomb(*p)),
+                    _ => None,
+                };
+                if let (Some(soil), Some(solid)) = (soil, solid) {
+                    soils.push((elems.clone(), solid, soil, name));
                 }
                 plastic.extend(plasticity.map(|p| (elems, p)));
             }
@@ -1017,6 +1268,9 @@ impl Model {
 
         let surfaces = self.set_up_shells(&mut data, &nurbs, &node_map, &elem_map)?;
 
+        for (elems, water) in wet {
+            water.apply(&mut data, elems)?;
+        }
         for (elems, voids) in porous {
             voids.apply(&mut data, elems)?;
         }
@@ -1042,21 +1296,22 @@ impl Model {
             let to_data = s.elements.iter().map(|&e| elem_map[e as usize] as usize);
             initial.extend(to_data.map(|e| (e, s.stress)));
         }
-        for (elems, element, soil, ocr, name) in soils {
+        for (elems, element, soil, name) in soils {
             let in_material = |e: Error| Error::Mesh(format!("material '{name}': {e}"));
             soil.apply(&mut data, elems.clone()).map_err(in_material)?;
             for e in elems {
                 match initial.remove(&e) {
                     Some(s) => soil
-                        .set_initial_stress(&mut data, &element, e..e + 1, ocr, |x| s.at(x, dim))
+                        .set_initial_stress(&mut data, &element, e..e + 1, |x| s.at(x, dim))
                         .map_err(in_material)?,
-                    None if soil.cohesion == 0.0 || ocr != 1.0 => {
-                        return err(format!(
-                            "material '{name}': hardening soil without cohesion or with OCR needs \
-                             an initial stress (*INITIAL CONDITIONS, TYPE=STRESS)"
-                        ));
+                    None => {
+                        if let Some(what) = soil.needs_stress() {
+                            return err(format!(
+                                "material '{name}': {what} needs an initial stress \
+                                 (*INITIAL CONDITIONS, TYPE=STRESS)"
+                            ));
+                        }
                     }
-                    None => {}
                 }
             }
         }
@@ -1064,8 +1319,8 @@ impl Model {
         if let Some((&e, _)) = initial.first_key_value() {
             let label = elem_map.iter().position(|&m| m as usize == e);
             return err(format!(
-                "element {} has an initial stress, which only hardening soil and user materials \
-                 support",
+                "element {} has an initial stress, which only soils and user materials support: \
+                 hardening soil, Modified Cam Clay, CASM, Mohr-Coulomb and *USER MATERIAL",
                 self.elem_labels[label.expect("every element is mapped")]
             ));
         }
@@ -1132,7 +1387,7 @@ impl Model {
         let forces = |point_loads: &[(u32, usize, f64)], gravity: &[Gravity]| {
             let mut force = vec![0.0; num_dofs];
             for &(n, c, f) in point_loads {
-                if c >= ndof {
+                if c >= first {
                     return err(format!(
                         "node {} carries a load {}",
                         self.node_labels[n as usize],
@@ -1190,10 +1445,13 @@ impl Model {
         let geostatic = match &self.geostatic {
             None => None,
             Some(g) => {
-                let fixed: BTreeSet<usize> = (g.fixed.iter())
+                let mut fixed: BTreeSet<usize> = (g.fixed.iter())
                     .filter(|&&(_, c)| c < ndof)
                     .filter_map(|&(n, c)| Some(data.dof(node_map[n as usize]? as usize, c)))
                     .collect();
+                if self.pore_pressure {
+                    fixed.extend(idle_dofs(&data).iter().map(|d| d.0));
+                }
                 Some(Preload {
                     external_force: forces(&g.point_loads, &g.gravity)?,
                     fixed: fixed.into_iter().collect(),
@@ -1215,6 +1473,13 @@ impl Model {
                 _ => "a rotation is prescribed, but the elements have none".to_string(),
             });
         }
+        if self.pore_pressure {
+            let idle = idle_dofs(&data);
+            let without: BTreeSet<usize> = idle.iter().map(|d| d.0).collect();
+            // they have no pressure
+            prescribed.retain(|p| !without.contains(&p.0));
+            prescribed.extend(idle);
+        }
         let ties = self.resolve_ties(&data, &node_map, &mut prescribed)?;
         let period = self.step.as_ref().map_or(1.0, |s| s.increments.period);
         let mut amplitudes = BTreeMap::new();
@@ -1231,6 +1496,18 @@ impl Model {
                 *v *= amplitude.at(period);
             }
         }
+        let mut load_curves = Vec::new();
+        for curve in self.step.iter().flat_map(|s| &s.load_curves) {
+            let force = forces(&curve.loads, &[])?;
+            let loaded: BTreeSet<usize> = (curve.loads.iter())
+                .filter_map(|&(n, c, _)| Some(data.dof(node_map[n as usize]? as usize, c)))
+                .collect();
+            load_curves.push(ForceCurve {
+                amplitude: self.amplitudes[&curve.amplitude].clone(),
+                forces: loaded.into_iter().map(|d| (d, force[d])).collect(),
+            });
+        }
+        let contact = self.shell_contact(&surfaces)?;
         Ok(Analysis {
             data,
             plugins,
@@ -1239,6 +1516,8 @@ impl Model {
             ties,
             surfaces,
             geostatic,
+            load_curves,
+            contact,
             node_map,
             elem_map,
             mass,
@@ -1315,6 +1594,128 @@ impl Model {
             }
         }
         Ok(())
+    }
+
+    /// Whether the step and what the model has go together.
+    fn check_procedure(&self) -> Result<()> {
+        let procedure = self.step.as_ref().map(|s| s.procedure);
+        let dynamic = matches!(
+            procedure,
+            Some(StepProcedure::DynamicImplicit | StepProcedure::DynamicExplicit)
+        );
+        if self.pore_pressure {
+            if dynamic || procedure == Some(StepProcedure::Riks) {
+                return err("elements with pore pressure need *STATIC or *SOILS".into());
+            }
+            if self.step.as_ref().is_some_and(|s| s.nlgeom) {
+                return err("elements with pore pressure are for small strain, not NLGEOM".into());
+            }
+        } else if procedure == Some(StepProcedure::Consolidation) {
+            return err("*SOILS needs elements with pore pressure, such as CPE8P".into());
+        }
+        if let Some(step) = &self.step {
+            let timed = !step.load_curves.is_empty() || !step.time_points.is_empty();
+            if timed && (dynamic || step.procedure == StepProcedure::Riks) {
+                return err("*AMPLITUDE and *TIME POINTS need *STATIC or *SOILS".into());
+            }
+            if step.fixed_increments && !step.time_points.is_empty() {
+                return err("*STATIC, DIRECT does not work with *TIME POINTS".into());
+            }
+            let increasing = |v: &[f64]| v.windows(2).all(|w| w[0] < w[1]);
+            for curve in &step.load_curves {
+                let times: Vec<f64> = match self.amplitudes.get(&curve.amplitude) {
+                    Some(Amplitude::Tabular(points)) => points.iter().map(|p| p.0).collect(),
+                    Some(Amplitude::Periodic { .. }) => continue,
+                    None => {
+                        return err(format!("amplitude '{}' is not defined", curve.amplitude));
+                    }
+                };
+                if times.is_empty() || !increasing(&times) {
+                    return err(format!(
+                        "amplitude '{}': times must increase",
+                        curve.amplitude
+                    ));
+                }
+            }
+            if !increasing(&step.time_points) {
+                return err("time points must increase".into());
+            }
+        }
+        if procedure == Some(StepProcedure::Riks) {
+            if self.geostatic.is_some() {
+                return err("*STATIC, RIKS is not supported after *GEOSTATIC".into());
+            }
+            let rate = |m: &Material| matches!(m.plasticity, Some(Plasticity::JohnsonCook(_)));
+            if self.is_unsymmetric() || self.materials.values().any(rate) {
+                return err(
+                    "*STATIC, RIKS is not supported for soils, porous metals and Johnson-Cook \
+                     plasticity"
+                        .into(),
+                );
+            }
+        } else if self.contact.is_some() {
+            return err("contact of shells needs *STATIC, RIKS".into());
+        }
+        Ok(())
+    }
+
+    fn pore_water(&self, shape: Shape, ty: ElementType) -> Result<PoreWater> {
+        let plane_stress = matches!(
+            ty,
+            ElementType::Solid {
+                state: StressState::PlaneStress,
+                ..
+            }
+        );
+        if plane_stress {
+            return err("elements with pore pressure do not exist in plane stress".into());
+        }
+        let pores = PoreWater::new(shape)?;
+        match ty.is_axisymmetric() {
+            true => pores.axisymmetric(),
+            false => Ok(pores),
+        }
+    }
+
+    fn water_parameters(&self, water: &Water) -> Result<PoreWaterParameters> {
+        let p = PoreWaterParameters::new(water.permeability, water.unit_weight);
+        match (water.bulk_modulus.is_infinite(), self.void_ratio) {
+            (true, _) => Ok(p),
+            (false, Some(e)) => p.compressible(water.bulk_modulus, e / (1.0 + e)),
+            (false, None) => err(
+                "compressible water needs the void ratio (*INITIAL CONDITIONS, TYPE=RATIO)".into(),
+            ),
+        }
+    }
+
+    fn shell_contact(&self, surfaces: &[NurbsPart]) -> Result<Option<ShellSelfContact>> {
+        let Some(c) = &self.contact else {
+            return Ok(None);
+        };
+        let ([surface], [section]) = (surfaces, &self.sections[..]) else {
+            return err("contact of a shell needs one NURBS surface with one section".into());
+        };
+        // `ShellSelfContact` takes the control points as the first nodes
+        if !surface
+            .nodes
+            .iter()
+            .copied()
+            .eq(0..surface.nodes.len() as u32)
+        {
+            return err(
+                "contact of a shell needs the control points of its surface in the order of the \
+                 nodes"
+                    .into(),
+            );
+        }
+        let mut contact = ShellSelfContact::new(&surface.mesh, section.thickness, c.stiffness)?;
+        for &((n, axis), positive) in &c.plates {
+            contact = contact.plate(3 * n as usize + axis, positive);
+        }
+        for axis in (0..3).filter(|&a| c.mirrored[a]) {
+            contact = contact.mirrored(axis);
+        }
+        Ok(Some(contact))
     }
 
     /// Normals of Reissner-Mindlin shells, and shape functions of Kirchhoff-Love shells.

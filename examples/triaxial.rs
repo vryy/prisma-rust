@@ -194,6 +194,7 @@
 //! | `--void-ratio <e0>` | at the start; with Mohr-Coulomb and hardening soil it only turns the settlement into a void ratio and gives the porosity | 1 |
 //! | `--shape <name>` | `q8`, `q9`, `t6`; append `r` for reduced integration (not `t6`) | `q8r`, Mohr-Coulomb and hardening soil `q8` |
 //! | `--out <folder>` | for all results | `output/triaxial` |
+//! | `--e <file>` | only export the test as an input file for `prisma --i <file>`, see below | |
 //! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
 //! | **water** | | |
 //! | `--permeability <m/s>` | hydraulic conductivity; clay below about 1e-9 | time plays no part |
@@ -239,6 +240,14 @@
 //! `K` is unsymmetric, and at failure almost singular, so the linear systems are solved with GMRES and a
 //! complete LU on the CPU.
 //!
+//! # Input files
+//!
+//! `--e soil.inp` writes the test as an input file instead of running it, with its increments. As a file holds
+//! one test, both tests become `soil_triaxial.inp` and `soil_oedometer.inp`; with `--triaxial`, `--oedometer`
+//! or `--path` there is one file with the given name. The program stops with an error where the soil has
+//! no solution, for example at the end of a path beyond the strength. Segments of a path with `strain` cannot be
+//! exported, because their side pressure is a result.
+//!
 //! # Results
 //!
 //! In `output/triaxial/triaxial` and `output/triaxial/oedometer`: `triaxial.csv` and
@@ -266,6 +275,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/mesh_args.rs"]
@@ -280,12 +291,17 @@ mod stress_path;
 use amg_pcg::Solver;
 use prisma::elements::pore_water::{begin_step, idle_dofs, pressure_dof};
 use prisma::elements::{
-    PoreWater, PoreWaterParameters, PoreWaterPlugin, Shape, Solid, SolidPlugin,
+    Integration, PoreWater, PoreWaterParameters, PoreWaterPlugin, Shape, Solid, SolidPlugin,
+    StressState,
 };
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{
     Casm, CasmFlow, CasmParameters, HardeningSoil, HardeningSoilParameters, ModifiedCamClay,
     ModifiedCamClayParameters, MohrCoulomb, MohrCoulombParameters,
+};
+use prisma::model::{
+    Amplitude, ElementType, Geostatic, Increments, InitialStress, LoadCurve, Material, Plasticity,
+    Step, StepProcedure, StressField,
 };
 use prisma::newton::{Criterion, NewtonStats};
 use prisma::statics::{Statics, StaticsOptions};
@@ -303,6 +319,8 @@ const DISC: [f64; 2] = [0.025, 0.020];
 /// Weight of water, kN/m3, and seconds in a day.
 const WATER: f64 = 9.81;
 const DAY: f64 = 86400.0;
+/// m/s, where no time passes, so that it makes no difference.
+const ANY_PERMEABILITY: f64 = 1e-9;
 /// An increment is halved at most this often.
 const MAX_CUTS: usize = 8;
 
@@ -343,7 +361,8 @@ impl Kind {
 }
 
 /// Options with a value for all materials.
-const VALUES: [&str; 14] = [
+const VALUES: [&str; 15] = [
+    "--e",
     "--path",
     "--permeability",
     "--duration",
@@ -539,7 +558,7 @@ impl Water {
     }
     fn apply(&self, data: &mut GlobalData, elems: Range<usize>) -> Result<()> {
         // without a permeability no time passes, and any value does
-        PoreWaterParameters::new(self.permeability.unwrap_or(1e-9), WATER)
+        PoreWaterParameters::new(self.permeability.unwrap_or(ANY_PERMEABILITY), WATER)
             .compressible(self.bulk_modulus, self.porosity)?
             .apply(data, elems)
     }
@@ -733,6 +752,34 @@ impl Soil {
                 soil.apply(data, elems.clone())?;
                 soil.set_initial_stress(data, element, elems, ocr, |_| stress)
             }
+        }
+    }
+    /// The same for an input file.
+    fn material(&self, water: &Water, ocr: f64) -> Material {
+        use prisma::model::Law;
+        let elastic = |young: f64, poisson: f64| Law::Elastic { young, poisson };
+        let (law, plasticity) = match *self {
+            Self::CamClay(clay) => (Law::CamClay { clay, ocr }, None),
+            Self::Casm(soil) => (Law::Casm { soil, ocr }, None),
+            Self::HardeningSoil(soil) => (Law::HardeningSoil { soil, ocr }, None),
+            Self::MohrCoulomb {
+                strength,
+                young,
+                poisson,
+            } => (
+                elastic(young, poisson),
+                Some(Plasticity::MohrCoulomb(strength)),
+            ),
+        };
+        Material {
+            law: Some(law),
+            plasticity,
+            water: Some(prisma::model::Water {
+                permeability: water.permeability.unwrap_or(ANY_PERMEABILITY),
+                unit_weight: WATER,
+                bulk_modulus: water.bulk_modulus,
+            }),
+            ..Default::default()
         }
     }
     /// Element fields of the history to write.
@@ -1352,6 +1399,26 @@ struct Sample<'a> {
     initial: Vec<f64>,
     /// Load parameter of the last accepted increment.
     reached: f64,
+    /// For an input file.
+    element: ElementType,
+    material: Material,
+    stress: [f64; 6],
+    /// The first entries of `fixed` belong to nodes without a pressure.
+    idle: usize,
+}
+
+/// The step of a test in an input file.
+struct Test {
+    name: &'static str,
+    /// Seconds, or any unit if time plays no part.
+    period: f64,
+    /// Ends of the increments.
+    times: Vec<f64>,
+    /// Displacement of the top at the end, if it is moved.
+    top: Option<f64>,
+    /// Pressure over the initial one, on the side and the top, at some times. Without it the
+    /// pressure on the side stays.
+    pressure: [Option<Vec<(f64, f64)>>; 2],
 }
 
 /// A side pressure that depends on the axial one, which follows from a prescribed strain: the total
@@ -1401,6 +1468,7 @@ impl<'a> Sample<'a> {
 
         // pressure: none at nodes between the corners, and zero where water leaves
         let mut fixed = idle_dofs(&data);
+        let without = fixed.len();
         let mut idle = vec![false; data.num_nodes()];
         (fixed.iter()).for_each(|&(d, _)| idle[d / data.ndof_per_node] = true);
         let mut top = Vec::new();
@@ -1479,8 +1547,105 @@ impl<'a> Sample<'a> {
             top,
             initial,
             reached: 0.0,
+            element: ElementType::solid(shape)
+                .with_integration(match kernel.starts_with(&format!("{}r_", shape.name())) {
+                    true => Integration::Reduced,
+                    false => Integration::Full,
+                })
+                .with_stress_state(StressState::Axisymmetric),
+            material: soil.material(water, ocr),
+            stress,
+            idle: without,
             data,
         })
+    }
+
+    /// The test as a model for an input file (`--e`).
+    fn model(&self, test: Test, water: &Water) -> Model {
+        let ndof = self.data.ndof_per_node;
+        let node = |d: usize| ((d / ndof) as u32, d % ndof);
+        let material = ("SOIL", self.material.clone());
+        let (x, conn) = (&self.data.coords().data, &self.data.connectivity);
+        let mut m = export::model(self.element, x, conn, "SOIL", material, 1.0);
+        m.pore_pressure = true;
+        if water.bulk_modulus.is_finite() {
+            m.void_ratio = Some(water.porosity / (1.0 - water.porosity));
+            let all = (0..self.data.num_nodes() as u32).collect();
+            m.node_sets.insert("ALL".into(), all);
+        }
+        for (c, set) in ["FIX1", "FIX2", "DRAINED"].into_iter().enumerate() {
+            let nodes = self.fixed[self.idle..].iter().map(|b| node(b.0));
+            let nodes: Vec<u32> = nodes.filter(|n| n.1 == c).map(|n| n.0).collect();
+            if !nodes.is_empty() {
+                export::prescribe(&mut m, set, nodes, c, 0.0);
+            }
+        }
+        m.initial_stress = vec![InitialStress {
+            elements: (0..self.data.num_elements() as u32).collect(),
+            stress: StressField::Uniform(self.stress),
+        }];
+
+        // the pressure around the sample, on what can move
+        let mut free = vec![true; self.data.num_dofs()];
+        self.fixed.iter().for_each(|b| free[b.0] = false);
+        let largest = self.initial.iter().fold(0.0f64, |m, f| m.max(f.abs()));
+        let loads: Vec<(u32, usize, f64)> = (self.initial.iter().enumerate())
+            .filter(|&(d, f)| free[d] && f.abs() > 1e-10 * largest)
+            .map(|(d, &f)| (node(d).0, node(d).1, f))
+            .filter(|l| l.1 < 2)
+            .collect();
+        let on = |c: usize| -> Vec<_> { loads.iter().copied().filter(|l| l.1 == c).collect() };
+        m.geostatic = Some(Geostatic {
+            point_loads: loads.clone(),
+            gravity: Vec::new(),
+            fixed: m.constraints.iter().map(|c| (c.0, c.1)).collect(),
+        });
+        let point_loads = match test.pressure[0] {
+            None => on(0),
+            Some(_) => Vec::new(),
+        };
+        let curve = |(c, points): (usize, Option<Vec<(f64, f64)>>)| {
+            let (points, loads) = (points?, on(c));
+            if loads.is_empty() {
+                return None;
+            }
+            let amplitude = ["SIDE", "TOP"][c].to_string();
+            (m.amplitudes).insert(amplitude.clone(), Amplitude::Tabular(points));
+            Some(LoadCurve { amplitude, loads })
+        };
+        let load_curves = (test.pressure.into_iter().enumerate())
+            .filter_map(curve)
+            .collect();
+        if let Some(way) = test.top {
+            let top = self.top.iter().map(|&d| node(d).0).collect();
+            export::prescribe(&mut m, "TOP", top, 1, way);
+        }
+        let sizes = test.times.windows(2).map(|t| t[1] - t[0]);
+        let longest = sizes.fold(test.times[0], f64::max).min(test.period);
+        m.title = format!(
+            "Laboratory test on soil: {} (m, kN, s, kPa), axisymmetric\n\
+             Written by the example triaxial with --e",
+            test.name
+        );
+        m.step = Some(Step {
+            name: "TEST".into(),
+            // without a permeability no time passes for the water
+            procedure: match water.permeability {
+                Some(_) => StepProcedure::Consolidation,
+                None => StepProcedure::Static,
+            },
+            increments: Increments {
+                initial: longest,
+                period: test.period,
+                min: 1e-3 * longest.min(test.times[0]),
+                max: longest,
+            },
+            point_loads,
+            load_curves,
+            time_points: test.times,
+            ..Default::default()
+        });
+        m
     }
 
     /// Go from the load parameter `from` to `to` in `time` seconds. `load` sets the forces and returns the prescribed
@@ -1721,7 +1886,8 @@ fn cell(x: f64) -> String {
 
 // ----------------------------------------------------------------------- tests ---
 
-fn triaxial(gpu: Gpu, n: usize, soil: &Soil, water: &Water) -> Result<()> {
+/// Runs the test, or writes it to the file `export`.
+fn triaxial(gpu: Gpu, n: usize, soil: &Soil, water: &Water, export: Option<&str>) -> Result<()> {
     let p0 = option("--cell-pressure", 100.0)?;
     let ocr = soil.ocr([p0, 0.0])?;
     let end = option("--strain", 20.0)? / 100.0;
@@ -1756,6 +1922,23 @@ fn triaxial(gpu: Gpu, n: usize, soil: &Soil, water: &Water) -> Result<()> {
     let mut load = s.initial.clone();
     (s.fixed.iter().map(|b| b.0).chain(s.top.iter().copied())).for_each(|d| load[d] = 0.0);
     s.data.field_mut(names::EXTERNAL_FORCE)?.data = load;
+    // the stiffness falls quickly at first
+    let strain = |i: usize| end * (i as f64 / steps as f64).powi(2);
+    if let Some(file) = export {
+        let period = if days > 0.0 { days * DAY } else { 1.0 };
+        let test = Test {
+            name: if drained {
+                "drained triaxial test"
+            } else {
+                "undrained triaxial test"
+            },
+            period,
+            times: (1..=steps).map(|i| strain(i) / end * period).collect(),
+            top: Some(-end * CYLINDER[1]),
+            pressure: [None, None],
+        };
+        return export::write(&s.model(test, water), file);
+    }
     match soil {
         Soil::MohrCoulomb { .. } => println!("start     : cell pressure {p0} kPa"),
         _ => println!("start     : cell pressure {p0} kPa, OCR {ocr}"),
@@ -1795,8 +1978,6 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
     );
     let clock = Instant::now();
     let (mut worst, mut peak, mut last) = ([0.0f64; 4], 0.0f64, 0.0);
-    // the stiffness falls quickly at first
-    let strain = |i: usize| end * (i as f64 / steps as f64).powi(2);
     for i in 1..=steps {
         // at a constant rate
         let time = (strain(i) - strain(i - 1)) / end * days * DAY;
@@ -1900,6 +2081,42 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
     )
 }
 
+/// The path as a test for an input file.
+fn path_test(path: &StressPath, water: &Water) -> Result<Test> {
+    let first = side_axial(path.start);
+    let mut now = 0.0;
+    let (mut times, mut pressure) = (Vec::new(), [vec![(0.0, 1.0)], vec![(0.0, 1.0)]]);
+    for (k, segment) in path.segments.iter().enumerate() {
+        let Drive::Stress { p, q } = segment.drive else {
+            return Err(Error::Input(format!(
+                "--e: segment {} of the path is driven by the strain. Its side pressure is a \
+                 result, which an input file cannot give",
+                k + 1
+            )));
+        };
+        // without a permeability any time will do
+        let time = match water.permeability {
+            Some(_) => segment.days * DAY,
+            None => 1.0,
+        };
+        let steps = segment.steps;
+        times.extend((1..=steps).map(|i| now + time * i as f64 / steps as f64));
+        now += time;
+        let at = side_axial([p, q]);
+        for c in 0..2 {
+            pressure[c].push((now, at[c] / first[c]));
+        }
+    }
+    let [side, top] = pressure;
+    Ok(Test {
+        name: "along a path of the stress",
+        period: now,
+        times,
+        top: None,
+        pressure: [Some(side), Some(top)],
+    })
+}
+
 /// The triaxial test along a path from a file.
 fn along_path(
     gpu: Gpu,
@@ -1907,6 +2124,7 @@ fn along_path(
     soil: &Soil,
     water: &Water,
     (file, path): (&str, &StressPath),
+    export: Option<&str>,
 ) -> Result<()> {
     let ocr = soil.ocr(path.start)?;
     let drained = flag("--drained");
@@ -1930,6 +2148,9 @@ fn along_path(
         (first, ocr),
     )?;
     s.press([Some(first[0]), Some(first[1])], first)?;
+    if let Some(export) = export {
+        return export::write(&s.model(path_test(path, water)?, water), export);
+    }
     let [p0, q0] = path.start;
     match soil {
         Soil::MohrCoulomb { .. } => println!("start     : p = {p0} kPa, q = {q0} kPa"),
@@ -2136,7 +2357,14 @@ fn pressures() -> Result<Vec<f64>> {
     })
 }
 
-fn oedometer(gpu: Gpu, n: usize, soil: &Soil, water: &Water, pressures: &[f64]) -> Result<()> {
+fn oedometer(
+    gpu: Gpu,
+    n: usize,
+    soil: &Soil,
+    water: &Water,
+    pressures: &[f64],
+    export: Option<&str>,
+) -> Result<()> {
     let steps = count("--stage-steps", 10)?;
     let first = pressures[0];
     let mut exact = soil.oedometer(first);
@@ -2161,6 +2389,24 @@ fn oedometer(gpu: Gpu, n: usize, soil: &Soil, water: &Water, pressures: &[f64]) 
         held,
         ([k0 * first, first], 1.0),
     )?;
+    if let Some(file) = export {
+        let time = if days > 0.0 { days * DAY } else { 1.0 } / steps as f64;
+        let mut top = vec![(0.0, 1.0)];
+        for stage in pressures.windows(2) {
+            for i in 1..=steps {
+                let s = stage[0] * (stage[1] / stage[0]).powf(i as f64 / steps as f64);
+                top.push((top.len() as f64 * time, s / first));
+            }
+        }
+        let test = Test {
+            name: "oedometer test",
+            period: top.last().expect("not empty").0,
+            times: top[1..].iter().map(|t| t.0).collect(),
+            top: None,
+            pressure: [None, Some(top)],
+        };
+        return export::write(&s.model(test, water), file);
+    }
     println!("pressures : {pressures:?} kPa, {steps} increments from each to the next");
     water.print(drainage, days, "from each pressure to the next");
     println!("K0        : {k0:.4} at the start, from the law");
@@ -2338,20 +2584,38 @@ fn main() -> Result<()> {
             return Err(Error::Input(format!("{o} does not work with --path")));
         }
     }
-    let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
+    let export = export::file()?;
+    let (ctx, precision) =
+        precision::device(flag("--cpu") || export.is_some(), precision::Default::F64)?;
     let gpu = ctx.as_ref().map(|c| (c, precision));
-    host::print(10);
-    if let (Some(file), Some(path)) = (&file, &path) {
-        return along_path(gpu, n, &soil, &water, (file, path));
+    if export.is_none() {
+        host::print(10);
     }
+    if let (Some(file), Some(path)) = (&file, &path) {
+        let export = export.as_deref();
+        return along_path(gpu, n, &soil, &water, (file, path), export);
+    }
+    // a file holds one test
+    let name = |test: &str| {
+        let file = std::path::Path::new(export.as_ref()?);
+        if !both {
+            return Some(file.display().to_string());
+        }
+        let stem = file.file_stem()?.to_string_lossy();
+        let end = (file.extension()).map_or("inp".into(), |e| e.to_string_lossy());
+        let file = file.with_file_name(format!("{stem}_{test}.{end}"));
+        Some(file.display().to_string())
+    };
     if both || flag("--triaxial") {
-        triaxial(gpu, n, &soil, &water)?;
+        let export = name("triaxial");
+        triaxial(gpu, n, &soil, &water, export.as_deref())?;
     }
     if both {
         println!();
     }
     if both || flag("--oedometer") {
-        oedometer(gpu, n, &soil, &water, &pressures)?;
+        let export = name("oedometer");
+        oedometer(gpu, n, &soil, &water, &pressures, export.as_deref())?;
     }
     Ok(())
 }

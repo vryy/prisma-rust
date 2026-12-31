@@ -554,6 +554,7 @@ fn model(
             load_history: None,
             point_loads: Vec::new(),
             gravity: Vec::new(),
+            ..Default::default()
         }),
         ..m
     })

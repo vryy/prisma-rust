@@ -215,6 +215,7 @@ pub fn model(
         load_history: None,
         point_loads: point_loads.collect(),
         gravity: vec![],
+        ..Default::default()
     });
     Ok(m)
 }

@@ -56,6 +56,9 @@ fn round_trip(model: &Model) -> String {
             "{na:?}\n{nb:?}"
         );
     }
+    assert_eq!(m.pore_pressure, model.pore_pressure);
+    assert_eq!(m.void_ratio, model.void_ratio);
+    assert_eq!(m.contact, model.contact);
     assert_eq!(m.warnings, model.warnings);
     // CalculiX reads at most 20 characters
     let data = text
@@ -76,6 +79,7 @@ fn decks_are_kept() {
         "necking",
         "necking_gtn",
         "necking_johnson_cook",
+        "triaxial_cam_clay",
     ] {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/decks/");
         round_trip(&read(format!("{dir}{deck}.inp")).unwrap());
@@ -234,4 +238,232 @@ fn soil_with_a_geostatic_step() {
             round_trip(&parse(&deck).unwrap());
         }
     }
+}
+
+/// Water in the pores, soils, curves of the loads and the ends of the increments.
+#[test]
+fn soil_with_water() {
+    let head = "*NODE\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n5, 0.5, 0.\n6, 1., 0.5\n\
+                7, 0.5, 1.\n8, 0., 0.5\n*NSET, NSET=ALL, GENERATE\n1, 8\n\
+                *ELEMENT, TYPE=CAX8RP, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n\
+                *SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n";
+    let rest = "*PERMEABILITY, SPECIFIC=9.81\n1e-9,\n*POROUS BULK MODULI\n, 2e6\n\
+                *INITIAL CONDITIONS, TYPE=RATIO\nALL, 0.8\n\
+                *INITIAL CONDITIONS, TYPE=STRESS\nE, -50., -100., -50.\n\
+                *AMPLITUDE, NAME=A\n0., 1., 5., 2., 10., 1.5\n*TIME POINTS, NAME=T\n1., 4., 10.\n\
+                *BOUNDARY\nALL, 1\n1, 2\n4, 8\n\
+                *STEP\n*GEOSTATIC\n*CLOAD\n4, 2, -1.\n3, 2, -2.\n*END STEP\n\
+                *STEP\n*SOILS, CONSOLIDATION\n6., 10.\n*CLOAD, AMPLITUDE=A\n4, 2, -1.\n\
+                *OUTPUT, FIELD, TIME POINTS=T\n*END STEP\n";
+    for soil in [
+        "*MODIFIED CAM CLAY, OCR=1.5\n1.1, 0.2, 0.04, 0.9, 0.25\n",
+        "*CASM, OCR=2.\n1.1, 0.2, 0.04, 0.9, 0.25, 3., 2.5\n",
+        "*CASM, FLOW=GENERAL\n1.1, 0.2, 0.04, 0.9, 0.25, 3., 2.5, 2.\n",
+        "*CASM, FLOW=ROWE\n1.1, 0.2, 0.04, 0.9, 0.25, 3., 2.5\n",
+        "*ELASTIC\n1e4, 0.3\n*MOHR COULOMB\n25., 5.\n*MOHR COULOMB HARDENING\n1., 0.\n",
+        "*HARDENING SOIL, OCR=1.3\n5., 25., 3., 12e3\n100.,\n",
+    ] {
+        let model = parse(&format!("{head}{soil}{rest}")).unwrap();
+        assert!(model.pore_pressure && model.void_ratio == Some(0.8));
+        let step = model.step.as_ref().unwrap();
+        assert_eq!(step.procedure, StepProcedure::Consolidation);
+        assert_eq!(step.increment_ends(), [0.1, 0.4, 1.0]);
+        // the load with an amplitude replaces that of the first step, the other one stays
+        assert_eq!(step.load_curves[0].loads, [(3, 1, -1.0)]);
+        assert_eq!(step.point_loads, [(2, 1, -2.0)]);
+        // degree of freedom 8 comes after the two displacements
+        assert!(model.constraints.contains(&(3, 2, 0.0)));
+        round_trip(&model);
+
+        let analysis = model.build().unwrap();
+        assert_eq!(analysis.data.ndof_per_node, 3);
+        // no pressure at the nodes in the middle of the edges
+        let idle = |n: usize| analysis.prescribed.contains(&(3 * n + 2, 0.0));
+        assert_eq!(
+            (0..8).filter(|&n| idle(n)).collect::<Vec<_>>(),
+            [3, 4, 5, 6, 7]
+        );
+    }
+}
+
+#[test]
+fn curves_are_linear_between_their_points() {
+    let curve = Amplitude::Tabular(vec![(1.0, 2.0), (3.0, 6.0), (4.0, 0.0)]);
+    for (t, value) in [
+        (0.0, 2.0),
+        (1.0, 2.0),
+        (2.0, 4.0),
+        (3.0, 6.0),
+        (3.5, 3.0),
+        (9.0, 0.0),
+    ] {
+        assert_eq!(curve.at(t), value, "{t}");
+    }
+}
+
+/// `*STATIC, RIKS` and contact of a shell with itself.
+#[test]
+fn path_of_a_shell_with_contact() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/decks/");
+    let deck = std::fs::read_to_string(format!("{dir}strip_kirchhoff_love.inp")).unwrap();
+    let mut model = parse(&deck).unwrap();
+    model.contact = Some(ShellContact {
+        stiffness: 100.0,
+        mirrored: [true, false, true],
+        plates: vec![((0, 2), true), ((3, 0), false)],
+    });
+    model.warnings.push(
+        "*SHELL SELF CONTACT is an extension of Prisma. Abaqus and CalculiX do not read this file"
+            .into(),
+    );
+    let step = model.step.as_mut().unwrap();
+    step.procedure = StepProcedure::Riks;
+    step.max_increments = Some(17);
+    let text = to_text(&model).unwrap();
+    for part in ["MIRROR=XZ", "INC=17", "*STATIC, RIKS"] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    let mut read = parse(&text).unwrap();
+    // the order of the warnings does not matter
+    read.warnings.sort();
+    model.warnings.sort();
+    assert_eq!(read.warnings, model.warnings);
+    (read.warnings, model.warnings) = (Vec::new(), Vec::new());
+    assert_eq!((&read.contact, &read.step), (&model.contact, &model.step));
+    assert!(read.build().unwrap().contact.is_some());
+}
+
+/// Combinations that do not work are errors that say why.
+#[test]
+fn what_does_not_go_together() {
+    let deck = |ty: &str, material: &str, step: &str| {
+        let nodes: String = (1..=8)
+            .map(|i| {
+                let x = [
+                    [0, 0],
+                    [2, 0],
+                    [2, 2],
+                    [0, 2],
+                    [1, 0],
+                    [2, 1],
+                    [1, 2],
+                    [0, 1],
+                ][i - 1];
+                format!("{i}, {}., {}.\n", x[0], x[1])
+            })
+            .collect();
+        format!(
+            "*NODE\n{nodes}*ELEMENT, TYPE={ty}, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n\
+             *SOLID SECTION, ELSET=E, MATERIAL=M\n*MATERIAL, NAME=M\n{material}\
+             *AMPLITUDE, NAME=A\n0., 0., 1., 1.\n{step}*END STEP\n"
+        )
+    };
+    let elastic = "*ELASTIC\n1., 0.3\n";
+    let wet = "*ELASTIC\n1., 0.3\n*PERMEABILITY\n1.,\n";
+    let clay = "*MODIFIED CAM CLAY\n1., 0.2, 0.04, 1.\n";
+    let riks = "*STEP\n*STATIC, RIKS\n0.1, 1., 0., 1., 1.\n";
+    for (ty, material, step, part) in [
+        ("CPE8P", elastic, "*STEP\n*STATIC\n", "PERMEABILITY"),
+        (
+            "CPE8",
+            elastic,
+            "*STEP\n*SOILS, CONSOLIDATION\n",
+            "pore pressure",
+        ),
+        ("CPE8P", wet, "*STEP\n*SOILS\n", "CONSOLIDATION"),
+        ("CPE8P", wet, "*STEP, NLGEOM\n*STATIC\n", "small strain"),
+        ("CPE8P", wet, riks, "*STATIC or *SOILS"),
+        ("CPS8P", wet, "*STEP\n*STATIC\n", "not supported"),
+        (
+            "CPE8",
+            elastic,
+            "*STEP\n*STATIC\n*BOUNDARY\n1, 8\n",
+            "pore pressure",
+        ),
+        (
+            "CPE8P",
+            wet,
+            "*STEP\n*STATIC\n*BOUNDARY\n1, 3\n",
+            "degree of freedom 8",
+        ),
+        (
+            "CPE8P",
+            wet,
+            "*STEP\n*STATIC\n*BOUNDARY\n1, 8, 8, 2.\n",
+            "zero",
+        ),
+        ("CPE8", clay, "*STEP\n*STATIC\n", "initial stress"),
+        ("CPE8", clay, "*STEP, NLGEOM\n*STATIC\n", "small strain"),
+        (
+            "CPE8",
+            elastic,
+            "*STEP\n*STATIC\n*CLOAD, AMPLITUDE=B\n1, 1, 1.\n",
+            "not defined",
+        ),
+        (
+            "CPE8",
+            elastic,
+            &format!("{riks}*CLOAD, AMPLITUDE=A\n1, 1, 1.\n"),
+            "AMPLITUDE",
+        ),
+        (
+            "CPE8",
+            elastic,
+            "*STEP\n*STATIC, DIRECT, RIKS\n0.1, 1., 0., 1., 1.\n",
+            "together",
+        ),
+        (
+            "CPE8",
+            elastic,
+            "*TIME POINTS, NAME=T\n0.3\n*STEP\n*STATIC, DIRECT\n0.5, 1.\n*OUTPUT, FIELD, TIME POINTS=T\n",
+            "DIRECT does not work",
+        ),
+        (
+            "CPE8",
+            elastic,
+            "*STEP\n*STATIC, RIKS\n0.1, 1.\n",
+            "must be 1",
+        ),
+        (
+            "CPE8",
+            elastic,
+            "*STEP\n*DYNAMIC\n*OUTPUT, FIELD, TIME POINTS=B\n",
+            "not defined",
+        ),
+    ] {
+        let text = deck(ty, material, step);
+        let e = match parse(&text) {
+            Err(e) => e,
+            Ok(m) => m
+                .build()
+                .err()
+                .unwrap_or_else(|| panic!("no error\n{text}")),
+        };
+        assert!(e.to_string().contains(part), "{part}: {e}");
+    }
+}
+
+#[test]
+fn ends_of_the_increments() {
+    let mut step = Step {
+        increments: Increments {
+            initial: 3.0,
+            period: 10.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(step.increment_ends(), [0.25, 0.5, 0.75, 1.0]);
+    step.time_points = vec![1.0, 7.0, 12.0]; // the last one is after the end
+    assert_eq!(step.increment_ends(), [0.1, 0.4, 0.7, 1.0]);
+    step.time_points.clear();
+    step.fixed_increments = true;
+    let ends = step.increment_ends();
+    let expected = [0.3, 0.6, 0.9, 1.0];
+    assert!(
+        ends.iter()
+            .zip(expected)
+            .all(|(a, b)| (a - b).abs() < 1e-12)
+            && ends.len() == 4
+    );
 }

@@ -15,8 +15,10 @@
 
 #[path = "../examples/common/amg_pcg.rs"]
 mod amg_pcg;
+mod riks;
 
 use amg_pcg::Solver;
+use prisma::elements::pore_water::{begin_step, interpolate_pressure};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{UserLibrary, umat};
 use prisma::newton::Criterion;
@@ -344,7 +346,7 @@ const POROSITY: &str = "porosity";
 const SHEAR_STRAIN: &str = "plastic_shear_strain";
 const PRECONSOLIDATION: &str = "preconsolidation_pressure";
 /// Element fields to fetch from the GPU at the end.
-const RESULTS: [&str; 9] = [
+const RESULTS: [&str; 11] = [
     "stress",
     "stress_top",
     "stress_bottom",
@@ -354,6 +356,8 @@ const RESULTS: [&str; 9] = [
     "temperature_rise",
     SHEAR_STRAIN,
     PRECONSOLIDATION,
+    "pore_pressure",
+    "water_velocity",
 ];
 
 /// Where element residuals and stiffness matrices are computed.
@@ -417,27 +421,46 @@ impl<'c> Assembler<'c> {
     }
 }
 
+/// What [`write_static_frame`] needs in every increment.
+struct Frame<'a> {
+    plugins: &'a PluginManager,
+    asm: &'a Assembler<'a>,
+    shells: bool,
+    /// With water in the pores.
+    wet: bool,
+    prescribed: &'a [(usize, f64)],
+    surfaces: &'a [NurbsPart],
+}
+
+/// Writes the results. `reactions` are computed if they are not given.
 fn write_static_frame(
     data: &mut GlobalData,
-    plugins: &PluginManager,
-    asm: &Assembler<'_>,
-    shells: bool,
-    prescribed: &[(usize, f64)],
-    surfaces: &[NurbsPart],
+    frame: &Frame,
+    reactions: Option<&[f64]>,
     series: &mut VtkSeries,
     time: f64,
 ) -> Result<()> {
+    let Frame { asm, plugins, .. } = frame;
     asm.post_process(data, plugins)?;
-    if shells {
+    if frame.shells {
         elements::shell::add_von_mises(data)?;
     }
-    let residual = asm.residual(data, plugins)?;
+    let residual = match reactions {
+        Some(r) => r.to_vec(),
+        None => asm.residual(data, plugins)?,
+    };
     let reaction = &mut data.field_mut("reaction_force")?.data;
     reaction.fill(0.0);
-    prescribed
-        .iter()
-        .for_each(|&(d, _)| reaction[d] = residual[d]);
-    series.write(data, surfaces, time)
+    (frame.prescribed.iter()).for_each(|&(d, _)| reaction[d] = residual[d]);
+    if !frame.wet {
+        return series.write(data, frame.surfaces, time);
+    }
+    // the pressure between the corners is only for the picture
+    let solution = data.field(names::DISPLACEMENT)?.data.clone();
+    interpolate_pressure(data)?;
+    let written = series.write(data, frame.surfaces, time);
+    data.field_mut(names::DISPLACEMENT)?.data = solution;
+    written
 }
 
 fn max_abs(v: &[f64]) -> f64 {
@@ -469,6 +492,8 @@ fn run(args: &Args) -> Result<()> {
         surfaces,
         geostatic,
         node_map,
+        load_curves,
+        contact,
         mass,
         warnings,
         ..
@@ -525,15 +550,16 @@ fn run(args: &Args) -> Result<()> {
         None
     };
 
-    if let Some(step) = model
-        .step
-        .as_ref()
-        .filter(|s| !matches!(s.procedure, StepProcedure::Static))
-    {
+    if let Some(step) = model.step.as_ref().filter(|s| {
+        matches!(
+            s.procedure,
+            StepProcedure::DynamicImplicit | StepProcedure::DynamicExplicit
+        )
+    }) {
         let method = match step.procedure {
             StepProcedure::DynamicExplicit => DynamicsMethod::Explicit,
             StepProcedure::DynamicImplicit => DynamicsMethod::Implicit,
-            StepProcedure::Static => unreachable!(),
+            _ => unreachable!(),
         };
         println!("device  : CPU [F64] (dynamics assembly)");
         let options = DynamicsOptions {
@@ -704,6 +730,8 @@ fn run(args: &Args) -> Result<()> {
         println!("warning : --gpu-solve needs a GPU and a symmetric K; solving on the CPU");
     }
     let mut solver = match unsymmetric {
+        // nearly singular where the soil fails
+        true if model.pore_pressure => Solver::gmres(true, prescribed.len()).complete(),
         true => Solver::gmres(true, prescribed.len()),
         false => Solver::new(
             device.map(|(asm, ctx)| (ctx, asm.precision())),
@@ -712,7 +740,24 @@ fn run(args: &Args) -> Result<()> {
     };
     solver.shared = device.map(|(asm, _)| asm.stiffness_buffer());
     let method = if unsymmetric { "GMRES" } else { "CG" };
+    // Forces out of balance that do not matter, where soil with water hardly resists any more.
+    // Those of the last direction hold it. On the edges of Mohr-Coulomb's surface Newton's method
+    // does not always settle below 1e-5 of them.
+    let holding: f64 = (geostatic.iter())
+        .flat_map(|g| (g.external_force.iter().skip(data.dim - 1)).step_by(data.ndof_per_node))
+        .map(|f| f.abs())
+        .sum();
+    let edges = (model.materials.values()).any(|m| {
+        matches!(m.plasticity, Some(model::Plasticity::MohrCoulomb(_)))
+            || matches!(m.law, Some(model::Law::HardeningSoil { .. }))
+    });
     let options = match unsymmetric {
+        true if model.pore_pressure => StaticsOptions {
+            tol,
+            residual_tol: (if edges { 1e-5 } else { 1e-8f64 }).max(tol) * holding,
+            criterion: Criterion::Residual,
+            ..Default::default()
+        },
         // there is no potential energy
         true => StaticsOptions {
             tol: tol.max(1e-7),
@@ -727,8 +772,12 @@ fn run(args: &Args) -> Result<()> {
         },
     };
     let load = data.field(names::EXTERNAL_FORCE)?.data.clone();
+    let consolidation =
+        (model.step.as_ref()).is_some_and(|s| s.procedure == StepProcedure::Consolidation);
+    let ends = (model.step.as_ref()).map_or(vec![1.0], |s| s.increment_ends());
+    let equal = model.step.as_ref().is_none_or(|s| s.time_points.is_empty());
+    let increments = ends.len();
     let step = model.step.as_ref().map(|s| s.increments);
-    let increments = step.map_or(1, |s| s.count());
     let period = step.map_or(1.0, |s| s.period);
     let smallest = step.map_or(1.0, |s| s.min / s.period);
     let (dim, ndof) = (data.dim, data.ndof_per_node);
@@ -781,58 +830,91 @@ fn run(args: &Args) -> Result<()> {
         }
         println!();
     }
+    let frame = Frame {
+        plugins: &plugins,
+        asm: &asm,
+        shells,
+        wet: model.pore_pressure,
+        prescribed: &prescribed,
+        surfaces: &surfaces,
+    };
     if commit && let Some(series) = &mut vtk {
-        write_static_frame(
-            &mut data,
-            &plugins,
-            &asm,
-            shells,
-            &prescribed,
-            &surfaces,
-            series,
-            0.0,
-        )?;
+        write_static_frame(&mut data, &frame, None, series, 0.0)?;
     }
+    // these follow their curve from the start
+    let curved = |t: f64, force: &mut Vec<f64>| {
+        for curve in &load_curves {
+            let factor = curve.amplitude.at(t * period);
+            curve
+                .forces
+                .iter()
+                .for_each(|&(d, f)| force[d] = factor * f);
+        }
+    };
     let u0 = data.field(names::DISPLACEMENT)?.data.clone();
 
     let mut done = 0.0; // fraction of the load
     let mut accepted = 0; // increments, also parts of halved ones
     let number = if model.geostatic.is_some() { 2.0 } else { 1.0 }; // of the step
     let mut last: Option<(f64, Vec<f64>)> = None; // increment and its displacement
-    let full = match step {
-        Some(step) if fixed_increments => step.initial / period,
-        _ => 1.0 / increments as f64,
-    };
-    println!(
-        "\nStatic solve columns\n\
+    let riks = (model.step.as_ref()).filter(|s| s.procedure == StepProcedure::Riks);
+    let mut full = ends[0];
+    if riks.is_none() {
+        println!(
+            "\nStatic solve columns\n\
          increment = current/total, time = end time, min_dt = smallest accepted time step\n\
          Newton = nonlinear iterations, {method} = linear solver iterations\n\
          LS = substeps using line search, min_alpha = smallest step fraction (- if unused)\n\
          discard = Newton iterations discarded before retrying with line search\n\
          cuts = time step halvings, parts = accepted substeps"
-    );
-    if !moved.is_empty() {
-        println!(
-            "force components = reactions summed by axis over {} DOFs with nonzero prescribed displacement",
-            moved.len()
         );
-    }
-    print!(
-        "\n{:>11} {:>12} {:>11} {:>6} {method:>7} {:>5} {:>9} {:>7} {:>5} {:>5}",
-        "increment", "time", "min_dt", "Newton", "LS", "min_alpha", "discard", "cuts", "parts"
-    );
-    if !moved.is_empty() {
-        for label in ["force_x", "force_y", "force_z"].iter().take(dim) {
-            print!(" {label:>12}");
+        if !moved.is_empty() {
+            println!(
+                "force components = reactions summed by axis over {} DOFs with nonzero prescribed displacement",
+                moved.len()
+            );
         }
+        print!(
+            "\n{:>11} {:>12} {:>11} {:>6} {method:>7} {:>5} {:>9} {:>7} {:>5} {:>5}",
+            "increment", "time", "min_dt", "Newton", "LS", "min_alpha", "discard", "cuts", "parts"
+        );
+        if !moved.is_empty() {
+            for label in ["force_x", "force_y", "force_z"].iter().take(dim) {
+                print!(" {label:>12}");
+            }
+        }
+        println!();
     }
-    println!();
     let mut size = full;
-    for i in 1..=increments {
-        let end = match fixed_increments {
-            true => (i as f64 * full).min(1.0),
-            false => i as f64 / increments as f64,
-        };
+    let mut path_reactions = None;
+    if let Some(step) = riks {
+        path_reactions = Some(riks::follow(
+            &mut data,
+            &plugins,
+            &prescribed,
+            &ties,
+            contact,
+            (&asm, tol),
+            step,
+            |factor, reactions, data| {
+                let time = factor * period;
+                if let Some(csv) = &mut reaction_csv {
+                    let sets = &reaction_force_sets;
+                    csv.row(time, reactions, &prescribed_dofs, sets, ndof)?;
+                }
+                match &mut vtk {
+                    Some(series) => write_static_frame(data, &frame, Some(reactions), series, time),
+                    None => Ok(()),
+                }
+            },
+        )?);
+    }
+    let ends = if riks.is_some() { &[][..] } else { &ends };
+    for (i, &end) in (1..).zip(ends) {
+        if !equal {
+            full = end - done;
+            size = full;
+        }
         let (mut newton, mut linear, mut searches, mut discarded) = (0, 0, 0, 0);
         let (mut shortest, mut parts, mut cuts) = (1.0f64, 0, 0);
         let mut min_dt = f64::INFINITY;
@@ -851,16 +933,22 @@ fn run(args: &Args) -> Result<()> {
                     false => end,
                 };
                 size = t - done;
-                if let (true, Some((s, du))) = (plastic, &last) {
+                if model.pore_pressure {
+                    let time = if consolidation { size * period } else { 0.0 };
+                    begin_step(&mut data, asm.gpu(), time)?;
+                }
+                // not with water, whose pressure changes at once with the time step
+                let guess = plastic && !model.pore_pressure;
+                if let (true, Some((s, du))) = (guess, &last) {
                     // the same material goes on yielding
                     let u = &mut data.field_mut(names::DISPLACEMENT)?.data;
                     (u.iter_mut().zip(du)).for_each(|(u, d)| *u += d * size / s);
                 }
-                data.field_mut(names::EXTERNAL_FORCE)?.data = load0
-                    .iter()
-                    .zip(&load)
+                let mut force: Vec<f64> = (load0.iter().zip(&load))
                     .map(|(a, b)| a + t * (b - a))
                     .collect();
+                curved(t, &mut force);
+                data.field_mut(names::EXTERNAL_FORCE)?.data = force;
                 if let Ok(dt) = data.field_mut("time_increment") {
                     dt.fill(size * period);
                     if let Some(asm) = asm.gpu() {
@@ -931,16 +1019,7 @@ fn run(args: &Args) -> Result<()> {
                 size = (2.0 * size).min(full);
             }
             if let Some(series) = &mut vtk {
-                write_static_frame(
-                    &mut data,
-                    &plugins,
-                    &asm,
-                    shells,
-                    &prescribed,
-                    &surfaces,
-                    series,
-                    done * period,
-                )?;
+                write_static_frame(&mut data, &frame, None, series, done * period)?;
             }
             newton += stats.newton.iterations;
             linear += stats.newton.linear_iterations;
@@ -1003,7 +1082,10 @@ fn run(args: &Args) -> Result<()> {
             "result  : max plastic shear strain of hardening soil (element average) = {max:.4e}"
         );
     }
-    let r = asm.residual(&mut data, &plugins)?;
+    let r = match path_reactions {
+        Some(r) => r,
+        None => asm.residual(&mut data, &plugins)?,
+    };
     let reaction = &mut data.field_mut("reaction_force")?.data;
     reaction.fill(0.0);
     prescribed.iter().for_each(|&(d, _)| reaction[d] = r[d]);
@@ -1028,7 +1110,9 @@ fn run(args: &Args) -> Result<()> {
             println!("warning : {why}; the UMAT went on on the CPU");
         }
     }
-    solver.print_summary();
+    if riks.is_none() {
+        solver.print_summary();
+    }
     solver.print_memory(&data, asm.gpu());
     Ok(())
 }
