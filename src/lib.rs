@@ -103,7 +103,10 @@ pub mod elements {
     pub use flow::{Flow, FlowPlugin};
     pub use pore_water::{PoreWater, PoreWaterParameters, PoreWaterPlugin};
     pub use shape::Shape;
-    pub use shell::{KirchhoffLove, KirchhoffLovePlugin, Shell, ShellPlugin};
+    pub use shell::{
+        DiscreteKirchhoff, DiscreteKirchhoffPlugin, KirchhoffLove, KirchhoffLovePlugin, Shell,
+        ShellPlugin,
+    };
     pub use solid::{
         ElasticityPlugin, Hex8, Hex8Plugin, Integration, Solid, SolidPlugin, StressState,
     };
