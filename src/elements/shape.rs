@@ -4,6 +4,7 @@
 //! | | element | nodes | points | order integrated |
 //! |---|---|---|---|---|
 //! | [`T3`](Shape::T3) | linear triangle | 3 | 1 | 1 |
+//! | [`T6`](Shape::T6) | quadratic triangle | 6 | 3 | 2 |
 //! | [`Q4`](Shape::Q4) | bilinear quadrilateral | 4 | 2x2 | 3 |
 //! | [`Q8`](Shape::Q8) | serendipity quadrilateral | 8 | 3x3 | 5 |
 //! | [`Q9`](Shape::Q9) | biquadratic quadrilateral | 9 | 3x3 | 5 |
@@ -18,7 +19,7 @@
 //! That of the corresponding VTK cell, which is also the Abaqus order except
 //! for the last seven nodes of the H27:
 //!
-//! * **T3:** corners counter-clockwise.
+//! * **T3, T6:** corners counter-clockwise; midside nodes of the edges 1-2, 2-3, 3-1.
 //! * **Q4, Q8, Q9:** corners counter-clockwise; midside nodes of the edges
 //!   1-2, 2-3, 3-4, 4-1; centre.
 //! * **T4, T10:** corners, 4 on the side that 1-2-3 circle counter-clockwise;
@@ -40,7 +41,8 @@
 //! | H20 | 2x2x2 | 6 | none |
 //! | H27 | 2x2x2 | 27 | 0.1 |
 //!
-//! See [`Solid::reduced`](super::Solid::reduced).
+//! See [`Solid::reduced`](super::Solid::reduced). There is none for T6, whose three points
+//! are as few as it can have without modes that produce no strain.
 //!
 //! Quadrature points of quadrilaterals and hexahedra are numbered with the
 //! first natural coordinate running fastest.
@@ -52,6 +54,7 @@ use std::f64::consts::TAU;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shape {
     T3,
+    T6,
     Q4,
     Q8,
     Q9,
@@ -107,8 +110,10 @@ const QUAD: [[i8; 3]; 9] = [
 ];
 /// Two-point Gauss rule: `(sign(x) x^2, weight)`.
 const GAUSS_2: [(f64, f64); 2] = [(-1.0 / 3.0, 1.0), (1.0 / 3.0, 1.0)];
-/// The corners each midside node of a T10 lies between.
+/// The corners each midside node of a T10 lies between. The first three are those of a T6.
 const TET_EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]];
+/// Derivatives of the barycentric coordinates of a triangle.
+const TRI_GRAD: [[f64; 3]; 3] = [[-1.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
 const TET_GRAD: [[f64; 3]; 4] = [
     [-1.0, -1.0, -1.0],
     [1.0, 0.0, 0.0],
@@ -117,8 +122,9 @@ const TET_GRAD: [[f64; 3]; 4] = [
 ];
 
 impl Shape {
-    pub const ALL: [Shape; 9] = [
+    pub const ALL: [Shape; 10] = [
         Shape::T3,
+        Shape::T6,
         Shape::Q4,
         Shape::Q8,
         Shape::Q9,
@@ -133,6 +139,7 @@ impl Shape {
     pub fn name(self) -> &'static str {
         match self {
             Shape::T3 => "t3",
+            Shape::T6 => "t6",
             Shape::Q4 => "q4",
             Shape::Q8 => "q8",
             Shape::Q9 => "q9",
@@ -146,7 +153,7 @@ impl Shape {
     /// 2 or 3.
     pub fn dim(self) -> usize {
         match self {
-            Shape::T3 | Shape::Q4 | Shape::Q8 | Shape::Q9 => 2,
+            Shape::T3 | Shape::T6 | Shape::Q4 | Shape::Q8 | Shape::Q9 => 2,
             _ => 3,
         }
     }
@@ -154,6 +161,7 @@ impl Shape {
         match self {
             Shape::T3 => 3,
             Shape::Q4 | Shape::T4 => 4,
+            Shape::T6 => 6,
             Shape::Q8 | Shape::H8 => 8,
             Shape::Q9 => 9,
             Shape::T10 => 10,
@@ -168,28 +176,43 @@ impl Shape {
     /// The linear shape with the same corners, which are its first nodes.
     pub fn corners(self) -> Shape {
         match self {
-            Shape::T3 => Shape::T3,
+            Shape::T3 | Shape::T6 => Shape::T3,
             Shape::Q4 | Shape::Q8 | Shape::Q9 => Shape::Q4,
             Shape::T4 | Shape::T10 => Shape::T4,
             Shape::H8 | Shape::H20 | Shape::H27 => Shape::H8,
         }
     }
-    fn is_tet(self) -> bool {
+    pub(crate) fn is_triangle(self) -> bool {
+        matches!(self, Shape::T3 | Shape::T6)
+    }
+    pub(crate) fn is_tetrahedron(self) -> bool {
         matches!(self, Shape::T4 | Shape::T10)
+    }
+    /// Triangle or tetrahedron.
+    pub(crate) fn is_simplex(self) -> bool {
+        self.is_triangle() || self.is_tetrahedron()
+    }
+    /// Derivatives of the barycentric coordinates of a [simplex](Self::is_simplex), one for
+    /// each corner.
+    fn barycentric(self) -> &'static [[f64; 3]] {
+        if self.is_triangle() {
+            &TRI_GRAD
+        } else {
+            &TET_GRAD
+        }
     }
 
     /// Natural coordinates of the nodes: `[-1, 1]` in each direction, or
     /// `r, s, t >= 0, r + s + t <= 1` for triangles and tetrahedra. Unused ones are zero.
     pub fn node_coords(self) -> Vec<[f64; 3]> {
         let n = self.num_nodes();
-        if self == Shape::T3 {
-            return vec![[0.0; 3], TET_GRAD[1], TET_GRAD[2]];
-        }
-        if self.is_tet() {
-            let corners = [[0.0; 3], TET_GRAD[1], TET_GRAD[2], TET_GRAD[3]];
-            let mids =
-                TET_EDGES.map(|[a, b]| [0, 1, 2].map(|i| 0.5 * (corners[a][i] + corners[b][i])));
-            return corners.into_iter().chain(mids).take(n).collect();
+        if self.is_simplex() {
+            let mut nodes = vec![[0.0; 3]];
+            nodes.extend(&self.barycentric()[1..]);
+            for &[a, b] in &TET_EDGES[..n - nodes.len()] {
+                nodes.push([0, 1, 2].map(|i| 0.5 * (nodes[a][i] + nodes[b][i])));
+            }
+            return nodes;
         }
         let table: &[[i8; 3]] = if self.dim() == 2 { &QUAD } else { &HEX };
         table[..n].iter().map(|x| x.map(f64::from)).collect()
@@ -200,6 +223,11 @@ impl Shape {
     pub fn quadrature(self) -> Vec<([f64; 3], f64)> {
         let line: &[(f64, f64)] = match self {
             Shape::T3 => return vec![([1.0 / 3.0, 1.0 / 3.0, 0.0], 0.5)],
+            Shape::T6 => {
+                return [[1.0, 1.0], [4.0, 1.0], [1.0, 4.0]]
+                    .map(|[r, s]| ([r / 6.0, s / 6.0, 0.0], 1.0 / 6.0))
+                    .to_vec();
+            }
             Shape::T4 => return vec![([0.25; 3], 1.0 / 6.0)],
             Shape::T10 => {
                 let b = (5.0 - 5f64.sqrt()) / 20.0;
@@ -218,12 +246,20 @@ impl Shape {
 
     /// Integration points for products of shape functions, such as a mass matrix:
     /// [`quadrature`](Self::quadrature), but more points for triangles and tetrahedra.
-    /// Exact to order 2 for T3 and T4, and to order 5 for T10.
+    /// Exact to order 2 for T3 and T4, and to order 5 for T6 and T10.
     pub(crate) fn mass_quadrature(self) -> Vec<([f64; 3], f64)> {
         match self {
-            Shape::T3 => [[1.0, 1.0], [4.0, 1.0], [1.0, 4.0]]
-                .map(|[r, s]| ([r / 6.0, s / 6.0, 0.0], 1.0 / 6.0))
-                .to_vec(),
+            Shape::T3 => Shape::T6.quadrature(),
+            Shape::T6 => {
+                // 7 points, Radon (1948)
+                let mut points = vec![([1.0 / 3.0, 1.0 / 3.0, 0.0], 9.0 / 80.0)];
+                for root in [15f64.sqrt(), -15f64.sqrt()] {
+                    let (a, w) = ((6.0 + root) / 21.0, (155.0 + root) / 2400.0);
+                    let b = 1.0 - 2.0 * a;
+                    points.extend([[a, a], [a, b], [b, a]].map(|[r, s]| ([r, s, 0.0], w)));
+                }
+                points
+            }
             Shape::T4 => Shape::T10.quadrature(),
             Shape::T10 => {
                 // 14 points, Walkington (2000), in barycentric coordinates
@@ -250,11 +286,11 @@ impl Shape {
         }
     }
 
-    /// Integration points of the reduced element, `None` for T3, Q4 and T4, and for
+    /// Integration points of the reduced element, `None` for T3, T6, Q4 and T4, and for
     /// H8, which averages over the element instead.
     pub fn reduced_quadrature(self) -> Option<Vec<([f64; 3], f64)>> {
         match self {
-            Shape::T3 | Shape::Q4 | Shape::T4 | Shape::H8 => None,
+            Shape::T3 | Shape::T6 | Shape::Q4 | Shape::T4 | Shape::H8 => None,
             Shape::T10 => Some(Shape::T4.quadrature()),
             _ => Some(self.tensor_rule(&GAUSS_2)),
         }
@@ -265,7 +301,7 @@ impl Shape {
     /// T10, which has one point.
     pub(crate) fn reduced_weights(self, x: [f64; 3]) -> Vec<f64> {
         let points = self.reduced_quadrature().unwrap_or_default();
-        let dims = if self.is_tet() { 0 } else { self.dim() };
+        let dims = if self.is_tetrahedron() { 0 } else { self.dim() };
         // points at +-1/sqrt(3): x / x_q = 3 x x_q
         (points.iter())
             .map(|(p, _)| (0..dims).map(|i| 0.5 * (1.0 + 3.0 * x[i] * p[i])).product())
@@ -304,22 +340,22 @@ impl Shape {
     /// Shape functions and their derivatives in natural coordinates at `x`.
     pub fn eval(self, x: [f64; 3]) -> (Vec<f64>, Vec<[f64; 3]>) {
         let n = self.num_nodes();
-        if self == Shape::T3 {
-            let l = vec![1.0 - x[0] - x[1], x[0], x[1]];
-            return (l, vec![[-1.0, -1.0, 0.0], TET_GRAD[1], TET_GRAD[2]]);
-        }
-        if self.is_tet() {
+        if self.is_simplex() {
+            let grad = self.barycentric();
+            let corners = grad.len();
+            // the third natural coordinate of a triangle is not used
+            let x = if corners == 3 { [x[0], x[1], 0.0] } else { x };
             let l = [1.0 - x[0] - x[1] - x[2], x[0], x[1], x[2]];
-            if self == Shape::T4 {
-                return (l.to_vec(), TET_GRAD.to_vec());
+            if !self.is_quadratic() {
+                return (l[..corners].to_vec(), grad.to_vec());
             }
-            let corners = (0..4).map(|a| {
-                let d = TET_GRAD[a].map(|g| (4.0 * l[a] - 1.0) * g);
-                (l[a] * (2.0 * l[a] - 1.0), d)
-            });
-            let mids = TET_EDGES.iter().map(|&[a, b]| {
-                let d = [0, 1, 2].map(|i| 4.0 * (TET_GRAD[a][i] * l[b] + l[a] * TET_GRAD[b][i]));
+            let mids = TET_EDGES[..n - corners].iter().map(|&[a, b]| {
+                let d = [0, 1, 2].map(|i| 4.0 * (grad[a][i] * l[b] + l[a] * grad[b][i]));
                 (4.0 * l[a] * l[b], d)
+            });
+            let corners = (0..corners).map(|a| {
+                let d = grad[a].map(|g| (4.0 * l[a] - 1.0) * g);
+                (l[a] * (2.0 * l[a] - 1.0), d)
             });
             return corners.chain(mids).unzip();
         }
@@ -385,11 +421,7 @@ impl Shape {
     /// `N_a^2` to the element volume (HRZ lumping), for nodes at `x`. In 2-D the area takes
     /// the place of the volume, or the volume of the whole ring if `axisymmetric`. `None` if
     /// the element is inverted.
-    pub fn lumped_mass_weights(
-        self,
-        x: &[[f64; 3]],
-        axisymmetric: bool,
-    ) -> Option<Vec<f64>> {
+    pub fn lumped_mass_weights(self, x: &[[f64; 3]], axisymmetric: bool) -> Option<Vec<f64>> {
         let mut diagonal = vec![0.0; self.num_nodes()];
         let mut volume = 0.0;
         for (xi, w) in self.quadrature() {
@@ -520,7 +552,7 @@ mod tests {
             let order = match s {
                 Shape::Q4 | Shape::H8 => 3,
                 Shape::T3 | Shape::T4 => 1,
-                Shape::T10 => 2,
+                Shape::T6 | Shape::T10 => 2,
                 _ => 5,
             };
             for i in 0..=order {
@@ -536,12 +568,12 @@ mod tests {
                                 0.0
                             }
                         };
-                        let exact = match (s.is_tet(), s.dim()) {
+                        let exact = match (s.is_tetrahedron(), s.dim()) {
                             (true, _) => {
                                 factorial(i) * factorial(j) * factorial(k)
                                     / factorial(i + j + k + 3)
                             }
-                            _ if s == Shape::T3 => {
+                            _ if s.is_triangle() => {
                                 factorial(i) * factorial(j) / factorial(i + j + 2)
                             }
                             (_, 2) => line(i) * line(j),
@@ -566,7 +598,7 @@ mod tests {
                 "{shape:?}"
             );
         }
-        for shape in [Shape::Q4, Shape::Q8, Shape::Q9] {
+        for shape in [Shape::T6, Shape::Q4, Shape::Q8, Shape::Q9] {
             let x: Vec<_> = shape
                 .node_coords()
                 .into_iter()

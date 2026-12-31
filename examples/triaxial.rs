@@ -192,7 +192,7 @@
 //! | `--cells <n>` | over the radius | 4, hardening soil 2 |
 //! | `--poisson <nu>` | hardening soil: for unloading and reloading | 0.3, hardening soil 0.2 |
 //! | `--void-ratio <e0>` | at the start; with Mohr-Coulomb and hardening soil it only turns the settlement into a void ratio and gives the porosity | 1 |
-//! | `--shape <name>` | `q8`, `q9`; append `r` for reduced integration | `q8r`, Mohr-Coulomb and hardening soil `q8` |
+//! | `--shape <name>` | `q8`, `q9`, `t6`; append `r` for reduced integration (not `t6`) | `q8r`, Mohr-Coulomb and hardening soil `q8` |
 //! | `--out <folder>` | for all results | `output/triaxial` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //! | **water** | | |
@@ -458,10 +458,11 @@ fn element(soil: &Soil) -> Result<Solid> {
     let (shape, reduced) = match name.as_str() {
         "q8" => (Shape::Q8, false),
         "q8r" => (Shape::Q8, true),
+        "t6" => (Shape::T6, false),
         "q9" => (Shape::Q9, false),
         "q9r" => (Shape::Q9, true),
         _ => {
-            let e = format!("--shape: '{name}' is not q8, q8r, q9 or q9r");
+            let e = format!("--shape: '{name}' is not q8, q8r, q9, q9r or t6");
             return Err(Error::Input(e));
         }
     };

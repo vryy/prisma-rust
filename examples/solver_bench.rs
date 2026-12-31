@@ -9,7 +9,7 @@
 //!
 //! Writes the table as `solver_bench.csv` to `output/solver_bench` or the folder of `--out`.
 //!
-//! `--shape` is `h8`, `h20`, `h27`, `t4`, `t10`, or in plane strain `t3`, `q4`, `q8`, `q9`,
+//! `--shape` is `h8`, `h20`, `h27`, `t4`, `t10`, or in plane strain `t3`, `t6`, `q4`, `q8`, `q9`,
 //! which ignore `ny`. The default is `--cells 120 12 12`, half as many in each direction with
 //! quadratic shapes. A cell has six tetrahedra or two triangles.
 //!

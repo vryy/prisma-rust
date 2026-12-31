@@ -8,8 +8,9 @@ use prisma::solver::{Jacobi, gmres_with};
 use prisma::*;
 use std::f64::consts::PI;
 
-const SHAPES: [Shape; 7] = [
+const SHAPES: [Shape; 8] = [
     Shape::T3,
+    Shape::T6,
     Shape::Q4,
     Shape::Q8,
     Shape::Q9,
@@ -195,7 +196,7 @@ fn converges_with_the_order_of_the_shape_functions() {
             let (u, v) = (edge(0, 1), edge(1, 2));
             // of the element over that of the reference element
             let area = match shape {
-                Shape::T3 => u[0] * v[1] - u[1] * v[0],
+                Shape::T3 | Shape::T6 => u[0] * v[1] - u[1] * v[0],
                 _ => 0.25 * u[0] * v[1],
             };
             for (xi, w) in shape.quadrature() {
@@ -207,6 +208,7 @@ fn converges_with_the_order_of_the_shape_functions() {
     };
     for (shape, order, cells) in [
         (Shape::T3, 2.0, [16, 32]),
+        (Shape::T6, 3.0, [8, 16]),
         (Shape::Q4, 2.0, [16, 32]),
         (Shape::Q8, 3.0, [8, 16]),
         (Shape::Q9, 3.0, [8, 16]),

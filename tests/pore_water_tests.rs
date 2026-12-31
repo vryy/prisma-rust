@@ -33,7 +33,14 @@ const OPTIONS: StaticsOptions = StaticsOptions {
     line_search: statics::LineSearch::WhenNeeded,
     criterion: Criterion::Residual,
 };
-const QUADRATIC: [Shape; 5] = [Shape::Q8, Shape::Q9, Shape::T10, Shape::H20, Shape::H27];
+const QUADRATIC: [Shape; 6] = [
+    Shape::T6,
+    Shape::Q8,
+    Shape::Q9,
+    Shape::T10,
+    Shape::H20,
+    Shape::H27,
+];
 
 /// Deterministic pseudo-random numbers in [-1, 1].
 fn rnd(i: usize) -> f64 {
@@ -157,7 +164,9 @@ impl Soil {
 
 fn variants(law: impl Fn(Shape) -> Solid) -> Vec<Solid> {
     let mut v: Vec<Solid> = QUADRATIC.iter().map(|&s| law(s)).collect();
-    v.extend(QUADRATIC.iter().map(|&s| law(s).reduced().unwrap()));
+    // the first has no reduced integration
+    v.extend((QUADRATIC[1..].iter()).map(|&s| law(s).reduced().unwrap()));
+    v.push(law(Shape::T6).axisymmetric().unwrap());
     v.push(law(Shape::Q8).axisymmetric().unwrap());
     v.push(law(Shape::Q9).reduced().unwrap().axisymmetric().unwrap());
     v
@@ -384,6 +393,7 @@ fn consolidation_of_a_column_follows_terzaghi() {
     let reduced = |s: Shape| elastic(s).reduced().unwrap();
     for element in [
         reduced(Shape::Q8),
+        elastic(Shape::T6),
         elastic(Shape::T10),
         reduced(Shape::H20),
         elastic(Shape::Q9),

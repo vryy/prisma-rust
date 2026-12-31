@@ -129,7 +129,7 @@ impl CahnHilliard {
     /// quadrature has too few points for a mass matrix.
     pub fn new(shape: Shape) -> Result<Self> {
         let name = format!("{}_cahn_hilliard", shape.name());
-        if matches!(shape, Shape::T4 | Shape::T10) {
+        if shape.is_tetrahedron() {
             return Err(Error::Mesh(format!(
                 "{name}: the quadrature of tetrahedra cannot integrate a mass matrix"
             )));
@@ -137,13 +137,14 @@ impl CahnHilliard {
         Ok(Self { name, shape })
     }
 
-    /// Integration points. The triangle needs more than [`Shape::quadrature`] has, as the
+    /// Integration points. Triangles need more than [`Shape::quadrature`] has, as the
     /// residual is of order 4 in the shape functions.
     fn points(&self) -> Vec<([f64; 3], f64)> {
         match self.shape {
             Shape::T3 => (triangle_points().into_iter())
                 .map(|([r, s], w)| ([r, s, 0.0], w))
                 .collect(),
+            Shape::T6 => Shape::T6.mass_quadrature(),
             shape => shape.quadrature(),
         }
     }
@@ -151,12 +152,12 @@ impl CahnHilliard {
     /// Start of the names of the tables.
     fn prefix(&self) -> String {
         match self.shape {
-            Shape::T3 => self.name.clone(),
+            Shape::T3 | Shape::T6 => self.name.clone(),
             shape => shape.name().into(),
         }
     }
 
-    /// Shape functions, their derivatives and the weights. Except for the triangle, name
+    /// Shape functions, their derivatives and the weights. Except for triangles, name
     /// and layout are those of the tables of [`Solid`](super::Solid), so both can share
     /// them.
     fn tables(&self) -> [(String, Vec<f64>); 3] {

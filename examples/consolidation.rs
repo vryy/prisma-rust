@@ -35,7 +35,7 @@
 //! | `--porosity <n>` | part of the volume that is water, between 0 and 1, for `--bulk-modulus` | 0.4 |
 //! | `--time-factor <T>` | when to stop | 2 |
 //! | `--steps <n>` | time steps, each longer than the last by the same factor | 60 |
-//! | `--shape <name>` | `q8`, `q9`, `h20`, `h27`, `t10`; append `r` for reduced integration | `q8r` |
+//! | `--shape <name>` | `q8`, `q9`, `t6`, `h20`, `h27`, `t10`; append `r` for reduced integration (not `t6`) | `q8r` |
 //! | `--out <folder>` | for all results | `output/consolidation` |
 //! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
 //!

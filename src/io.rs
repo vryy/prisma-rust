@@ -56,6 +56,7 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
             (3, 4) => 10,         // tetra
             (2, 4) => 9,          // quad
             (2, 3) => 5,          // triangle
+            (2, 6) => 22,         // quadratic triangle
             (2, 8) => 23,         // quadratic quad
             (2, 9) => 28,         // biquadratic quad
             (3, 10) => 24,        // quadratic tetra

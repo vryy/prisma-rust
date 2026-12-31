@@ -24,7 +24,7 @@
 //! geometrically exact beam. They come from integrating the beam's differential equations
 //! numerically, independent of this library.
 //!
-//! `--shape` is `q8` (default), `q9`, `q4` or `t3`. The default is one row of 40 quadratic
+//! `--shape` is `q8` (default), `q9`, `t6`, `q4` or `t3`. The default is one row of 40 quadratic
 //! elements for each bar. The linear ones are much too stiff in bending unless they are
 //! small, so they get 480 cells in each of 8 rows; a cell has two triangles. `--rows` sets the
 //! number of rows, which has to be even for `q4` and `t3`.
@@ -52,7 +52,7 @@ use prisma::arc_length::ArcLengthOptions;
 use prisma::elements::{Shape, SolidPlugin};
 use prisma::*;
 
-const SHAPES: [Shape; 4] = [Shape::Q8, Shape::Q9, Shape::Q4, Shape::T3];
+const SHAPES: [Shape; 5] = [Shape::Q8, Shape::Q9, Shape::T6, Shape::Q4, Shape::T3];
 const LEN: f64 = 120.0;
 const LOAD_AT: f64 = 24.0;
 const HEIGHT: f64 = 2.0;

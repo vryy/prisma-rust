@@ -99,7 +99,7 @@
 //! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--load-history <step | ramp>] [--t <s>] [--dt <s>] [--vtk | --vtk-every <n>] [...]`
 //!
 //! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
-//! `t3`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
+//! `t3`, `t6`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
 //! integration. `--cells` are those along the length, width and height; a cell
 //! has six tetrahedra or two triangles, and 2-D ignores `ny`. `t3` and `t4` are too stiff
 //! in bending. Writes `cantilever.vtk` to `output/cantilever` or the folder of `--out`.
@@ -408,7 +408,7 @@ impl Element {
     /// `h8`, `h20`, `h20r`, ...
     fn parse(name: &str) -> Result<Self> {
         use Shape::*;
-        let full = [H8, H20, H27, T4, T10, T3, Q4, Q8, Q9].map(|s| (s, false));
+        let full = [H8, H20, H27, T4, T10, T3, T6, Q4, Q8, Q9].map(|s| (s, false));
         let reduced = [H8, H20, H27, T10, Q8, Q9].map(|s| (s, true));
         let mut all = (full.into_iter().chain(reduced)).map(|(shape, reduced)| Self {
             shape,
@@ -674,7 +674,7 @@ fn end_face(data: &GlobalData, element: Element, cells: [usize; 3]) -> Vec<(usiz
     // shares of the corners, midside nodes and centre of one element's face
     let (count, corners, [corner, mid, centre]) = match element.shape {
         Shape::T3 | Shape::Q4 => (2, 2, [0.5, 0.0, 0.0]),
-        Shape::Q8 | Shape::Q9 => (3, 2, [1.0 / 6.0, 4.0 / 6.0, 0.0]),
+        Shape::T6 | Shape::Q8 | Shape::Q9 => (3, 2, [1.0 / 6.0, 4.0 / 6.0, 0.0]),
         Shape::T4 => (3, 3, [1.0 / 3.0, 0.0, 0.0]),
         Shape::T10 => (6, 3, [0.0, 1.0 / 3.0, 0.0]),
         Shape::H20 => (8, 4, [-1.0 / 12.0, 1.0 / 3.0, 0.0]),

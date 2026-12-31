@@ -679,12 +679,18 @@ fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
 #[test]
 fn other_elements_match_calculix() {
     type Tip = [f64; 3];
-    let cases: [(&str, Shape, Tip, Tip); 8] = [
+    let cases: [(&str, Shape, Tip, Tip); 9] = [
         (
             "CPE3",
             Shape::T3,
             [6.961129e-2, -1.803159, 0.0],
             [-1.353289e-1, -1.838082, 0.0],
+        ),
+        (
+            "CPE6",
+            Shape::T6,
+            [1.565422e-1, -3.640434, 0.0],
+            [-5.750964e-1, -3.342004, 0.0],
         ),
         (
             "CPE4",
@@ -836,7 +842,21 @@ fn plane_stress_axisymmetric_and_incompatible_elements_match_references() {
     //   quadratic elements. Its CAX4 does not converge to the same solution,
     //   so the reference is an independent small-strain implementation.
     // * C3D8I: the same as in CalculiX for parallelepipeds only.
-    let cases: [(&str, Shape, Tip, Tip, f64); 7] = [
+    let cases: [(&str, Shape, Tip, Tip, f64); 9] = [
+        (
+            "CPS6",
+            Shape::T6,
+            Some([1.738250e-1, -4.075217]),
+            Some([-6.981089e-1, -3.636690]),
+            2e-6,
+        ),
+        (
+            "CAX6",
+            Shape::T6,
+            Some([1.041040e-2, -2.784419e-1]),
+            Some([4.881804e-3, -5.294555e-1]),
+            1e-5,
+        ),
         (
             "CPS4",
             Shape::Q4,
@@ -1100,6 +1120,7 @@ fn errors_in_2d() {
 fn vtk_cell_types() {
     let types = [
         (Shape::T3, 5),
+        (Shape::T6, 22),
         (Shape::Q4, 9),
         (Shape::Q8, 23),
         (Shape::Q9, 28),

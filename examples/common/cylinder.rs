@@ -31,8 +31,9 @@ pub struct Element {
 }
 
 impl Element {
-    const ALL: [(&'static str, Shape, Rule); 17] = [
+    const ALL: [(&'static str, Shape, Rule); 18] = [
         ("t3", Shape::T3, Rule::Full),
+        ("t6", Shape::T6, Rule::Full),
         ("q4", Shape::Q4, Rule::Full),
         ("q4i", Shape::Q4, Rule::Incompatible),
         ("q8", Shape::Q8, Rule::Full),
