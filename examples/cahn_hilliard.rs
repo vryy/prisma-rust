@@ -408,6 +408,24 @@ fn main() -> Result<()> {
             n.steps.iter().fold(f64::INFINITY, |m, &s| f64::min(m, s))
         );
     }
+
+    // ---- AMG summary (always printed) ----
+    let amg_reports = ch.amg_report();
+    if amg_reports.iter().any(|r| r.is_some()) {
+        let setups = n.linear_iterations;
+        println!(
+            "\nAMG       : {setups} linear solves completed. The last operators:"
+        );
+        for (idx, opt) in amg_reports.iter().enumerate() {
+            if let Some(report) = opt {
+                print!("  operator {}:\n", idx + 1);
+                for line in report.lines() {
+                    println!("    {line}");
+                }
+            }
+        }
+    }
+
     // ---- memory footprint (always printed) ----
     let _ne = ch.data().num_elements();
     let _ndof = ch.data().num_dofs();

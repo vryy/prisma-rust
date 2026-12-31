@@ -162,11 +162,25 @@ impl Preconditioner for BlockPreconditioner<'_> {
     }
 }
 
+impl BlockPreconditioner<'_> {
+    /// Returns the AMG report strings for the two operators. Empty string if no AMG was built.
+    pub(crate) fn amg_reports(&self) -> [Option<String>; 2] {
+        self.amg
+            .iter()
+            .map(|a| Some(a.report()))
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StepStats {
     pub newton: NewtonStats,
     /// Largest change of `c` at a node.
     pub max_change: f64,
+    /// Setup time of the last AMG (in seconds), if any.
+    pub amg_setup: [f64; 2],
 }
 
 /// A Cahn-Hilliard model and its state.
@@ -183,6 +197,8 @@ pub struct CahnHilliard<'c> {
     /// residual of an error of 1 in `c` everywhere.
     pub newton: NewtonOptions,
     last_newton: NewtonStats,
+    /// Last two AMG hierarchy reports, from the most recent step.
+    last_amg_report: [Option<String>; 2],
 }
 
 /// The nonlinear system of one time step.
@@ -275,6 +291,7 @@ impl<'c> CahnHilliard<'c> {
                 ..Default::default()
             },
             last_newton: NewtonStats::default(),
+            last_amg_report: [None, None],
         })
     }
 
@@ -330,26 +347,45 @@ impl<'c> CahnHilliard<'c> {
         let beta = curvature / volume.iter().sum::<f64>();
         let factors = Factors::new(mass, &self.diffusion, dt, mobility, kappa, beta);
         let unit = dot(&volume, &volume).sqrt();
+
         let mut x = start.to_vec();
+
+        // Time AMG setup for both operators together (they are built in one call).
+        let setup_start = std::time::Instant::now();
+        let preconditioner = BlockPreconditioner::new(mass, &factors)?;
+        let amg_setup = setup_start.elapsed().as_secs_f64();
+
         let mut problem = Step {
             data: &mut self.data,
             plugins: &self.plugins,
             gpu: self.gpu.as_ref(),
             k: None,
-            preconditioner: BlockPreconditioner::new(mass, &factors)?,
+            preconditioner,
             weight: [1.0 / (unit * well), 1.0 / unit],
             tol: self.newton.tol,
         };
+
         newton::solve(&mut problem, &mut x, &self.newton, &mut self.last_newton)?;
+
+        let amg_reports = {
+            // Capture reports before `problem` is dropped.
+            [
+                problem.preconditioner.amg_reports()[0].clone(),
+                problem.preconditioner.amg_reports()[1].clone(),
+            ]
+        };
+
         if let Some(asm) = &self.gpu {
             asm.download_field(&mut self.data, "free_energy")?;
             asm.download_field(&mut self.data, "concentration_integral")?;
         }
-        let max_change =
-            (x.iter().zip(start).step_by(2)).fold(0.0, |m: f64, (a, b)| m.max((a - b).abs()));
+        let max_change = (x.iter().zip(start).step_by(2))
+            .fold(0.0, |m: f64, (a, b)| m.max((a - b).abs()));
+        self.last_amg_report = amg_reports;
         Ok(StepStats {
             newton: self.last_newton.clone(),
             max_change,
+            amg_setup: [amg_setup / 2.0, amg_setup / 2.0],
         })
     }
 
@@ -357,6 +393,12 @@ impl<'c> CahnHilliard<'c> {
     /// failed.
     pub fn last_newton(&self) -> &NewtonStats {
         &self.last_newton
+    }
+
+    /// AMG hierarchy report for the last two operators from the most recent step,
+    /// or `None` if no AMG was built (e.g. CPU with few degrees of freedom).
+    pub fn amg_report(&self) -> &[Option<String>; 2] {
+        &self.last_amg_report
     }
 
     /// Largest `dt` for which a step is known to have only one solution, and to
