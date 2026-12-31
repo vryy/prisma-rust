@@ -1294,6 +1294,7 @@ fn model(args: &Args, data: &GlobalData) -> Result<Model> {
         step: Some(Step {
             name: "LOAD".into(),
             procedure,
+            fixed_increments: false,
             nlgeom: !small,
             increments,
             load_history,

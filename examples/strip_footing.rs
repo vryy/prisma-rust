@@ -680,6 +680,7 @@ impl Deck<'_> {
             step: Some(Step {
                 name: "SETTLEMENT".into(),
                 procedure: model::StepProcedure::Static,
+                fixed_increments: false,
                 nlgeom: !self.strain.is_small(),
                 increments: Increments {
                     initial: 1.0 / self.steps,

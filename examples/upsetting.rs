@@ -218,6 +218,7 @@ fn model(
         step: Some(Step {
             name: "STEP-1".into(),
             procedure: StepProcedure::Static,
+            fixed_increments: false,
             nlgeom: !shape.strain.is_small(),
             increments: Increments {
                 initial: size,
