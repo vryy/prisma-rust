@@ -25,6 +25,7 @@ const GAUSS: f64 = 0.5773502691896258;
 #[derive(Clone)]
 pub struct DiscreteKirchhoff {
     name: String,
+    nen: usize,
 }
 
 impl Default for DiscreteKirchhoff {
@@ -38,11 +39,19 @@ impl DiscreteKirchhoff {
     pub fn new() -> Self {
         Self {
             name: "dkq4_elastic".into(),
+            nen: 4,
         }
     }
 
-    /// Add four-node elements. `data` must have six dofs per node. Each curved
-    /// quadrilateral is treated as a flat facet.
+    /// Use the three-node discrete Kirchhoff triangle (DKT) interpolation.
+    pub fn triangle(mut self) -> Self {
+        self.name = "dkt3_elastic".into();
+        self.nen = 3;
+        self
+    }
+
+    /// Add Q4 or T3 elements, matching this element's interpolation. `data` must
+    /// have six dofs per node. Curved elements are treated as flat facets.
     pub fn add_block(
         &self,
         data: &mut GlobalData,
@@ -57,20 +66,23 @@ impl DiscreteKirchhoff {
                 "DKQ shells need three-dimensional coordinates".into(),
             ));
         }
-        if !conn.len().is_multiple_of(4) {
-            return Err(Error::Mesh(
-                "DKQ shells need four-node quadrilaterals".into(),
-            ));
+        if !conn.len().is_multiple_of(self.nen) {
+            return Err(Error::Mesh(format!(
+                "{} shells need {}-node elements",
+                self.name, self.nen
+            )));
         }
-        for nodes in conn.chunks_exact(4) {
+        for nodes in conn.chunks_exact(self.nen) {
             if let Some(&node) = nodes.iter().find(|&&n| n as usize >= data.num_nodes()) {
                 return Err(Error::Mesh(format!("DKQ node {node} is out of range")));
             }
-            let p: [[f64; 3]; 4] = std::array::from_fn(|a| {
-                let c = data.coords().entity(nodes[a] as usize);
-                [c[0], c[1], c[2]]
-            });
-            let normal = cross(sub(p[1], p[0]), sub(p[3], p[0]));
+            let p: Vec<[f64; 3]> = (0..self.nen)
+                .map(|a| {
+                    let c = data.coords().entity(nodes[a] as usize);
+                    [c[0], c[1], c[2]]
+                })
+                .collect();
+            let normal = cross(sub(p[1], p[0]), sub(p[self.nen - 1], p[0]));
             let area2 = dot(normal, normal).sqrt();
             if !area2.is_finite() || area2 <= f64::EPSILON {
                 return Err(Error::Mesh(
@@ -78,7 +90,7 @@ impl DiscreteKirchhoff {
                 ));
             }
         }
-        data.add_block(name, 4, conn, &[&self.name])
+        data.add_block(name, self.nen, conn, &[&self.name])
     }
 }
 
@@ -87,7 +99,7 @@ impl ElementKernel for DiscreteKirchhoff {
         &self.name
     }
     fn nodes_per_element(&self) -> Option<usize> {
-        Some(4)
+        Some(self.nen)
     }
     fn dim(&self) -> Option<usize> {
         Some(3)
@@ -113,6 +125,10 @@ impl ElementKernel for DiscreteKirchhoff {
 
 impl CpuElementKernel for DiscreteKirchhoff {
     fn compute(&self, data: &GlobalData, e: usize, out: &mut ElementOutput) {
+        if self.nen == 3 {
+            compute_triangle(data, e, out);
+            return;
+        }
         let nodes = data.element_nodes(e);
         let x: [[f64; 3]; 4] = std::array::from_fn(|a| {
             let c = data.coords().entity(nodes[a] as usize);
@@ -256,6 +272,141 @@ impl CpuElementKernel for DiscreteKirchhoff {
     }
 }
 
+fn compute_triangle(data: &GlobalData, e: usize, out: &mut ElementOutput) {
+    let nodes = data.element_nodes(e);
+    let x: [[f64; 3]; 3] = std::array::from_fn(|a| {
+        let c = data.coords().entity(nodes[a] as usize);
+        [c[0], c[1], c[2]]
+    });
+    let e1 = unit(sub(x[1], x[0]));
+    let normal = unit(cross(sub(x[1], x[0]), sub(x[2], x[0])));
+    let e2 = cross(normal, e1);
+    let basis = [e1, e2, normal];
+    let xy: [[f64; 2]; 3] = std::array::from_fn(|a| [dot(x[a], e1), dot(x[a], e2)]);
+    let mut u = [[0.; 6]; 3];
+    let displacement = data.field(names::DISPLACEMENT).unwrap();
+    for a in 0..3 {
+        let v = displacement.entity(nodes[a] as usize);
+        for i in 0..3 {
+            u[a][i] = dot([v[0], v[1], v[2]], basis[i]);
+            u[a][i + 3] = dot([v[3], v[4], v[5]], basis[i]);
+        }
+    }
+    let (young, nu, h) = (
+        data.field("youngs_modulus").unwrap().get(e, 0),
+        data.field("poisson_ratio").unwrap().get(e, 0),
+        data.field("thickness").unwrap().get(e, 0),
+    );
+    let dmem = young * h / (1. - nu * nu);
+    let dbend = young * h.powi(3) / (12. * (1. - nu * nu));
+    let shear = young / (2. * (1. + nu));
+    let dm = [
+        [dmem, nu * dmem, 0.],
+        [nu * dmem, dmem, 0.],
+        [0., 0., shear * h],
+    ];
+    let db = [
+        [dbend, nu * dbend, 0.],
+        [nu * dbend, dbend, 0.],
+        [0., 0., shear * h.powi(3) / 12.],
+    ];
+    let drill = data.field("drilling_stiffness").unwrap().get(e, 0) * shear * h;
+    let mut ke = [[0.; 24]; 24];
+    let points = [(2. / 3., 1. / 6.), (1. / 6., 2. / 3.), (1. / 6., 1. / 6.)];
+    for (r, s) in points {
+        let (bm, bb, bd, det) = dkt_matrices(&xy, r, s);
+        let weight = det / 6.;
+        for a in 0..3 {
+            for ca in 0..6 {
+                for b in 0..3 {
+                    for cb in 0..6 {
+                        let (ia, ib) = (6 * a + ca, 6 * b + cb);
+                        let mut v = 0.;
+                        if ca < 2 && cb < 2 {
+                            for i in 0..3 {
+                                for j in 0..3 {
+                                    v += bm[i][3 * a + ca] * dm[i][j] * bm[j][3 * b + cb];
+                                }
+                            }
+                        }
+                        if (2..5).contains(&ca) && (2..5).contains(&cb) {
+                            for i in 0..3 {
+                                for j in 0..3 {
+                                    v += bb[i][3 * a + ca - 2] * db[i][j] * bb[j][3 * b + cb - 2];
+                                }
+                            }
+                        }
+                        ke[ia][ib] += weight * v;
+                    }
+                }
+            }
+        }
+        for i in 0..18 {
+            for j in 0..18 {
+                ke[i][j] += weight * drill * bd[i] * bd[j];
+            }
+        }
+    }
+    let mut local_r = [0.; 24];
+    for i in 0..18 {
+        for j in 0..18 {
+            local_r[i] += ke[i][j] * u[j / 6][j % 6];
+        }
+    }
+    let mut transform = [[0.; 24]; 24];
+    for a in 0..3 {
+        for i in 0..3 {
+            for j in 0..3 {
+                transform[6 * a + i][6 * a + j] = basis[i][j];
+                transform[6 * a + i + 3][6 * a + j + 3] = basis[i][j];
+            }
+        }
+    }
+    let mut global_ke = [[0.; 18]; 18];
+    let mut global_r = vec![0.; 18];
+    for i in 0..18 {
+        for j in 0..18 {
+            global_r[i] += transform[j][i] * local_r[j];
+            for a in 0..18 {
+                for b in 0..18 {
+                    global_ke[i][j] += transform[a][i] * ke[a][b] * transform[b][j];
+                }
+            }
+        }
+    }
+    out.ke = global_ke.into_iter().flatten().collect();
+    out.re = global_r;
+    let (bm, bb, _, _) = dkt_matrices(&xy, 1. / 3., 1. / 3.);
+    let strain: [f64; 3] =
+        std::array::from_fn(|i| (0..9).map(|j| bm[i][j] * u[j / 3][j % 3]).sum());
+    let curvature: [f64; 3] =
+        std::array::from_fn(|i| (0..9).map(|j| bb[i][j] * u[j / 3][j % 3 + 2]).sum());
+    let top = face_stress(
+        &basis,
+        [
+            strain[0] + h * curvature[0] / 2.,
+            strain[1] + h * curvature[1] / 2.,
+            strain[2] + h * curvature[2] / 2.,
+        ],
+        young,
+        nu,
+    );
+    let bottom = face_stress(
+        &basis,
+        [
+            strain[0] - h * curvature[0] / 2.,
+            strain[1] - h * curvature[1] / 2.,
+            strain[2] - h * curvature[2] / 2.,
+        ],
+        young,
+        nu,
+    );
+    out.field_writes.extend([
+        ("stress_top".into(), top.to_vec()),
+        ("stress_bottom".into(), bottom.to_vec()),
+    ]);
+}
+
 fn b_matrices(
     x: &[[f64; 2]; 4],
     r: f64,
@@ -303,6 +454,89 @@ fn b_matrices(
         bb[0][j] = -dx_y;
         bb[1][j] = dy_x;
         bb[2][j] = dx_x - dy_y;
+    }
+    (bm, bb, bd, det.abs())
+}
+
+/// Constant membrane and DKT bending matrices for a straight three-node triangle.
+fn dkt_matrices(
+    x: &[[f64; 2]; 3],
+    r: f64,
+    s: f64,
+) -> ([[f64; 12]; 3], [[f64; 12]; 3], [f64; 24], f64) {
+    let xr = x[1][0] - x[0][0];
+    let xs = x[2][0] - x[0][0];
+    let yr = x[1][1] - x[0][1];
+    let ys = x[2][1] - x[0][1];
+    let det = xr * ys - xs * yr;
+    let inv = [[ys / det, -xs / det], [-yr / det, xr / det]];
+    let dzr = [-1., 1., 0.];
+    let dzs = [-1., 0., 1.];
+    let mut bm = [[0.; 12]; 3];
+    for a in 0..3 {
+        let dx = inv[0][0] * dzr[a] + inv[1][0] * dzs[a];
+        let dy = inv[0][1] * dzr[a] + inv[1][1] * dzs[a];
+        bm[0][3 * a] = dx;
+        bm[1][3 * a + 1] = dy;
+        bm[2][3 * a] = dy;
+        bm[2][3 * a + 1] = dx;
+    }
+
+    // At an edge I-J, zero shear gives θ₃ = 3/2 ((wJ-wI)/L - n·(θI+θJ)/2).
+    let value = |r: f64, s: f64| -> [[f64; 9]; 2] {
+        let z = [1. - r - s, r, s];
+        let mut theta = [[0.; 9]; 2];
+        for i in 0..3 {
+            theta[0][3 * i + 1] += z[i];
+            theta[1][3 * i + 2] += z[i];
+        }
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            let edge = [x[j][0] - x[i][0], x[j][1] - x[i][1]];
+            let length = edge[0].hypot(edge[1]);
+            let normal = [edge[1] / length, -edge[0] / length];
+            let nij = 4. * z[i] * z[j];
+            for c in 0..2 {
+                theta[c][3 * i] -= 1.5 * nij * normal[c] / length;
+                theta[c][3 * j] += 1.5 * nij * normal[c] / length;
+                theta[c][3 * i + 1] -= 0.75 * nij * normal[c] * normal[0];
+                theta[c][3 * i + 2] -= 0.75 * nij * normal[c] * normal[1];
+                theta[c][3 * j + 1] -= 0.75 * nij * normal[c] * normal[0];
+                theta[c][3 * j + 2] -= 0.75 * nij * normal[c] * normal[1];
+            }
+        }
+        theta
+    };
+    let h = 1e-6;
+    let rp = value(r + h, s);
+    let rm = value(r - h, s);
+    let sp = value(r, s + h);
+    let sm = value(r, s - h);
+    let z = [1. - r - s, r, s];
+    let mut bb = [[0.; 12]; 3];
+    for j in 0..9 {
+        let tr = [
+            (rp[0][j] - rm[0][j]) / (2. * h),
+            (rp[1][j] - rm[1][j]) / (2. * h),
+        ];
+        let ts = [
+            (sp[0][j] - sm[0][j]) / (2. * h),
+            (sp[1][j] - sm[1][j]) / (2. * h),
+        ];
+        let dx_x = inv[0][0] * tr[0] + inv[1][0] * ts[0];
+        let dy_x = inv[0][1] * tr[0] + inv[1][1] * ts[0];
+        let dx_y = inv[0][0] * tr[1] + inv[1][0] * ts[1];
+        let dy_y = inv[0][1] * tr[1] + inv[1][1] * ts[1];
+        bb[0][j] = -dx_y;
+        bb[1][j] = dy_x;
+        bb[2][j] = dx_x - dy_y;
+    }
+    let mut bd = [0.; 24];
+    for a in 0..3 {
+        let dx = inv[0][0] * dzr[a] + inv[1][0] * dzs[a];
+        let dy = inv[0][1] * dzr[a] + inv[1][1] * dzs[a];
+        bd[6 * a] = 0.5 * dy;
+        bd[6 * a + 1] = -0.5 * dx;
+        bd[6 * a + 5] = z[a];
     }
     (bm, bb, bd, det.abs())
 }
@@ -428,6 +662,11 @@ impl Default for DiscreteKirchhoffPlugin {
 impl DiscreteKirchhoffPlugin {
     pub fn new() -> Self {
         Self(Arc::new(DiscreteKirchhoff::new()))
+    }
+}
+impl From<DiscreteKirchhoff> for DiscreteKirchhoffPlugin {
+    fn from(element: DiscreteKirchhoff) -> Self {
+        Self(Arc::new(element))
     }
 }
 impl Plugin for DiscreteKirchhoffPlugin {
