@@ -5,7 +5,9 @@
 use prisma::gpu::GpuContext;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Once;
+use std::sync::{Mutex, Once};
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Largest difference relative to the largest value of a field. Newton's method stops at 1e-8
 /// or 1e-7, and input files have 13 digits.
@@ -132,7 +134,7 @@ fn same_as(
         &[&export[..], &["--e", "job.inp"]].concat(),
     );
     let prisma = Path::new(env!("CARGO_BIN_EXE_prisma"));
-    let args = ["--i", "job.inp", "--o", "exported", "--cpu"];
+    let args = ["--i", "job.inp", "--o", "exported", "--cpu", "--vtk"];
     let log = run(prisma, &folder, &args);
 
     let native = match file {
@@ -146,7 +148,16 @@ fn same_as(
         }
         file => folder.join("native").join(file),
     };
-    let exported = folder.join("exported.vtk");
+    let exported = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("exported_"))
+                && path.extension().is_some_and(|ext| ext == "vtk")
+        })
+        .max()
+        .expect("the program writes an exported VTK series");
     for name in fields {
         let d = difference(&native, &exported, name);
         println!("{example} {}: {name} {d:.1e}", options.join(" "));
@@ -185,6 +196,7 @@ fn cantilever(options: &str, fields: &[&str]) {
 
 #[test]
 fn cantilever_small_strain() {
+    let _guard = TEST_LOCK.lock().unwrap();
     cantilever("--cells 12 2 2", &ELASTIC);
     cantilever("--load tip --shape h20r --cells 6 1 2", &ELASTIC);
     cantilever("--shape t10 --cells 6 1 1", &ELASTIC);
@@ -194,6 +206,7 @@ fn cantilever_small_strain() {
 }
 #[test]
 fn cantilever_finite_strain() {
+    let _guard = TEST_LOCK.lock().unwrap();
     cantilever(
         "--load tip --updated-lagrangian --shape h20 --cells 8 1 1",
         &ELASTIC,
@@ -208,6 +221,7 @@ fn cantilever_finite_strain() {
 /// With the load at once, growing, and explicit.
 #[test]
 fn cantilever_dynamics() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let fields = ["displacement", "velocity", "acceleration", "stress"];
     cantilever("--dynamics --cells 10 2 2 --t 0.05 --dt 0.002", &fields);
     cantilever(
@@ -251,6 +265,7 @@ fn same_force(runs: &Runs, table: &str, component: usize, factor: f64) {
 
 #[test]
 fn necking_mises() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let options = "--cpu --cells 3 --elongation 4 --steps 20";
     let runs = same("necking", options, "necking.vtk", &PLASTIC, TOL);
     same_force(&runs, "necking.csv", 1, 1e-3);
@@ -263,6 +278,7 @@ fn necking_mises() {
 }
 #[test]
 fn necking_johnson_cook() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let options =
         "--cpu --johnson-cook --isothermal --rate 500 --cells 3 --elongation 2 --steps 10";
     let file = "necking_johnson_cook.vtk";
@@ -270,6 +286,7 @@ fn necking_johnson_cook() {
 }
 #[test]
 fn necking_gtn() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let options = "--cpu --gtn --f0 0.002 --cells 3 --elongation 4 --steps 20";
     let runs = same("necking", options, "necking_gtn.vtk", &POROUS, TOL);
     same_force(&runs, "necking_gtn.csv", 1, 1e-3);
@@ -281,6 +298,7 @@ fn necking_gtn() {
 
 #[test]
 fn upsetting() {
+    let _guard = TEST_LOCK.lock().unwrap();
     for options in [
         "--isothermal",
         "--isothermal --slide --rate 10 --shape h20r",
@@ -293,6 +311,7 @@ fn upsetting() {
 
 #[test]
 fn perforated_sheet() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let options = "--cpu --cells 3 --elongation 2 --steps 20";
     let runs = same("perforated_sheet", options, "", &POROUS, TOL);
     same_force(&runs, "perforated_sheet.csv", 1, 2e-3);
@@ -302,6 +321,7 @@ fn perforated_sheet() {
 
 #[test]
 fn strip_footing() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let fields = ["displacement", "stress"];
     let options = "--cpu --cells 2 --settlement 20 --steps 10";
     same("strip_footing", options, "", &fields, TOL);
@@ -311,6 +331,7 @@ fn strip_footing() {
 
 #[test]
 fn shells() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let u = ["displacement"];
     let file = "shell_reissner_mindlin.vtk";
     same("shell", "--cpu --cells 12", file, &u, TOL);
@@ -322,6 +343,7 @@ fn shells() {
 /// that it reached, which is printed with four decimals.
 #[test]
 fn shells_finite_strain() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let base = "--cpu --updated-lagrangian --problem hemisphere";
     for (theory, file) in [
         ("--cells 6", "shell_reissner_mindlin.vtk"),
@@ -342,6 +364,7 @@ fn shells_finite_strain() {
 /// What input files cannot hold is an error, and nothing is written.
 #[test]
 fn what_cannot_be_exported_is_an_error() {
+    let _guard = TEST_LOCK.lock().unwrap();
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/errors");
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();

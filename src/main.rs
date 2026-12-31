@@ -1,5 +1,5 @@
 //! Command line program: `prisma --i job.inp --o result` runs an Abaqus input
-//! file and writes every field to `result.vtk`.
+//! file and, with `--vtk`, writes every converged increment to a VTK series.
 //!
 //! A `*STATIC` step uses Newton's method with a line search. Without `DIRECT`, increments
 //! that do not converge are halved, down to the smallest size on `*STATIC`; `DIRECT` keeps
@@ -19,6 +19,7 @@ mod amg_pcg;
 use amg_pcg::Solver;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::newton::Criterion;
+use prisma::nurbs::NurbsPart;
 use prisma::statics::{Statics, StaticsOptions};
 use prisma::*;
 use std::ffi::OsString;
@@ -28,13 +29,15 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-Usage: prisma --i <file.inp> [--o <name>] [--cpu]
+Usage: prisma --i <file.inp> [--o <name>] [--vtk] [--cpu]
 
   --i, --input <file>  Abaqus input file to run
-  --o, --output <name> result file, `.vtk` is added if missing; a folder is
-                       possible too [default: name of the input file, in the
-                       current folder]
+  --o, --output <name> VTK series base name (`<name>_000.vtk` and
+                       `<name>.vtk.series`); `.vtk` is added if missing; a
+                       folder is possible too [default: input file name]
       --cpu            assemble on the CPU even if there is a GPU
+      --vtk            write every converged increment as a VTK series, like
+                       Abaqus field output with FREQUENCY=1
   -h, --help           show this help
   -V, --version        show the version
 
@@ -48,11 +51,12 @@ struct Args {
     input: PathBuf,
     output: PathBuf,
     cpu: bool,
+    vtk: bool,
 }
 
 /// `Ok(None)`: help or version was printed.
 fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Option<Args>, String> {
-    let (mut input, mut output, mut cpu) = (None, None, false);
+    let (mut input, mut output, mut cpu, mut vtk) = (None, None, false, false);
     let mut args = args;
     while let Some(a) = args.next() {
         let a = a.to_string_lossy().into_owned();
@@ -61,6 +65,10 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             "--o" | "-o" | "--output" => &mut output,
             "--cpu" => {
                 cpu = true;
+                continue;
+            }
+            "--vtk" => {
+                vtk = true;
                 continue;
             }
             "-h" | "--help" => {
@@ -84,10 +92,15 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
     }
     let input = input.ok_or("no input file, use --i <file.inp>")?;
     let output = output_path(&input, output);
-    Ok(Some(Args { input, output, cpu }))
+    Ok(Some(Args {
+        input,
+        output,
+        cpu,
+        vtk,
+    }))
 }
 
-/// Result file for `--o`. Dots in the name are kept: `run.1` gives `run.1.vtk`.
+/// Series path for `--o`. Dots in the name are kept: `run.1` gives `run.1.vtk`.
 fn output_path(input: &Path, output: Option<PathBuf>) -> PathBuf {
     let mut path = output.unwrap_or_default();
     let is_folder = path.as_os_str().is_empty()
@@ -200,6 +213,73 @@ fn csv_field(value: &str) -> String {
     }
 }
 
+/// A time series named `result_000.vtk`, `result_001.vtk`, ... and
+/// `result.vtk.series`, which ParaView opens as one.
+struct VtkSeries {
+    prefix: String,
+    directory: PathBuf,
+    index: PathBuf,
+    times: Vec<f64>,
+}
+
+impl VtkSeries {
+    fn new(path: &Path) -> Self {
+        let prefix = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let directory = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        let index = path.with_extension("vtk.series");
+        Self {
+            prefix,
+            directory,
+            index,
+            times: Vec::new(),
+        }
+    }
+
+    fn index(&self) -> &Path {
+        &self.index
+    }
+
+    fn write(&mut self, data: &GlobalData, surfaces: &[NurbsPart], time: f64) -> Result<()> {
+        let name = format!("{}_{:03}.vtk", self.prefix, self.times.len());
+        let path = self.directory.join(&name);
+        match surfaces.is_empty() {
+            true => io::write_vtk(data, &path),
+            false => io::write_vtk_nurbs(data, surfaces, &path),
+        }
+        .map_err(|e| Error::Input(format!("cannot write {}: {e}", path.display())))?;
+
+        self.times.push(time);
+        let files = self
+            .times
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    "    {{ \"name\": {:?}, \"time\": {t:?} }}",
+                    format!("{}_{i:03}.vtk", self.prefix)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let index =
+            format!("{{\n  \"file-series-version\": \"1.0\",\n  \"files\": [\n{files}\n  ]\n}}\n");
+        std::fs::write(&self.index, index)
+            .map_err(|e| Error::Input(format!("cannot write {}: {e}", self.index.display())))
+    }
+
+    fn print(&self) {
+        println!(
+            "series  : {} ({} files)",
+            self.index.display(),
+            self.times.len()
+        );
+    }
+}
+
 /// An increment is halved at most this often in a row.
 const MAX_CUTS: usize = 8;
 
@@ -282,6 +362,29 @@ impl<'c> Assembler<'c> {
     }
 }
 
+fn write_static_frame(
+    data: &mut GlobalData,
+    plugins: &PluginManager,
+    asm: &Assembler<'_>,
+    shells: bool,
+    prescribed: &[(usize, f64)],
+    surfaces: &[NurbsPart],
+    series: &mut VtkSeries,
+    time: f64,
+) -> Result<()> {
+    asm.post_process(data, plugins)?;
+    if shells {
+        elements::shell::add_von_mises(data)?;
+    }
+    let residual = asm.residual(data, plugins)?;
+    let reaction = &mut data.field_mut("reaction_force")?.data;
+    reaction.fill(0.0);
+    prescribed
+        .iter()
+        .for_each(|&(d, _)| reaction[d] = residual[d]);
+    series.write(data, surfaces, time)
+}
+
 fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |m, x| m.max(x.abs()))
 }
@@ -312,9 +415,9 @@ fn run(args: &Args) -> Result<()> {
         model.sections.len(),
         prescribed.len()
     );
-    let cannot_write =
-        |e: std::io::Error| Error::Input(format!("cannot write {}: {e}", args.output.display()));
-    check_writable(&args.output).map_err(cannot_write)?;
+    let cannot_write = |path: &Path, e: std::io::Error| {
+        Error::Input(format!("cannot write {}: {e}", path.display()))
+    };
     let reaction_force_sets: Vec<_> = model
         .reaction_force_sets
         .iter()
@@ -344,6 +447,13 @@ fn run(args: &Args) -> Result<()> {
         println!("reaction CSV: {}", path.display());
         Some(csv)
     };
+    let mut vtk = if args.vtk {
+        let series = VtkSeries::new(&args.output);
+        check_writable(series.index()).map_err(|e| cannot_write(series.index(), e))?;
+        Some(series)
+    } else {
+        None
+    };
 
     if let Some(step) = model
         .step
@@ -368,7 +478,14 @@ fn run(args: &Args) -> Result<()> {
         };
         let stats = {
             let mut dynamics = Dynamics::new(&mut data, &plugins, &mass, &prescribed)?;
-            dynamics.solve(&options)?
+            match &mut vtk {
+                Some(series) => dynamics.solve_with_state(&options, |state| {
+                    let time = state.stats.time;
+                    let data = state.results(&[])?;
+                    series.write(data, &surfaces, time)
+                })?,
+                None => dynamics.solve(&options)?,
+            }
         };
         cpu::assemble(&mut data, &plugins)?;
         cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
@@ -433,8 +550,9 @@ fn run(args: &Args) -> Result<()> {
             max_abs(&data.field(names::DISPLACEMENT)?.data),
             max_abs(&data.field("von_mises")?.data)
         );
-        io::write_vtk(&data, &args.output).map_err(cannot_write)?;
-        println!("output  : {}", args.output.display());
+        if let Some(series) = &vtk {
+            series.print();
+        }
         return Ok(());
     }
 
@@ -445,6 +563,10 @@ fn run(args: &Args) -> Result<()> {
             .ok(),
     };
     let shells = model.elem_types.first().is_some_and(|t| t.is_shell());
+    data.register_field(FieldSpec::node("reaction_force", data.ndof_per_node))?;
+    if shells {
+        data.register_field(FieldSpec::element("von_mises", 1))?;
+    }
     if shells && gpu.as_ref().is_some_and(|c| !c.supports_f64()) {
         println!("warning : the GPU has no f64, which thin shells need; using the CPU");
         gpu = None;
@@ -546,6 +668,18 @@ fn run(args: &Args) -> Result<()> {
             );
         }
         println!();
+    }
+    if commit && let Some(series) = &mut vtk {
+        write_static_frame(
+            &mut data,
+            &plugins,
+            &asm,
+            shells,
+            &prescribed,
+            &surfaces,
+            series,
+            0.0,
+        )?;
     }
     let u0 = data.field(names::DISPLACEMENT)?.data.clone();
 
@@ -674,6 +808,18 @@ fn run(args: &Args) -> Result<()> {
             if tries == 0 && !fixed_increments {
                 size = (2.0 * size).min(full);
             }
+            if let Some(series) = &mut vtk {
+                write_static_frame(
+                    &mut data,
+                    &plugins,
+                    &asm,
+                    shells,
+                    &prescribed,
+                    &surfaces,
+                    series,
+                    done * period,
+                )?;
+            }
             newton += stats.newton.iterations;
             linear += stats.newton.linear_iterations;
             if stats.line_search {
@@ -733,19 +879,15 @@ fn run(args: &Args) -> Result<()> {
         );
     }
     let r = asm.residual(&mut data, &plugins)?;
-    data.register_field(FieldSpec::node("reaction_force", ndof))?;
     let reaction = &mut data.field_mut("reaction_force")?.data;
+    reaction.fill(0.0);
     prescribed.iter().for_each(|&(d, _)| reaction[d] = r[d]);
     if let Some(csv) = &mut reaction_csv {
         csv.finish()?;
     }
-    match surfaces.is_empty() {
-        true => io::write_vtk(&data, &args.output),
-        // instead of the control points
-        false => io::write_vtk_nurbs(&data, &surfaces, &args.output),
+    if let Some(series) = &vtk {
+        series.print();
     }
-    .map_err(cannot_write)?;
-    println!("output  : {}", args.output.display());
     solver.print_summary();
     solver.print_memory(&data, asm.gpu());
     Ok(())

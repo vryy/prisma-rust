@@ -49,6 +49,9 @@
 //! to the CLI's CSV output. The deck must be flat: `*PART`, `*INSTANCE` and
 //! `*ASSEMBLY` are not supported.
 //!
+//! The executable's `--vtk` option writes all supported fields at every converged increment,
+//! with the same frequency as `*OUTPUT, FIELD, FREQUENCY=1`.
+//!
 //! # Element types
 //!
 //! | | |
