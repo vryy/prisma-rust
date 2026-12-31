@@ -11,7 +11,7 @@ pub fn model(opts: &Options) -> Result<Model> {
     let problem = opts.problem;
     let (radius, length, angle) = problem.geometry();
     let sphere = problem == Problem::Hemisphere;
-    let (coords, conn) = mesh_gen::surface_q4([opts.n, opts.n], |u, v| {
+    let (coords, quads) = mesh_gen::surface_q4([opts.n, opts.n], |u, v| {
         let (sin, cos) = (v * angle).sin_cos();
         if sphere {
             let (sin_az, cos_az) = (u * FRAC_PI_2).sin_cos();
@@ -21,9 +21,16 @@ pub fn model(opts: &Options) -> Result<Model> {
         }
     });
 
-    let shell = DiscreteKirchhoff::new();
+    let shell = match opts.triangles {
+        true => DiscreteKirchhoff::new().triangle(),
+        false => DiscreteKirchhoff::new(),
+    };
+    let conn = match opts.triangles {
+        true => mesh_gen::triangles(&quads),
+        false => quads,
+    };
     let mut plugins = PluginManager::new();
-    plugins.add(DiscreteKirchhoffPlugin::new())?;
+    plugins.add(DiscreteKirchhoffPlugin::from(shell.clone()))?;
     let mut data = GlobalData::new(3, 6, coords)?;
     let elems = shell.add_block(&mut data, "shell", &conn)?;
     plugins.setup(&mut data)?;
@@ -71,7 +78,7 @@ pub fn model(opts: &Options) -> Result<Model> {
     Ok(Model {
         data,
         plugins,
-        element: "dkq4_elastic, discrete Kirchhoff Q4, 6 dofs per node".into(),
+        element: format!("{}, discrete Kirchhoff, 6 dofs per node", shell.name()),
         bc,
         ties: vec![],
         monitor: 6 * corner(at) + c,

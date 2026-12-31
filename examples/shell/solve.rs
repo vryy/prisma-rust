@@ -138,7 +138,7 @@ impl Theory {
 
 pub struct Options {
     pub theory: Theory,
-    /// Triangles instead of quadrilaterals, with Reissner-Mindlin.
+    /// T3 instead of Q4, with Reissner-Mindlin or discrete Kirchhoff.
     pub triangles: bool,
     pub problem: Problem,
     pub n: usize,
@@ -253,9 +253,6 @@ impl Options {
             return error("--degree needs --kirchhoff-love");
         }
         o.triangles = shape.unwrap_or(false);
-        if discrete_kirchhoff && o.triangles {
-            return error("--discrete-kirchhoff needs --shape q4");
-        }
         if o.triangles && o.export.is_some() {
             return error("--e needs --shape q4; input files have no shells with three nodes");
         }

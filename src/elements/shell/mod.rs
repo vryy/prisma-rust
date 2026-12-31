@@ -4,7 +4,7 @@
 //! |---|---|---|---|
 //! | [`reissner_mindlin`] | [`Shell`], four nodes | 6, with rotations | thin and moderately thick shells, folds, any mesh |
 //! | [`kirchhoff_love`] | [`KirchhoffLove`], NURBS of degree 2 to 4 | 3 | thin, smooth shells |
-//! | [`discrete_kirchhoff`] | [`DiscreteKirchhoff`], flat Q4 | 6 | thin, flat shells |
+//! | [`discrete_kirchhoff`] | [`DiscreteKirchhoff`], flat Q4 or T3 | 6 | thin, faceted shells |
 //!
 //! Both take the laws of the solids, in plane stress, for small and for finite strain.
 
