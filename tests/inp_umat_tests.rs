@@ -772,9 +772,11 @@ fn neo_hooke_as_built_in() {
     for ty in ["CPE4", "CPE4, FBAR", "CAX4"] {
         decks.push((plane(ty, &user), plane(ty, &built_in)));
     }
+    // the example up to 1.2 of its six turns
     let example = std::fs::read_to_string(file("examples/decks/umat_neo_hooke.inp")).unwrap();
-    let own = "*USER MATERIAL, CONSTANTS=2\n1000., 0.3\n";
-    assert!(example.contains(own));
+    let (own, time) = ("*USER MATERIAL, CONSTANTS=2\n1000., 0.3\n", "556, 1., 1e-5");
+    assert!(example.contains(own) && example.contains(time));
+    let example = example.replace(time, "556, 0.2, 1e-5");
     decks.push((example.clone(), example.replace(own, &built_in)));
     for (user, built_in) in &decks {
         let (_, a) = reactions(&dir, user, &args);
@@ -824,4 +826,28 @@ fn deformed_coordinates() {
     for (now, start) in now.iter().flatten().zip(start.iter().flatten()) {
         assert!((now - 1.5 * start).abs() < 1e-12 && *now != 0.0);
     }
+}
+
+/// The ends of the example follow circles: the twist is the prescribed one at every increment.
+#[test]
+fn twisted_beam() {
+    let model = abaqus::read(file("examples/decks/umat_neo_hooke.inp")).unwrap();
+    let end = &model.node_sets["END"];
+    for t in [0.0, 0.1, 0.37, 1.0] {
+        let (sin, cos) = (12.0 * std::f64::consts::PI * t).sin_cos();
+        for &n in end {
+            let [_, y, z] = model.coords[n as usize];
+            let moved = |c: usize| match model.constraint_amplitudes.get(&(n, c)) {
+                Some(a) => model.amplitudes[a].at(t),
+                None => 0.0, // on the axis
+            };
+            assert!((moved(1) - (y * cos - z * sin - y)).abs() < 1e-10);
+            assert!((moved(2) - (z * cos + y * sin - z)).abs() < 1e-10);
+        }
+    }
+    // AMPLITUDE needs a static step, and no *EQUATION
+    let mut dynamic = model.clone();
+    dynamic.step.as_mut().unwrap().procedure = model::StepProcedure::DynamicImplicit;
+    let e = dynamic.build().err().unwrap().to_string();
+    assert!(e.contains("*STATIC"), "{e}");
 }

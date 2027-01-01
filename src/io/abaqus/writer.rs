@@ -6,8 +6,8 @@ use crate::dynamics::LoadHistory;
 use crate::error::{Error, Result};
 use crate::materials::{GtnParameters, JohnsonCookParameters};
 use crate::model::{
-    ElementType, Geostatic, Gravity, Law, Material, Model, Plasticity, Step, StepProcedure,
-    StressField,
+    Amplitude, ElementType, Geostatic, Gravity, Law, Material, Model, Plasticity, Step,
+    StepProcedure, StressField,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -58,6 +58,9 @@ pub fn to_text(model: &Model) -> Result<String> {
             .map_err(|e| Error::Input(format!("material '{n}': {e}")))?;
     }
     w.equations();
+    for (n, a) in &model.amplitudes {
+        w.amplitude(n, a)?;
+    }
     w.initial_stress()?;
     let (fixed, moved): (Vec<_>, Vec<_>) = model.constraints.iter().partition(|c| c.2 == 0.0);
     // dofs that only the step holds belong there
@@ -391,18 +394,52 @@ impl Writer<'_> {
         }
     }
 
+    fn amplitude(&mut self, n: &str, a: &Amplitude) -> Result<()> {
+        let n = name(n)?;
+        let pairs = match a {
+            Amplitude::Tabular(points) => {
+                self.line(format!("*AMPLITUDE, NAME={n}"));
+                points
+            }
+            Amplitude::Periodic {
+                frequency,
+                start,
+                constant,
+                terms,
+            } => {
+                self.line(format!("*AMPLITUDE, NAME={n}, DEFINITION=PERIODIC"));
+                let values = numbers([*frequency, *start, *constant]);
+                self.line(format!("{}, {values}", terms.len()));
+                terms
+            }
+        };
+        for p in pairs.chunks(4) {
+            let p: Vec<String> = p.iter().map(|p| numbers([p.0, p.1])).collect();
+            self.line(p.join(", "));
+        }
+        Ok(())
+    }
+
     /// `*BOUNDARY`, by sets where they have the same nodes. Returns these sets.
     fn boundary(&mut self, constraints: &[&(u32, usize, f64)]) -> Result<Vec<String>> {
-        // nodes with the same component and value; the bits, as numbers have no order
-        let mut groups: BTreeMap<(usize, u64), Vec<u32>> = BTreeMap::new();
+        // nodes with the same amplitude, component and value; the bits, as numbers have no order
+        type Key<'a> = (Option<&'a String>, usize, u64);
+        let model = self.model;
+        let mut groups: BTreeMap<Key, Vec<u32>> = BTreeMap::new();
         for &&(n, c, v) in constraints {
-            groups.entry((c, v.to_bits())).or_default().push(n);
+            let amplitude = model.constraint_amplitudes.get(&(n, c));
+            (groups.entry((amplitude, c, v.to_bits())).or_default()).push(n);
         }
         let mut targets = Vec::new();
-        if !groups.is_empty() {
-            self.line("*BOUNDARY");
-        }
-        for ((c, v), mut nodes) in groups {
+        let mut last = None;
+        for ((amplitude, c, v), mut nodes) in groups {
+            if last != Some(amplitude) {
+                self.line(match amplitude {
+                    None => "*BOUNDARY".to_string(),
+                    Some(a) => format!("*BOUNDARY, AMPLITUDE={}", name(a)?),
+                });
+                last = Some(amplitude);
+            }
             nodes.sort_unstable();
             let set = self.model.node_sets.iter().find(|s| *s.1 == nodes);
             let group = match set {

@@ -414,6 +414,7 @@ fn run(args: &Args) -> Result<()> {
         mut data,
         plugins,
         prescribed,
+        amplitudes,
         ties,
         surfaces,
         geostatic,
@@ -649,7 +650,7 @@ fn run(args: &Args) -> Result<()> {
         .iter()
         .for_each(|&(d, _)| prescribed_dofs[d] = true);
     let moved: Vec<usize> = (prescribed.iter())
-        .filter(|(d, v)| *v != 0.0 && d % ndof < dim)
+        .filter(|(d, v)| (*v != 0.0 || amplitudes.contains_key(d)) && d % ndof < dim)
         .map(|p| p.0)
         .collect();
 
@@ -784,7 +785,10 @@ fn run(args: &Args) -> Result<()> {
                     f.data = vec![time, time, accepted as f64 + 1.0, number];
                 }
                 let bc: Vec<_> = (prescribed.iter())
-                    .map(|&(d, v)| (d, u0[d] + t * (v - u0[d])))
+                    .map(|&(d, v)| match amplitudes.get(&d) {
+                        Some((value, amplitude)) => (d, value * amplitude.at(t * period)),
+                        None => (d, u0[d] + t * (v - u0[d])),
+                    })
                     .collect();
                 let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
                     solver.solve(k, d, rhs, du)

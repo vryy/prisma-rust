@@ -263,6 +263,54 @@ pub struct Gravity {
     pub acceleration: [f64; 3],
 }
 
+/// How a prescribed displacement follows the time in the step: a factor on its value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Amplitude {
+    /// `(time, factor)` with increasing times; linear in between, constant outside.
+    Tabular(Vec<(f64, f64)>),
+    /// `constant + sum(a cos(n w (t - start)) + b sin(n w (t - start)))` with `(a, b)` from
+    /// `terms` for `n = 1, 2, ...`, and `constant` before `start`.
+    Periodic {
+        /// `w`, radians per unit of time.
+        frequency: f64,
+        start: f64,
+        constant: f64,
+        terms: Vec<(f64, f64)>,
+    },
+}
+
+impl Amplitude {
+    /// The factor at a time of the step.
+    pub fn at(&self, t: f64) -> f64 {
+        match self {
+            Self::Tabular(points) => {
+                let i = points.partition_point(|p| p.0 <= t);
+                match (i.checked_sub(1).map(|i| points[i]), points.get(i)) {
+                    (Some((t0, a0)), Some((t1, a1))) => a0 + (a1 - a0) * (t - t0) / (t1 - t0),
+                    (Some((_, a)), None) | (None, Some(&(_, a))) => a,
+                    (None, None) => 1.0,
+                }
+            }
+            Self::Periodic {
+                constant, start, ..
+            } if t < *start => *constant,
+            Self::Periodic {
+                frequency,
+                start,
+                constant,
+                terms,
+            } => {
+                let angle = |n: usize| (n + 1) as f64 * frequency * (t - start);
+                let term = |(n, (a, b)): (usize, &(f64, f64))| {
+                    let (sin, cos) = angle(n).sin_cos();
+                    a * cos + b * sin
+                };
+                constant + terms.iter().enumerate().map(term).sum::<f64>()
+            }
+        }
+    }
+}
+
 /// A static or dynamic analysis step.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
@@ -373,6 +421,10 @@ pub struct Model {
     /// `(node, component, value)`, at most one entry per node and component. Components 3 to 5
     /// are the rotations of [`ElementType::Shell`].
     pub constraints: Vec<(u32, usize, f64)>,
+    pub amplitudes: BTreeMap<String, Amplitude>,
+    /// Amplitude of entries of `constraints`, by node and component. Without one a displacement
+    /// grows linearly over the step. Static steps only.
+    pub constraint_amplitudes: BTreeMap<(u32, usize), String>,
     /// A later entry replaces an earlier one for the same element.
     pub initial_stress: Vec<InitialStress>,
     pub geostatic: Option<Geostatic>,
@@ -388,9 +440,12 @@ pub struct Analysis {
     /// step in `external_force`.
     pub data: GlobalData,
     pub plugins: PluginManager,
-    /// Prescribed `(dof, displacement)`, for
+    /// Prescribed `(dof, displacement)` at the end of the step, for
     /// [`solver::apply_dirichlet`](crate::solver::apply_dirichlet).
     pub prescribed: Vec<(usize, f64)>,
+    /// Those of them that do not grow linearly over the step: by dof, a displacement and the
+    /// factor on it.
+    pub amplitudes: BTreeMap<usize, (f64, Amplitude)>,
     /// `(slave, master)` dofs from [`Model::ties`], for
     /// [`Statics::ties`](crate::statics::Statics::ties).
     pub ties: Vec<(usize, usize)>,
@@ -637,6 +692,14 @@ impl Model {
             && step.load_history == Some(LoadHistory::Step)
         {
             return err("AMPLITUDE=STEP is only for *DYNAMIC".into());
+        }
+        if !self.constraint_amplitudes.is_empty() {
+            if self.step.as_ref().map(|s| s.procedure) != Some(StepProcedure::Static) {
+                return err("*BOUNDARY with AMPLITUDE is only supported in a *STATIC step".into());
+            }
+            if !self.ties.is_empty() {
+                return err("*BOUNDARY with AMPLITUDE cannot be combined with *EQUATION".into());
+            }
         }
         let mut warnings = self.warnings.clone();
         if let Some(step) = &self.step
@@ -1153,10 +1216,26 @@ impl Model {
             });
         }
         let ties = self.resolve_ties(&data, &node_map, &mut prescribed)?;
+        let period = self.step.as_ref().map_or(1.0, |s| s.increments.period);
+        let mut amplitudes = BTreeMap::new();
+        for ((n, c), name) in &self.constraint_amplitudes {
+            let Some(amplitude) = self.amplitudes.get(name) else {
+                return err(format!("amplitude '{name}' is not defined"));
+            };
+            let Some(m) = node_map[*n as usize] else {
+                continue;
+            };
+            let dof = data.dof(m as usize, *c);
+            if let Some((_, v)) = prescribed.iter_mut().find(|p| p.0 == dof) {
+                amplitudes.insert(dof, (*v, amplitude.clone()));
+                *v *= amplitude.at(period);
+            }
+        }
         Ok(Analysis {
             data,
             plugins,
             prescribed,
+            amplitudes,
             ties,
             surfaces,
             geostatic,
