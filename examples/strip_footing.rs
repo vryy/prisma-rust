@@ -169,9 +169,9 @@
 //! | `--out <folder>` | for all results | `output/strip_footing` |
 //! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
 //!
-//! `--shape` is `t3`, `t6`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
+//! `--shape` is `t3`, `t6`, `t6m`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`, `t10m`: a slice of
 //! one cell without strain across it, which is the same problem. Append `r` for reduced
-//! integration (not `t3`, `t6`, `q4`, `t4`). `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
+//! integration (not `t3`, `t6`, `q4`, `t4`); `m` is for the modified elements, without `--permeability`. `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
 //! linear elements are too stiff by far, with `--bbar` or `--fbar` less so. Incompatible modes
 //! do not work with these laws.
 //!
@@ -504,7 +504,7 @@ fn element(soil: &Soil, strain: Strain) -> Result<(Solid, Shape)> {
         None => if mean { "q4" } else { "q8r" }.to_string(),
         Some(_) => args.next().unwrap_or_default().to_lowercase(),
     };
-    let base = name.trim_end_matches('r');
+    let base = name.trim_end_matches(['r', 'm']);
     let shape = match base {
         "t3" => Shape::T3,
         "t6" => Shape::T6,
@@ -524,6 +524,7 @@ fn element(soil: &Soil, strain: Strain) -> Result<(Solid, Shape)> {
         _ if mean => return Strain::no_mean_dilatation(&name, "q4 or h8"),
         "" => e,
         "r" => e.reduced()?,
+        "m" => e.modified()?,
         _ => return Err(Error::Input(format!("--shape: unknown element '{name}'"))),
     };
     Ok((e, shape))
@@ -566,6 +567,7 @@ fn element_type(kernel: &str, shape: Shape, soil: &Soil) -> Result<ElementType> 
     }
     Ok(match (shape, reduced) {
         _ if ends('b') => ElementType::solid(shape).mean_dilatation(),
+        _ if ends('m') => ElementType::solid(shape).with_integration(Integration::Modified),
         (Shape::H8, false) => ElementType::Hex8,
         (_, false) => ElementType::solid(shape),
         (_, true) => ElementType::solid(shape).with_integration(Integration::Reduced),
@@ -601,7 +603,9 @@ impl Deck<'_> {
             .filter(|&i| x.get(i, 1).abs() < 1e-9 && x.get(i, 0) > 0.5 * WIDTH - 1e-9)
             .collect();
         top.sort_by(|&a, &b| x.get(a, 0).total_cmp(&x.get(b, 0)));
+        let modified = ElementType::solid(Shape::T6).with_integration(Integration::Modified);
         let weights: &[f64] = match self.element.num_nodes() {
+            _ if self.element == modified => &[0.25, 0.5, 0.25], // two linear parts
             4 => &[0.5, 0.5],
             _ => &[1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0], // Simpson's rule
         };
@@ -785,6 +789,13 @@ fn main() -> Result<()> {
     let mut kernels = vec![kernel.as_str(), &commit];
     let mut plugins = PluginManager::new();
     plugins.add(SolidPlugin::from(element.clone()))?;
+    if wet && kernel.split('_').next().is_some_and(|e| e.ends_with('m')) {
+        return Err(Error::Input(
+            "--permeability needs another --shape: the water has the displacements of t6, not \
+             those of t6m"
+                .into(),
+        ));
+    }
     let water = wet.then(|| PoreWater::new(shape)).transpose()?;
     let water_kernel = water.as_ref().map(|w| w.name().to_string());
     kernels.extend(water_kernel.as_deref());

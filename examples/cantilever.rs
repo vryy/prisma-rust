@@ -99,11 +99,12 @@
 //!
 //! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--load-history <step | ramp>] [--t <s>] [--dt <s>] [--vtk | --vtk-every <n>] [...]`
 //!
-//! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, or in plane strain
-//! `t3`, `t6`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
+//! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, `t10m`, or in plane strain
+//! `t3`, `t6`, `t6m`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
 //! integration. `--cells` are those along the length, width and height; a cell
 //! has six tetrahedra or two triangles, and 2-D ignores `ny`. `t3` and `t4` are too stiff
-//! in bending. Writes `cantilever.vtk` to `output/cantilever` or the folder of `--out`.
+//! in bending. `t6m` and `t10m` are the modified elements for contact (`Solid::modified`);
+//! `t10m` is a little too soft in bending. Writes `cantilever.vtk` to `output/cantilever` or the folder of `--out`.
 //!
 //! `--e <file>` only exports the model as an Abaqus input file, which `prisma --i <file>` runs.
 //! `--total-lagrangian` gives the same file as `--updated-lagrangian`. In dynamics the weight is
@@ -370,7 +371,10 @@ impl Args {
             }
         }
         if strain.mean_dilatation()? {
-            if a.element.reduced || !matches!(a.element.shape, Shape::H8 | Shape::Q4) {
+            if a.element.reduced
+                || a.element.modified
+                || !matches!(a.element.shape, Shape::H8 | Shape::Q4)
+            {
                 return Strain::no_mean_dilatation(&a.element.name(), "h8 or q4");
             }
             a.element.mean_dilatation = true;
@@ -390,6 +394,8 @@ impl Args {
         a.cells = match cells[..] {
             [nx, ny, nz] => [nx, ny, nz],
             // coarser for the many steps
+            // one modified tetrahedron through the height is too soft
+            [] if dynamics && a.element.modified && a.element.shape == Shape::T10 => [20, 2, 2],
             [] if dynamics && a.element.shape.is_quadratic() => [10, 1, 1],
             [] if dynamics => [40, 4, 4],
             // as many nodes with quadratic elements
@@ -406,6 +412,8 @@ impl Args {
 struct Element {
     shape: Shape,
     reduced: bool,
+    /// `t6m`, `t10m`
+    modified: bool,
     /// `--bbar` or `--fbar`
     mean_dilatation: bool,
 }
@@ -416,11 +424,19 @@ impl Element {
         use Shape::*;
         let full = [H8, H20, H27, T4, T10, T3, T6, Q4, Q8, Q9].map(|s| (s, false));
         let reduced = [H8, H20, H27, T10, Q8, Q9].map(|s| (s, true));
-        let mut all = (full.into_iter().chain(reduced)).map(|(shape, reduced)| Self {
+        let all = (full.into_iter().chain(reduced)).map(|(shape, reduced)| Self {
             shape,
             reduced,
+            modified: false,
             mean_dilatation: false,
         });
+        let modified = [T6, T10].map(|shape| Self {
+            shape,
+            reduced: false,
+            modified: true,
+            mean_dilatation: false,
+        });
+        let mut all = all.chain(modified);
         let names = || all.clone().map(Self::name).collect::<Vec<_>>().join(", ");
         let message = format!("--shape needs one of {}; got '{name}'", names());
         (all.find(|e| e.name() == name.to_lowercase())).ok_or(Error::Input(message))
@@ -430,12 +446,19 @@ impl Element {
         format!(
             "{}{}",
             self.shape.name(),
-            if self.reduced { "r" } else { "" }
+            match (self.reduced, self.modified) {
+                (true, _) => "r",
+                (_, true) => "m",
+                _ => "",
+            }
         )
     }
     /// The element for a [`Model`].
     fn element_type(self) -> ElementType {
         match (self.shape, self.reduced, self.mean_dilatation) {
+            (s, ..) if self.modified => {
+                ElementType::solid(s).with_integration(Integration::Modified)
+            }
             (Shape::H8, true, _) => ElementType::Hex8Reduced,
             (Shape::H8, _, false) => ElementType::Hex8,
             (s, true, _) => ElementType::solid(s).with_integration(Integration::Reduced),
@@ -452,6 +475,8 @@ impl Element {
         };
         if self.reduced {
             solid.reduced()
+        } else if self.modified {
+            solid.modified()
         } else if self.mean_dilatation {
             solid.mean_dilatation()
         } else {
@@ -489,9 +514,16 @@ struct BodyForce {
 
 impl BodyForce {
     fn new(element: Element) -> Self {
-        let points = (element.shape.quadrature().into_iter())
-            .map(|(x, w)| {
-                let (n, d) = element.shape.eval(x);
+        let points = match element.modified {
+            true => (element.shape.composite(false).into_iter())
+                .map(|p| (p.weight, (p.n, p.dn)))
+                .collect::<Vec<_>>(),
+            false => (element.shape.quadrature().into_iter())
+                .map(|(x, w)| (w, element.shape.eval(x)))
+                .collect(),
+        };
+        let points = (points.into_iter())
+            .map(|(w, (n, d))| {
                 let rows = n.iter().zip(&d).map(|(n, d)| [*n, d[0], d[1], d[2]]);
                 (w, rows.collect())
             })
@@ -679,6 +711,9 @@ impl Vibration {
 fn end_face(data: &GlobalData, element: Element, cells: [usize; 3]) -> Vec<(usize, f64)> {
     // shares of the corners, midside nodes and centre of one element's face
     let (count, corners, [corner, mid, centre]) = match element.shape {
+        // linear between neighbouring nodes
+        Shape::T6 if element.modified => (3, 2, [0.25, 0.5, 0.0]),
+        Shape::T10 if element.modified => (6, 3, [1.0 / 12.0, 0.25, 0.0]),
         Shape::T3 | Shape::Q4 => (2, 2, [0.5, 0.0, 0.0]),
         Shape::T6 | Shape::Q8 | Shape::Q9 => (3, 2, [1.0 / 6.0, 4.0 / 6.0, 0.0]),
         Shape::T4 => (3, 3, [1.0 / 3.0, 0.0, 0.0]),
@@ -904,8 +939,11 @@ fn lumped_mass(data: &GlobalData, element: Element) -> Result<Vec<f64>> {
                 })
             })
             .collect();
-        let weights = (element.shape.lumped_mass_weights(&x, false))
-            .ok_or_else(|| Error::Mesh(format!("element {e} is inverted")))?;
+        let weights = match element.modified {
+            true => element.shape.composite_volumes(&x, false),
+            false => element.shape.lumped_mass_weights(&x, false),
+        };
+        let weights = weights.ok_or_else(|| Error::Mesh(format!("element {e} is inverted")))?;
         for (&n, w) in nodes.iter().zip(weights) {
             for c in 0..data.dim {
                 mass[data.dof(n as usize, c)] += DENSITY * area * w;

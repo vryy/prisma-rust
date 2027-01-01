@@ -7,9 +7,10 @@
 //! The latter has the closed form printed as `uniform`, the force
 //! `sigma_y(p) A h0 / h` at the strain `p = ln(h0 / h)`.
 //!
-//! `--shape` is `q8r` (default), `t3`, `t6`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
+//! `--shape` is `q8r` (default), `t3`, `t6`, `t6m`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
 //! or in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`,
-//! `h27r`, `t4`, `t10`, `t10r`. `r` is reduced integration and `i` incompatible modes.
+//! `h27r`, `t4`, `t10`, `t10r`, `t10m`. `r` is reduced integration, `i` incompatible modes and
+//! `m` modified for contact (`Solid::modified`).
 //! Fully integrated linear elements (`t3`, `q4`, `h8`, `t4`) and `t10r` are too stiff in
 //! plastic flow. `q4i` and `h8i` fail at the rim of a sticking plate,
 //! also with small increments: they solve for their modes from zero every time, which

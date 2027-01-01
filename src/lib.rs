@@ -102,7 +102,7 @@ pub mod elements {
     pub use embedded_crack::{EmbeddedCrack, EmbeddedCrackPlugin};
     pub use flow::{Flow, FlowPlugin};
     pub use pore_water::{PoreWater, PoreWaterParameters, PoreWaterPlugin};
-    pub use shape::Shape;
+    pub use shape::{CompositePoint, Shape};
     pub use shell::{
         DiscreteKirchhoff, DiscreteKirchhoffPlugin, KirchhoffLove, KirchhoffLovePlugin, Shell,
         ShellPlugin,

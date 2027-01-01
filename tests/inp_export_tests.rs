@@ -202,6 +202,8 @@ fn cantilever_small_strain() {
     cantilever("--shape t10 --cells 6 1 1", &ELASTIC);
     cantilever("--shape q8 --cells 8 1 2", &ELASTIC);
     cantilever("--load tip --shape t6 --cells 8 1 2", &ELASTIC);
+    cantilever("--shape t6m --cells 8 1 2", &ELASTIC);
+    cantilever("--shape t10m --cells 6 1 1", &ELASTIC);
     cantilever("--shape h8 --bbar --cells 12 2 2", &ELASTIC);
 }
 #[test]
@@ -324,6 +326,8 @@ fn strip_footing() {
     let _guard = TEST_LOCK.lock().unwrap();
     let fields = ["displacement", "stress"];
     let options = "--cpu --cells 2 --settlement 20 --steps 10";
+    same("strip_footing", options, "", &fields, TOL);
+    let options = "--cpu --shape t6m --cells 2 --settlement 20 --steps 10";
     same("strip_footing", options, "", &fields, TOL);
     let options = "--cpu --hardening-soil --weight 18 --cells 2 --settlement 20 --steps 10";
     same("strip_footing", options, "", &fields, TOL);

@@ -91,6 +91,16 @@ impl ElementType {
             }
         )
     }
+    /// [`Solid::modified`]
+    fn is_modified(self) -> bool {
+        matches!(
+            self,
+            Self::Solid {
+                integration: Integration::Modified,
+                ..
+            }
+        )
+    }
     pub fn is_shell(self) -> bool {
         matches!(self, Self::Shell | Self::KirchhoffLove { .. })
     }
@@ -129,6 +139,9 @@ impl ElementType {
     fn nodal_volumes(self, x: &[[f64; 3]]) -> Option<Vec<f64>> {
         match self {
             Self::Hex8 | Self::Hex8Reduced => Shape::H8.nodal_volumes(x, false),
+            Self::Solid { shape, .. } if self.is_modified() => {
+                shape.composite_volumes(x, self.is_axisymmetric())
+            }
             Self::Solid { shape, .. } => shape.nodal_volumes(x, self.is_axisymmetric()),
             Self::Shell => Some(nodal_areas(x).to_vec()).filter(|a| a.iter().all(|a| *a > 0.0)),
             Self::KirchhoffLove { .. } => None,
@@ -137,6 +150,7 @@ impl ElementType {
     fn lumped_mass_weights(self, x: &[[f64; 3]]) -> Option<Vec<f64>> {
         match self {
             Self::Hex8 | Self::Hex8Reduced => Shape::H8.lumped_mass_weights(x, false),
+            Self::Solid { .. } if self.is_modified() => self.nodal_volumes(x),
             Self::Solid { shape, .. } => shape.lumped_mass_weights(x, self.is_axisymmetric()),
             Self::Shell | Self::KirchhoffLove { .. } => None,
         }

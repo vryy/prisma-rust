@@ -51,6 +51,7 @@ const FULL: Integration = Integration::Full;
 const RED: Integration = Integration::Reduced;
 const INC: Integration = Integration::Incompatible;
 const BAR: Integration = Integration::MeanDilatation;
+const MOD: Integration = Integration::Modified;
 fn full(s: Shape) -> Kind {
     Kind(s, FULL)
 }
@@ -59,6 +60,7 @@ fn kinds() -> Vec<Kind> {
     k.extend(REDUCED.map(|s| Kind(s, RED)));
     k.extend([Shape::Q4, Shape::H8].map(|s| Kind(s, INC)));
     k.extend([Shape::Q4, Shape::H8].map(|s| Kind(s, BAR)));
+    k.extend([Shape::T6, Shape::T10].map(|s| Kind(s, MOD)));
     k
 }
 fn finish(e: Solid, s: Kind) -> Solid {
@@ -343,9 +345,79 @@ fn patch_test() {
     }
 }
 
+/// Displacement of a modified T6 from that of an ordinary one: what the midside nodes move away
+/// from the line between the corners times 4/3.
+fn bend_edges(d: &GlobalData, u: &mut [f64]) {
+    let old = u.to_vec();
+    for c in d.connectivity.chunks(6) {
+        for (m, [a, b]) in [(3, [0, 1]), (4, [1, 2]), (5, [2, 0])] {
+            for i in 0..2 {
+                let [m, a, b] = [m, a, b].map(|n: usize| 2 * c[n] as usize + i);
+                let line = 0.5 * (old[a] + old[b]);
+                u[m] = line + 4.0 / 3.0 * (old[m] - line);
+            }
+        }
+    }
+}
+
+/// With these displacements it has the stress and the energy of the ordinary element, in
+/// finite strain too.
+#[test]
+fn modified_t6_is_t6_with_other_midside_nodes() {
+    for element in [small, neo_ul, neo_tl] {
+        let [a, b] = [FULL, MOD].map(|i| {
+            let (mut d, p) = model(2, 0.0, element(Kind(Shape::T6, i)));
+            deform(&mut d, &STRETCH, 1.0, 0.02);
+            let mut u = d.field(names::DISPLACEMENT).unwrap().data.clone();
+            if i == MOD {
+                bend_edges(&d, &mut u);
+            }
+            d.field_mut(names::DISPLACEMENT).unwrap().data = u;
+            let (_, r) = cpu::assemble(&mut d, &p).unwrap();
+            // virtual work along a given field of the ordinary element
+            let mut v: Vec<f64> = (0..r.len()).map(|k| rnd(k + 77)).collect();
+            if i == MOD {
+                bend_edges(&d, &mut v);
+            }
+            let work = r.iter().zip(&v).map(|(r, v)| r * v).sum::<f64>();
+            (d.field("stress").unwrap().data.clone(), vec![work])
+        });
+        close(&b.0, &a.0, 1e-11, "stress");
+        close(&b.1, &a.1, 1e-11, "work");
+    }
+}
+
+/// Without hourglass control a single modified T10 has three modes without energy more than it
+/// should, and with it none.
+#[test]
+fn modified_t10_needs_hourglass_control() {
+    for (c, expected) in [(0.0, 9), (0.01, 6)] {
+        let coords: Vec<f64> = (Shape::T10.node_coords().iter().flatten())
+            .enumerate()
+            .map(|(i, x)| x + 0.03 * rnd(i))
+            .collect();
+        let mut d = GlobalData::new(3, 3, coords).unwrap();
+        let e = (Solid::new(Shape::T10, LinearElastic).modified_with(c)).unwrap();
+        let conn: Vec<u32> = (0..10).collect();
+        d.add_block("b", 10, &conn, &[e.name()]).unwrap();
+        let mut p = PluginManager::new();
+        p.add(SolidPlugin::from(e)).unwrap();
+        p.setup(&mut d).unwrap();
+        d.field_mut("youngs_modulus").unwrap().fill(E);
+        d.field_mut("poisson_ratio").unwrap().fill(NU);
+        assert_eq!(
+            zero_modes(&cpu::assemble(&mut d, &p).unwrap().0),
+            expected,
+            "{c}"
+        );
+    }
+    assert!(Solid::new(Shape::Q8, LinearElastic).modified().is_err());
+}
+
 /// Pure bending is quadratic in the coordinates, so on an undistorted mesh
 /// the quadratic elements reproduce it exactly, and so do incompatible modes.
-/// The one point of the reduced T10 cannot.
+/// The one point of the reduced T10 cannot, and the modified T10 is not made for it. In the
+/// modified T6 the midside nodes move further away from the line between the corners.
 #[test]
 fn quadratic_elements_bend_exactly() {
     let c = 1e-3;
@@ -363,10 +435,13 @@ fn quadratic_elements_bend_exactly() {
         _ => unreachable!(),
     };
     let quadratic =
-        |s: &Kind| (s.is_quadratic() || s.1 == INC) && !matches!(s, Kind(Shape::T10, RED));
+        |s: &Kind| (s.is_quadratic() || s.1 == INC) && !matches!(s, Kind(Shape::T10, RED | MOD));
     for s in kinds().into_iter().filter(quadratic) {
         let (mut d, p) = model(2, 0.0, small(s));
-        let u: Vec<f64> = d.coords().data.chunks(s.dim()).flat_map(exact).collect();
+        let mut u: Vec<f64> = d.coords().data.chunks(s.dim()).flat_map(exact).collect();
+        if s.1 == MOD {
+            bend_edges(&d, &mut u);
+        }
         d.field_mut(names::DISPLACEMENT).unwrap().data = u;
         let (_, r) = cpu::assemble(&mut d, &p).unwrap();
         let ends = |x: &[f64]| x[0] < 1e-9 || x[0] > 1.0 - 1e-9;
@@ -811,6 +886,7 @@ fn cantilever_with_amg() {
             Shape::T4 => 0.3..0.95,
             Shape::H8 if s.1 == FULL => 0.8..0.95,
             Shape::H8 if s.1 == BAR => 0.96..0.98,
+            Shape::T10 if s.1 == MOD => 1.01..1.04,
             _ => 0.98..1.011,
         };
         assert!(expected.contains(&ratio), "{s:?}: {ratio}");

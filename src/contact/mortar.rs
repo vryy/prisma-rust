@@ -38,7 +38,9 @@ pub(super) fn position(dim: usize, x: &[f64], node: u32) -> V3 {
     [x[0], x[1], x.get(2).copied().unwrap_or(0.0)]
 }
 
-/// Facets of an element, numbered so that the normal points outwards.
+/// Facets of an element, numbered so that the normal points outwards. Those with 6 and 10
+/// nodes are the modified triangle and tetrahedron, which are linear between neighbouring
+/// nodes: each side has two or four facets.
 fn facets(dim: usize, nodes: usize) -> Option<&'static [&'static [usize]]> {
     match (dim, nodes) {
         (2, 3) => Some(&[&[0, 1], &[1, 2], &[2, 0]]),
@@ -52,8 +54,36 @@ fn facets(dim: usize, nodes: usize) -> Option<&'static [&'static [usize]]> {
             &[2, 3, 7, 6],
             &[3, 0, 4, 7],
         ]),
+        (2, 6) => Some(&[&[0, 3], &[3, 1], &[1, 4], &[4, 2], &[2, 5], &[5, 0]]),
+        (3, 10) => Some(&[
+            &[0, 6, 4],
+            &[6, 2, 5],
+            &[4, 5, 1],
+            &[4, 6, 5],
+            &[0, 4, 7],
+            &[4, 1, 8],
+            &[7, 8, 3],
+            &[4, 8, 7],
+            &[1, 5, 8],
+            &[5, 2, 9],
+            &[8, 9, 3],
+            &[5, 9, 8],
+            &[0, 7, 6],
+            &[7, 3, 9],
+            &[6, 9, 2],
+            &[6, 7, 9],
+        ]),
         _ => None,
     }
+}
+
+/// Whether a kernel of the element is that of a [modified](crate::elements::Solid::modified)
+/// T6 or T10.
+fn is_modified(data: &GlobalData, e: usize) -> bool {
+    let block = data.blocks.iter().find(|b| b.elems.contains(&e));
+    block.is_some_and(|b| {
+        (b.kernels.iter()).any(|k| k.starts_with("t6m_") || k.starts_with("t10m_"))
+    })
 }
 
 /// Part of the boundary of a body: lines in 2-D, triangles or quadrilaterals in 3-D.
@@ -68,7 +98,8 @@ pub struct Surface {
 impl Surface {
     /// The facets that belong to one of the elements `elems` only and whose nodes all
     /// pass `select`, which gets their coordinates. `elems` is the range that
-    /// [`GlobalData::add_block`] returns; it tells apart bodies that touch.
+    /// [`GlobalData::add_block`] returns; it tells apart bodies that touch. T6 and T10 must be
+    /// [modified](crate::elements::Solid::modified).
     pub fn boundary(
         data: &GlobalData,
         elems: Range<usize>,
@@ -77,12 +108,21 @@ impl Surface {
         let mut found: HashMap<Vec<u32>, (usize, Vec<u32>)> = HashMap::new();
         for e in elems {
             let nodes = data.element_nodes(e);
-            let table = facets(data.dim, nodes.len()).ok_or_else(|| {
-                Error::Mesh(format!(
-                    "contact needs T3, Q4, T4 or H8 elements, element {e} has {} nodes",
-                    nodes.len()
-                ))
-            })?;
+            let quadratic = matches!((data.dim, nodes.len()), (2, 6) | (3, 10));
+            let table = facets(data.dim, nodes.len())
+                .filter(|_| !quadratic || is_modified(data, e))
+                .ok_or_else(|| {
+                    Error::Mesh(format!(
+                        "contact needs T3, Q4, T4, H8 or modified T6 or T10 elements, element {e} \
+                         has {} nodes{}",
+                        nodes.len(),
+                        if quadratic {
+                            " and is not modified"
+                        } else {
+                            ""
+                        }
+                    ))
+                })?;
             for f in table {
                 let f: Vec<u32> = f.iter().map(|&a| nodes[a]).collect();
                 let mut key = f.clone();
@@ -649,11 +689,17 @@ mod tests {
 
     #[test]
     fn surfaces_point_outwards_and_have_the_right_area() {
-        for shape in [Shape::Q4, Shape::T4, Shape::H8] {
+        for shape in [Shape::Q4, Shape::T4, Shape::H8, Shape::T6, Shape::T10] {
             let (x, conn) = mesh_gen::box_mesh(shape, [2, 3, 2], [1.0, 2.0, 3.0]);
             let d = shape.dim();
             let mut data = GlobalData::new(d, d, x).unwrap();
-            let e = (data.add_block("b", shape.num_nodes(), &conn, &[])).unwrap();
+            let e = (data.add_block(
+                "b",
+                shape.num_nodes(),
+                &conn,
+                &[&format!("{}m_elastic", shape.name())],
+            ))
+            .unwrap();
             let s = Surface::boundary(&data, e, |_| true).unwrap();
             let total: f64 = s.nodal_areas(&data).iter().map(|a| a.1).sum();
             assert!((total - if d == 2 { 6.0 } else { 22.0 }).abs() < 1e-12);
@@ -670,6 +716,10 @@ mod tests {
         let (x, conn) = mesh_gen::box_mesh(Shape::Q8, [2, 2, 0], [1.0; 3]);
         let mut data = GlobalData::new(2, 2, x).unwrap();
         let e = data.add_block("b", 8, &conn, &[]).unwrap();
+        assert!(Surface::boundary(&data, e, |_| true).is_err());
+        let (x, conn) = mesh_gen::box_mesh(Shape::T6, [2, 2, 0], [1.0; 3]);
+        let mut data = GlobalData::new(2, 2, x).unwrap();
+        let e = data.add_block("b", 6, &conn, &["t6_elastic"]).unwrap();
         assert!(Surface::boundary(&data, e, |_| true).is_err());
 
         let (data, lower, _) = boxes(Shape::Q4, [2, 2], 0.5);

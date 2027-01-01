@@ -30,9 +30,10 @@
 //!   `materials::gurson`; the fracture then does not depend on the mesh. Without it the model
 //!   is local.
 //!
-//! `--shape` is `q8r` (default), `t3`, `t6`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
+//! `--shape` is `q8r` (default), `t3`, `t6`, `t6m`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
 //! or in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`,
-//! `h27r`, `t4`, `t10`, `t10r`. `r` is reduced integration and `i` incompatible modes.
+//! `h27r`, `t4`, `t10`, `t10r`, `t10m`. `r` is reduced integration, `i` incompatible modes and
+//! `m` modified for contact (`Solid::modified`).
 //! Fully integrated linear elements (`t3`, `q4`, `h8`, `t4`) and `t10r` are too stiff in
 //! plastic flow. `q4i` and `h8i` fail when the neck has formed (not in small strain),
 //! also with small increments: they solve for their modes from zero every time, which

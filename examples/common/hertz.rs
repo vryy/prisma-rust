@@ -3,7 +3,8 @@
 #![allow(dead_code)] // each example uses a part
 
 use prisma::contact::{Contact, ContactStats, Iteration, SlaveNode};
-use prisma::elements::Shape;
+use prisma::elements::{Shape, Solid};
+use prisma::materials::LinearElastic;
 use prisma::*;
 use std::f64::consts::PI;
 
@@ -47,33 +48,63 @@ impl<T: Copy> PerBody<T> {
     }
 }
 
-pub fn parse_shape(option: &str, name: &str) -> std::result::Result<Shape, String> {
-    match name.to_lowercase().as_str() {
-        "t3" => Ok(Shape::T3),
-        "q4" => Ok(Shape::Q4),
-        "h8" => Ok(Shape::H8),
-        "t4" => Ok(Shape::T4),
-        v => Err(format!("{option} {v}: must be t3, q4, h8 or t4")),
+/// Element of a body: a shape, for the quadratic ones [modified](Solid::modified).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Element(pub Shape);
+
+impl Element {
+    pub fn name(self) -> String {
+        let end = if self.0.is_quadratic() { "m" } else { "" };
+        format!("{}{end}", self.0.name())
     }
+    pub fn solid(self) -> Result<Solid> {
+        let solid = Solid::new(self.0, LinearElastic);
+        if self.0.is_quadratic() {
+            solid.modified()
+        } else {
+            Ok(solid)
+        }
+    }
+    /// Cells for as many nodes as `n` cells of a linear element have.
+    fn cells(self, n: usize) -> usize {
+        if self.0.is_quadratic() {
+            n.div_ceil(2)
+        } else {
+            n
+        }
+    }
+}
+
+pub fn parse_shape(option: &str, name: &str) -> std::result::Result<Element, String> {
+    let shape = match name.to_lowercase().as_str() {
+        "t3" => Shape::T3,
+        "t6m" => Shape::T6,
+        "q4" => Shape::Q4,
+        "h8" => Shape::H8,
+        "t4" => Shape::T4,
+        "t10m" => Shape::T10,
+        v => return Err(format!("{option} {v}: must be t3, t6m, q4, h8, t4 or t10m")),
+    };
+    Ok(Element(shape))
 }
 
 /// Shapes of the lower and the upper body. A body without one gets a quadrilateral or a
 /// hexahedron. The dimension is `dim`, or that of the shapes, or 2.
 pub fn choose_shapes(
     dim: Option<usize>,
-    shapes: &PerBody<Shape>,
-) -> std::result::Result<[Shape; 2], String> {
+    shapes: &PerBody<Element>,
+) -> std::result::Result<[Element; 2], String> {
     let given = shapes.get();
     let first = given.iter().flatten().next();
-    let dim = dim.or(first.map(|s| s.dim())).unwrap_or(2);
-    if let Some(s) = given.iter().flatten().find(|s| s.dim() != dim) {
+    let dim = dim.or(first.map(|s| s.0.dim())).unwrap_or(2);
+    if let Some(s) = given.iter().flatten().find(|s| s.0.dim() != dim) {
         return Err(format!(
             "{} is not a shape in {dim}-D; both bodies need the same dimension",
             s.name()
         ));
     }
     let default = if dim == 2 { Shape::Q4 } else { Shape::H8 };
-    Ok(given.map(|s| s.unwrap_or(default)))
+    Ok(given.map(|s| s.unwrap_or(Element(default))))
 }
 
 /// Radius of the round body in mm.
@@ -135,9 +166,10 @@ pub fn face(x: &[f64]) -> f64 {
 }
 
 /// Block or `round` body with small elements near the contact. `n` are the cells in each
-/// direction, the height last. The mesh begins at the planes `x_i = 0`, or with `both`
+/// direction, the height last, half as many for quadratic elements. The mesh begins at the planes `x_i = 0`, or with `both`
 /// it extends to both sides of the axis in the direction x.
-pub fn body(shape: Shape, n: [usize; 2], round: bool, both: bool) -> (Vec<f64>, Vec<u32>) {
+pub fn body(element: Element, n: [usize; 2], round: bool, both: bool) -> (Vec<f64>, Vec<u32>) {
+    let (shape, n) = (element.0, n.map(|n| element.cells(n)));
     let d = shape.dim();
     let across = if both { 2 * n[0] } else { n[0] };
     let cells = match d {

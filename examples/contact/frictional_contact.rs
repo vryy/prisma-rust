@@ -15,10 +15,10 @@
 //! ```
 //!
 //! Run: `cargo run --release --example frictional_contact -- [--refinement <n>] [--dim 3]
-//! [--shape t3|q4|h8|t4] [--shape-die <shape>] [--shape-slab <shape>] [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
+//! [--shape t3|t6m|q4|h8|t4|t10m] [--shape-die <shape>] [--shape-slab <shape>] [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
 //! [--steps <pressing> <sliding>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--f32 | --f64] [--cpu]`
 //!
-//! `--shape` is `q4` (default) or `t3` in 2-D, `h8` (default) or `t4` in 3-D, for both
+//! `--shape` is `q4` (default), `t3` or `t6m` in 2-D, `h8` (default), `t4` or `t10m` in 3-D, for both
 //! bodies, and implies `--dim`. `--shape-die` sets it for the round body alone and
 //! `--shape-slab` for the block, also as `--shape-round` and `--shape-block`. `--refinement` (default 1) multiplies the number of elements in each direction. The
 //! defaults are `--friction 0.3 --ratio 0.8 --steps 2 4`.
@@ -73,7 +73,6 @@
 use prisma::contact::{Contact, ContactOptions, ContactStats, Status, Surface};
 use prisma::elements::{Shape, SolidPlugin};
 use prisma::gpu::{GpuAssembler, Precision};
-use prisma::materials::LinearElastic;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
@@ -90,8 +89,8 @@ mod mesh_args;
 #[path = "../common/precision.rs"]
 mod precision;
 use hertz::{
-    Hertz, MAX_PRESS, PerBody, SIZE, Steps, body, choose_shapes, close_gap, deformed, distance,
-    explain_newton, face, line, parse_shape, print_newton, reach, warn_if_large,
+    Element, Hertz, MAX_PRESS, PerBody, SIZE, Steps, body, choose_shapes, close_gap, deformed,
+    distance, explain_newton, face, line, parse_shape, print_newton, reach, warn_if_large,
 };
 
 const STEEL: [f64; 2] = [210_000.0, 0.3];
@@ -99,7 +98,7 @@ const STEEL: [f64; 2] = [210_000.0, 0.3];
 struct Args {
     refinement: f64,
     /// Of the block and of the round body.
-    shapes: [Shape; 2],
+    shapes: [Element; 2],
     friction: f64,
     ratio: Option<f64>,
     press: Option<f64>,
@@ -116,7 +115,7 @@ struct Args {
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         refinement: 1.0,
-        shapes: [Shape::Q4; 2],
+        shapes: [Element(Shape::Q4); 2],
         friction: 0.3,
         ratio: None,
         press: None,
@@ -144,7 +143,7 @@ fn parse_args() -> std::result::Result<Args, String> {
                     v => return Err(format!("--dim {v}: must be 2 or 3")),
                 }
             }
-            option if PerBody::<Shape>::has(option) => {
+            option if PerBody::<Element>::has(option) => {
                 shapes.set(option, parse_shape(option, &value()?)?);
             }
             "--friction" => a.friction = number(value()?)?,
@@ -302,7 +301,7 @@ fn main() -> Result<()> {
     });
     let io_error = |e: std::io::Error| Error::Input(e.to_string());
     let timer = Instant::now();
-    let ([lower_shape, upper_shape], d) = (args.shapes, args.shapes[0].dim());
+    let ([lower_shape, upper_shape], d) = (args.shapes, args.shapes[0].0.dim());
 
     // Two meshes that do not match. In 3-D the plane y = 0 is a symmetry plane.
     let cells = |n: f64| (n * args.refinement).round().max(2.0) as usize;
@@ -318,16 +317,16 @@ fn main() -> Result<()> {
 
     let mut data = GlobalData::new(d, d, coords)?;
     let mut plugins = PluginManager::new();
-    let mut add = |name: &str, shape: Shape, conn: &[u32]| {
-        let solid = SolidPlugin::new(shape, LinearElastic);
-        let kernels = [solid.name(), "von_mises"];
-        data.add_block(name, shape.num_nodes(), conn, &kernels)
+    let mut add = |name: &str, element: Element, conn: &[u32]| {
+        let solid = element.solid()?;
+        let kernels = [ElementKernel::name(&solid), "von_mises"];
+        data.add_block(name, element.0.num_nodes(), conn, &kernels)
     };
     let block = add("block", lower_shape, &lower)?;
     let punch = add("round", upper_shape, &upper)?;
-    plugins.add(SolidPlugin::new(lower_shape, LinearElastic))?;
+    plugins.add(SolidPlugin::from(lower_shape.solid()?))?;
     if upper_shape != lower_shape {
-        plugins.add(SolidPlugin::new(upper_shape, LinearElastic))?;
+        plugins.add(SolidPlugin::from(upper_shape.solid()?))?;
     }
     plugins.add(VonMisesPlugin)?;
     plugins.setup(&mut data)?;

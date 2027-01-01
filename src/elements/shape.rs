@@ -390,6 +390,115 @@ impl Shape {
             .unzip()
     }
 
+    /// The linear elements that a T6 or T10 is made of when it is
+    /// [modified](super::Solid::modified), four triangles or twelve tetrahedra. Each corner is
+    /// given by its weights on the nodes: a node, or the mean of the six midside nodes of a
+    /// T10, which is at its centre. Empty for other shapes.
+    fn parts(self) -> Vec<Vec<Vec<f64>>> {
+        const TRIANGLES: [&[usize]; 4] = [&[0, 3, 5], &[3, 1, 4], &[5, 4, 2], &[3, 4, 5]];
+        // one at each corner; eight around the centre, node 10, on the faces of the octahedron
+        const TETRAHEDRA: [&[usize]; 12] = [
+            &[0, 4, 6, 7],
+            &[4, 1, 5, 8],
+            &[6, 5, 2, 9],
+            &[7, 8, 9, 3],
+            &[7, 4, 6, 10],
+            &[5, 4, 8, 10],
+            &[6, 5, 9, 10],
+            &[8, 7, 9, 10],
+            &[6, 4, 5, 10],
+            &[8, 4, 7, 10],
+            &[9, 5, 8, 10],
+            &[7, 6, 9, 10],
+        ];
+        let parts: &[&[usize]] = match self {
+            Shape::T6 => &TRIANGLES,
+            Shape::T10 => &TETRAHEDRA,
+            _ => &[],
+        };
+        let n = self.num_nodes();
+        let corner = |&c: &usize| -> Vec<f64> {
+            let weight = |a| match c == n {
+                true => f64::from(a >= 4) / 6.0,
+                false => f64::from(a == c),
+            };
+            (0..n).map(weight).collect()
+        };
+        (parts.iter())
+            .map(|p| p.iter().map(corner).collect())
+            .collect()
+    }
+
+    /// Integration points of the modified T6 and T10, in all their [parts](Self::parts), with
+    /// the piecewise linear shape functions and their derivatives there. One point in each
+    /// part, or with `fine` as many as products of two linear functions need. Empty for other
+    /// shapes.
+    pub fn composite(self, fine: bool) -> Vec<CompositePoint> {
+        let (n, nodes) = (self.num_nodes(), self.node_coords());
+        let linear = self.corners();
+        let points = match fine {
+            true => linear.mass_quadrature(),
+            false => linear.quadrature(),
+        };
+        let mut all = Vec::new();
+        for part in self.parts() {
+            let sum = |weights: &[f64], of: &dyn Fn(usize, usize) -> f64| {
+                [0, 1, 2].map(|i| (0..weights.len()).map(|a| weights[a] * of(a, i)).sum())
+            };
+            let corners: Vec<[f64; 3]> = part.iter().map(|w| sum(w, &|a, i| nodes[a][i])).collect();
+            for (xi, weight) in &points {
+                let (l, dl) = linear.eval(*xi);
+                let mut g = vec![[0.0; 3]; l.len()];
+                let det = gradients(self.dim(), &corners, &dl, &mut g);
+                let column = |a: usize| part.iter().map(|w| w[a]).collect::<Vec<f64>>();
+                all.push(CompositePoint {
+                    xi: sum(&l, &|c, i| corners[c][i]),
+                    weight: weight * det,
+                    n: (0..n)
+                        .map(|a| column(a).iter().zip(&l).map(|(w, l)| w * l).sum())
+                        .collect(),
+                    dn: (0..n).map(|a| sum(&column(a), &|c, i| g[c][i])).collect(),
+                });
+            }
+        }
+        all
+    }
+
+    /// The linear functions that are one at one integration point of a T6 or T10 and zero at
+    /// the others, at `xi`.
+    pub(crate) fn linear_at_points(self, xi: [f64; 3]) -> Vec<f64> {
+        let linear = self.corners();
+        let l = linear.eval(xi).0;
+        let weight = |(point, _): ([f64; 3], f64)| {
+            // one coordinate is larger, the others are equal
+            let at = linear.eval(point).0;
+            let main = (0..at.len()).fold(0, |m, a| if at[a] > at[m] { a } else { m });
+            let other = at[(main + 1) % at.len()];
+            (l[main] - other) / (at[main] - other)
+        };
+        self.quadrature().into_iter().map(weight).collect()
+    }
+
+    /// `integral(N_a) dV` of the modified T6 and T10, see [`nodal_volumes`](Self::nodal_volumes).
+    /// All are positive. They are also the lumped mass for a density of one. `None` if one of
+    /// the parts is inverted.
+    pub fn composite_volumes(self, x: &[[f64; 3]], axisymmetric: bool) -> Option<Vec<f64>> {
+        let mut v = vec![0.0; self.num_nodes()];
+        let points = self.composite(axisymmetric);
+        for p in &points {
+            let mut g = vec![[0.0; 3]; v.len()];
+            let mut w = p.weight * gradients(self.dim(), x, &p.dn, &mut g);
+            if axisymmetric {
+                w *= TAU * radius(&p.n, x);
+            }
+            if !(w > 0.0 && w.is_finite()) {
+                return None;
+            }
+            v.iter_mut().zip(&p.n).for_each(|(v, n)| *v += n * w);
+        }
+        (!points.is_empty()).then_some(v)
+    }
+
     /// `integral(N_a) dV` for each node of an element with nodes at `x`, the
     /// consistent nodal weights of a uniform body force (area in 2-D, or the
     /// volume of the ring if `axisymmetric`). `None` if the element is inverted
@@ -454,6 +563,15 @@ impl Shape {
         diagonal.iter_mut().for_each(|m| *m *= volume / sum);
         Some(diagonal)
     }
+}
+
+/// Integration point of a part of a modified element, in the natural coordinates of the element.
+#[derive(Clone, Debug)]
+pub struct CompositePoint {
+    pub xi: [f64; 3],
+    pub weight: f64,
+    pub n: Vec<f64>,
+    pub dn: Vec<[f64; 3]>,
 }
 
 /// Radius at a point of an axisymmetric element with shape functions `n`.
@@ -584,6 +702,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn composite_is_piecewise_linear_and_fills_the_element() {
+        for (shape, parts) in [(Shape::T6, 4), (Shape::T10, 12)] {
+            let (nodes, full) = (shape.node_coords(), shape.quadrature());
+            let volume: f64 = full.iter().map(|q| q.1).sum();
+            for fine in [false, true] {
+                let points = shape.composite(fine);
+                assert_eq!(points.len() % parts, 0);
+                assert!(points.iter().all(|p| p.weight > 0.0), "orientation");
+                let total: f64 = points.iter().map(|p| p.weight).sum();
+                assert!((total - volume).abs() < 1e-15);
+                for p in &points {
+                    assert!((p.n.iter().sum::<f64>() - 1.0).abs() < 1e-14);
+                    for i in 0..shape.dim() {
+                        let at = |n: &[f64]| -> f64 {
+                            n.iter().zip(&nodes).map(|(n, x)| n * x[i]).sum()
+                        };
+                        assert!((at(&p.n) - p.xi[i]).abs() < 1e-14);
+                        for j in 0..shape.dim() {
+                            let d: Vec<f64> = p.dn.iter().map(|d| d[j]).collect();
+                            assert!((at(&d) - f64::from(i == j)).abs() < 1e-14);
+                        }
+                    }
+                }
+                // the weights of the points are those of the full element
+                for (q, (_, w)) in full.iter().enumerate() {
+                    let l = points
+                        .iter()
+                        .map(|p| p.weight * shape.linear_at_points(p.xi)[q]);
+                    assert!((l.sum::<f64>() - w).abs() < 1e-15);
+                }
+            }
+            for v in shape.composite_volumes(&nodes, false).unwrap() {
+                assert!(v > 0.02 * volume, "{shape:?} {v}");
+            }
+        }
+        assert!(Shape::Q8.composite(false).is_empty());
     }
 
     #[test]
