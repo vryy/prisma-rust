@@ -16,7 +16,7 @@
 //!
 //! Run: `cargo run --release --example frictional_contact -- [--refinement <n>] [--dim 3]
 //! [--shape t3|q4|h8|t4] [--shape-die <shape>] [--shape-slab <shape>] [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
-//! [--steps <pressing> <sliding>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
+//! [--steps <pressing> <sliding>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--f32 | --f64] [--cpu]`
 //!
 //! `--shape` is `q4` (default) or `t3` in 2-D, `h8` (default) or `t4` in 3-D, for both
 //! bodies, and implies `--dim`. `--shape-die` sets it for the round body alone and
@@ -37,7 +37,7 @@
 //! Newton's method has a line search (`--no-line-search` turns it off). It shortens steps
 //! only where the material is not linear, so here all are full. The block is the slave
 //! surface; `--swap` makes it the round body. Assembly and linear solver run on the
-//! GPU, in f64 if it can (`--f32` turns that off). Without a GPU, or with `--cpu`, the
+//! GPU, in f64 if it can (`--f32`, `--f64` choose). Without a GPU, or with `--cpu`, the
 //! CPU does both.
 //!
 //! # Theory
@@ -72,7 +72,7 @@
 
 use prisma::contact::{Contact, ContactOptions, ContactStats, Status, Surface};
 use prisma::elements::{Shape, SolidPlugin};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, Precision};
 use prisma::materials::LinearElastic;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
@@ -87,6 +87,8 @@ mod hertz;
 mod host;
 #[path = "../common/mesh_args.rs"]
 mod mesh_args;
+#[path = "../common/precision.rs"]
+mod precision;
 use hertz::{
     Hertz, MAX_PRESS, PerBody, SIZE, Steps, body, choose_shapes, close_gap, deformed, distance,
     explain_newton, face, line, parse_shape, print_newton, reach, warn_if_large,
@@ -109,7 +111,6 @@ struct Args {
     line_search: bool,
     out: std::path::PathBuf,
     cpu: bool,
-    f32: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
@@ -126,7 +127,6 @@ fn parse_args() -> std::result::Result<Args, String> {
         line_search: true,
         out: "output/frictional_contact".into(),
         cpu: false,
-        f32: false,
     };
     let (mut dim, mut shapes) = (None, PerBody::new());
     let mut args = std::env::args().skip(1);
@@ -165,7 +165,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--no-line-search" => a.line_search = false,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
-            "--f32" => a.f32 = true,
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--refinement" => a.refinement = number(value()?)?,
             _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
@@ -370,16 +370,7 @@ fn main() -> Result<()> {
         Contact::new(&mut data, slave, master, &fixed, reach(args.press))?.friction(args.friction);
     close_gap(&mut data, &contact, first as usize)?;
 
-    let ctx = match args.cpu {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("warning   : {e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(ctx) if args.f32 || !ctx.supports_f64() => Precision::F32,
-        _ => Precision::F64,
-    };
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64)?;
     let asm = match &ctx {
         Some(ctx) => Some(GpuAssembler::with_precision(
             ctx, &data, &plugins, precision,

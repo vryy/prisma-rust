@@ -104,7 +104,7 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example necking -- [--cells <n>] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32] [--cpu] [--out <folder>]`
+//! `cargo run --release --example necking -- [--cells <n>] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32 | --f64] [--cpu] [--out <folder>]`
 //! and the options of the materials.
 //!
 //! `--cells` are those along the radius, four times as many along half the length. The default is 5,
@@ -138,13 +138,15 @@ mod mesh_args;
 mod newton_log;
 #[path = "common/output.rs"]
 mod output;
+#[path = "common/precision.rs"]
+mod precision;
 
 use amg_pcg::Solver;
 use cylinder::Element;
 use lagrangian::Strain;
 use newton_log::NewtonLog;
 use prisma::elements::{SolidPlugin, implicit_gradient};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, Precision};
 use prisma::materials::{
     Gtn, GtnParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters,
 };
@@ -236,7 +238,8 @@ fn arguments() -> Result<(Material, Option<usize>)> {
     };
     // options with a value, and those without
     let mut values = vec!["--shape", "--elongation", "--steps", "--e", "--out"];
-    let mut flags = vec!["--mises", "--johnson-cook", "--gtn", "--f32", "--cpu"];
+    let mut flags = vec!["--mises", "--johnson-cook", "--gtn", "--cpu"];
+    flags.extend(precision::FLAGS);
     flags.extend(Strain::FLAGS);
     flags.extend(Strain::MEAN_DILATATION_FLAGS);
     match material {
@@ -264,6 +267,7 @@ fn arguments() -> Result<(Material, Option<usize>)> {
             });
         }
     }
+    precision::wanted().map_err(Error::Input)?;
     Ok((material, cells))
 }
 
@@ -641,16 +645,7 @@ fn main() -> Result<()> {
         .expect("the mesh has nodes in the middle");
 
     // device and solvers
-    let ctx = match flag("--cpu") {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("{e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(c) if !c.supports_f64() || flag("--f32") => Precision::F32,
-        _ => Precision::F64,
-    };
+    let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
     let asm = (ctx.as_ref())
         .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
         .transpose()?;

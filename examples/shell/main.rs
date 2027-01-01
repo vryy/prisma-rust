@@ -44,7 +44,7 @@
 //!
 //! The load is raised with the arc-length method. There are no reference values for these.
 //!
-//! Run: `cargo run --release --example shell -- [--cells <n>] [--reissner-mindlin | --kirchhoff-love | --discrete-kirchhoff] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--cpu] [--f32] [--jacobi] [--gpu-solve] [--out <folder>] [--e <file>]`
+//! Run: `cargo run --release --example shell -- [--cells <n>] [--reissner-mindlin | --kirchhoff-love | --discrete-kirchhoff] [--shape <q4 | t3>] [--degree <p>] [--problem <name>] [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--f32 | --f64] [--cpu] [--jacobi] [--gpu-solve] [--out <folder>] [--e <file>]`
 //!
 //! `--shape` is `q4` (default) or `t3`, two triangles for each quadrilateral. On the same
 //! nodes they are a little stiffer. The discrete Kirchhoff option supports both Q4
@@ -52,7 +52,7 @@
 //!
 //! `--cells` is the number of elements along each side, by default 64, 32 with
 //! `--kirchhoff-love`, or 16 with finite strain or plasticity. `--degree` is that of the
-//! NURBS, 2 to 4, by default 3; it needs `--kirchhoff-love`. `--cpu` assembles on the CPU, which also happens without a GPU or without f64 on it. `--f32` assembles
+//! NURBS, 2 to 4, by default 3; it needs `--kirchhoff-love`. `--cpu` assembles on the CPU, which also happens without a GPU or without f64 on it. `--f64` is the default; `--f32` assembles
 //! on the GPU in f32 to show why: the bending stiffness of a thin shell is a small
 //! difference of large numbers, and the hemisphere is wrong by a factor of two.
 //! `--jacobi` replaces the SA-AMG preconditioner, and `--gpu-solve` runs the PCG
@@ -84,6 +84,8 @@ mod mesh_args;
 mod nonlinear;
 #[path = "../common/output.rs"]
 mod output;
+#[path = "../common/precision.rs"]
+mod precision;
 mod reissner_mindlin;
 mod solve;
 

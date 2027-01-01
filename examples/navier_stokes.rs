@@ -3,7 +3,7 @@
 //!
 //! Run: `cargo run --release --example navier_stokes -- [--case <name>] [--domain box]
 //! [--dim 3] [--shape <name>] [--mach <M>] [--re <Re>] [--fluid <name>] [--index <n>]
-//! [--bingham <Bn>] [--time <lambda>] [--cells <nx> <ny> [<nz>]] [--end <t>] [--dt <step>] [--f64]
+//! [--bingham <Bn>] [--time <lambda>] [--cells <nx> <ny> [<nz>]] [--end <t>] [--dt <step>] [--f32 | --f64]
 //! [--cpu] [--verbose] [--out <folder>]`
 //!
 //! | `--case` | flow | compared with | cells |
@@ -87,17 +87,19 @@
 //! At the end it prints a summary of the linear solver, with the time that each part
 //! took, and the memory on the host and the GPU.
 //!
-//! The GPU assembles and solves the linear systems; without one, or with `--cpu`, the
+//! The GPU assembles and solves the linear systems, in f32 (`--f32`) or with `--f64` in f64;
+//! without one, or with `--cpu`, the
 //! CPU does both, with another solver.
 
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
+#[path = "common/precision.rs"]
+mod precision;
 
 use prisma::elements::{FlowPlugin, Shape};
 use prisma::flow::*;
-use prisma::gpu::{GpuContext, Precision};
 use prisma::materials::{CarreauYasuda, HerschelBulkley, Newtonian, Sutherland, ViscosityLaw};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::*;
@@ -144,7 +146,6 @@ struct Args {
     end: f64,
     dt: Option<f64>,
     out: PathBuf,
-    f64: bool,
     cpu: bool,
     verbose: bool,
 }
@@ -166,7 +167,6 @@ fn parse_args() -> std::result::Result<Args, String> {
         end: 120.0,
         dt: None,
         out: "output/navier_stokes".into(),
-        f64: false,
         cpu: false,
         verbose: false,
     };
@@ -232,7 +232,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--end" => a.end = number(value()?)?,
             "--dt" => a.dt = Some(number(value()?)?),
             "--out" => a.out = value()?.into(),
-            "--f64" => a.f64 = true,
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--cpu" => a.cpu = true,
             "--verbose" => a.verbose = true,
             _ => return Err(mesh_args::unknown(&arg, "--cells <nx> <ny> [<nz>]")),
@@ -1025,16 +1025,7 @@ fn main() -> Result<()> {
         data.field_mut(name)?.fill(v);
     }
 
-    let ctx = match a.cpu {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("warning   : {e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match a.f64 {
-        true => Precision::F64,
-        false => Precision::F32,
-    };
+    let (ctx, precision) = precision::device(a.cpu, precision::Default::F32)?;
     match &ctx {
         Some(ctx) => println!("device    : {}  [{precision:?}]", ctx.describe()),
         None => println!("device    : CPU  [F64]"),

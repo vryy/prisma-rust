@@ -5,7 +5,10 @@
 //! solves the same K; GPU solves are timed as the median of `--reps` runs after
 //! one warm-up. Accuracy is reported as the true residual ‖b − K u‖/‖b‖ in f64.
 //!
-//! Run: `cargo run --release --example solver_bench -- [--cells <nx> <ny> <nz>] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--shape h8] [--out <folder>]`
+//! The GPU solves in f32 and, if it can, in f64. `--f32` or `--f64` is for only one of them,
+//! in which K is then also assembled.
+//!
+//! Run: `cargo run --release --example solver_bench -- [--cells <nx> <ny> <nz>] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--f32 | --f64] [--shape h8] [--out <folder>]`
 //!
 //! Writes the table as `solver_bench.csv` to `output/solver_bench` or the folder of `--out`.
 //!
@@ -23,6 +26,8 @@ mod host;
 mod mesh_args;
 #[path = "common/output.rs"]
 mod output;
+#[path = "common/precision.rs"]
+mod precision;
 
 use prisma::amg::{Amg, AmgOptions};
 use prisma::elements::{Shape, SolidPlugin};
@@ -65,6 +70,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 
 fn main() -> Result<()> {
     let (mut rtol, mut reps, mut skip_jacobi) = (1e-8, 3, false);
+    let mut only = None; // --f32 or --f64
     let (mut name, mut sizes) = ("h8".to_string(), Vec::new());
     let mut args = std::env::args().skip(1).peekable();
     while let Some(arg) = args.next() {
@@ -77,6 +83,9 @@ fn main() -> Result<()> {
             }
             "--reps" => reps = mesh_args::count(&arg, &mut args).map_err(Error::Input)?,
             "--skip-jacobi" => skip_jacobi = true,
+            flag if precision::FLAGS.contains(&flag) => {
+                only = precision::wanted().map_err(Error::Input)?;
+            }
             "--shape" => name = args.next().unwrap_or_default().to_lowercase(),
             "--out" => _ = args.next(), // read by `output::folder`
             _ => {
@@ -114,11 +123,10 @@ fn main() -> Result<()> {
         data.field_mut(names::EXTERNAL_FORCE)?.entity_mut(n)[dim - 1] = -w;
     }
     let ctx = GpuContext::new()?;
-    let asm_prec = if ctx.supports_f64() {
-        Precision::F64
-    } else {
-        Precision::F32
-    };
+    let asm_prec = only.unwrap_or(match ctx.supports_f64() {
+        true => Precision::F64,
+        false => Precision::F32,
+    });
     let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, asm_prec)?;
     asm.assemble();
     let mut k = asm.download_stiffness()?;
@@ -177,10 +185,11 @@ fn main() -> Result<()> {
     }
 
     // ---- GPU ----
-    let mut precs = vec![Precision::F32];
-    if ctx.supports_f64() {
-        precs.push(Precision::F64);
-    }
+    let precs = match only {
+        Some(p) => vec![p],
+        None if ctx.supports_f64() => vec![Precision::F32, Precision::F64],
+        None => vec![Precision::F32],
+    };
     let mut gpu_report = None;
     for prec in precs {
         for use_amg in [true, false] {

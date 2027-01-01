@@ -194,7 +194,7 @@
 //! | `--void-ratio <e0>` | at the start; with Mohr-Coulomb and hardening soil it only turns the settlement into a void ratio and gives the porosity | 1 |
 //! | `--shape <name>` | `q8`, `q9`, `t6`; append `r` for reduced integration (not `t6`) | `q8r`, Mohr-Coulomb and hardening soil `q8` |
 //! | `--out <folder>` | for all results | `output/triaxial` |
-//! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
+//! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
 //! | **water** | | |
 //! | `--permeability <m/s>` | hydraulic conductivity; clay below about 1e-9 | time plays no part |
 //! | `--duration <days>` | of the triaxial test, at a constant rate; needs `--permeability` | 1 |
@@ -270,6 +270,8 @@ mod amg_pcg;
 mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
+#[path = "common/precision.rs"]
+mod precision;
 #[path = "common/series.rs"]
 mod series;
 #[path = "common/stress_path.rs"]
@@ -379,7 +381,7 @@ const MATERIAL_VALUES: [(&str, &[Kind]); 19] = [
     ("--k0", &[Kind::Casm, Kind::HardeningSoil]),
     ("--failure-ratio", &[Kind::HardeningSoil]),
 ];
-const FLAGS: [&str; 12] = [
+const FLAGS: [&str; 11] = [
     "--casm",
     "--rowe",
     "--undrained",
@@ -390,9 +392,11 @@ const FLAGS: [&str; 12] = [
     "--triaxial",
     "--oedometer",
     "--rough",
-    "--f32",
     "--cpu",
 ];
+
+/// The GPU and the precision of the assembly there, or the CPU.
+type Gpu<'a> = Option<(&'a GpuContext, Precision)>;
 
 fn flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
@@ -440,7 +444,7 @@ fn cells(kind: Kind) -> Result<usize> {
             args.next();
         } else if VALUES.contains(&name) {
             args.next();
-        } else if !FLAGS.contains(&name) {
+        } else if !FLAGS.contains(&name) && !precision::FLAGS.contains(&name) {
             return Err(Error::Input(mesh_args::unknown(name, "--cells <n>")));
         }
     }
@@ -1371,7 +1375,7 @@ impl<'a> Sample<'a> {
     /// component 2, whether no water leaves there though it is an end, and the last argument is the
     /// initial pressures in the radial and vertical direction.
     fn new(
-        ctx: Option<&'a GpuContext>,
+        gpu: Gpu<'a>,
         soil: &Soil,
         (size, n): ([f64; 2], [usize; 2]),
         (water, drainage): (&Water, Drainage),
@@ -1428,16 +1432,13 @@ impl<'a> Sample<'a> {
         // The pressure around the sample is what keeps the initial stress in equilibrium.
         let initial = cpu::assemble(&mut data, &plugins)?.1;
 
-        let precision = match ctx {
-            Some(c) if !c.supports_f64() || flag("--f32") => Precision::F32,
-            _ => Precision::F64,
-        };
-        let asm = ctx
-            .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
+        let precision = gpu.map_or(Precision::F64, |g| g.1);
+        let asm = gpu
+            .map(|(c, p)| GpuAssembler::with_precision(c, &data, &plugins, p))
             .transpose()?;
         println!(
             "device    : {} [{precision:?}]",
-            ctx.map_or("CPU".to_string(), |c| c.describe())
+            gpu.map_or("CPU".to_string(), |(c, _)| c.describe())
         );
         println!(
             "mesh      : {} {kernel} elements, {} dofs",
@@ -1720,7 +1721,7 @@ fn cell(x: f64) -> String {
 
 // ----------------------------------------------------------------------- tests ---
 
-fn triaxial(ctx: Option<&GpuContext>, n: usize, soil: &Soil, water: &Water) -> Result<()> {
+fn triaxial(gpu: Gpu, n: usize, soil: &Soil, water: &Water) -> Result<()> {
     let p0 = option("--cell-pressure", 100.0)?;
     let ocr = soil.ocr([p0, 0.0])?;
     let end = option("--strain", 20.0)? / 100.0;
@@ -1744,7 +1745,7 @@ fn triaxial(ctx: Option<&GpuContext>, n: usize, soil: &Soil, water: &Water) -> R
         _ => base, // the middle of the sample
     };
     let mut s = Sample::new(
-        ctx,
+        gpu,
         soil,
         (CYLINDER, [n, 2 * n]),
         (water, drainage),
@@ -1901,7 +1902,7 @@ step  strain %      q kPa    exact      p kPa    exact      u kPa    exact   vol
 
 /// The triaxial test along a path from a file.
 fn along_path(
-    ctx: Option<&GpuContext>,
+    gpu: Gpu,
     n: usize,
     soil: &Soil,
     water: &Water,
@@ -1921,7 +1922,7 @@ fn along_path(
     };
     let first = side_axial(path.start);
     let mut s = Sample::new(
-        ctx,
+        gpu,
         soil,
         (CYLINDER, [n, 2 * n]),
         (water, drainage),
@@ -2135,13 +2136,7 @@ fn pressures() -> Result<Vec<f64>> {
     })
 }
 
-fn oedometer(
-    ctx: Option<&GpuContext>,
-    n: usize,
-    soil: &Soil,
-    water: &Water,
-    pressures: &[f64],
-) -> Result<()> {
+fn oedometer(gpu: Gpu, n: usize, soil: &Soil, water: &Water, pressures: &[f64]) -> Result<()> {
     let steps = count("--stage-steps", 10)?;
     let first = pressures[0];
     let mut exact = soil.oedometer(first);
@@ -2159,7 +2154,7 @@ fn oedometer(
         _ => false, // water leaves at the base too
     };
     let mut s = Sample::new(
-        ctx,
+        gpu,
         soil,
         (DISC, [n, n]),
         (water, drainage),
@@ -2343,24 +2338,20 @@ fn main() -> Result<()> {
             return Err(Error::Input(format!("{o} does not work with --path")));
         }
     }
-    let ctx = match flag("--cpu") {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("{e}; using the CPU"))
-            .ok(),
-    };
+    let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
+    let gpu = ctx.as_ref().map(|c| (c, precision));
     host::print(10);
     if let (Some(file), Some(path)) = (&file, &path) {
-        return along_path(ctx.as_ref(), n, &soil, &water, (file, path));
+        return along_path(gpu, n, &soil, &water, (file, path));
     }
     if both || flag("--triaxial") {
-        triaxial(ctx.as_ref(), n, &soil, &water)?;
+        triaxial(gpu, n, &soil, &water)?;
     }
     if both {
         println!();
     }
     if both || flag("--oedometer") {
-        oedometer(ctx.as_ref(), n, &soil, &water, &pressures)?;
+        oedometer(gpu, n, &soil, &water, &pressures)?;
     }
     Ok(())
 }

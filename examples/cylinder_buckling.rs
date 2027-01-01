@@ -71,10 +71,13 @@
 //! [--radius <mm>] [--length <mm>] [--thickness <mm>] [--imperfection <part of the thickness>]
 //! [--bias <part>] [--yield <MPa>] [--hardening <MPa>] [--elastic]
 //! [--press <mm>] [--no-contact] [--step <part>] [--max-steps <n>]
-//! [--updated-lagrangian | --total-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//! [--updated-lagrangian | --total-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>]`
 //!
 //! `--cells` is the number of elements around the quarter; along the axis they are as long
 //! as they are wide.
+//!
+//! Assembly is on the GPU in f64 (`--f64`), or on the CPU if the GPU has none or with `--cpu`.
+//! `--f32` is inaccurate for thin shells, and the cylinder buckles a little differently.
 //!
 //! Writes to `output/cylinder_buckling` or the folder of `--out`: `path.csv` with force,
 //! shortening and dent, `mode.vtk` with the shape of the buckles, `path.vtk` with the last
@@ -108,13 +111,15 @@ mod lagrangian;
 mod mesh_args;
 #[path = "common/output.rs"]
 mod output;
+#[path = "common/precision.rs"]
+mod precision;
 
 use lagrangian::Strain;
 use prisma::arc_length::{ArcLengthOptions, PathStep};
 use prisma::contact::shell::ShellSelfContact;
 use prisma::elements::shell::add_von_mises;
 use prisma::elements::{KirchhoffLove, KirchhoffLovePlugin};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::GpuAssembler;
 use prisma::ldl::SparseLdl;
 use prisma::materials::{IsotropicHardening, MetalPlasticity, StVenantKirchhoff};
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
@@ -219,6 +224,7 @@ impl Options {
                 // read by `output::folder`
                 "--out" => drop(args.next()),
                 _ if Strain::FLAGS.contains(&a.as_str()) => {}
+                _ if precision::FLAGS.contains(&a.as_str()) => _ = precision::wanted()?,
                 _ => return Err(mesh_args::unknown(&a, "--cells <n>")),
             }
         }
@@ -640,18 +646,11 @@ fn follow(
         name,
     } = model;
     let (unit, classical) = (opts.classical_shortening(), opts.classical_force());
-    // f32 is too inaccurate for thin shells
-    let ctx = match opts.cpu {
-        true => None,
-        false => GpuContext::new().ok().filter(|c| c.supports_f64()),
-    };
+    // f32 is inaccurate for thin shells, so not by default
+    let (ctx, precision) = precision::device(opts.cpu, precision::Default::F64OrCpu)?;
+    precision::warn_if_thin(precision);
     let asm = match &ctx {
-        Some(c) => Some(GpuAssembler::with_precision(
-            c,
-            &data,
-            &plugins,
-            Precision::F64,
-        )?),
+        Some(c) => Some(GpuAssembler::with_precision(c, &data, &plugins, precision)?),
         None => None,
     };
     let contact = match opts.contact {
@@ -668,7 +667,7 @@ fn follow(
     let options = ArcLengthOptions {
         first_load: opts.step * unit / opts.press,
         // a thin shell is limited by round-off, about 1e-16 (radius / thickness)^2
-        tol: 1e-7,
+        tol: precision::tolerance(precision, 1e-7, 1e-4),
         max_step: 2.0,
         ..Default::default()
     };
@@ -678,7 +677,7 @@ fn follow(
    {}
 element   : {name}, Kirchhoff-Love, 3 dofs per control point
 strain    : {}
-assembly  : {} in f64",
+assembly  : {} [{precision:?}]",
         opts.imperfection * opts.thickness,
         opts.imperfection,
         match opts.bias {
@@ -735,7 +734,7 @@ Newton's method then corrects displacement and shortening together.
 
     let timer = Instant::now();
     let mut solver: Box<PathSolver> = match (opts.minres, &ctx) {
-        (true, Some(c)) => Box::new(statics::solve_amg_minres_gpu(c, Precision::F64)),
+        (true, Some(c)) => Box::new(statics::solve_amg_minres_gpu(c, precision)),
         (true, None) => Box::new(statics::solve_amg_minres),
         (false, _) => Box::new(statics::solve_direct),
     };

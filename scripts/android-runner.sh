@@ -14,7 +14,7 @@ dir=/data/local/tmp/prisma
 
 # These read and write files under the build machine's source tree.
 case "$name" in
-  inp_*) echo "$name: needs files of the build machine, not run on Android"; exit 0 ;;
+  inp_*|example_*) echo "$name: needs files of the build machine, not run on Android"; exit 0 ;;
 esac
 
 adb shell mkdir -p "$dir" </dev/null

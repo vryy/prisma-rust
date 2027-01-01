@@ -73,7 +73,7 @@
 //! Run: `cargo run --release --example self_contact -- [--refinement <n>]
 //! [--updated-lagrangian | --total-lagrangian] [--friction <mu>] [--creep <mm>] [--unwind]
 //! [--turns <n>] [--length <mm>] [--steps <n>] [--swap]
-//! [--line-search <when>] [--log] [--out <folder>] [--cpu]`
+//! [--line-search <when>] [--log] [--out <folder>] [--f32 | --f64] [--cpu]`
 //!
 //! * `--refinement` (default 1), a whole number, multiplies the number of elements in each
 //!   direction.
@@ -100,7 +100,8 @@
 //! *stick*: they moved by less than `--creep` over the turn below in this step.
 //!
 //! Elements are Q4 with incompatible modes and neo-Hookean material. Assembly and linear
-//! solver run on the GPU in f64. Without a GPU that has f64, or with `--cpu`, the CPU does both.
+//! solver run on the GPU in f64, or with `--f32` in f32. Without a GPU that has f64, or with
+//! `--cpu`, the CPU does both.
 //!
 //! In `target/self_contact`:
 //!
@@ -110,7 +111,7 @@
 
 use prisma::contact::{Contact, ContactOptions, ContactStats, Status, Surface};
 use prisma::elements::{Shape, SolidPlugin};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::GpuAssembler;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
@@ -125,6 +126,8 @@ mod hertz;
 mod host;
 #[path = "../common/mesh_args.rs"]
 mod mesh_args;
+#[path = "../common/precision.rs"]
+mod precision;
 use hertz::{explain_newton, print_newton};
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
@@ -225,6 +228,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--refinement" => a.refinement = mesh_args::count(&arg, &mut args)?,
             _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
@@ -547,34 +551,18 @@ fn main() -> Result<()> {
         contact = contact.friction(args.friction).creep(args.creep);
     }
 
-    let ctx = match args.cpu {
-        true => None,
-        false => match GpuContext::new() {
-            Ok(ctx) if ctx.supports_f64() => Some(ctx),
-            Ok(ctx) => {
-                println!("warning   : no f64 on {}; using the CPU", ctx.describe());
-                None
-            }
-            Err(e) => {
-                println!("warning   : {e}; using the CPU");
-                None
-            }
-        },
-    };
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64OrCpu)?;
     let asm = match &ctx {
         Some(ctx) => Some(GpuAssembler::with_precision(
-            ctx,
-            &data,
-            &plugins,
-            Precision::F64,
+            ctx, &data, &plugins, precision,
         )?),
         None => None,
     };
     let mut contact = contact.gpu(ctx.as_ref().zip(asm.as_ref()));
 
     match &ctx {
-        Some(ctx) => println!("device    : {}, f64", ctx.describe()),
-        None => println!("device    : CPU, f64"),
+        Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
+        None => println!("device    : CPU, F64"),
     }
     host::print(10);
     println!(
@@ -607,7 +595,7 @@ fn main() -> Result<()> {
         false => LineSearch::WhenNeeded,
     });
     let opts = ContactOptions {
-        tol: 1e-6,
+        tol: precision::tolerance(precision, 1e-6, 1e-4),
         // Full steps that take longer hardly ever converge, least with friction. Then the
         // line search is faster, and after that half of the step.
         max_iter: 20,

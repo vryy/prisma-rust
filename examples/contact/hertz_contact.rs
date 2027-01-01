@@ -15,7 +15,7 @@
 //! ```
 //!
 //! Run: `cargo run --release --example hertz_contact -- [--refinement <n>] [--dim 3]
-//! [--shape t3|q4|h8|t4] [--shape-die <shape>] [--shape-slab <shape>] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32] [--cpu]`
+//! [--shape t3|q4|h8|t4] [--shape-die <shape>] [--shape-slab <shape>] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32 | --f64] [--cpu]`
 //!
 //! `--shape` is `q4` (default) or `t3` in 2-D, `h8` (default) or `t4` in 3-D, for both
 //! bodies, and implies `--dim`. `--shape-die` sets it for the round body alone and
@@ -24,7 +24,7 @@
 //! according to Hertz, in mm: `--radius 1`, or 2 in 3-D. It is applied in `--steps 4` equal
 //! parts. With `--press <mm>` the top of the round body is moved down by this distance
 //! instead, and stays level; the force is then a result. The block is the slave surface; `--swap` makes it the round body. Assembly
-//! and linear solver run on the GPU, in f64 if it can (`--f32` turns that off). Without a
+//! and linear solver run on the GPU, in f64 if it can (`--f32`, `--f64` choose). Without a
 //! GPU, or with `--cpu`, the CPU does both.
 //!
 //! # Method
@@ -52,7 +52,7 @@
 
 use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
 use prisma::elements::{Shape, SolidPlugin};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, Precision};
 use prisma::materials::LinearElastic;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
@@ -67,6 +67,8 @@ mod hertz;
 mod host;
 #[path = "../common/mesh_args.rs"]
 mod mesh_args;
+#[path = "../common/precision.rs"]
+mod precision;
 use hertz::{
     Hertz, MAX_PRESS, PerBody, SIZE, Steps, body, choose_shapes, close_gap, deformed, distance,
     explain_newton, face, line, parse_shape, print_newton, reach, warn_if_large,
@@ -87,7 +89,6 @@ struct Args {
     line_search: bool,
     out: std::path::PathBuf,
     cpu: bool,
-    f32: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
@@ -101,7 +102,6 @@ fn parse_args() -> std::result::Result<Args, String> {
         line_search: true,
         out: "output/hertz_contact".into(),
         cpu: false,
-        f32: false,
     };
     let (mut dim, mut shapes) = (None, PerBody::new());
     let mut args = std::env::args().skip(1);
@@ -129,7 +129,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--no-line-search" => a.line_search = false,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
-            "--f32" => a.f32 = true,
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--refinement" => a.refinement = number(value()?)?,
             _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
@@ -224,16 +224,7 @@ fn main() -> Result<()> {
     let contact = Contact::new(&mut data, slave, master, &fixed, reach(args.press))?;
     close_gap(&mut data, &contact, first as usize)?;
 
-    let ctx = match args.cpu {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("warning   : {e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(ctx) if args.f32 || !ctx.supports_f64() => Precision::F32,
-        _ => Precision::F64,
-    };
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64)?;
     let asm = match &ctx {
         Some(ctx) => Some(GpuAssembler::with_precision(
             ctx, &data, &plugins, precision,

@@ -90,11 +90,12 @@
 //! CG with SA-AMG, or with `--jacobi` the point-Jacobi preconditioner. `--cpu-solve` runs it
 //! on the CPU, the default in small strain, and `--gpu-solve` on the GPU, the default in
 //! finite strain. The AMG setup is always on the CPU; the iteration runs on the device in
-//! the assembly precision, with f64 iterative refinement in f32 mode.
+//! the assembly precision, `--f32` (default) or `--f64`, with f64 iterative refinement in f32
+//! mode.
 //!
 //! # Running
 //!
-//! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>] [--e <file>]`
+//! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f32 | --f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>] [--e <file>]`
 //!
 //! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--load-history <step | ramp>] [--t <s>] [--dt <s>] [--vtk | --vtk-every <n>] [...]`
 //!
@@ -121,6 +122,8 @@ mod lagrangian;
 mod mesh_args;
 #[path = "common/output.rs"]
 mod output;
+#[path = "common/precision.rs"]
+mod precision;
 #[path = "common/series.rs"]
 mod series;
 
@@ -329,7 +332,10 @@ impl Args {
                 }
                 "--shape" => a.element = Element::parse(&args.next().unwrap_or_default())?,
                 "--out" | "--e" => _ = args.next(), // read by `output::folder`, `export::file`
-                "--f64" => a.precision = Precision::F64,
+                flag if precision::FLAGS.contains(&flag) => {
+                    let wanted = precision::wanted().map_err(Error::Input)?;
+                    a.precision = wanted.unwrap_or_default();
+                }
                 "--jacobi" => a.jacobi = true,
                 "--cpu-solve" | "--gpu-solve" => {
                     a.gpu_solve = arg == "--gpu-solve";
