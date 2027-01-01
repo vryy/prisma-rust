@@ -1,4 +1,4 @@
-//! The `Solid` elements (T3, T6, Q4, Q8, Q9, T4, T10, H8, H20, H27), with full and
+//! The `Solid` elements (T3, T6, T15, Q4, Q8, Q9, T4, T10, H8, H20, H27), with full and
 //! reduced integration, incompatible modes and mean dilatation (B-bar and F-bar), at element
 //! level. Plane stress
 //! and axisymmetry are in `stress_state_tests.rs`.
@@ -83,12 +83,18 @@ fn neo_ul(s: Kind) -> Solid {
     )
 }
 
+/// Factor for random moves of the nodes. Those of a T15 are so close together that it would be
+/// inverted, or strained by more than one, by moves that suit the other shapes.
+fn roughness(s: Shape) -> f64 {
+    if s == Shape::T15 { 0.2 } else { 1.0 }
+}
+
 /// Unit square or cube of `n` cells per side; all nodes moved by up to `distort`.
 fn model(n: usize, distort: f64, element: Solid) -> (GlobalData, PluginManager) {
     let s = element.shape();
     let (mut coords, conn) = box_mesh(s, [n; 3], [1.0; 3]);
     for (i, x) in coords.iter_mut().enumerate() {
-        *x += distort * rnd(i);
+        *x += roughness(s) * distort * rnd(i);
     }
     let mut data = GlobalData::new(s.dim(), s.dim(), coords).unwrap();
     let kernels = [element.name().to_string()];
@@ -110,6 +116,10 @@ fn model(n: usize, distort: f64, element: Solid) -> (GlobalData, PluginManager) 
 /// `u = scale (f - 1) x` plus noise.
 fn deform(data: &mut GlobalData, f: &Mat, scale: f64, noise: f64) {
     let dim = data.dim;
+    let noise = match data.element_nodes(0).len() {
+        15 => roughness(Shape::T15) * noise,
+        _ => noise,
+    };
     let u: Vec<f64> = (data.coords().data.chunks(dim))
         .flat_map(|x| {
             (0..dim)
@@ -166,13 +176,20 @@ fn names_and_generated_meshes() {
     assert_eq!(small(Kind(Shape::T10, RED)).name(), "t10r_elastic");
     let twice = neo_ul(Kind(Shape::H20, RED)).reduced_with(0.1).unwrap();
     assert_eq!(twice.name(), "h20r_ul_neo_hooke");
-    for s in [Shape::T3, Shape::T6, Shape::Q4, Shape::T4] {
+    for s in [Shape::T3, Shape::T6, Shape::T15, Shape::Q4, Shape::T4] {
         assert!(Solid::new(s, LinearElastic).reduced().is_err());
     }
     assert_eq!(small(Kind(Shape::H8, FULL)).name(), "h8_elastic");
     assert_eq!(small(Kind(Shape::H8, RED)).name(), "h8r_elastic");
     assert_eq!(neo_ul(Kind(Shape::H8, INC)).name(), "h8i_ul_neo_hooke");
-    for s in [Shape::T3, Shape::T6, Shape::Q8, Shape::T4, Shape::H20] {
+    for s in [
+        Shape::T3,
+        Shape::T6,
+        Shape::T15,
+        Shape::Q8,
+        Shape::T4,
+        Shape::H20,
+    ] {
         assert!(Solid::new(s, LinearElastic).incompatible().is_err());
         assert!(Solid::new(s, LinearElastic).mean_dilatation().is_err());
     }
@@ -181,6 +198,7 @@ fn names_and_generated_meshes() {
     let nodes = |s: Shape| box_mesh(s, [2, 3, 4], [1.0; 3]).0.len() / s.dim();
     assert_eq!(nodes(Shape::T3), 3 * 4);
     assert_eq!(nodes(Shape::T6), 5 * 7);
+    assert_eq!(nodes(Shape::T15), 9 * 13);
     assert_eq!(nodes(Shape::Q4), 3 * 4);
     assert_eq!(nodes(Shape::Q9), 5 * 7);
     assert_eq!(nodes(Shape::Q8), 5 * 7 - 6);
@@ -300,7 +318,7 @@ fn patch_test() {
                 .enumerate()
             {
                 if !on_boundary.contains(&(i / s.dim())) {
-                    *x += 0.02 * rnd(i);
+                    *x += 0.02 * roughness(*s) * rnd(i);
                 }
             }
             if *s == Shape::T10 || (s.1 == RED && s.dim() == 3) {
@@ -872,7 +890,9 @@ fn cantilever_with_amg() {
         solver::apply_dirichlet(&mut k, &mut rhs, &bc);
         let mut u = vec![0.0; d.num_dofs()];
         let stats = solver::amg_pcg(&k, &d, &rhs, &mut u, 1e-10, 200).unwrap();
-        assert!(stats.iterations < 60, "{s:?} {stats:?}");
+        // the matrix of T15 is worse conditioned
+        let limit = if *s == Shape::T15 { 110 } else { 60 };
+        assert!(stats.iterations < limit, "{s:?} {stats:?}");
         let tip_u = tip.iter().map(|n| u[dim * n + 1]).sum::<f64>() / tip.len() as f64;
         let em = if dim == 2 { E / (1.0 - NU * NU) } else { E };
         let g = E / (2.0 * (1.0 + NU));

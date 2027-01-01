@@ -30,7 +30,7 @@
 //!   `materials::gurson`; the fracture then does not depend on the mesh. Without it the model
 //!   is local.
 //!
-//! `--shape` is `q8r` (default), `t3`, `t6`, `t6m`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
+//! `--shape` is `q8r` (default), `t3`, `t6`, `t6m`, `t15`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
 //! or in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`,
 //! `h27r`, `t4`, `t10`, `t10r`, `t10m`. `r` is reduced integration, `i` incompatible modes and
 //! `m` modified for contact (`Solid::modified`).
@@ -772,7 +772,7 @@ fn main() -> Result<()> {
         },
         match &ctx {
             _ if gtn && flag("--amg") => "SA-AMG-GMRES on the CPU",
-            _ if gtn => "GMRES with an incomplete LU on the CPU (SA-AMG if that fails)",
+            _ if gtn => "GMRES with an incomplete LU on the CPU (if that fails, a complete one in 2-D, SA-AMG in 3-D)",
             Some(_) if matrix_free => "SA-AMG-PCG on the GPU, matrix-free (AMG setup on the CPU)",
             Some(_) => "SA-AMG-PCG on the GPU (AMG setup on the CPU)",
             None => "SA-AMG-PCG on the CPU",

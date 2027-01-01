@@ -1097,8 +1097,13 @@ impl CpuElementKernel for Flow {
 /// Factor for natural coordinates that are not from -1 to 1 or have nodes between.
 fn metric_factor(shape: Shape) -> f64 {
     let simplex = if shape.is_simplex() { 2.0 } else { 1.0 };
-    let quadratic = if shape.is_quadratic() { 4.0 } else { 1.0 };
-    simplex * quadratic
+    // (number of intervals between the nodes of an edge)^2
+    let order = match shape {
+        Shape::T15 => 16.0,
+        s if s.is_quadratic() => 4.0,
+        _ => 1.0,
+    };
+    simplex * order
 }
 
 /// `sum_k dxi_k/dx_i dxi_k/dx_j` over the natural coordinates, or all barycentric
@@ -1161,6 +1166,7 @@ mod tests {
         for (shape, order) in [
             (Shape::T3, 2),
             (Shape::T6, 5),
+            (Shape::T15, 8),
             (Shape::T4, 2),
             (Shape::T10, 5),
         ] {

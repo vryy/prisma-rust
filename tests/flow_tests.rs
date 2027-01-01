@@ -67,7 +67,9 @@ fn arbitrary(shape: Shape, law: Box<dyn ViscosityLaw>, gas: bool) -> (GlobalData
         setup(shape, box_mesh(shape, [n; 3], [1.0; 3]), law, &[])
     };
     let x = &mut data.field_mut("coords").unwrap().data;
-    (x.iter_mut().enumerate()).for_each(|(i, x)| *x += 0.05 * rnd(i));
+    // the nodes of a T15 are closer together
+    let distort = if shape == Shape::T15 { 0.01 } else { 0.05 };
+    (x.iter_mut().enumerate()).for_each(|(i, x)| *x += distort * rnd(i));
     let m = shape.dim() + 2;
     for (k, name) in ["displacement", "flow_old", "flow_old2", "flow_frozen"]
         .iter()
@@ -298,6 +300,7 @@ fn converges_with_the_order_of_the_shape() {
     for (shape, n, least, largest) in [
         (Shape::T3, 16, [1.8, 1.5], 3e-3),
         (Shape::T6, 8, [3.0, 2.5], 1.5e-4),
+        (Shape::T15, 4, [4.5, 4.0], 2e-5),
         (Shape::Q4, 16, [1.9, 1.8], 1e-3),
         (Shape::Q8, 8, [3.0, 3.0], 1.5e-4),
         (Shape::Q9, 8, [3.0, 3.0], 1.5e-4),

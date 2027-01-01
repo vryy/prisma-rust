@@ -5,6 +5,7 @@
 //! |---|---|---|---|---|
 //! | [`T3`](Shape::T3) | linear triangle | 3 | 1 | 1 |
 //! | [`T6`](Shape::T6) | quadratic triangle | 6 | 3 | 2 |
+//! | [`T15`](Shape::T15) | quartic triangle | 15 | 12 | 6 |
 //! | [`Q4`](Shape::Q4) | bilinear quadrilateral | 4 | 2x2 | 3 |
 //! | [`Q8`](Shape::Q8) | serendipity quadrilateral | 8 | 3x3 | 5 |
 //! | [`Q9`](Shape::Q9) | biquadratic quadrilateral | 9 | 3x3 | 5 |
@@ -20,6 +21,9 @@
 //! for the last seven nodes of the H27:
 //!
 //! * **T3, T6:** corners counter-clockwise; midside nodes of the edges 1-2, 2-3, 3-1.
+//! * **T15:** corners counter-clockwise; three nodes on each of the edges 1-2, 2-3, 3-1, in
+//!   this direction; three inside, the first one next to corner 1, and so on. The nodes are
+//!   evenly spaced. This is VTK's Lagrange triangle of order 4.
 //! * **Q4, Q8, Q9:** corners counter-clockwise; midside nodes of the edges
 //!   1-2, 2-3, 3-4, 4-1; centre.
 //! * **T4, T10:** corners, 4 on the side that 1-2-3 circle counter-clockwise;
@@ -42,7 +46,7 @@
 //! | H27 | 2x2x2 | 27 | 0.1 |
 //!
 //! See [`Solid::reduced`](super::Solid::reduced). There is none for T6, whose three points
-//! are as few as it can have without modes that produce no strain.
+//! are as few as it can have without modes that produce no strain, and none for T15.
 //!
 //! Quadrature points of quadrilaterals and hexahedra are numbered with the
 //! first natural coordinate running fastest.
@@ -55,6 +59,8 @@ use std::f64::consts::TAU;
 pub enum Shape {
     T3,
     T6,
+    /// For [`Solid`](super::Solid), also with nonlocal laws, and [`Flow`](super::Flow).
+    T15,
     Q4,
     Q8,
     Q9,
@@ -108,6 +114,24 @@ const QUAD: [[i8; 3]; 9] = [
     [-1, 0, 0],
     [0, 0, 0],
 ];
+/// Four times the barycentric coordinates of the nodes of a T15.
+const TRI_15: [[u8; 3]; 15] = [
+    [4, 0, 0],
+    [0, 4, 0],
+    [0, 0, 4],
+    [3, 1, 0],
+    [2, 2, 0],
+    [1, 3, 0],
+    [0, 3, 1],
+    [0, 2, 2],
+    [0, 1, 3],
+    [1, 0, 3],
+    [2, 0, 2],
+    [3, 0, 1],
+    [2, 1, 1],
+    [1, 2, 1],
+    [1, 1, 2],
+];
 /// Two-point Gauss rule: `(sign(x) x^2, weight)`.
 const GAUSS_2: [(f64, f64); 2] = [(-1.0 / 3.0, 1.0), (1.0 / 3.0, 1.0)];
 /// The corners each midside node of a T10 lies between. The first three are those of a T6.
@@ -122,9 +146,10 @@ const TET_GRAD: [[f64; 3]; 4] = [
 ];
 
 impl Shape {
-    pub const ALL: [Shape; 10] = [
+    pub const ALL: [Shape; 11] = [
         Shape::T3,
         Shape::T6,
+        Shape::T15,
         Shape::Q4,
         Shape::Q8,
         Shape::Q9,
@@ -140,6 +165,7 @@ impl Shape {
         match self {
             Shape::T3 => "t3",
             Shape::T6 => "t6",
+            Shape::T15 => "t15",
             Shape::Q4 => "q4",
             Shape::Q8 => "q8",
             Shape::Q9 => "q9",
@@ -153,7 +179,7 @@ impl Shape {
     /// 2 or 3.
     pub fn dim(self) -> usize {
         match self {
-            Shape::T3 | Shape::T6 | Shape::Q4 | Shape::Q8 | Shape::Q9 => 2,
+            Shape::T3 | Shape::T6 | Shape::T15 | Shape::Q4 | Shape::Q8 | Shape::Q9 => 2,
             _ => 3,
         }
     }
@@ -165,25 +191,26 @@ impl Shape {
             Shape::Q8 | Shape::H8 => 8,
             Shape::Q9 => 9,
             Shape::T10 => 10,
+            Shape::T15 => 15,
             Shape::H20 => 20,
             Shape::H27 => 27,
         }
     }
-    /// Whether the edges have midside nodes.
+    /// Whether the edges have nodes between the corners: the quadratic shapes and T15.
     pub fn is_quadratic(self) -> bool {
         !matches!(self, Shape::T3 | Shape::Q4 | Shape::T4 | Shape::H8)
     }
     /// The linear shape with the same corners, which are its first nodes.
     pub fn corners(self) -> Shape {
         match self {
-            Shape::T3 | Shape::T6 => Shape::T3,
+            Shape::T3 | Shape::T6 | Shape::T15 => Shape::T3,
             Shape::Q4 | Shape::Q8 | Shape::Q9 => Shape::Q4,
             Shape::T4 | Shape::T10 => Shape::T4,
             Shape::H8 | Shape::H20 | Shape::H27 => Shape::H8,
         }
     }
     pub(crate) fn is_triangle(self) -> bool {
-        matches!(self, Shape::T3 | Shape::T6)
+        matches!(self, Shape::T3 | Shape::T6 | Shape::T15)
     }
     pub(crate) fn is_tetrahedron(self) -> bool {
         matches!(self, Shape::T4 | Shape::T10)
@@ -206,6 +233,11 @@ impl Shape {
     /// `r, s, t >= 0, r + s + t <= 1` for triangles and tetrahedra. Unused ones are zero.
     pub fn node_coords(self) -> Vec<[f64; 3]> {
         let n = self.num_nodes();
+        if self == Shape::T15 {
+            return TRI_15
+                .map(|[_, r, s]| [r, s, 0].map(|i| f64::from(i) / 4.0))
+                .to_vec();
+        }
         if self.is_simplex() {
             let mut nodes = vec![[0.0; 3]];
             nodes.extend(&self.barycentric()[1..]);
@@ -228,6 +260,21 @@ impl Shape {
                     .map(|[r, s]| ([r / 6.0, s / 6.0, 0.0], 1.0 / 6.0))
                     .to_vec();
             }
+            Shape::T15 => {
+                // 12 points, Dunavant (1985)
+                return symmetric_points(
+                    &[],
+                    &[
+                        [0.249_286_745_170_910_42, 0.116_786_275_726_379_37],
+                        [0.063_089_014_491_502_23, 0.050_844_906_370_206_82],
+                    ],
+                    &[[
+                        0.310_352_451_033_784_4,
+                        0.053_145_049_844_816_95,
+                        0.082_851_075_618_373_58,
+                    ]],
+                );
+            }
             Shape::T4 => return vec![([0.25; 3], 1.0 / 6.0)],
             Shape::T10 => {
                 let b = (5.0 - 5f64.sqrt()) / 20.0;
@@ -246,7 +293,7 @@ impl Shape {
 
     /// Integration points for products of shape functions, such as a mass matrix:
     /// [`quadrature`](Self::quadrature), but more points for triangles and tetrahedra.
-    /// Exact to order 2 for T3 and T4, and to order 5 for T6 and T10.
+    /// Exact to order 2 for T3 and T4, 5 for T6 and T10, and 8 for T15.
     pub(crate) fn mass_quadrature(self) -> Vec<([f64; 3], f64)> {
         match self {
             Shape::T3 => Shape::T6.quadrature(),
@@ -259,6 +306,22 @@ impl Shape {
                     points.extend([[a, a], [a, b], [b, a]].map(|[r, s]| ([r, s, 0.0], w)));
                 }
                 points
+            }
+            Shape::T15 => {
+                // 16 points, Dunavant (1985)
+                symmetric_points(
+                    &[0.144_315_607_677_787_17],
+                    &[
+                        [0.459_292_588_292_723_2, 0.095_091_634_267_284_62],
+                        [0.170_569_307_751_760_2, 0.103_217_370_534_718_25],
+                        [0.050_547_228_317_030_98, 0.032_458_497_623_198_08],
+                    ],
+                    &[[
+                        0.263_112_829_634_638_1,
+                        0.008_394_777_409_957_605,
+                        0.027_230_314_174_434_994,
+                    ]],
+                )
             }
             Shape::T4 => Shape::T10.quadrature(),
             Shape::T10 => {
@@ -286,11 +349,11 @@ impl Shape {
         }
     }
 
-    /// Integration points of the reduced element, `None` for T3, T6, Q4 and T4, and for
-    /// H8, which averages over the element instead.
+    /// Integration points of the reduced element, `None` for T3, T6, T15, Q4 and T4, and
+    /// for H8, which averages over the element instead.
     pub fn reduced_quadrature(self) -> Option<Vec<([f64; 3], f64)>> {
         match self {
-            Shape::T3 | Shape::T6 | Shape::Q4 | Shape::T4 | Shape::H8 => None,
+            Shape::T3 | Shape::T6 | Shape::T15 | Shape::Q4 | Shape::T4 | Shape::H8 => None,
             Shape::T10 => Some(Shape::T4.quadrature()),
             _ => Some(self.tensor_rule(&GAUSS_2)),
         }
@@ -340,6 +403,9 @@ impl Shape {
     /// Shape functions and their derivatives in natural coordinates at `x`.
     pub fn eval(self, x: [f64; 3]) -> (Vec<f64>, Vec<[f64; 3]>) {
         let n = self.num_nodes();
+        if self == Shape::T15 {
+            return quartic_triangle([1.0 - x[0] - x[1], x[0], x[1]]);
+        }
         if self.is_simplex() {
             let grad = self.barycentric();
             let corners = grad.len();
@@ -574,6 +640,52 @@ pub struct CompositePoint {
     pub dn: Vec<[f64; 3]>,
 }
 
+/// Shape functions of a T15 and their derivatives, from the barycentric coordinates `l`.
+/// That of the node at `i / 4` is `P_i0(l_0) P_i1(l_1) P_i2(l_2)`, where the polynomial `P_i`
+/// is zero at `0, 1/4, ..` and one at `i / 4` (Silvester 1969).
+fn quartic_triangle(l: [f64; 3]) -> (Vec<f64>, Vec<[f64; 3]>) {
+    // [coordinate][i]: value and derivative
+    let table = l.map(|l| {
+        let mut p = [(1.0, 0.0); 5];
+        for i in 1..5 {
+            let (v, d) = p[i - 1];
+            let (factor, k) = (4.0 * l - (i - 1) as f64, i as f64);
+            p[i] = (v * factor / k, (d * factor + 4.0 * v) / k);
+        }
+        p
+    });
+    TRI_15
+        .map(|node| {
+            let p = [0, 1, 2].map(|c| table[c][node[c] as usize]);
+            let d = [
+                p[0].1 * p[1].0 * p[2].0,
+                p[0].0 * p[1].1 * p[2].0,
+                p[0].0 * p[1].0 * p[2].1,
+            ];
+            (p[0].0 * p[1].0 * p[2].0, [d[1] - d[0], d[2] - d[0], 0.0])
+        })
+        .into_iter()
+        .unzip()
+}
+
+/// Rule for triangles from its orbits: the weight of the centre, `[a, weight]` of the three
+/// points `(a, a, 1 - 2 a)` in barycentric coordinates, and `[a, b, weight]` of the six points
+/// `(a, b, 1 - a - b)`. The weights add up to 1, those returned to the area 1/2.
+fn symmetric_points(centre: &[f64], three: &[[f64; 2]], six: &[[f64; 3]]) -> Vec<([f64; 3], f64)> {
+    let mut points = Vec::new();
+    points.extend((centre.iter()).map(|w| ([1.0 / 3.0, 1.0 / 3.0, 0.0], 0.5 * w)));
+    for &[a, w] in three {
+        let b = 1.0 - 2.0 * a;
+        points.extend([[a, a], [a, b], [b, a]].map(|[r, s]| ([r, s, 0.0], 0.5 * w)));
+    }
+    for &[a, b, w] in six {
+        let c = 1.0 - a - b;
+        let all = [[a, b], [b, a], [b, c], [c, b], [c, a], [a, c]];
+        points.extend(all.map(|[r, s]| ([r, s, 0.0], 0.5 * w)));
+    }
+    points
+}
+
 /// Radius at a point of an axisymmetric element with shape functions `n`.
 pub(crate) fn radius(n: &[f64], x: &[[f64; 3]]) -> f64 {
     n.iter().zip(x).map(|(n, x)| n * x[0]).sum()
@@ -655,10 +767,36 @@ mod tests {
                 let (lo, hi) = (s.eval(lo).0, s.eval(hi).0);
                 for a in 0..n.len() {
                     let fd = (hi[a] - lo[a]) / (2.0 * h);
-                    assert!((fd - dn[a][i]).abs() < 1e-9, "{s:?} dN{a}/dx{i}");
+                    // third derivatives of T15 are in the hundreds
+                    let tol = if s == Shape::T15 { 1e-7 } else { 1e-9 };
+                    assert!((fd - dn[a][i]).abs() < tol, "{s:?} dN{a}/dx{i}");
                 }
             }
             assert!(dn.iter().all(|d| d[s.dim()..].iter().all(|&v| v == 0.0)));
+        }
+    }
+
+    /// Every monomial of order 4, at a point that is no node.
+    #[test]
+    fn t15_is_complete_to_order_4() {
+        let x = [0.13, 0.27];
+        let (n, dn) = Shape::T15.eval([x[0], x[1], 0.0]);
+        let nodes = Shape::T15.node_coords();
+        for i in 0..=4 {
+            for j in 0..=4 - i {
+                let f = |x: &[f64]| x[0].powi(i) * x[1].powi(j);
+                let d = [
+                    f64::from(i) * x[0].powi((i - 1).max(0)) * x[1].powi(j),
+                    f64::from(j) * x[0].powi(i) * x[1].powi((j - 1).max(0)),
+                ];
+                let sum = |n: &dyn Fn(usize) -> f64| -> f64 {
+                    nodes.iter().enumerate().map(|(a, x)| n(a) * f(x)).sum()
+                };
+                assert!((sum(&|a| n[a]) - f(&x)).abs() < 1e-14, "{i}{j}");
+                for k in 0..2 {
+                    assert!((sum(&|a| dn[a][k]) - d[k]).abs() < 1e-13, "{i}{j} d{k}");
+                }
+            }
         }
     }
 
@@ -671,6 +809,7 @@ mod tests {
                 Shape::Q4 | Shape::H8 => 3,
                 Shape::T3 | Shape::T4 => 1,
                 Shape::T6 | Shape::T10 => 2,
+                Shape::T15 => 6,
                 _ => 5,
             };
             for i in 0..=order {
@@ -755,7 +894,7 @@ mod tests {
                 "{shape:?}"
             );
         }
-        for shape in [Shape::T6, Shape::Q4, Shape::Q8, Shape::Q9] {
+        for shape in [Shape::T6, Shape::T15, Shape::Q4, Shape::Q8, Shape::Q9] {
             let x: Vec<_> = shape
                 .node_coords()
                 .into_iter()

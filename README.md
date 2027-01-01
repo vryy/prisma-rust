@@ -19,6 +19,7 @@ src/
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
                   GpuPcg, GpuMinres (gpu/solver.rs)  – PCG and MINRES + AMG V-cycle on the device
                   GpuGmres (gpu/gmres.rs)            – GMRES + multigrid for unsymmetric systems, setup and solution on the device
+                  GpuLu (gpu/lu.rs)                  – direct solver for unsymmetric systems of 2-D meshes
   cpu.rs          host assembly: serial reference and CpuAssembler (multithreaded)
   solver.rs       Dirichlet elimination, PCG, MINRES and GMRES with pluggable preconditioner (f64)
   ldl.rs          SparseLdl                          – direct solver for symmetric indefinite systems
@@ -35,7 +36,7 @@ src/
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
                   schwarz       (plan of the multigrid method of GpuGmres)
-  elements/       shape, solid  (T3, T6, Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H20, H27
+  elements/       shape, solid  (T3, T6, T15, Q4, Q8, Q9 in plane strain, plane stress or axisymmetric, T4, T10, H20, H27
                                  and H8, for which Hex8 is a short form; also with reduced integration or
                                  incompatible modes; any kinematics and constitutive law)
                   cahn_hilliard (T3, T6, Q4, Q8, Q9, H8, H20, H27; concentration and chemical potential)
@@ -162,6 +163,7 @@ The version in `examples/cantilever.rs` (used with `--load weight`) works for ev
 | `Hex8` | 8 | 2×2×2, or 1 with [hourglass control](#reduced-integration) | trilinear hexahedron | `C3D8`, `C3D8R` | `h8_elastic`, `h8r_elastic` |
 | `Shape::T3` | 3 | 1 | linear triangle | `CPE3` | `t3_elastic` |
 | `Shape::T6` | 6 | 3, also [modified](#modified-triangle-and-tetrahedron) | quadratic triangle | `CPE6`, `CPE6M` | `t6_elastic`, `t6m_elastic` |
+| `Shape::T15` | 15 | 12 | quartic triangle | – (`CPE15` in input files) | `t15_elastic` |
 | `Shape::Q4` | 4 | 2×2, also with [incompatible modes](#incompatible-modes) or [B-bar/F-bar](#b-bar-and-f-bar) | bilinear quadrilateral | `CPE4`, `CPE4I` | `q4_elastic`, `q4i_elastic`, `q4b_elastic` |
 | `Shape::Q8` | 8 | 3×3 | serendipity quadrilateral | `CPE8`, `CPE8R` | `q8_elastic` |
 | `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9`, `CPE9R` in input files) | `q9_elastic` |
@@ -186,6 +188,7 @@ plugins.add(SolidPlugin::with_kinematics(Shape::T10, UpdatedLagrangian, NeoHooke
 * **T4** is very stiff in bending (0.50 × beam theory with two cells through the thickness, against 0.99 for T10) and locks near incompressibility. Prefer T10.
 * **T3** is the same in 2-D: 0.95 × beam theory with six cells through the thickness, against 0.99 for Q4. The generated meshes have two triangles in each cell, with diagonals that alternate, so that a symmetric problem stays symmetric. Prefer T6.
 * **T6** gives the same deflection as Q8 in `cantilever`, 1.005 × beam theory, and does not lock in plastic flow: the largest force of `necking` is that of `q8r`. There is no reduced integration, as its three points are few already. Shells and embedded cracks do not take it, and contact only when it is [modified](#modified-triangle-and-tetrahedron).
+* **T15** converges with order 5 in the displacement and 4 in the stress if the solution is smooth, the same for ν = 0.499999. On the same nodes as T6 its errors are then hundreds of times smaller, and at the collapse of a circular footing on clay, which is not smooth, a third smaller for twice the time (`tests/t15_tests.rs`). SA-AMG-PCG takes 94 iterations on a cantilever where T6 takes 37 with the same cells, so a quarter of the nodes. `--shape t15` is in `strip_footing`, `necking`, `upsetting` and `perforated_sheet`. There is no reduced integration, and no T15 for `PoreWater`, `CahnHilliard`, contact, shells and cracks.
 * **T10** integrates elements with curved edges only approximately with its four points; straight-sided ones are exact.
 * **`stress`** is the volume average over the element.
 * **New shapes** need only an entry in `Shape`: nodes, shape functions and quadrature. The shader reads them from tables in global fields (`h20_dshape`, `h20_weight`) that `ElementKernel::init_fields` fills.
@@ -454,7 +457,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 | 11.2 mm | 49.89 kN | 50.14 kN | 0.6076 | 0.6084 |
 | 14.0 mm | 22.50 kN | 22.80 kN | 0.3490 | 0.3508 |
 
-* **Shapes:** `--shape` takes `t3`, `t6`, `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. `t6m` and `t10m` are the [modified](#modified-triangle-and-tetrahedron) ones. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `t3`, `q4`, `h8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
+* **Shapes:** `--shape` takes `t3`, `t6`, `t15`, `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. `t6m` and `t10m` are the [modified](#modified-triangle-and-tetrahedron) ones. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `t3`, `q4`, `h8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
 * **Finite strain** is the default, as `--updated-lagrangian`; `--total-lagrangian` gives the same results. Also in `upsetting`.
 * **Small strain:** `--small-strain`, also in `upsetting`. The bar then does not neck, because the equilibrium ignores that it becomes thinner. The force agrees with a 1-D bar to 0.03 %.
 * **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
@@ -1556,7 +1559,8 @@ cargo run --release --example necking -- --johnson-cook  # the same with Johnson
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --length for the nonlocal version, --no-coalescence, --no-voids, --amg)
 cargo run --release --example perforated_sheet     # a sheet with a hole tears, GTN in plane stress (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --elongation, --steps, --f0, --fN, --no-coalescence, --no-voids, --amg, --e, --f32 or --f64, --cpu)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --e, --no-line-search, --f32 or --f64, --cpu, --matrix-free)
-cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --e, --out, --f32 or --f64, --cpu)
+cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --gpu-solve, --e, --out, --f32 or --f64, --cpu)
+cargo run --release --example strip_footing -- --gpu-solve  # the linear systems on the GPU, too
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
 cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (--cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32 or --f64, --cpu)
 cargo run --release --example triaxial            # triaxial test, undrained or --drained, and oedometer test, against the exact solutions, on Modified Cam Clay (--cells, --triaxial, --oedometer, --undrained, --drained, --path, --permeability, --duration, --stage-duration, --bulk-modulus, --m, --lambda, --kappa, --ocr, --void-ratio, --poisson, --cell-pressure, --strain, --steps, --rough, --pressures, --stage-steps, --shape, --out, --f32 or --f64, --cpu)
@@ -1657,6 +1661,7 @@ cargo run --release -- --i examples/decks/necking_gtn.inp --o necking_gtn --vtk 
 cargo run --release -- --i examples/decks/strip_footing_hardening_soil.inp --o hardening_soil --vtk
 cargo run --release -- --i examples/decks/umat_mises.inp --umat examples/umat/mises.f --o umat --vtk   # user subroutine
 cargo run --release -- --i examples/decks/scordelis_lo_roof.inp --o roof --vtk       # shell, S4; also hemisphere_kirchhoff_love.inp
+cargo run --release -- --i examples/decks/bending_t15_plane_stress.inp --o bending --vtk  # CPS15; also pressure_t15_axisymmetric.inp, CAX15
 ```
 
 **Export.** `--e <file>` makes an example write its problem as an input file instead of solving it. The program then gives the same results:
@@ -1680,7 +1685,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | Keyword | Supported | Becomes |
 |---|---|---|
 | `*NODE` | also with the normal for shells | `coords` |
-| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D10M`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE6`, `CPE6M`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX`; shells `S4`, `S4R`, and [`*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE`](#shells-in-input-files) | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I`; [B-bar and F-bar](#b-bar-and-f-bar) for `C3D8`, `CPE4`, `CAX4` with the parameter `BBAR` (small strain) or `FBAR` (`NLGEOM`), an extension |
+| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D10M`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE6`, `CPE6M`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`, `CPE15`; plane stress and axisymmetric the same with `CPS` and `CAX`; shells `S4`, `S4R`, and [`*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE`](#shells-in-input-files) | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I`; [B-bar and F-bar](#b-bar-and-f-bar) for `C3D8`, `CPE4`, `CAX4` with the parameter `BBAR` (small strain) or `FBAR` (`NLGEOM`), an extension |
 | `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
 | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain and plane stress) | one element block per section and element type |
 | `*SHELL SECTION` | `ELSET`, `MATERIAL`, `SECTION INTEGRATION`; thickness, number of points | field `thickness`; see [below](#shells-in-input-files) |
@@ -1740,6 +1745,7 @@ python3 scripts/plot/cantilever.py --no-run      # plot the last run again
 * **After `*GEOSTATIC`** loads and constraints stay in the static step. There, a `*CLOAD` on the same degree of freedom and `GRAV` on the same element replace them, `OP=NEW` removes all loads, and the change is linear in time.
 * **2-D decks** must lie in the plane z = 0 and cannot be mixed with 3-D elements.
 * **`CPE9`, `CPS9`, `CAX9`** and their `R` versions are an extension, as Abaqus has no 2-D solid elements with 9 nodes: the nodes of `CPE8`, then the centre. With `R` they have 2×2 points and [hourglass control](#quadratic-elements).
+* **`CPE15`, `CPS15`, `CAX15`** are an extension as well, quartic triangles: nodes 1–3 are the corners, counter-clockwise, 4–6, 7–9 and 10–12 follow the edges 1-2, 2-3 and 3-1, and 13–15 are inside, next to the corners 1, 2 and 3. All are evenly spaced. A uniform pressure on an edge is 7, 32, 12, 32 and 7 ninetieths of the total in `*CLOAD`; in axisymmetry only if the edge is parallel to the axis.
 * **Axisymmetric decks:** `*CLOAD` is the total force on the ring. `GRAV` must act along the axis. A node on the axis that is free to move radially gives a warning.
 * **Not covered:** other elements (among them wedges), pressure, amplitudes, several steps, constraints such as `*TIE`, contact, and in dynamics shells, damping and mass scaling.
 
@@ -1961,6 +1967,22 @@ A steel beam of 10 × 1 × 1 m (E = 210 GPa, ν = 0.3), clamped at x = 0, with i
 
 `--large` can be combined with `--quick`.
 
+### Direct solution on the GPU
+
+`gpu::GpuLu` solves 2-D problems with an unsymmetric `K` directly, also nearly singular ones such as soil at failure. There iterative methods get stuck: the multigrid method of `GpuGmres` stalls as soon as plastic zones spread.
+
+```rust
+let lu = gpu::GpuLu::new(&ctx, &k.pattern, 2, Precision::F64)?;   // once for a mesh
+let stats = lu.solve(&k, &rhs, &mut du, 1e-8, 100)?;              // eliminates, then GMRES around it
+```
+
+* **Method.** The nodes are ordered breadth first from one end of the mesh, in layers that couple only to their neighbours. The device eliminates layer by layer and keeps the dense inverses of the layers, with pivoting within blocks of 16 unknowns. `K`, the inverses and the vectors stay in GPU memory.
+* **Precision.** GMRES on the host takes the residual in f64. In f64 one iteration is enough, in f32 about 4 for soil, more if `K` is ill-conditioned.
+* **Cost.** The memory is about `n` times the width of a layer, the work `n` times its square: 2.7 MiB in f64 for 2,720 unknowns in layers of up to 206. For slices one cell thick it works, too, but solid 3-D meshes have far too wide layers.
+* **Example:** `strip_footing --gpu-solve`, with any of its materials, shapes and strains and with pore water. The path is the same as with the CPU. What fails on the GPU is solved on the CPU, and counted in the summary; without enough GPU memory the run stops with an error.
+
+Not timed on a real GPU yet.
+
 ### A mesh for a given GPU memory
 
 `--mem=6gb` replaces these meshes by a single one of 4n × n × n Hex8, the largest whose GPU memory stays below the given size, and runs the chosen groups on it. The other elements of `assembly` are left out.
@@ -2150,7 +2172,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Export with `--e` (`tests/inp_export_tests.rs`) | six examples solved by themselves and by the program from the exported file: statics in small and finite strain, dynamics, plasticity, GTN, soil and shells; same displacement, velocity, stress, plastic strain and porosity in every node and element (1e-6 in f64, 1e-5 for shells in finite strain, 5 % on a GPU with f32 only) |
 | Shells in input files (`tests/inp_shell_tests.rs`, `tests/inp_cli_tests.rs`) | `S4` strip under force, moment and weight against beam theory (0.3 %), rolled up to a half circle by an end moment (0.5 %), plastic bending against the closed form (1.5 %); NURBS strip against beam theory and the elastica (0.2 %), same K as the element used directly for degrees 2 to 4; symmetry with `S4` and with `*EQUATION`; errors; decks written and read again are the same. Not compared with Abaqus |
 | Reduced integration, St. Venant-Kirchhoff (`tests/hex8r_tests.rs`) | exactly 6 zero-energy modes with hourglass control, 18 without; homogeneous deformation of a distorted mesh exact; invariant under rigid rotation; K matches finite differences of R; GPU matches CPU. Both elements within 2e-6 of CalculiX 2.21 for a cantilever that bends by up to 0.8 L (with CalculiX's hourglass coefficient) |
-| T3, T6, Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE3`, `CPE4`, `CPE6`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
+| T3, T6, T15, Q4, Q8, Q9, T4, T10, H20, H27 (`tests/solid_tests.rs`, `tests/inp_model_tests.rs`; T15 not against CalculiX) | shape functions and quadrature exact to their order; only rigid body modes have no energy; patch test on distorted meshes in small and finite strain; quadratic elements bend exactly; reduced integration: as many spurious modes as expected without hourglass control, invariant under rigid rotation; K matches finite differences of R; Q4 equals a slice of Hex8; GPU matches CPU including history (2e-5 in f32, 1e-12 in f64). `CPE3`, `CPE4`, `CPE6`, `CPE8`, `C3D4`, `C3D10`, `C3D20`, `CPE8R`, `C3D20R` within 2e-6 of CalculiX 2.21, small strain and large bending |
 | Plane stress and axisymmetry (`tests/stress_state_tests.rs`, `tests/inp_model_tests.rs`) | plane stress equals plane strain with the equivalent constants (1e-11, also St. Venant-Kirchhoff in finite strain); neo-Hookean stress against the closed form for stretches from 0.4 to 3; axisymmetric patch test and force on the ring; thick cylinder against Lamé, also for ν = 0.4999; K matches finite differences of R; total and updated Lagrangian agree; GPU matches CPU including history (4e-5 in f32, 1e-11 in f64). `CPS4`, `CPS6`, `CPS8`, `CPS8R` within 2e-6 (as the equivalent plane strain deck) and `CAX6`, `CAX8`, `CAX8R` within 1e-5 of CalculiX 2.21, small strain and large bending. `CAX4` against an independent implementation, because that of CalculiX converges to another solution |
 | Incompatible modes (same files) | patch test on distorted meshes, no spurious modes, exact pure bending, little locking at ν = 0.4999; K matches finite differences of R; GPU matches CPU. `C3D8I` within 2e-6 of CalculiX 2.21 for parallelepipeds, small strain and large bending; on distorted elements the formulations differ (0.2 % on the cantilever of the tests) |
 | B-bar and F-bar (same files) | patch test on distorted meshes, no spurious modes, little locking at ν = 0.4999; the law sees the volume change of the element; F-bar becomes B-bar at small strain; total and updated Lagrangian agree; K matches finite differences of R, also in plastic flow; GPU matches CPU |

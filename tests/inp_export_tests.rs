@@ -273,6 +273,9 @@ fn necking_mises() {
     same_force(&runs, "necking.csv", 1, 1e-3);
     let options = "--cpu --shape h20r --cells 2 --elongation 1 --steps 5";
     same("necking", options, "necking.vtk", &PLASTIC, TOL);
+    let options = "--cpu --shape t15 --cells 1 --elongation 1 --steps 5";
+    let runs = same("necking", options, "necking.vtk", &PLASTIC, TOL);
+    same_force(&runs, "necking.csv", 1, 1e-3);
     let options = "--cpu --fbar --cells 4 --elongation 2 --steps 10";
     same("necking", options, "necking.vtk", &PLASTIC, TOL);
     let options = "--cpu --small-strain --cells 3 --elongation 4 --steps 10";
@@ -317,6 +320,9 @@ fn perforated_sheet() {
     let options = "--cpu --cells 3 --elongation 2 --steps 20";
     let runs = same("perforated_sheet", options, "", &POROUS, TOL);
     same_force(&runs, "perforated_sheet.csv", 1, 2e-3);
+    let options = "--cpu --cells 1 --shape t15 --elongation 0.5 --steps 5";
+    let runs = same("perforated_sheet", options, "", &POROUS, TOL);
+    same_force(&runs, "perforated_sheet.csv", 1, 2e-3);
     let options = "--cpu --cells 2 --shape h20r --elongation 0.5 --steps 5";
     same("perforated_sheet", options, "", &POROUS, TOL);
 }
@@ -329,8 +335,48 @@ fn strip_footing() {
     same("strip_footing", options, "", &fields, TOL);
     let options = "--cpu --shape t6m --cells 2 --settlement 20 --steps 10";
     same("strip_footing", options, "", &fields, TOL);
+    let options = "--cpu --shape t15 --cells 1 --settlement 20 --steps 10";
+    same("strip_footing", options, "", &fields, TOL);
     let options = "--cpu --hardening-soil --weight 18 --cells 2 --settlement 20 --steps 10";
     same("strip_footing", options, "", &fields, TOL);
+}
+
+/// Not about input files, but it needs the built example, too: `--gpu-solve` takes the same
+/// path through failure as the solution on the CPU.
+#[test]
+fn strip_footing_gpu_solve() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let Ok(ctx) = GpuContext::new() else {
+        eprintln!("skipping GPU test: no GPU");
+        return;
+    };
+    let program = examples().join(format!("strip_footing{}", std::env::consts::EXE_SUFFIX));
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gpu_solve");
+    std::fs::create_dir_all(&folder).unwrap();
+    let wet = "--cells 2 --settlement 10 --steps 5 --dilatancy 0 --permeability 1e-15";
+    for options in ["--cells 2 --settlement 30 --steps 10", wet] {
+        let options: Vec<&str> = options.split(' ').collect();
+        let curve = |more: &[&str]| -> Vec<f64> {
+            let log = run(&program, &folder, &[&options[..], more].concat());
+            if more[0] == "--gpu-solve" {
+                assert!(
+                    log.contains("GPU LU  : ") && log.contains("; 0 failed"),
+                    "{log}"
+                );
+            }
+            let csv = std::fs::read_to_string(folder.join("out/strip_footing.csv")).unwrap();
+            (csv.lines().skip(1))
+                .flat_map(|l| l.split(',').map(|v| v.parse().unwrap()).collect::<Vec<_>>())
+                .collect()
+        };
+        let cpu = curve(&["--out", "out"]);
+        let gpu = curve(&["--gpu-solve", "--out", "out"]);
+        let tol = if ctx.supports_f64() { 1e-5 } else { 1e-2 };
+        assert_eq!(cpu.len(), gpu.len());
+        for (a, b) in cpu.iter().zip(&gpu) {
+            assert!((a - b).abs() <= tol * a.abs(), "{a} {b}");
+        }
+    }
 }
 
 #[test]

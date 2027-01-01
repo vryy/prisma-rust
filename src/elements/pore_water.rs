@@ -346,6 +346,13 @@ impl PoreWater {
                 shape.name()
             )));
         }
+        if shape == Shape::T15 {
+            return Err(Error::Mesh(
+                "pore water is not available for t15: its pressure would be linear, three orders \
+                 less than the displacement; use t6, q8 or q9"
+                    .into(),
+            ));
+        }
         // Two points per direction integrate all terms exactly on parallelograms, as the pressure is linear.
         let rule = match shape {
             Shape::T6 | Shape::T10 => shape.quadrature(),

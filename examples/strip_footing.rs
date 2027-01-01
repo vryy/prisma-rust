@@ -139,6 +139,8 @@
 //!   Newton's method has trouble at failure, the more so the finer the mesh. With 20 degrees
 //!   of friction and less than 10 of dilation, expect many halved increments and long runs,
 //!   and with more friction or almost no dilation also errors; other `--steps` can help.
+//!   With the default of 10 degrees that begins with twice the default number of cells: 12 for
+//!   `q8r` or `t6`, 6 for `t15`, which then needs hundreds of increments.
 //!   This is a property of nonassociated plasticity without regularisation, not of the
 //!   element. Associated flow has no such problem.
 //! * **Increments:** `Eur` and the dilatancy of hardening soil are those of the start of an
@@ -157,7 +159,7 @@
 //!
 //! | option | | default |
 //! |---|---|---|
-//! | `--cells <n>` | below half the footing | 6 |
+//! | `--cells <n>` | below half the footing | 6, `t15` 3 |
 //! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60; with pore water 40, 80; hardening soil 200, 100 |
 //! | `--unload` | unload to a fifth of the pressure at half the settlement, then go on | |
 //! | `--small-strain`, `--updated-lagrangian`, `--total-lagrangian` | the last two are for large deformation, `NLGEOM` in Abaqus, and give the same pressure; `stress` is the Cauchy or the second Piola-Kirchhoff stress | small strain |
@@ -165,13 +167,14 @@
 //! | `--shape <name>` | shape functions, see below | `q8r` |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
+//! | `--gpu-solve` | solve the linear systems on the GPU, directly ([`GpuLu`](prisma::gpu::GpuLu)), and on the CPU only those that fail there | on the CPU |
 //! | `--e <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; `--bbar`, `--fbar`: for `prisma` only; hardening soil: for `prisma` only, 2-D shapes | |
 //! | `--out <folder>` | for all results | `output/strip_footing` |
 //! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
 //!
-//! `--shape` is `t3`, `t6`, `t6m`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`, `t10m`: a slice of
+//! `--shape` is `t3`, `t6`, `t6m`, `t15`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`, `t10m`: a slice of
 //! one cell without strain across it, which is the same problem. Append `r` for reduced
-//! integration (not `t3`, `t6`, `q4`, `t4`); `m` is for the modified elements, without `--permeability`. `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
+//! integration (not `t3`, `t6`, `t15`, `q4`, `t4`); `m` is for the modified elements, without `--permeability`. `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
 //! linear elements are too stiff by far, with `--bbar` or `--fbar` less so. Incompatible modes
 //! do not work with these laws.
 //!
@@ -411,10 +414,16 @@ impl Soil {
     }
 }
 
-/// Whether the material is hardening soil, and the number of cells. Fails for options that
-/// do not exist or belong to the other material.
-fn arguments() -> Result<(bool, usize)> {
+/// Whether the material is hardening soil, and the number of cells, if given. Fails for options
+/// that do not exist or belong to the other material.
+fn arguments() -> Result<(bool, Option<usize>)> {
     let bad = |m: String| Err(Error::Input(m));
+    if let Some(other) = ["--amg", "--cpu"]
+        .into_iter()
+        .find(|o| flag("--gpu-solve") && flag(o))
+    {
+        return bad(format!("choose one of --gpu-solve and {other}"));
+    }
     let hardening = flag("--hardening-soil");
     if hardening && flag("--mohr-coulomb") {
         return bad("choose one of --mohr-coulomb and --hardening-soil".into());
@@ -455,6 +464,7 @@ fn arguments() -> Result<(bool, usize)> {
         "--unload",
         "--rough",
         "--amg",
+        "--gpu-solve",
         "--cpu",
     ];
     let mut cells = None;
@@ -483,7 +493,7 @@ fn arguments() -> Result<(bool, usize)> {
         }
     }
     precision::wanted().map_err(Error::Input)?;
-    Ok((hardening, cells.unwrap_or(6)))
+    Ok((hardening, cells))
 }
 fn flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
@@ -508,6 +518,7 @@ fn element(soil: &Soil, strain: Strain) -> Result<(Solid, Shape)> {
     let shape = match base {
         "t3" => Shape::T3,
         "t6" => Shape::T6,
+        "t15" => Shape::T15,
         "q4" => Shape::Q4,
         "q8" => Shape::Q8,
         "q9" => Shape::Q9,
@@ -716,7 +727,7 @@ enum Phase {
 
 fn main() -> Result<()> {
     let strain = Strain::from_args(&[Strain::Small, Strain::Updated, Strain::Total])?;
-    let (hardening, n) = arguments()?;
+    let (hardening, cells) = arguments()?;
     let soil = Soil::from_args(hardening)?;
     let wet = flag("--permeability");
     let (settlement, steps, surcharge) = match (hardening, wet) {
@@ -763,6 +774,8 @@ fn main() -> Result<()> {
 
     // mesh: box with unit cells, then moved to the graded positions
     let (element, shape) = element(&soil, strain)?;
+    // T15 has twice as many nodes along an edge as the quadratic elements
+    let n = cells.unwrap_or(if shape == Shape::T15 { 3 } else { 6 });
     let dim = shape.dim();
     let size = 0.5 * WIDTH / n as f64;
     let mut xs: Vec<f64> = (0..n).map(|i| i as f64 * size).collect();
@@ -774,11 +787,11 @@ fn main() -> Result<()> {
     let (nx, ny) = (xs.len() - 1, ys.len() - 1);
     let (mut coords, conn) = mesh_gen::box_mesh(shape, [nx, ny, 1], [nx as f64, ny as f64, 1.0]);
     for x in coords.chunks_mut(dim) {
-        // midside nodes stay in the middle
+        // nodes between the corners keep their place in the cell
         for (x, at) in x.iter_mut().zip([&xs, &ys, &zs]) {
             let i = (*x + 1e-6).floor() as usize;
             let j = (*x - 1e-6).ceil() as usize;
-            *x = 0.5 * (at[i] + at[j]);
+            *x = at[i] + (*x - i as f64) * (at[j] - at[i]);
         }
     }
 
@@ -875,6 +888,10 @@ fn main() -> Result<()> {
 
     // device
     let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
+    let gpu_solve = flag("--gpu-solve");
+    if gpu_solve && ctx.is_none() {
+        return Err(Error::Input("--gpu-solve: no GPU".into()));
+    }
     let asm = (ctx.as_ref())
         .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
         .transpose()?;
@@ -927,13 +944,15 @@ fn main() -> Result<()> {
         if flag("--rough") { "rough" } else { "smooth" }
     );
     println!(
-        "solver    : Newton, with line search if needed; GMRES with {} on the CPU",
-        if flag("--amg") {
-            "SA-AMG"
+        "solver    : Newton, with line search if needed; GMRES with {}",
+        if gpu_solve {
+            "a complete LU on the GPU (if that fails, on the CPU)"
+        } else if flag("--amg") {
+            "SA-AMG on the CPU"
         } else if wet {
-            "a complete LU"
+            "a complete LU on the CPU"
         } else {
-            "an incomplete LU (SA-AMG if that fails)"
+            "an incomplete LU on the CPU (if that fails, a complete one in 2-D, SA-AMG in 3-D)"
         }
     );
     let [plastic_strain, symbol, description] = soil.plastic_strain();
@@ -965,6 +984,9 @@ step  settlement mm  pressure kPa  q/Prandtl{water_head}  stiffness MPa/m  {symb
     if wet {
         // undrained soil at failure is too close to singular for an incomplete one
         solver = solver.complete();
+    }
+    if let (true, Some(ctx)) = (gpu_solve, &ctx) {
+        solver = solver.on_gpu(ctx, precision);
     }
     let mut csv = format!("settlement_mm,pressure_kpa\n0,{surcharge}\n");
     let mut series = Series::from_args("strip_footing")?;

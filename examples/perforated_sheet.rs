@@ -35,8 +35,8 @@
 //! `cargo run --release --example perforated_sheet -- [--cells <n>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--f0 <porosity>] [--fN <porosity>] [--no-coalescence] [--no-voids] [--amg] [--f32 | --f64] [--cpu] [--out <folder>] [--e <file>]`
 //!
 //! * `--cells`: along an eighth of the hole, twice as many from the hole to the edge. Default 6,
-//!   for linear elements 12.
-//! * `--shape`: `q8r` (default), `t3`, `t6`, `q4`, `q8`, `q9`, `q9r` in plane stress, or `h20r` in 3-D.
+//!   for linear elements 12, for `t15` 3.
+//! * `--shape`: `q8r` (default), `t3`, `t6`, `t15`, `q4`, `q8`, `q9`, `q9r` in plane stress, or `h20r` in 3-D.
 //!   `r` is reduced integration.
 //! * `--elongation`: of the sheet, default 9 mm, in small strain 6 mm, in 90 increments
 //!   (`--steps`).
@@ -110,10 +110,11 @@ const STRAIN: &str = "equivalent_plastic_strain";
 const POROSITY: &str = "porosity";
 
 /// Name, shape and reduced integration.
-const SHAPES: [(&str, Shape, bool); 8] = [
+const SHAPES: [(&str, Shape, bool); 9] = [
     ("q8r", Shape::Q8, true),
     ("t3", Shape::T3, false),
     ("t6", Shape::T6, false),
+    ("t15", Shape::T15, false),
     ("q4", Shape::Q4, false),
     ("q8", Shape::Q8, false),
     ("q9", Shape::Q9, false),
@@ -343,7 +344,11 @@ fn main() -> Result<()> {
     let cells = cells()?;
     let strain = Strain::from_args(&[Strain::Updated, Strain::Total, Strain::Small])?;
     let (shape, reduced) = shape()?;
-    let n = cells.unwrap_or(if shape.is_quadratic() { 6 } else { 12 });
+    let n = cells.unwrap_or(match shape {
+        Shape::T15 => 3,
+        s if s.is_quadratic() => 6,
+        _ => 12,
+    });
     let elongation = option("--elongation", if strain.is_small() { 6.0 } else { 9.0 })?;
     let steps = option("--steps", 90.0)? as usize;
     if steps == 0 || elongation == 0.0 {
@@ -478,7 +483,7 @@ fn main() -> Result<()> {
         "solver    : Newton, line search if needed, {}",
         match flag("--amg") {
             true => "SA-AMG-GMRES on the CPU",
-            false => "GMRES with an incomplete LU on the CPU (SA-AMG if that fails)",
+            false => "GMRES with an incomplete LU on the CPU (if that fails, a complete one in 2-D, SA-AMG in 3-D)",
         }
     );
     println!(

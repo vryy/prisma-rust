@@ -19,7 +19,7 @@ const AX: StressState = StressState::Axisymmetric;
 const R0: f64 = 0.5;
 
 /// Every 2-D element.
-const KINDS: [(Shape, Integration); 9] = [
+const KINDS: [(Shape, Integration); 10] = [
     (Shape::Q4, Integration::Full),
     (Shape::Q4, Integration::Incompatible),
     (Shape::Q8, Integration::Full),
@@ -29,6 +29,7 @@ const KINDS: [(Shape, Integration); 9] = [
     (Shape::T3, Integration::Full),
     (Shape::T6, Integration::Full),
     (Shape::T6, Integration::Modified),
+    (Shape::T15, Integration::Full),
 ];
 type Kind = ((Shape, Integration), StressState);
 fn kinds() -> impl Iterator<Item = Kind> {
@@ -131,6 +132,12 @@ fn material(d: &mut GlobalData, young: f64, poisson: f64) {
 
 /// `u = (f - 1) x` plus noise.
 fn deform(data: &mut GlobalData, f: [[f64; 2]; 2], noise: f64) {
+    // The nodes of a T15 are so close together that the noise for the other shapes would
+    // strain it by more than one.
+    let noise = match data.element_nodes(0).len() {
+        15 => 0.2 * noise,
+        _ => noise,
+    };
     let u = (data.coords().data.chunks(2))
         .flat_map(|x| [0, 1].map(|i| f[i][0] * x[0] + f[i][1] * x[1] - x[i]))
         .enumerate()
@@ -323,6 +330,8 @@ fn axisymmetric_patch_test() {
         ] {
             let e = element((kind, AX));
             let (name, finite) = (e.name().to_string(), a > 0.1);
+            // round-off grows with the number of nodes and the order
+            let tol = if kind.0 == Shape::T15 { 1e-11 } else { 1e-12 };
             let (mut d, p) = model(3, 0.0, e);
             let inside = interior(kind.0, 3);
             // corner nodes inside, so that the ends stay flat
@@ -352,7 +361,7 @@ fn axisymmetric_patch_test() {
             let (_, r) = cpu::assemble(&mut d, &p).unwrap();
             for n in &inside {
                 let f = max_abs(&r[2 * n..2 * n + 2]);
-                assert!(f < 1e-12 * max_abs(&r), "{name}: {f:e}");
+                assert!(f < tol * max_abs(&r), "{name}: {f:e}");
             }
             let (srr, szz) = if finite {
                 let j = (1.0 + a).powi(2) * (1.0 + b);
@@ -377,7 +386,7 @@ fn axisymmetric_patch_test() {
             } else {
                 area
             };
-            close(&[top], &[szz * area], 1e-12, &name);
+            close(&[top], &[szz * area], tol, &name);
         }
     }
 }
@@ -460,6 +469,11 @@ fn thick_cylinder() {
             let weight = |z: f64| {
                 let end = !(1e-9..0.25 - 1e-9).contains(&z);
                 let mid = ((z / 0.125).fract() - 0.5).abs() < 1e-6;
+                if kind.0 == Shape::T15 {
+                    // Boole's rule
+                    let i = (4.0 * z / 0.125).round() as usize;
+                    return [14.0, 32.0, 12.0, 32.0][i % 4] / if end { 360.0 } else { 180.0 };
+                }
                 match (kind.0.is_quadratic(), end, mid) {
                     // linear between neighbouring nodes
                     _ if kind.1 == Integration::Modified => {

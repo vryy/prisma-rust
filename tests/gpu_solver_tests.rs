@@ -510,3 +510,70 @@ fn shared_stiffness_stays_if_the_memory_is_full() {
         eprintln!("the backend does not tell how much memory is in use");
     }
 }
+
+/// The direct solver for unsymmetric matrices: a made-up convection in 2-D elasticity, which
+/// takes the symmetry, and nearly incompressible. T15 has the largest layers.
+#[test]
+fn gpu_lu_solves_unsymmetric_systems() {
+    use prisma::elements::{Shape, SolidPlugin};
+    use prisma::gpu::GpuLu;
+    let Some(ctx) = gpu() else { return };
+    for (shape, n) in [
+        (Shape::Q8, [24, 8, 0]),
+        (Shape::T15, [9, 4, 0]),
+        (Shape::Q4, [1, 1, 0]),
+    ] {
+        let (coords, conn) = mesh_gen::box_mesh(shape, n, [3.0, 1.0, 1.0]);
+        let mut data = GlobalData::new(2, 2, coords).unwrap();
+        let kernel = format!("{}_elastic", shape.name());
+        data.add_block("b", shape.num_nodes(), &conn, &[&kernel])
+            .unwrap();
+        let mut plugins = PluginManager::new();
+        plugins
+            .add(SolidPlugin::new(shape, prisma::materials::LinearElastic))
+            .unwrap();
+        plugins.setup(&mut data).unwrap();
+        data.field_mut("youngs_modulus").unwrap().fill(2e4);
+        data.field_mut("poisson_ratio").unwrap().fill(0.45);
+        let mut k = cpu::assemble(&mut data, &plugins).unwrap().0;
+        for i in 0..k.nrows() {
+            for s in k.pattern.row_ptr[i] as usize..k.pattern.row_ptr[i + 1] as usize {
+                let j = k.pattern.col_idx[s] as usize;
+                k.values[s] *= 1.0 + 0.2 * (i as f64 - j as f64).signum() * rnd(i + j);
+            }
+        }
+        let exact: Vec<f64> = (0..k.nrows()).map(|i| rnd(i + 7)).collect();
+        // with prescribed values, whose rows have another size
+        let bc: Vec<_> = (0..data.num_nodes())
+            .filter(|&i| data.coords().get(i, 0) < 1e-9)
+            .flat_map(|i| [2 * i, 2 * i + 1])
+            .map(|d| (d, exact[d]))
+            .collect();
+        let mut b = vec![0.0; k.nrows()];
+        k.spmv(&exact, &mut b);
+        solver::apply_dirichlet(&mut k, &mut b, &bc);
+
+        for p in precisions(&ctx) {
+            let lu = GpuLu::new(&ctx, &k.pattern, 2, p).unwrap();
+            let mut x = vec![0.0; b.len()];
+            let st = lu.solve(&k, &b, &mut x, 1e-10, 50).unwrap();
+            let error = rel_diff(&x, &exact);
+            println!(
+                "{shape:?} {p:?}: layers {:?}, {} iterations, {error:.1e}",
+                lu.layers(),
+                st.iterations
+            );
+            assert!(st.iterations <= if p == Precision::F64 { 2 } else { 25 });
+            assert!(error < 1e-6, "{shape:?} {p:?}: {error:e}");
+            // the same object for another matrix
+            let mut half = k.clone();
+            half.values.iter_mut().for_each(|v| *v *= 2.0);
+            lu.solve(&half, &b, &mut x, 1e-10, 50).unwrap();
+            x.iter_mut().for_each(|x| *x *= 2.0);
+            assert!(rel_diff(&x, &exact) < 1e-6);
+            // singular: an error, no wrong solution
+            half.values.fill(0.0);
+            assert!(lu.solve(&half, &b, &mut x, 1e-10, 50).is_err());
+        }
+    }
+}
