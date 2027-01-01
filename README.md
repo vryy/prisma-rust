@@ -160,12 +160,12 @@ The version in `examples/cantilever.rs` (used with `--load weight`) works for ev
 |---|---|---|---|---|---|
 | `Hex8` | 8 | 2×2×2, or 1 with [hourglass control](#reduced-integration) | trilinear hexahedron | `C3D8`, `C3D8R` | `h8_elastic`, `h8r_elastic` |
 | `Shape::T3` | 3 | 1 | linear triangle | `CPE3` | `t3_elastic` |
-| `Shape::T6` | 6 | 3 | quadratic triangle | `CPE6` | `t6_elastic` |
+| `Shape::T6` | 6 | 3, also [modified](#modified-triangle-and-tetrahedron) | quadratic triangle | `CPE6`, `CPE6M` | `t6_elastic`, `t6m_elastic` |
 | `Shape::Q4` | 4 | 2×2, also with [incompatible modes](#incompatible-modes) or [B-bar/F-bar](#b-bar-and-f-bar) | bilinear quadrilateral | `CPE4`, `CPE4I` | `q4_elastic`, `q4i_elastic`, `q4b_elastic` |
 | `Shape::Q8` | 8 | 3×3 | serendipity quadrilateral | `CPE8`, `CPE8R` | `q8_elastic` |
 | `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9`, `CPE9R` in input files) | `q9_elastic` |
 | `Shape::T4` | 4 | 1 | linear tetrahedron | `C3D4` | `t4_elastic` |
-| `Shape::T10` | 10 | 4 | quadratic tetrahedron | `C3D10` | `t10_elastic` |
+| `Shape::T10` | 10 | 4, also [modified](#modified-triangle-and-tetrahedron) | quadratic tetrahedron | `C3D10`, `C3D10M` | `t10_elastic`, `t10m_elastic` |
 | `Shape::H8` | 8 | 2×2×2, also with [incompatible modes](#incompatible-modes) or [B-bar/F-bar](#b-bar-and-f-bar) | trilinear hexahedron; `Hex8` is a short form of it | `C3D8I` | `h8_elastic`, `h8i_elastic`, `h8b_elastic` |
 | `Shape::H20` | 20 | 3×3×3 | serendipity hexahedron | `C3D20` | `h20_elastic` |
 | `Shape::H27` | 27 | 3×3×3 | triquadratic hexahedron | `C3D27` | `h27_elastic` |
@@ -184,7 +184,7 @@ plugins.add(SolidPlugin::with_kinematics(Shape::T10, UpdatedLagrangian, NeoHooke
 * **2-D is plane strain** by default; see [below](#plane-stress-and-axisymmetry) for the alternatives. Create the data with `GlobalData::new(2, 2, coords)`. The element field `thickness` (default 1) scales forces and stiffness. The law sees a 3-D strain without z components, and `stress` keeps all six, including `zz`.
 * **T4** is very stiff in bending (0.50 × beam theory with two cells through the thickness, against 0.99 for T10) and locks near incompressibility. Prefer T10.
 * **T3** is the same in 2-D: 0.95 × beam theory with six cells through the thickness, against 0.99 for Q4. The generated meshes have two triangles in each cell, with diagonals that alternate, so that a symmetric problem stays symmetric. Prefer T6.
-* **T6** gives the same deflection as Q8 in `cantilever`, 1.005 × beam theory, and does not lock in plastic flow: the largest force of `necking` is that of `q8r`. There is no reduced integration, as its three points are few already. Contact, shells and embedded cracks do not take it.
+* **T6** gives the same deflection as Q8 in `cantilever`, 1.005 × beam theory, and does not lock in plastic flow: the largest force of `necking` is that of `q8r`. There is no reduced integration, as its three points are few already. Shells and embedded cracks do not take it, and contact only when it is [modified](#modified-triangle-and-tetrahedron).
 * **T10** integrates elements with curved edges only approximately with its four points; straight-sided ones are exact.
 * **`stress`** is the volume average over the element.
 * **New shapes** need only an entry in `Shape`: nodes, shape functions and quadrature. The shader reads them from tables in global fields (`h20_dshape`, `h20_weight`) that `ElementKernel::init_fields` fills.
@@ -453,7 +453,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 | 11.2 mm | 49.89 kN | 50.14 kN | 0.6076 | 0.6084 |
 | 14.0 mm | 22.50 kN | 22.80 kN | 0.3490 | 0.3508 |
 
-* **Shapes:** `--shape` takes `t3`, `t6`, `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `t3`, `q4`, `h8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
+* **Shapes:** `--shape` takes `t3`, `t6`, `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. `t6m` and `t10m` are the [modified](#modified-triangle-and-tetrahedron) ones. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `t3`, `q4`, `h8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
 * **Finite strain** is the default, as `--updated-lagrangian`; `--total-lagrangian` gives the same results. Also in `upsetting`.
 * **Small strain:** `--small-strain`, also in `upsetting`. The bar then does not neck, because the equilibrium ignores that it becomes thinner. The force agrees with a 1-D bar to 0.03 %.
 * **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
@@ -932,6 +932,22 @@ Both examples take the bulk modulus of the water in kPa, `--bulk-modulus`, and t
 
 The same footing carries a third if it is loaded too fast for the water to leave. The error of the undrained pressure is 8.5, 7.2 and 4.8 % with 4, 6 and 8 cells. Use `--dilatancy 0` for undrained soil: dilation that never ends makes it stronger without limit. On hardening soil (`ψ = 0`, 200 mm, 4 cells) the pressure is 89.6 kPa undrained and 218.4 kPa drained.
 
+### Modified triangle and tetrahedron
+
+`Solid::modified()` makes quadratic triangles and tetrahedra usable in contact:
+
+```rust
+plugins.add(SolidPlugin::from(Solid::new(Shape::T10, LinearElastic).modified()?))?;   // "t10m_elastic"
+plugins.add(SolidPlugin::from(Solid::new(Shape::T6, LinearElastic).modified()?))?;    // "t6m_elastic"
+```
+
+* **Why:** a uniform pressure on a side of the ordinary T10 gives no force at its corners. In the modified ones all nodal forces of pressure, weight and mass are positive, 1/12 and 1/4 of the total for a side of T10, and 1/4, 1/2, 1/4 for an edge of T6.
+* **Formulation:** four triangles or twelve tetrahedra with linear displacement, whose gradients are averaged to the points of the full element. T10 also gets the average volume change of B-bar and F-bar, and a small hourglass stiffness (`modified_with(c)`, default 0.01). After Guo et al. (2000) and Thoutireddy et al. (2002).
+* **Not identical to Abaqus:** `CPE6M` and `C3D10M` have the same purpose, but their formulation is not published in full. Input files with them give a warning.
+* **T6** is as good as the ordinary one in bending and plastic flow. With straight edges, except in axisymmetry, it is the same element with other midside nodes: their distance from the line between the corners is 4/3 of the ordinary one. So the displacement of a midside node is less accurate than that of a corner.
+* **T10** does not lock: a cantilever with ν = 0.4999 and two cells through the height reaches 1.00 × beam theory, against 0.93 for the ordinary T10. In bending it is soft on coarse meshes: 1.40 × beam theory with one cell through the height, 1.03 with two, 1.00 with four (ν = 0.3). Use the ordinary T10 where there is neither contact nor locking: it is also closer in `strip_footing` (1.05 × Prandtl against 1.11).
+* **Not for** pore water and nonlocal laws.
+
 ## Reduced integration
 
 ### Hex8
@@ -1185,6 +1201,8 @@ let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?
 | cylinder, Q4 | 1 | 8,074 | 1.006 | 1.4 % | 78 |
 | | 2 | 31,572 | 1.004 | 0.4 % | 108 |
 | | 4 | 124,852 | 1.003 | 0.4 % | 132 |
+| cylinder, modified T6 | 1 | 8,236 | 1.011 | 1.6 % | 101 |
+| cylinder, T3 | 1 | 8,074 | 1.064 | 5.6 % | 72 |
 | sphere, H8 | 1 | 27,891 | 1.018 | 3.4 % | 78 |
 | | 1.5 | 89,769 | 1.013 | 1.9 % | 90 |
 | sphere, T4 | 1 | 27,891 | 1.049 | 7.9 % | 70 |
@@ -1615,9 +1633,9 @@ Every example but `cylinder_buckling`, which is on NURBS, takes `--shape`. `t3` 
 
 With `--f64` on a GPU without f64, the CPU does the work after a warning; `cantilever` and `solver_bench` need the GPU and stop with an error. In f32 Newton's method stops at a looser tolerance, about 1e-4. Thin structures need f64: in f32 `snap_through` fails after the first limit load, and `snap_back` shows limit loads that do not exist.
 
-`t6`, the quadratic triangle, is a value of `--shape` in `cantilever`, `solver_bench`, `strip_footing` (also with `--permeability`), `necking`, `upsetting`, `triaxial`, `consolidation`, `snap_back`, `snap_through`, `perforated_sheet`, `cahn_hilliard` and `navier_stokes`. It is not in the contact, shell and crack examples, whose methods need linear elements.
+`t6`, the quadratic triangle, is a value of `--shape` in `cantilever`, `solver_bench`, `strip_footing` (also with `--permeability`), `necking`, `upsetting`, `triaxial`, `consolidation`, `snap_back`, `snap_through`, `perforated_sheet`, `cahn_hilliard` and `navier_stokes`. It is not in the contact, shell and crack examples, whose methods need linear elements. The [modified](#modified-triangle-and-tetrahedron) `t6m` and `t10m` are in `hertz_contact`, `frictional_contact`, `ironing`, `cantilever`, `necking`, `upsetting` and `strip_footing`.
 
-`cantilever` takes `--shape` with `h8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `t6`, `q4`, `q8`, `q9`, and `h8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `--cells <nx> <ny> <nz>` are those along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense. With `--dynamics` the default is coarser: 40×4×4, or 10×1×1 with quadratic elements.
+`cantilever` takes `--shape` with `h8` (default), `h20`, `h27`, `t4`, `t10` or, in plane strain, `t3`, `t6`, `q4`, `q8`, `q9`, and `h8r`, `h20r`, `h27r`, `t10r`, `q8r`, `q9r` for reduced integration. The optional `--cells <nx> <ny> <nz>` are those along the length, width and height; a cell has six tetrahedra or two triangles, and 2-D ignores `ny`. Without them, quadratic elements use half as many cells per direction as linear ones, so that the nodes are as dense. With `--dynamics` the default is coarser: 40×4×4, or 10×1×1 with quadratic elements (`t10m` 20×2×2).
 
 Tip deflection of `cantilever` with these default meshes, relative to Euler–Bernoulli: Hex8 0.989, H20 0.999, H27 1.000, T10 0.999 with `--f64`. In f32, round-off changes it by up to 1 %, and by much more on finer meshes, because the example does not use `restore_translations` (see [GPU assembly](#gpu-assembly)). With `--updated-lagrangian` or `--total-lagrangian` Newton's method removes that error: 0.989 for Hex8 also in f32.
 
@@ -1659,7 +1677,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | Keyword | Supported | Becomes |
 |---|---|---|
 | `*NODE` | also with the normal for shells | `coords` |
-| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE6`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX`; shells `S4`, `S4R`, and [`*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE`](#shells-in-input-files) | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I`; [B-bar and F-bar](#b-bar-and-f-bar) for `C3D8`, `CPE4`, `CAX4` with the parameter `BBAR` (small strain) or `FBAR` (`NLGEOM`), an extension |
+| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D10M`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE6`, `CPE6M`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX`; shells `S4`, `S4R`, and [`*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE`](#shells-in-input-files) | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I`; [B-bar and F-bar](#b-bar-and-f-bar) for `C3D8`, `CPE4`, `CAX4` with the parameter `BBAR` (small strain) or `FBAR` (`NLGEOM`), an extension |
 | `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
 | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain and plane stress) | one element block per section and element type |
 | `*SHELL SECTION` | `ELSET`, `MATERIAL`, `SECTION INTEGRATION`; thickness, number of points | field `thickness`; see [below](#shells-in-input-files) |
@@ -2085,7 +2103,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4 (T3: 1.8 and 1.5 at least), above 3 for Q8, Q9, T10 and H20 (T6: 3 and 2.5 at least); cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for T6, Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
-| Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching T3, Q4, T4 (1e-9) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64); a body that touches itself against the theory of beams (1.5 %), with either side as the slave; friction does not depend on a rotation of both bodies in the same increment (1e-5); smooth friction approaches Coulomb's law |
+| Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching T3, Q4, T4, modified T6 (1e-9) and T10 (1e-8) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64); a body that touches itself against the theory of beams (1.5 %), with either side as the slave; friction does not depend on a rotation of both bodies in the same increment (1e-5); smooth friction approaches Coulomb's law |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |

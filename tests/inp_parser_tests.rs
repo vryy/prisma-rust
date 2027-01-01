@@ -323,7 +323,7 @@ fn element() {
     assert!(m.warnings.iter().any(|w| w.contains("hourglass")));
 
     for ty in [
-        "C3D8H", "C3D8RH", "C3D6", "C3D10R", "C3D9", "CPE6M", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
+        "C3D8H", "C3D8RH", "C3D6", "C3D10R", "C3D9", "CPE6H", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
         "CPE9I", "SC8R", "S3",
     ] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
@@ -412,6 +412,7 @@ fn two_dimensional_and_incompatible_element_types() {
             ("4", Shape::Q4, Full),
             ("4I", Shape::Q4, Incompatible),
             ("6", Shape::T6, Full),
+            ("6M", Shape::T6, Modified),
             ("8", Shape::Q8, Full),
             ("8R", Shape::Q8, Reduced),
             ("9", Shape::Q9, Full),
@@ -420,13 +421,24 @@ fn two_dimensional_and_incompatible_element_types() {
             let ty = ElementType::solid(shape)
                 .with_integration(integration)
                 .with_stress_state(state);
-            // the linear ones differ from Abaqus, except in plane stress
-            let warnings = usize::from(shape == Shape::Q4 && prefix != "CPS");
+            // the linear ones differ from Abaqus, except in plane stress, and the modified ones
+            let differs = (shape == Shape::Q4 && prefix != "CPS") || integration == Modified;
+            let warnings = usize::from(differs);
             check(&format!("{prefix}{end}"), ty, warnings);
         }
     }
     let c3d8i = ElementType::solid(Shape::H8).with_integration(Incompatible);
     check("C3D8I", c3d8i, 1);
+}
+
+#[test]
+fn modified_tetrahedron() {
+    let nodes: String = (1..=10).map(|i| format!("{i}, {i}.\n")).collect();
+    let list = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10";
+    let m = parse(&format!("*NODE\n{nodes}*ELEMENT, TYPE=C3D10M\n7, {list}\n")).unwrap();
+    let expected = ElementType::solid(Shape::T10).with_integration(Integration::Modified);
+    assert_eq!(m.elem_types, [expected]);
+    assert!(m.warnings[0].contains("C3D10M"), "{:?}", m.warnings);
 }
 
 /// `BBAR` in small strain, `FBAR` with `NLGEOM`.

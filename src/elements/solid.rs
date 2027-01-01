@@ -2,8 +2,9 @@
 //! and [`ConstitutiveLaw`]: T3, T6, Q4, Q8, Q9 (plane strain, plane stress or
 //! axisymmetric), T4, T10, H8, H20, H27, with full integration, reduced
 //! integration (Q8, Q9, T10, H8, H20, H27; [`Solid::reduced`]), incompatible
-//! modes (Q4, H8; [`Solid::incompatible`]) or mean dilatation, which is B-bar and F-bar
-//! (Q4, H8; [`Solid::mean_dilatation`]).
+//! modes (Q4, H8; [`Solid::incompatible`]), mean dilatation, which is B-bar and F-bar
+//! (Q4, H8; [`Solid::mean_dilatation`]), or modified for contact and plastic flow
+//! (T6, T10; [`Solid::modified`]).
 //!
 //! Node order and quadrature are described in [`shape`](super::shape). For a
 //! law named `foo` the kernel is `h20_foo` in small strain, and
@@ -15,6 +16,7 @@
 //! | reduced integration | `q8r_foo` |
 //! | incompatible modes | `q4i_foo` |
 //! | mean dilatation | `q4b_foo`, `h8b_foo` |
+//! | modified | `t6m_foo`, `t10m_foo` |
 //! | plane stress | `q8_ps_foo`, `q8r_ps_foo` |
 //! | axisymmetric | `q8_ax_foo`, `q8r_ax_foo` |
 //!
@@ -133,6 +135,42 @@
 //! An axisymmetric element has the further gradient `h_zz = sum_a n_a u_a[0]`, which adds
 //! `n_a / F_zz` to the first component of `z_a`.
 //!
+//! # Modified triangle and tetrahedron
+//!
+//! A uniform pressure on a side of a T10 gives no force at its corners, and on a T6 four times as
+//! much in the middle as at the ends. Contact needs forces that are positive and alike.
+//! [`Solid::modified`] makes the element of linear ones, four triangles or twelve tetrahedra
+//! that meet in a further node at the centre, the mean of the six midside nodes. The shape
+//! functions `N_a` are thus linear between neighbouring nodes, on the sides too, and all their
+//! integrals are positive: of pressure, weight and mass. The parts alone would lock, so
+//! the points of the full element get averages of the gradients,
+//!
+//! ```text
+//! G_a(q) = integral(l_q grad N_a) dV / w_q,   w_q = integral(l_q) dV
+//! ```
+//!
+//! with the linear functions `l_q` that are one at point `q` and zero at the others.
+//! `sum_q w_q G_a(q)` is the integral of `grad N_a`, and `G` is exact for linear displacements,
+//! so the patch test is passed. Axisymmetric elements have the radius in the integrals, and
+//! their hoop strain uses `integral(l_q N_a / r) dV / w_q`.
+//!
+//! This follows the composite elements of Guo, Ortiz, Belytschko and Repetto (IJNME 47, 2000)
+//! and Thoutireddy et al. (IJNME 53, 2002). It serves the purpose of `CPE6M` and `C3D10M` in
+//! Abaqus, whose formulation is not published in full: it is **not the same element**.
+//!
+//! * **T6** is the ordinary one with other midside nodes, if its edges are straight and it is
+//!   not axisymmetric: what these move away from the line between the corners is 4/3 of what it
+//!   is in the ordinary element. The corners and the stress are the same under
+//!   a uniform pressure. So it bends as well, and it has no spurious modes.
+//! * **T10** also gets the [mean dilatation](#mean-dilatation-b-bar-and-f-bar), without which it
+//!   locks near incompressibility. Three modes of a single element then have no energy, in
+//!   which the volume changes linearly and nothing else does. The hourglass stiffness below holds them, where `D_a` is the
+//!   part of `grad N_a` that `G` misses and `c` = 0.01. It stays elastic, so in large plastic
+//!   strain it makes the element a little too stiff.
+//! * **Bending:** a single T10 through the thickness is too soft, by about 40 %, two by 3 %.
+//! * Curved sides are replaced by straight lines between the nodes, so a round body loses volume.
+//! * [`PoreWater`](super::PoreWater) and nonlocal laws are for the ordinary elements.
+//!
 //! # Reduced integration
 //!
 //! Kinematics and law are evaluated at fewer points: 2x2 for Q8 and Q9, 2x2x2
@@ -183,7 +221,7 @@
 
 use super::common::{dot, mat_vec};
 use super::implicit_gradient;
-use super::shape::{Shape, gradients, radius};
+use super::shape::{CompositePoint, Shape, gradients, radius};
 use crate::constitutive::{
     COMMIT_STATE, ConstitutiveLaw, MaterialPoint, NONLOCAL_SUFFIX, NonlocalPoint, point_wgsl,
 };
@@ -195,6 +233,7 @@ use crate::kinematics::{IDENTITY, KinematicPoint, Kinematics, SmallStrain, kinem
 use crate::materials::LinearElastic;
 use crate::plugin::Plugin;
 use crate::tensor::{cofactor, mat3, mul, transpose, voigt_strain};
+use std::borrow::Cow;
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
@@ -263,14 +302,66 @@ fn solid_nonlocal(e: u32, q: u32) -> real {
 }
 ";
 
-/// Of every solid element.
+/// Of every solid element but the modified ones.
 const DSHAPE_WGSL: &str = "
+fn solid_weight(q: u32) -> real { return SHAPE_weight_get(0u, q); }
+fn solid_prepare(x: ptr<function, array<vec3<real>, NEN>>) {}
 // derivatives of shape function a in natural coordinates at integration point q
 fn solid_dshape(q: u32, a: u32) -> vec3<real> {
     let i = (q * NEN + a) * DIM;
     var d = vec3<real>(0.0);
     for (var c = 0u; c < DIM; c++) { d[c] = SHAPE_dshape_get(0u, i + c); }
     return d;
+}
+";
+
+/// Stands in for [`DSHAPE_WGSL`] in modified elements, WGSL twin of [`Composite::points`].
+const COMPOSITE_WGSL: &str = "
+var<private> solid_cw: array<real, NQP>;
+var<private> solid_cn: array<real, NQP * NEN>;
+var<private> solid_cg: array<vec3<real>, NQP * NEN>;
+fn solid_weight(q: u32) -> real { return solid_cw[q]; }
+fn solid_dshape(q: u32, a: u32) -> vec3<real> { return solid_cg[q * NEN + a]; }
+fn solid_prepare(x: ptr<function, array<vec3<real>, NEN>>) {
+    for (var q = 0u; q < NQP; q++) {
+        solid_cw[q] = 0.0;
+        for (var a = 0u; a < NEN; a++) {
+            solid_cn[q * NEN + a] = 0.0;
+            solid_cg[q * NEN + a] = vec3<real>(0.0);
+        }
+    }
+    for (var p = 0u; p < NFULL; p++) {
+        var dn: array<vec3<real>, NEN>;
+        var c0 = vec3<real>(0.0);   // columns of J
+        var c1 = vec3<real>(0.0);
+        var c2 = vec3<real>(0.0);
+        if (DIM == 2u) { c2.z = 1.0; }
+        var r = real(0.0);
+        for (var a = 0u; a < NEN; a++) {
+            for (var c = 0u; c < DIM; c++) { dn[a][c] = SHAPE_dshape_get(0u, (p * NEN + a) * DIM + c); }
+            let d = dn[a];
+            c0 += (*x)[a] * d.x;  c1 += (*x)[a] * d.y;  c2 += (*x)[a] * d.z;
+            if (AXISYMMETRIC) { r += solid_shape_full(p, a) * (*x)[a].x; }
+        }
+        if (!AXISYMMETRIC) { r = 1.0; }
+        let weight = SHAPE_weight_get(0u, p);
+        let det = dot(c0, cross(c1, c2));
+        let cof = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1));
+        for (var q = 0u; q < NQP; q++) {
+            let l = weight * SHAPE_project_get(0u, p * NQP + q);
+            solid_cw[q] += l * det * r;
+            for (var a = 0u; a < NEN; a++) {
+                solid_cn[q * NEN + a] += l * det * solid_shape_full(p, a);
+                solid_cg[q * NEN + a] += (l * r) * (cof * dn[a]);
+            }
+        }
+    }
+    for (var q = 0u; q < NQP; q++) {
+        for (var a = 0u; a < NEN; a++) {
+            solid_cn[q * NEN + a] /= solid_cw[q];
+            solid_cg[q * NEN + a] *= 1.0 / solid_cw[q];
+        }
+    }
 }
 ";
 
@@ -322,6 +413,8 @@ fn element_kernel(e: u32) {
             u[a][c] = displacement_get(n, c);
         }
     }
+
+    solid_prepare(&x);
 
     // one point with gradients averaged over the element, instead of J^{-T} dN
     var mean: array<vec3<real>, NEN_MEAN>;
@@ -390,7 +483,7 @@ fn element_kernel(e: u32) {
                 let det = dot(c0, cross(c1, c2));
                 let jit = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * (1.0 / det);
                 var dvol = det * THICKNESS;
-                if (MEAN) { dvol *= vmean; } else { dvol *= SHAPE_weight_get(0u, q); }
+                if (MEAN) { dvol *= vmean; } else { dvol *= solid_weight(q); }
                 var grad_u = mat3x3<real>(d0, d1, d2) * transpose(jit);
                 if (AXISYMMETRIC) {
                     var r = real(0.0);
@@ -716,6 +809,7 @@ fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
 
 /// The whole element with mean dilatation, WGSL twin of [`Solid::add_mean_dilatation`].
 const MEAN_DILATATION_WGSL: &str = r#"
+SOLID_HOURGLASS
 // c with (1 + c)^3 = 1 + s
 fn solid_cbrt_minus_one(s: real) -> real {
     var c = s / 3.0;
@@ -738,6 +832,8 @@ fn element_kernel(e: u32) {
             u[a][c] = displacement_get(n, c);
         }
     }
+
+    solid_prepare(&x);
 
     var grad: array<mat3x3<real>, NQP>;     // du/dX
     var gmap: array<mat3x3<real>, NQP>;     // J^{-T}, then g_a = gmap * dN_a
@@ -767,7 +863,7 @@ fn element_kernel(e: u32) {
         }
         let det = dot(c0, cross(c1, c2));
         let jit = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * (1.0 / det);
-        vol[q] = det * SHAPE_weight_get(0u, q) * THICKNESS;
+        vol[q] = det * solid_weight(q) * THICKNESS;
         var h = mat3x3<real>(d0, d1, d2) * transpose(jit);
         if (AXISYMMETRIC) {
             vol[q] *= TAU * r;
@@ -851,6 +947,17 @@ fn element_kernel(e: u32) {
         total += pres[q] / 3.0;
         for (var i = 0u; i < 36u; i++) { wc[q][i] = w * mp.tangent[i]; }
 SOLID_ADD_AVERAGES    }
+
+    var khg: array<real, NEN2_HG>;           // hourglass stiffness of node pairs
+    if (USE_HOURGLASS) {
+        var unit: array<mat3x3<real>, NQP_HG>;   // the gradients are those in space already
+        for (var q = 0u; q < NQP_HG; q++) { unit[q] = I3; }
+        var none: array<vec3<real>, NEN_MEAN>;
+        solid_hourglass(e, &x, &unit, &none, 1.0, &khg);
+        for (var a = 0u; a < NEN; a++) {
+            for (var b = 0u; b < NEN; b++) { fint[a] += khg[(NEN * a + b) % NEN2_HG] * u[b]; }
+        }
+    }
 
     // K_ab, whose terms are explained in the module docs of solid.rs; C may be unsymmetric
     var cb: array<array<vec3<real>, 6>, NQP>;  // w C d strain_b
@@ -937,6 +1044,10 @@ SOLID_ADD_AVERAGES    }
                 k0 -= (total * m[a].x) * m[b];
                 k1 -= (total * m[a].y) * m[b];
                 k2 -= (total * m[a].z) * m[b];
+            }
+            if (USE_HOURGLASS) {
+                let s = khg[(NEN * a + b) % NEN2_HG];
+                k0.x += s;  k1.y += s;  k2.z += s;
             }
             for (var k = 0u; k < DIM; k++) {
                 let row = NDOF_PER_NODE * a;
@@ -1644,10 +1755,16 @@ pub enum Integration {
     /// Full integration with the average volume change, B-bar in small and F-bar in finite
     /// strain, [`Solid::mean_dilatation`].
     MeanDilatation,
+    /// T6 and T10 made of linear elements, with averaged gradients and volume change,
+    /// [`Solid::modified`].
+    Modified,
 }
 
 /// Iterations for the amplitudes of the incompatible modes.
 const MAX_MODE_ITER: usize = 25;
+/// Default hourglass coefficient of the [modified](Solid::modified) T10. Less lets it soften too
+/// early in a neck, more makes it too stiff in plastic flow.
+const MODIFIED_HOURGLASS: f64 = 0.01;
 
 /// Volume average of the gradients `dN_a/dx`, and the volume.
 fn mean_gradients(x: &[[f64; 3]], full: &[Point]) -> (Vec<[f64; 3]>, f64) {
@@ -1760,6 +1877,66 @@ pub struct Solid {
     hourglass: Option<Hourglass>,
     /// Points over which the gradients are averaged, for the reduced H8.
     mean: Option<Vec<Point>>,
+    /// Of the modified T6 and T10.
+    composite: Option<Composite>,
+}
+
+/// Parts of a modified element, and the averages over them at its integration points.
+#[derive(Clone)]
+struct Composite {
+    /// Points in the linear parts.
+    full: Vec<Point>,
+    /// For each of them, the functions whose averages belong to the integration points.
+    project: Vec<Vec<f64>>,
+}
+
+impl Composite {
+    fn new(shape: Shape, axisymmetric: bool) -> Self {
+        // the radius makes the integrands quadratic
+        let full: Vec<Point> = (shape.composite(axisymmetric).into_iter())
+            .map(|CompositePoint { xi, weight, n, dn }| Point { xi, weight, n, dn })
+            .collect();
+        let project = full.iter().map(|p| shape.linear_at_points(p.xi)).collect();
+        Self { full, project }
+    }
+    /// The averages for an element with the nodes `x`, as integration points whose natural
+    /// coordinates are those of space. In axisymmetric elements the radius is part of the
+    /// weight, and the shape functions are those over the radius, so it counts as one.
+    fn points(&self, dim: usize, x: &[[f64; 3]], axisymmetric: bool) -> Vec<Point> {
+        let nen = x.len();
+        let mut points = vec![
+            Point {
+                xi: [0.0; 3],
+                weight: 0.0,
+                n: vec![0.0; nen],
+                dn: vec![[0.0; 3]; nen],
+            };
+            self.project[0].len()
+        ];
+        let mut g = vec![[0.0; 3]; nen];
+        for (part, project) in self.full.iter().zip(&self.project) {
+            let area = part.weight * gradients(dim, x, &part.dn, &mut g);
+            let r = if axisymmetric {
+                radius(&part.n, x)
+            } else {
+                1.0
+            };
+            for (p, l) in points.iter_mut().zip(project) {
+                p.weight += l * area * r;
+                for a in 0..nen {
+                    p.n[a] += l * area * part.n[a];
+                    for i in 0..dim {
+                        p.dn[a][i] += l * area * r * g[a][i];
+                    }
+                }
+            }
+        }
+        for p in &mut points {
+            p.n.iter_mut().for_each(|n| *n /= p.weight);
+            (p.dn.as_flattened_mut().iter_mut()).for_each(|d| *d /= p.weight);
+        }
+        points
+    }
 }
 
 impl Solid {
@@ -1800,6 +1977,7 @@ impl Solid {
             state: StressState::PlaneStrain,
             hourglass: None,
             mean: None,
+            composite: None,
         };
         e.rename();
         Ok(e)
@@ -1810,6 +1988,7 @@ impl Solid {
             Integration::Reduced => "r",
             Integration::Incompatible => "i",
             Integration::MeanDilatation => "b",
+            Integration::Modified => "m",
         };
         let state = match self.state {
             StressState::PlaneStrain => "",
@@ -1861,6 +2040,7 @@ impl Solid {
             });
             return Ok(self);
         }
+        self.composite = None;
         let Some(quadrature) = shape.reduced_quadrature() else {
             return self.invalid("there is no reduced integration for this shape");
         };
@@ -1912,14 +2092,61 @@ impl Solid {
         self.rename();
         Ok(self)
     }
-    /// The element with the given integration, [`Solid::reduced`],
-    /// [`Solid::incompatible`] or [`Solid::mean_dilatation`].
+    /// The modified element, `t6m_...` instead of `t6_...`, for contact and plastic flow. See
+    /// the [module docs](self). Only for T6 and T10. Replaces reduced integration.
+    pub fn modified(self) -> Result<Self> {
+        let c = match self.shape {
+            Shape::T10 => MODIFIED_HOURGLASS,
+            _ => 0.0,
+        };
+        self.modified_with(c)
+    }
+    /// [`Solid::modified`] with another hourglass coefficient, zero for none. The default is 0.01
+    /// for T10 and zero for T6, which does not need it.
+    pub fn modified_with(mut self, hourglass: f64) -> Result<Self> {
+        if !matches!(self.shape, Shape::T6 | Shape::T10) {
+            return self.invalid("only T6 and T10 can be modified");
+        }
+        if self.form.law.nonlocal() {
+            return self.invalid("modified elements do not support nonlocal laws");
+        }
+        self.integration = Integration::Modified;
+        self.points = tabulate(self.shape, self.shape.quadrature());
+        self.hourglass = (hourglass != 0.0).then(|| Hourglass {
+            coefficient: hourglass,
+            full: Vec::new(),
+            project: Vec::new(),
+        });
+        self.set_composite();
+        self.rename();
+        Ok(self)
+    }
+    /// The points in the parts of a modified element depend on the stress state.
+    fn set_composite(&mut self) {
+        let c = Composite::new(self.shape, self.is_axisymmetric());
+        if let Some(h) = &mut self.hourglass {
+            (h.full, h.project) = (c.full.clone(), c.project.clone());
+        }
+        self.composite = Some(c);
+    }
+    /// Whether all points get the average volume change.
+    fn averages_dilatation(&self) -> bool {
+        match self.integration {
+            Integration::MeanDilatation => true,
+            // the triangle has few enough points
+            Integration::Modified => self.shape == Shape::T10,
+            _ => false,
+        }
+    }
+    /// The element with the given integration, [`Solid::reduced`], [`Solid::incompatible`],
+    /// [`Solid::mean_dilatation`] or [`Solid::modified`].
     pub fn with_integration(self, integration: Integration) -> Result<Self> {
         match integration {
             Integration::Full => Ok(self),
             Integration::Reduced => self.reduced(),
             Integration::Incompatible => self.incompatible(),
             Integration::MeanDilatation => self.mean_dilatation(),
+            Integration::Modified => self.modified(),
         }
     }
     /// The same element in plane stress; `q4_ps_...` instead of `q4_...`. See the
@@ -1943,6 +2170,9 @@ impl Solid {
         }
         self.state = state;
         self.form.plane_stress = state == StressState::PlaneStress;
+        if self.composite.is_some() {
+            self.set_composite();
+        }
         self.rename();
         Ok(self)
     }
@@ -1960,7 +2190,12 @@ impl Solid {
     }
     /// Start of the names of the tables.
     fn prefix(&self, reduced: bool) -> String {
-        format!("{}{}", self.shape.name(), if reduced { "r" } else { "" })
+        let end = match (&self.composite, reduced) {
+            (Some(_), _) => "m",
+            (None, true) => "r",
+            (None, false) => "",
+        };
+        format!("{}{end}", self.shape.name())
     }
     /// Every table: name and values.
     fn tables(&self) -> Vec<(String, Vec<f64>)> {
@@ -1982,6 +2217,14 @@ impl Solid {
         };
         if let Some(full) = &self.mean {
             add(self.prefix(false), full);
+            return t;
+        }
+        if let Some(c) = &self.composite {
+            add(self.prefix(false), &c.full);
+            t.push((
+                format!("{}_project", self.prefix(false)),
+                c.project.concat(),
+            ));
             return t;
         }
         let reduced = self.integration == Integration::Reduced;
@@ -2080,6 +2323,7 @@ impl ElementKernel for Solid {
         };
         let reduced = self.integration == Integration::Reduced && !mean;
         let nfull = match (&self.mean, &self.hourglass) {
+            _ if self.composite.is_some() => self.composite.as_ref().map_or(0, |c| c.full.len()),
             (Some(full), _) => full.len(),
             (_, h) => h.as_ref().map_or(0, |h| h.full.len()),
         };
@@ -2094,7 +2338,7 @@ impl ElementKernel for Solid {
             add_averages += &format!("                avg[{i}] += dvol * mp.state[{var}];\n");
             store_averages += &format!("    {name}_set(e, 0u, avg[{i}] / volume);\n");
         }
-        if self.integration == Integration::MeanDilatation {
+        if self.averages_dilatation() {
             return self.mean_dilatation_wgsl(thickness, &add_averages, &store_averages);
         }
         let mut helpers = format!(
@@ -2114,11 +2358,17 @@ impl ElementKernel for Solid {
             size(axisymmetric),
         );
         // shape functions are tabulated only where they are needed
+        let composite = self.composite.is_some();
         for (name, prefix, used) in [
             ("solid_shape", self.prefix(reduced), axisymmetric),
-            ("solid_shape_full", self.prefix(false), axisymmetric && on),
+            (
+                "solid_shape_full",
+                self.prefix(false),
+                axisymmetric && (on || composite),
+            ),
         ] {
             let value = match used {
+                true if composite && name == "solid_shape" => "solid_cn[q * NEN + a]".into(),
                 true => format!("{prefix}_shape_get(0u, q * NEN + a)"),
                 false => "real(0.0)".into(),
             };
@@ -2146,16 +2396,23 @@ impl ElementKernel for Solid {
             size(on),
             if on { nen * nen } else { 1 },
             self.form.wgsl(&self.name, "solid"),
-            [DSHAPE_WGSL, WGSL]
-                .concat()
-                .replace("SOLID_HOURGLASS", hourglass)
-                .replace("SOLID_MEAN", mean_wgsl)
-                .replace("SOLID_ADD_NONLOCAL", add_nonlocal)
-                .replace("SOLID_ADD_AVERAGES", &add_averages)
-                .replace("SOLID_STORE_AVERAGES", &store_averages)
-                .replace("SHAPE", &self.prefix(reduced))
-                .replace("FULL_", &format!("{}_", self.prefix(false)))
-                .replace("THICKNESS", thickness),
+            [
+                if composite {
+                    COMPOSITE_WGSL
+                } else {
+                    DSHAPE_WGSL
+                },
+                WGSL
+            ]
+            .concat()
+            .replace("SOLID_HOURGLASS", hourglass)
+            .replace("SOLID_MEAN", mean_wgsl)
+            .replace("SOLID_ADD_NONLOCAL", add_nonlocal)
+            .replace("SOLID_ADD_AVERAGES", &add_averages)
+            .replace("SOLID_STORE_AVERAGES", &store_averages)
+            .replace("SHAPE", &self.prefix(reduced))
+            .replace("FULL_", &format!("{}_", self.prefix(false)))
+            .replace("THICKNESS", thickness),
         )
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
@@ -2194,6 +2451,10 @@ impl CpuElementKernel for Solid {
         let modes = (nim > 0).then(|| Modes::new(self.shape, &x, &self.points, axisymmetric));
 
         let mean = self.mean.as_ref().map(|full| mean_gradients(&x, full));
+        let points: Cow<[Point]> = match &self.composite {
+            Some(c) => c.points(dim, &x, axisymmetric).into(),
+            None => self.points.as_slice().into(),
+        };
 
         let corners = self.corners();
         let mut nonlocal = (corners.as_ref()).map(|c| Nonlocal::new(c, data, e, nen * dim));
@@ -2210,17 +2471,18 @@ impl CpuElementKernel for Solid {
             avg = vec![0.0; averages.len()];
             let mut g = vec![[0.0; 3]; nt];
             let mut reduced = Vec::new(); // gradients at the reduced points
-            let averaged = match self.integration {
-                Integration::MeanDilatation => self.add_mean_dilatation(
+            let averaged = match self.averages_dilatation() {
+                true => self.add_mean_dilatation(
                     data,
                     e,
+                    &points,
                     (&x, &u),
                     thickness,
                     state_old,
                     &mut state,
                     out,
                 ),
-                _ => Vec::new(),
+                false => Vec::new(),
             };
             for (q, (stress, vol)) in averaged.iter().enumerate() {
                 for c in 0..6 {
@@ -2232,7 +2494,7 @@ impl CpuElementKernel for Solid {
                 volume += vol;
             }
             // the loop above has done all of them with mean dilatation
-            for (q, point) in self.points.iter().enumerate().skip(averaged.len()) {
+            for (q, point) in points.iter().enumerate().skip(averaged.len()) {
                 let (det, weight) = match &mean {
                     Some((mean, volume)) => {
                         g.copy_from_slice(mean);
@@ -2275,6 +2537,9 @@ impl CpuElementKernel for Solid {
                     *a += vol * state[q * ns + first + var];
                 }
                 volume += vol;
+            }
+            if self.composite.is_some() {
+                reduced = points.iter().map(|p| p.dn.clone()).collect();
             }
             if let Some(h) = &self.hourglass {
                 let mu = self.form.shear_modulus(data, e) * thickness;
@@ -2468,6 +2733,7 @@ impl Solid {
         &self,
         data: &GlobalData,
         e: usize,
+        points: &[Point],
         (x, u): (&[[f64; 3]], &[[f64; 3]]),
         thickness: f64,
         state_old: &[f64],
@@ -2479,7 +2745,7 @@ impl Solid {
         // the kinematics of finite strain are those with a geometric stiffness
         let finite = self.form.kin.terms().geometric;
 
-        let points: Vec<DilatationPoint> = (self.points.iter())
+        let points: Vec<DilatationPoint> = (points.iter())
             .map(|p| {
                 let mut g = vec![[0.0; 3]; nen];
                 let mut vol = gradients(dim, x, &p.dn, &mut g) * p.weight * thickness;
@@ -2670,26 +2936,49 @@ impl Solid {
         store_averages: &str,
     ) -> String {
         let axisymmetric = self.is_axisymmetric();
-        let shape = match axisymmetric {
+        let table = match axisymmetric {
             true => format!("{}_shape_get(0u, q * NEN + a)", self.prefix(false)),
             false => "real(0.0)".into(),
         };
+        let (composite, on) = (&self.composite, self.hourglass.is_some());
+        let (nen, nqp) = (self.shape.num_nodes(), self.points.len());
         format!(
             "const NEN: u32 = {}u;\nconst NQP: u32 = {}u;\nconst NAVG1: u32 = {}u;\n\
              const AXISYMMETRIC: bool = {axisymmetric};\nconst TAU: real = {TAU:?};\n\
              const MAX_ROOT_ITER: u32 = {MAX_ROOT_ITER}u;\n\
+             const USE_HOURGLASS: bool = {on};\nconst HOURGLASS: real = {:?};\nconst NEN_MEAN: u32 = 1u;\n\
+             const NFULL: u32 = {}u;\nconst NQP_HG: u32 = {}u;\nconst NEN2_HG: u32 = {}u;\n\
              {}// ---- element ----\n\
-             fn solid_shape(q: u32, a: u32) -> real {{ return {shape}; }}\n{}",
-            self.shape.num_nodes(),
-            self.points.len(),
+             fn solid_shape(q: u32, a: u32) -> real {{ return {table}; }}\n\
+             fn solid_shape_full(q: u32, a: u32) -> real {{ return {table}; }}\n{}",
+            nen,
+            nqp,
             self.form.law.averages().len().max(1),
+            self.hourglass.as_ref().map_or(0.0, |h| h.coefficient),
+            composite.as_ref().map_or(0, |c| c.full.len()),
+            if on { nqp } else { 1 },
+            if on { nen * nen } else { 1 },
             self.form.wgsl(&self.name, "solid"),
-            [DSHAPE_WGSL, MEAN_DILATATION_WGSL]
-                .concat()
-                .replace("SOLID_ADD_AVERAGES", add_averages)
-                .replace("SOLID_STORE_AVERAGES", store_averages)
-                .replace("SHAPE", &self.prefix(false))
-                .replace("THICKNESS", thickness),
+            [
+                match composite {
+                    Some(_) => COMPOSITE_WGSL,
+                    None => DSHAPE_WGSL,
+                },
+                MEAN_DILATATION_WGSL,
+            ]
+            .concat()
+            .replace(
+                "SOLID_HOURGLASS",
+                match on {
+                    true => HOURGLASS_WGSL,
+                    false => NO_HOURGLASS_WGSL,
+                },
+            )
+            .replace("FULL_", &format!("{}_", self.prefix(false)))
+            .replace("SOLID_ADD_AVERAGES", add_averages)
+            .replace("SOLID_STORE_AVERAGES", store_averages)
+            .replace("SHAPE", &self.prefix(false))
+            .replace("THICKNESS", thickness),
         )
     }
 }

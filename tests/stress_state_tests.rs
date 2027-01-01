@@ -19,7 +19,7 @@ const AX: StressState = StressState::Axisymmetric;
 const R0: f64 = 0.5;
 
 /// Every 2-D element.
-const KINDS: [(Shape, Integration); 8] = [
+const KINDS: [(Shape, Integration); 9] = [
     (Shape::Q4, Integration::Full),
     (Shape::Q4, Integration::Incompatible),
     (Shape::Q8, Integration::Full),
@@ -28,6 +28,7 @@ const KINDS: [(Shape, Integration); 8] = [
     (Shape::Q9, Integration::Reduced),
     (Shape::T3, Integration::Full),
     (Shape::T6, Integration::Full),
+    (Shape::T6, Integration::Modified),
 ];
 type Kind = ((Shape, Integration), StressState);
 fn kinds() -> impl Iterator<Item = Kind> {
@@ -460,6 +461,14 @@ fn thick_cylinder() {
                 let end = !(1e-9..0.25 - 1e-9).contains(&z);
                 let mid = ((z / 0.125).fract() - 0.5).abs() < 1e-6;
                 match (kind.0.is_quadratic(), end, mid) {
+                    // linear between neighbouring nodes
+                    _ if kind.1 == Integration::Modified => {
+                        if end {
+                            0.125
+                        } else {
+                            0.25
+                        }
+                    }
                     (true, true, _) => 1.0 / 12.0,
                     (true, _, true) => 4.0 / 12.0,
                     (true, ..) => 2.0 / 12.0,

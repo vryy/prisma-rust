@@ -46,7 +46,7 @@
 //! * `--shape`: element of both bodies; `--shape-die` and `--shape-slab` (or `--shape-block`)
 //!   set it for one, and take precedence over `--shape`. In 3-D `h8`, `h8r` (one integration point and
 //!   hourglass control), `h8i` (incompatible modes) and `t4` (tetrahedra). In
-//!   [2-D](#two-dimensions) `t3` (triangles), `q4` and `q4i` (incompatible modes).
+//!   [2-D](#two-dimensions) `t3` (triangles), `t6m` (modified quadratic ones), `q4` and `q4i` (incompatible modes).
 //!
 //! | default | linear | plastic |
 //! |---|---|---|
@@ -203,7 +203,11 @@ enum Element {
     /// `h8` with `--bbar` or `--fbar`
     H8MeanDilatation,
     T4,
+    /// `t10m`
+    T10Modified,
     T3,
+    /// `t6m`
+    T6Modified,
     Q4,
     Q4Incompatible,
     /// `q4` with `--bbar` or `--fbar`
@@ -219,8 +223,8 @@ impl Element {
             && a != b
         {
             return Err(
-                "die and slab need shapes of the same dimension: h8, h8r, h8i, t4 in 3-D, \
-                        t3, q4, q4i in 2-D"
+                "die and slab need shapes of the same dimension: h8, h8r, h8i, t4, t10m in \
+                        3-D, t3, t6m, q4, q4i in 2-D"
                     .into(),
             );
         }
@@ -251,12 +255,14 @@ impl Element {
             "h8r" => Self::H8Reduced,
             "h8i" => Self::H8Incompatible,
             "t4" => Self::T4,
+            "t10m" => Self::T10Modified,
             "t3" => Self::T3,
+            "t6m" => Self::T6Modified,
             "q4" => Self::Q4,
             "q4i" => Self::Q4Incompatible,
             v => {
                 return Err(format!(
-                    "{option} {v}: must be h8, h8r, h8i, t4 or in 2-D t3, q4, q4i"
+                    "{option} {v}: must be h8, h8r, h8i, t4, t10m or in 2-D t3, t6m, q4, q4i"
                 ));
             }
         })
@@ -264,7 +270,9 @@ impl Element {
     fn shape(self) -> Shape {
         match self {
             Self::T4 => Shape::T4,
+            Self::T10Modified => Shape::T10,
             Self::T3 => Shape::T3,
+            Self::T6Modified => Shape::T6,
             Self::Q4 | Self::Q4Incompatible | Self::Q4MeanDilatation => Shape::Q4,
             Self::H8 | Self::H8Reduced | Self::H8Incompatible | Self::H8MeanDilatation => Shape::H8,
         }
@@ -276,6 +284,7 @@ impl Element {
         let solid = material.element(self.shape(), strain)?;
         match self {
             Self::H8Reduced => solid.reduced(),
+            Self::T6Modified | Self::T10Modified => solid.modified(),
             Self::H8MeanDilatation | Self::Q4MeanDilatation => solid.mean_dilatation(),
             _ if self.is_incompatible() => solid.incompatible(),
             _ => Ok(solid),
@@ -404,6 +413,13 @@ fn slab(shape: Shape, slide: f64, refinement: f64) -> (Vec<f64>, Vec<u32>) {
         2 => ([n[0], n[2], 0], [length, height, 0.0]),
         _ => (n, [length, width, height]),
     };
+    let n = n.map(|n| {
+        if shape.is_quadratic() {
+            n.div_ceil(2)
+        } else {
+            n
+        }
+    });
     let (mut coords, conn) = mesh_gen::box_mesh(shape, n, size);
     for p in coords.chunks_mut(shape.dim()) {
         p[0] += 0.5 * (slide - length);
@@ -522,7 +538,9 @@ fn main() -> Result<()> {
         (false, 2) => (4, 6),
         (false, _) => (1, 4),
     };
-    let (above, upper) = die(die_shape, [2 * finer * cells(16.0), layers, 2 * cells(7.0)]);
+    let n = [2 * finer * cells(16.0), layers, 2 * cells(7.0)];
+    let n = n.map(|n| if die_shape.is_quadratic() { n / 2 } else { n });
+    let (above, upper) = die(die_shape, n);
     let first = (coords.len() / dim) as u32;
     coords.extend(above);
     let upper: Vec<u32> = upper.iter().map(|n| n + first).collect();

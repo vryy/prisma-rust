@@ -18,6 +18,8 @@ enum Rule {
     Full,
     Reduced,
     Incompatible,
+    /// Composite of linear elements, [`Solid::modified`].
+    Modified,
     /// `--bbar` or `--fbar`, not a name of its own.
     MeanDilatation,
 }
@@ -31,9 +33,10 @@ pub struct Element {
 }
 
 impl Element {
-    const ALL: [(&'static str, Shape, Rule); 18] = [
+    const ALL: [(&'static str, Shape, Rule); 20] = [
         ("t3", Shape::T3, Rule::Full),
         ("t6", Shape::T6, Rule::Full),
+        ("t6m", Shape::T6, Rule::Modified),
         ("q4", Shape::Q4, Rule::Full),
         ("q4i", Shape::Q4, Rule::Incompatible),
         ("q8", Shape::Q8, Rule::Full),
@@ -50,6 +53,7 @@ impl Element {
         ("t4", Shape::T4, Rule::Full),
         ("t10", Shape::T10, Rule::Full),
         ("t10r", Shape::T10, Rule::Reduced),
+        ("t10m", Shape::T10, Rule::Modified),
     ];
 
     /// The values of `--shape`, `q8r` if it is not given, and
@@ -103,6 +107,7 @@ impl Element {
             Rule::Full => Integration::Full,
             Rule::Reduced => Integration::Reduced,
             Rule::Incompatible => Integration::Incompatible,
+            Rule::Modified => Integration::Modified,
             Rule::MeanDilatation => Integration::MeanDilatation,
         };
         let e = ElementType::solid(self.shape).with_integration(integration);
@@ -143,6 +148,7 @@ impl Element {
             Rule::Full => e,
             Rule::Reduced => e.reduced()?,
             Rule::Incompatible => e.incompatible()?,
+            Rule::Modified => e.modified()?,
             Rule::MeanDilatation => e.mean_dilatation()?,
         };
         if self.dim() == 2 {

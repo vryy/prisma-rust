@@ -11,6 +11,15 @@ use prisma::*;
 
 const NU: f64 = 0.3;
 
+/// The quadratic ones are modified.
+fn elastic(shape: Shape) -> SolidPlugin {
+    let solid = Solid::new(shape, LinearElastic);
+    SolidPlugin::from(match shape.is_quadratic() {
+        true => solid.modified().unwrap(),
+        false => solid,
+    })
+}
+
 /// Two bodies, the first below the second. The vertical direction is the last one.
 struct Pair {
     data: GlobalData,
@@ -43,7 +52,7 @@ fn boxes(
     }
     x.extend(upper);
     let mut data = GlobalData::new(d, d, x).unwrap();
-    let plugin = SolidPlugin::new(shape, LinearElastic);
+    let plugin = elastic(shape);
     let name = plugin.name().to_string();
     let nen = shape.num_nodes();
     let below = data.add_block("lower", nen, &conn, &[&name]).unwrap();
@@ -152,6 +161,8 @@ fn patch_test() {
         (Shape::Q4, 1e-9),
         (Shape::H8, 1e-5),
         (Shape::T4, 1e-9),
+        (Shape::T6, 1e-9),
+        (Shape::T10, 1e-8),
     ] {
         for lower_is_slave in [true, false] {
             let d = shape.dim();
@@ -341,7 +352,12 @@ fn compliance() -> f64 {
 #[test]
 fn hertz_contact() {
     let pi = std::f64::consts::PI;
-    for (shape, n, tol) in [(Shape::Q4, [40, 31], 0.02), (Shape::H8, [14, 11], 0.06)] {
+    for (shape, n, tol) in [
+        (Shape::Q4, [40, 31], 0.02),
+        (Shape::H8, [14, 11], 0.06),
+        (Shape::T6, [20, 15], 0.03),
+        (Shape::T10, [7, 5], 0.03),
+    ] {
         for lower_is_slave in [true, false] {
             let d = shape.dim();
             let mut m = hertz(shape, n, lower_is_slave);
@@ -386,7 +402,12 @@ fn gpu_matches_cpu() {
         Ok(c) => c,
         Err(e) => return eprintln!("skipping GPU test: {e}"),
     };
-    for (shape, n) in [(Shape::Q4, [20, 15]), (Shape::H8, [8, 7])] {
+    for (shape, n) in [
+        (Shape::Q4, [20, 15]),
+        (Shape::H8, [8, 7]),
+        (Shape::T6, [10, 7]),
+        (Shape::T10, [4, 3]),
+    ] {
         let mut host = hertz(shape, n, true);
         host.load(0.02);
         let bc = host.fixed.clone();
@@ -461,7 +482,7 @@ fn check_friction(c: &Contact, data: &GlobalData, mu: f64, scale: f64) {
 /// With matching meshes and enough friction the two bodies are one.
 #[test]
 fn sticking_bodies_are_like_one() {
-    for (shape, n) in [(Shape::Q4, 6), (Shape::H8, 4)] {
+    for (shape, n) in [(Shape::Q4, 6), (Shape::H8, 4), (Shape::T6, 3)] {
         let d = shape.dim();
         let mut top = vec![0.004; d];
         top[d - 1] = -0.02;

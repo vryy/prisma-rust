@@ -99,7 +99,9 @@
 //!   their strain may be large depends on their elements.
 //! * One pair of surfaces. Both may belong to the same body if they share no nodes, see the
 //!   examples `self_contact` and `overload_stop`. A surface is not searched for contact with itself.
-//! * Elements with straight edges: `Q4` (plane strain or plane stress), `H8`, `T4`.
+//! * Elements with straight edges: `Q4` (plane strain or plane stress), `H8`, `T4`, and the
+//!   modified `T6` and `T10` ([`Solid::modified`](crate::elements::Solid::modified)), which are linear
+//!   between neighbouring nodes.
 //!   With another `thickness` than 1 the pressure is multiplied by it. Axisymmetric
 //!   elements do not work, as the integrals lack the radius.
 
