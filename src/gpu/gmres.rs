@@ -21,12 +21,12 @@
 //! **Precision.** In f32 a system can be solved to about 1e-5. That is enough inside
 //! Newton's method, which needs only an approximate correction.
 
-use super::{GpuContext, Precision, bytes_or_pad, check_storage_binding};
+use super::split::Uploader;
+use super::{GpuContext, Precision, alloc::explain, bytes_or_pad, check_storage_binding};
 use crate::amg::schwarz::{Coarsening, DAMPING, SchwarzPlan};
 use crate::error::{Error, Result};
 use crate::memory::{MemSpace, MemoryReport};
 use crate::sparsity::CsrPattern;
-use wgpu::util::DeviceExt;
 
 const ROWS: u32 = 256;
 /// Entries that one workgroup reduces in a dot product.
@@ -879,40 +879,31 @@ impl<'c> GpuGmres<'c> {
         for (name, bytes) in sizes_in_bytes {
             check_storage_binding(&limits, name, bytes)?;
         }
-        let index = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("solver index arena"),
-            contents: &bytes_or_pad(&idx),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let buffer = |k: usize| {
-            dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(sizes_in_bytes[k].0),
-                size: sizes_in_bytes[k].1.max(16) as u64,
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
+        let need = sizes_in_bytes.map(|(name, bytes)| (name, bytes as u64));
+        let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let buffers = || -> Result<_> {
+            let bytes = bytes_or_pad(&idx);
+            let index = ctx.storage("solver index arena", bytes.len() as u64)?;
+            let mut up = Uploader::new(ctx);
+            up.write(&index, bytes.len() / 4, 4, |r| {
+                bytes[4 * r.start..4 * r.end].to_vec()
+            })?;
+            let buffer = |k: usize| ctx.storage(need[k].0, need[k].1.max(16));
+            let own = match matrix {
+                Some(_) => None,
+                None => {
+                    let bytes = pattern.nnz() * pb;
+                    check_storage_binding(&limits, "matrix", bytes)?;
+                    Some(ctx.storage("matrix", bytes as u64)?)
+                }
+            };
+            let uniform = ctx.buffer("dispatch table", rec.uniforms.len() as u64, usage)?;
+            ctx.write(&uniform, 0, &rec.uniforms)?;
+            let rest = [buffer(1)?, buffer(2)?, buffer(3)?, buffer(4)?, buffer(5)?];
+            Ok((index, rest, own, uniform))
         };
-        let [values, patches, vectors, scalars, partial] = [1, 2, 3, 4, 5].map(buffer);
-        let own = match matrix {
-            Some(_) => None,
-            None => {
-                let bytes = pattern.nnz() * pb;
-                check_storage_binding(&limits, "matrix", bytes)?;
-                Some(dev.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("matrix"),
-                    size: bytes as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }))
-            }
-        };
-        let uniform = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("solver dispatch table"),
-            contents: &rec.uniforms,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let (index, [values, patches, vectors, scalars, partial], own, uniform) =
+            explain(buffers(), "The linear solver", &need)?;
         let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,

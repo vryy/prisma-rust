@@ -33,14 +33,13 @@
 //! without `SHADER_F64` (Metal, WebGPU, most mobile GPUs).
 
 use super::split::{Split, SplitBuffer, Uploader, check_buffer_count};
-use super::{GpuContext, Precision};
+use super::{GpuContext, Precision, alloc::explain};
 use crate::amg::smoother::chebyshev_coefficients;
 use crate::amg::{Amg, COARSE_RELAX, CoarseSolve, CsrRef, Smoother};
 use crate::error::{Error, Result};
 use crate::memory::{MemSpace, MemoryReport};
 use crate::sparsity::CsrMatrix;
 use std::time::Instant;
-use wgpu::util::DeviceExt;
 
 const WG: u32 = 256;
 /// Threads per row in the vectorised SpMV (rows with many nonzeros).
@@ -1026,39 +1025,33 @@ impl<'c> GpuPcg<'c> {
         let further_val = FURTHER_BINDINGS + idx_split.parts() as u32 - 1;
         let buffers = 3 + idx_split.parts() + val_split.parts();
         check_buffer_count(&limits, "the GPU solver", buffers)?;
-        let storage = wgpu::BufferUsages::STORAGE;
-        let rw = storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let idx_buf = SplitBuffer::new(ctx, "solver_index_arena", idx_split);
-        let val_buf = SplitBuffer::new(ctx, "solver_value_arena", val_split);
-        let mut up = Uploader::new(ctx);
-        idx_buf.upload(&mut up, |r| bytemuck::cast_slice(&bld.idx[r]).to_vec());
-        val_buf.upload(&mut up, |r| precision.encode(bld.val[r].iter().copied()));
+        let need = [
+            ("matrix values", val_split.bytes()),
+            ("matrix indices", idx_split.bytes()),
+            ("vectors", (bld.vec_len * pb) as u64),
+        ];
+        let buffers = || -> Result<_> {
+            // the large ones first, to find out early if they do not fit
+            let idx_buf = SplitBuffer::new(ctx, "the matrix indices of the solver", idx_split)?;
+            let val_buf = SplitBuffer::new(ctx, "the matrix values of the solver", val_split)?;
+            let bytes = |len: usize| (len.max(1) * pb) as u64;
+            let vec_buf = ctx.storage("the vectors of the solver", bytes(bld.vec_len))?;
+            let scal_buf = ctx.storage("the scalars of the solver", bytes(N_SCALARS))?;
+            let part_buf = ctx.storage("the partial sums of the solver", bytes(bld.part_len))?;
+            let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+            let table = &bld.uniforms;
+            let uni_buf = ctx.buffer("the dispatch table", table.len() as u64, usage)?;
+            ctx.write(&uni_buf, 0, table)?;
+            let mut up = Uploader::new(ctx);
+            idx_buf.upload(&mut up, |r| bytemuck::cast_slice(&bld.idx[r]).to_vec())?;
+            val_buf.upload(&mut up, |r| precision.encode(bld.val[r].iter().copied()))?;
+            Ok((idx_buf, val_buf, vec_buf, scal_buf, part_buf, uni_buf))
+        };
+        let (idx_buf, val_buf, vec_buf, scal_buf, part_buf, uni_buf) =
+            explain(buffers(), "The linear solver", &need)?;
         // several GB on large meshes
         bld.idx = Vec::new();
         bld.val = Vec::new();
-        let vec_buf = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("solver_vector_arena"),
-            size: (bld.vec_len.max(1) * pb) as u64,
-            usage: rw,
-            mapped_at_creation: false,
-        });
-        let scal_buf = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("solver_scalars"),
-            size: (N_SCALARS * pb) as u64,
-            usage: rw,
-            mapped_at_creation: false,
-        });
-        let part_buf = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("solver_partials"),
-            size: (bld.part_len.max(1) * pb) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let uni_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("solver_dispatch_table"),
-            contents: &bld.uniforms,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
 
         // ---- pipelines ----
         let psize = std::mem::size_of::<Params>() as u64;
@@ -1099,14 +1092,10 @@ impl<'c> GpuPcg<'c> {
                 resource: part_buf.as_entire_binding(),
             },
         ];
-        idx_buf.bind(
-            1,
-            FURTHER_BINDINGS,
-            false,
-            &mut layout_entries,
-            &mut entries,
-        );
-        val_buf.bind(2, further_val, false, &mut layout_entries, &mut entries);
+        idx_split.layout(1, FURTHER_BINDINGS, false, &mut layout_entries);
+        val_split.layout(2, further_val, false, &mut layout_entries);
+        idx_buf.bind(1, FURTHER_BINDINGS, &mut entries);
+        val_buf.bind(2, further_val, &mut entries);
         let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("solver"),
             entries: &layout_entries,
@@ -1351,27 +1340,27 @@ impl<'c> GpuPcg<'c> {
         }
         let pb = self.precision.bytes() as u64;
         let q = &self.ctx.queue;
-        q.write_buffer(
+        self.ctx.write(
             &self.vec_buf,
             self.b_off as u64 * pb,
             &self.precision.encode(b.iter().copied()),
-        );
-        q.write_buffer(
+        )?;
+        self.ctx.write(
             &self.vec_buf,
             self.x_off as u64 * pb,
             &self.precision.encode(x.iter().copied()),
-        );
+        )?;
         let mut enc = self.ctx.device.create_command_encoder(&Default::default());
         for &v in &self.zeroed {
             enc.clear_buffer(&self.vec_buf, v as u64 * pb, Some(self.n as u64 * pb));
         }
         let mut sc = [0.0; N_SCALARS];
         sc[S_RTOL2] = rtol * rtol;
-        q.write_buffer(
+        self.ctx.write(
             &self.scal_buf,
             0,
             &self.precision.encode(sc.iter().copied()),
-        );
+        )?;
 
         self.encode_pass(&mut enc, &self.init, 1);
         q.submit([enc.finish()]);

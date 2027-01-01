@@ -6,6 +6,7 @@
 //! everywhere) or `f64` with [`Precision::F64`] on adapters exposing
 //! `SHADER_F64` (most desktop Vulkan / DX12 GPUs; not Metal or WebGPU).
 
+mod alloc;
 pub mod codegen;
 pub mod gmres;
 pub mod solver;
@@ -21,9 +22,9 @@ use crate::kernel::Stage;
 use crate::memory::{MemSpace, MemoryReport};
 use crate::plugin::PluginManager;
 use crate::sparsity::{CsrMatrix, CsrPattern};
+use alloc::{Matrices, Matrix, MatrixState, SharedMatrix, explain};
 use codegen::{FieldArenaLayout, IndexArenaLayout, WORKGROUP_SIZE};
 use split::{Split, SplitBuffer, Uploader, check_buffer_count, max_binding};
-use wgpu::util::DeviceExt;
 
 /// Device floating-point type used for fields, `K` and `R`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -69,6 +70,10 @@ pub struct GpuContext {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// Of the assemblers, which can be freed if the memory is full.
+    matrices: Matrices,
+    /// Bytes that all buffers together may have.
+    memory_limit: u64,
 }
 
 impl GpuContext {
@@ -82,6 +87,15 @@ impl GpuContext {
     /// a buffer, like one with a lower limit. Larger arrays are split.
     pub fn with_max_binding(bytes: u64) -> Result<Self> {
         pollster::block_on(Self::create(bytes))
+    }
+
+    /// As [`new`](Self::new), but as if the device had only `bytes` of memory for
+    /// buffers. Without effect on backends that do not tell how much is in use (all but
+    /// Vulkan and DirectX 12).
+    pub fn with_memory_limit(bytes: u64) -> Result<Self> {
+        let mut ctx = Self::new()?;
+        ctx.memory_limit = bytes;
+        Ok(ctx)
     }
 
     pub async fn new_async() -> Result<Self> {
@@ -114,6 +128,8 @@ impl GpuContext {
             adapter,
             device,
             queue,
+            matrices: Matrices::default(),
+            memory_limit: u64::MAX,
         })
     }
 
@@ -131,12 +147,8 @@ impl GpuContext {
         if size == 0 {
             return Ok(Vec::new());
         }
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let usage = wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST;
+        let staging = self.buffer("the readback buffer", size, usage)?;
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(src, offset, &staging, 0, size);
         self.queue.submit([enc.finish()]);
@@ -150,7 +162,10 @@ impl GpuContext {
             .map_err(|e| Error::Gpu(format!("poll: {e}")))?;
         rx.recv()
             .map_err(|e| Error::Gpu(e.to_string()))?
-            .map_err(|e| Error::Gpu(format!("map: {e}")))?;
+            .map_err(|e| {
+                // wgpu gives up the device if the driver needs memory and there is none
+                Error::Gpu(format!("reading a buffer: {e}; the GPU memory may be full"))
+            })?;
         let out = {
             let view = slice
                 .get_mapped_range()
@@ -186,15 +201,28 @@ pub struct GpuAssembler<'c> {
     fields: FieldArenaLayout,
     num_dofs: usize,
     field_buf: wgpu::Buffer,
-    k_buf: SplitBuffer,
+    index_buf: wgpu::Buffer,
+    uniform_buf: wgpu::Buffer,
     r_buf: wgpu::Buffer,
-    bind_group: wgpu::BindGroup,
+    /// Scatter map and `K`, which are freed if another buffer needs the memory.
+    matrix: SharedMatrix,
+    map_split: Split,
+    k_split: Split,
+    layout: wgpu::BindGroupLayout,
+    /// For the scatter map, if it has to be built again.
+    connectivity: Connectivity,
     pipelines: Vec<wgpu::ComputePipeline>,
     init_r: DispatchCmd,
     cmds: Vec<DispatchCmd>,
     /// Number of colors used per block (diagnostics).
     pub colors_per_block: Vec<usize>,
     sizes: DeviceSizes,
+}
+
+struct Connectivity {
+    elem_ptr: Vec<u32>,
+    nodes: Vec<u32>,
+    ndof_per_node: usize,
 }
 
 /// Byte sizes of the device buffers (recorded at construction).
@@ -310,31 +338,31 @@ impl<'c> GpuAssembler<'c> {
         let buffers = 3 + map_split.parts() + k_split.parts();
         check_buffer_count(&limits, "the assembler", buffers)?;
 
-        let usage_rw = wgpu::BufferUsages::STORAGE
-            | wgpu::BufferUsages::COPY_DST
-            | wgpu::BufferUsages::COPY_SRC;
-        let mk = |label, bytes: usize| {
-            dev.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: bytes.max(precision.bytes()) as u64,
-                usage: usage_rw,
-                mapped_at_creation: false,
-            })
+        let r_bytes = data.num_dofs() * precision.bytes();
+        let need = [
+            ("scatter map", map_split.bytes()),
+            ("K", k_split.bytes()),
+            (
+                "mesh, fields and R",
+                (4 * index.len() + field_bytes.len() + r_bytes) as u64,
+            ),
+        ];
+        let mk = |label, bytes: usize| ctx.storage(label, bytes.max(precision.bytes()) as u64);
+        let small = || -> Result<_> {
+            let index_buf = mk("the mesh", index.len() * 4)?;
+            let field_buf = mk("the fields", field_bytes.len())?;
+            let r_buf = mk("the residual", r_bytes)?;
+            let mut up = Uploader::new(ctx);
+            up.write(&index_buf, index.len(), 4, |r| {
+                bytemuck::cast_slice(&index[r]).to_vec()
+            })?;
+            up.write(&field_buf, field_bytes.len() / 4, 4, |r| {
+                field_bytes[4 * r.start..4 * r.end].to_vec()
+            })?;
+            Ok((index_buf, field_buf, r_buf))
         };
-        let index_buf = mk("index_arena", index.len() * 4);
-        let map_buf = SplitBuffer::new(ctx, "scatter_map", map_split);
-        let field_buf = mk("field_arena", field_bytes.len());
-        let k_buf = SplitBuffer::new(ctx, "k_values", k_split);
-        let r_buf = mk("residual", data.num_dofs() * precision.bytes());
-        let mut up = Uploader::new(ctx);
-        up.write(&index_buf, index.len(), 4, |r| {
-            bytemuck::cast_slice(&index[r]).to_vec()
-        });
-        map_buf.upload(&mut up, |r| bytemuck::cast_slice(&scatter[r]).to_vec());
-        up.write(&field_buf, field_bytes.len() / 4, 4, |r| {
-            field_bytes[4 * r.start..4 * r.end].to_vec()
-        });
-        drop((index, scatter, field_bytes));
+        let (index_buf, field_buf, r_buf) = explain(small(), "The assembly", &need)?;
+        drop((index, field_bytes));
 
         // ---- dispatch table (one uniform slot per dispatch, dynamic offsets) ----
         let align = ctx
@@ -397,13 +425,11 @@ impl<'c> GpuAssembler<'c> {
                 }
             }
         }
-        let uniform_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("dispatch_info"),
-            contents: &uniforms,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        let uniform_buf = ctx.buffer("the dispatch table", uniforms.len() as u64, usage)?;
+        ctx.write(&uniform_buf, 0, &uniforms)?;
 
-        // ---- layout, bind group, pipelines ----
+        // ---- layout, pipelines ----
         let mut layout_entries = vec![
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -421,52 +447,17 @@ impl<'c> GpuAssembler<'c> {
             storage_entry(3, false),
             storage_entry(5, false),
         ];
-        let mut entries = vec![
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &uniform_buf,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<DispatchInfo>() as u64),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: index_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: field_buf.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 5,
-                resource: r_buf.as_entire_binding(),
-            },
-        ];
-        let further = codegen::FURTHER_BINDINGS;
-        map_buf.bind(
+        map_split.layout(
             codegen::MAP_BINDING,
-            further,
+            codegen::FURTHER_BINDINGS,
             false,
             &mut layout_entries,
-            &mut entries,
         );
         let further = codegen::further_k(&map_split);
-        k_buf.bind(
-            codegen::K_BINDING,
-            further,
-            true,
-            &mut layout_entries,
-            &mut entries,
-        );
+        k_split.layout(codegen::K_BINDING, further, true, &mut layout_entries);
         let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("prisma"),
             entries: &layout_entries,
-        });
-        let bind_group = dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("prisma"),
-            layout: &bgl,
-            entries: &entries,
         });
         let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("prisma"),
@@ -508,13 +499,13 @@ impl<'c> GpuAssembler<'c> {
         let sizes = DeviceSizes {
             index: index_buf.size(),
             index_layout: idx,
-            map: map_buf.size(),
+            map: map_split.bytes(),
             field: field_buf.size(),
-            k: k_buf.size(),
+            k: k_split.bytes(),
             r: r_buf.size(),
             uniform: uniform_buf.size(),
         };
-        Ok(Self {
+        let asm = Self {
             ctx,
             precision,
             pattern,
@@ -522,14 +513,90 @@ impl<'c> GpuAssembler<'c> {
             fields,
             num_dofs: data.num_dofs(),
             field_buf,
-            k_buf,
+            index_buf,
+            uniform_buf,
             r_buf,
-            bind_group,
+            matrix: SharedMatrix::default(),
+            map_split,
+            k_split,
+            layout: bgl,
+            connectivity: Connectivity {
+                elem_ptr: data.elem_ptr.clone(),
+                nodes: data.connectivity.clone(),
+                ndof_per_node: data.ndof_per_node,
+            },
             pipelines,
             init_r,
             cmds,
             colors_per_block: colors.per_block.iter().map(|c| c.len()).collect(),
+        };
+        let matrix = explain(asm.build_matrix(&scatter), "The assembly", &need)?;
+        asm.matrix.lock().unwrap().matrix = Some(matrix);
+        ctx.matrices.register(&asm.matrix);
+        Ok(asm)
+    }
+
+    /// Scatter map and an empty `K` on the device.
+    fn build_matrix(&self, scatter: &[u32]) -> Result<Matrix> {
+        let map = SplitBuffer::new(self.ctx, "the scatter map", self.map_split)?;
+        let k = SplitBuffer::new(self.ctx, "K", self.k_split)?;
+        let mut up = Uploader::new(self.ctx);
+        map.upload(&mut up, |r| bytemuck::cast_slice(&scatter[r]).to_vec())?;
+        let mut entries = vec![wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &self.uniform_buf,
+                offset: 0,
+                size: wgpu::BufferSize::new(std::mem::size_of::<DispatchInfo>() as u64),
+            }),
+        }];
+        let whole = [(1, &self.index_buf), (3, &self.field_buf), (5, &self.r_buf)];
+        entries.extend(whole.map(|(binding, buffer)| wgpu::BindGroupEntry {
+            binding,
+            resource: buffer.as_entire_binding(),
+        }));
+        map.bind(
+            codegen::MAP_BINDING,
+            codegen::FURTHER_BINDINGS,
+            &mut entries,
+        );
+        let further = codegen::further_k(&self.map_split);
+        k.bind(codegen::K_BINDING, further, &mut entries);
+        let bind_group = (self.ctx.device).create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("prisma"),
+            layout: &self.layout,
+            entries: &entries,
+        });
+        Ok(Matrix {
+            bytes: map.size() + k.size(),
+            k,
+            bind_group,
         })
+    }
+
+    /// Build the matrix again if it was freed.
+    fn restore_matrix(&self, state: &mut MatrixState) -> Result<()> {
+        if state.matrix.is_none() {
+            let c = &self.connectivity;
+            let map = (self.pattern).scatter_map_of(&c.elem_ptr, &c.nodes, c.ndof_per_node);
+            state.matrix = Some(self.build_matrix(&map.1)?);
+        }
+        Ok(())
+    }
+
+    /// Error of an assembly that could not run.
+    fn check_failed(&self) -> Result<()> {
+        match &self.matrix.lock().unwrap().failed {
+            Some(m) => Err(Error::GpuMemory(m.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Bytes of the scatter map and `K` if they were freed to make room for another
+    /// buffer, usually of the linear solver, and 0 if that was never necessary. The next
+    /// assembly builds them again.
+    pub fn freed_bytes(&self) -> usize {
+        self.matrix.lock().unwrap().freed as usize
     }
 
     fn pack_fields(data: &GlobalData, p: Precision) -> Vec<u8> {
@@ -559,10 +626,8 @@ impl<'c> GpuAssembler<'c> {
     /// Upload every host field to the device.
     pub fn upload_fields(&self, data: &GlobalData) -> Result<()> {
         self.check_layout(data)?;
-        self.ctx
-            .queue
-            .write_buffer(&self.field_buf, 0, &Self::pack_fields(data, self.precision));
-        Ok(())
+        let bytes = Self::pack_fields(data, self.precision);
+        self.ctx.write(&self.field_buf, 0, &bytes)
     }
 
     /// Upload one field (e.g. the displacement after a solver update).
@@ -574,13 +639,14 @@ impl<'c> GpuAssembler<'c> {
                 .precision
                 .encode(data.field(name)?.data.iter().copied());
             let off = (slot.offset * self.precision.bytes()) as u64;
-            self.ctx.queue.write_buffer(&self.field_buf, off, &bytes);
+            self.ctx.write(&self.field_buf, off, &bytes)?;
         }
         Ok(())
     }
 
     /// Copy one device field back into the host [`GlobalData`].
     pub fn download_field(&self, data: &mut GlobalData, name: &str) -> Result<()> {
+        self.check_failed()?;
         self.check_layout(data)?;
         let slot = self.fields.slot(name)?.clone();
         let pb = self.precision.bytes();
@@ -596,9 +662,19 @@ impl<'c> GpuAssembler<'c> {
     }
 
     fn run(&self, init_residual: bool, stage: Stage) {
+        let mut state = self.matrix.lock().unwrap();
+        if let Err(e) = self.restore_matrix(&mut state) {
+            state.failed = Some(e.to_string());
+            return;
+        }
+        state.failed = None;
+        if init_residual {
+            (state.fresh, state.lost) = (true, false);
+        }
+        let matrix = state.matrix.as_ref().expect("restored");
         let mut enc = self.ctx.device.create_command_encoder(&Default::default());
         if init_residual {
-            for part in &self.k_buf.parts {
+            for part in &matrix.k.parts {
                 enc.clear_buffer(part, 0, None);
             }
         }
@@ -613,7 +689,7 @@ impl<'c> GpuAssembler<'c> {
                 .chain(self.cmds.iter().filter(|c| c.stage == stage))
             {
                 pass.set_pipeline(&self.pipelines[cmd.pipeline]);
-                pass.set_bind_group(0, &self.bind_group, &[cmd.uniform_offset]);
+                pass.set_bind_group(0, &matrix.bind_group, &[cmd.uniform_offset]);
                 pass.dispatch_workgroups(cmd.groups.0, cmd.groups.1, 1);
             }
         }
@@ -622,6 +698,10 @@ impl<'c> GpuAssembler<'c> {
 
     /// Zero `K`, set `R = -f_ext`, then run every [`Stage::Assemble`] kernel,
     /// color by color. Results stay on the device until downloaded.
+    ///
+    /// If the memory of the GPU is too small to build a matrix again that was freed (see
+    /// [`freed_bytes`](Self::freed_bytes)), the next download or [`sync`](Self::sync)
+    /// returns the error.
     pub fn assemble(&self) {
         self.run(true, Stage::Assemble);
     }
@@ -633,11 +713,8 @@ impl<'c> GpuAssembler<'c> {
 
     /// Wait for all submitted GPU work.
     pub fn sync(&self) -> Result<()> {
-        self.ctx
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map(|_| ())
-            .map_err(|e| Error::Gpu(format!("poll: {e}")))
+        self.check_failed()?;
+        self.ctx.wait()
     }
 
     /// Memory owned by this assembler: every GPU buffer (with a per-field
@@ -708,7 +785,7 @@ impl<'c> GpuAssembler<'c> {
             s.uniform as usize,
             format!("uniform: {} dispatches", self.cmds.len() + 1),
         );
-        let staging = (self.k_buf.largest().max(s.r).max(s.field)) as usize;
+        let staging = (self.k_split.largest().max(s.r).max(s.field)) as usize;
         m.add(
             "readback staging",
             MemSpace::Device,
@@ -736,11 +813,23 @@ impl<'c> GpuAssembler<'c> {
     }
 
     /// Download the global stiffness matrix (CSR, f64 on host).
+    ///
+    /// Afterwards, `K` on the device may be freed if another buffer needs the memory. A
+    /// second download then fails until the next [`assemble`](Self::assemble).
     pub fn download_stiffness(&self) -> Result<CsrMatrix> {
+        self.check_failed()?;
+        let mut state = self.matrix.lock().unwrap();
+        let (Some(matrix), false) = (&state.matrix, state.lost) else {
+            return Err(Error::Gpu(
+                "K was freed to make room for other buffers; assemble it again".into(),
+            ));
+        };
         let mut values = Vec::with_capacity(self.pattern.nnz());
-        self.k_buf.download(self.ctx, |raw| {
+        matrix.k.download(self.ctx, |raw| {
             values.extend(self.precision.decode(raw));
         })?;
+        state.fresh = false;
+        drop(state);
         Ok(CsrMatrix {
             pattern: self.pattern.clone(),
             values,
@@ -749,6 +838,7 @@ impl<'c> GpuAssembler<'c> {
 
     /// Download the global residual `R = f_int - f_ext`.
     pub fn download_residual(&self) -> Result<Vec<f64>> {
+        self.check_failed()?;
         let raw = self.ctx.read_buffer(
             &self.r_buf,
             0,
@@ -759,16 +849,21 @@ impl<'c> GpuAssembler<'c> {
 
     /// Raw device buffers of `K`, `R` and the fields, for chaining a GPU linear
     /// solver without a round trip. Error if `K` is above the device's limit for
-    /// one buffer and therefore split into several.
-    pub fn device_buffers(&self) -> Result<(&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer)> {
-        let [k] = &self.k_buf.parts[..] else {
+    /// one buffer and therefore split into several. `K` stays on the device from now on,
+    /// even if the memory is full.
+    pub fn device_buffers(&self) -> Result<(wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)> {
+        if self.k_split.parts() > 1 {
             return Err(Error::Gpu(format!(
                 "K needs {} bytes, above this device's storage buffer limit, and this solver \
                  needs it in one buffer; use a smaller mesh",
-                self.k_buf.size()
+                self.k_split.bytes()
             )));
-        };
-        Ok((k, &self.r_buf, &self.field_buf))
+        }
+        let mut state = self.matrix.lock().unwrap();
+        self.restore_matrix(&mut state)?;
+        state.shared = true;
+        let k = state.matrix.as_ref().expect("restored").k.parts[0].clone();
+        Ok((k, self.r_buf.clone(), self.field_buf.clone()))
     }
 }
 

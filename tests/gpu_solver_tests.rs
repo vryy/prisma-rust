@@ -321,3 +321,65 @@ fn split_buffers_change_nothing() {
         assert!(solve(&ctx) == solve(&small), "solution in {p:?}");
     }
 }
+
+/// If the assembler and the solver do not fit into the memory together, the matrix of the
+/// assembler makes room, and the results are the same.
+#[test]
+fn assembler_makes_room_for_the_solver() {
+    let Some(ctx) = gpu() else { return };
+    let (data, k, rhs) = system(16, 8, 8);
+    let mut plugins = PluginManager::new();
+    plugins.add(elements::ElasticityPlugin).unwrap();
+    let amg = Amg::for_model(&k, &data, &AmgOptions::default()).unwrap();
+    let solver = |ctx| GpuPcg::new(ctx, &k, GpuPreconditioner::Amg(&amg), Precision::F32);
+    let run = |ctx| -> Result<_> {
+        let asm = GpuAssembler::new(ctx, &data, &plugins)?;
+        let mut results = Vec::new();
+        for _ in 0..2 {
+            asm.assemble();
+            let (k_device, r) = (asm.download_stiffness()?.values, asm.download_residual()?);
+            let pcg = solver(ctx)?;
+            let mut u = vec![0.0; rhs.len()];
+            assert!(pcg.solve(&k, &rhs, &mut u, 1e-8, 1000)?.converged);
+            results.push((k_device, r, u));
+        }
+        Ok((results, asm.freed_bytes(), asm.download_stiffness().is_ok()))
+    };
+    let (expected, freed, _) = run(&ctx).unwrap();
+    assert_eq!(freed, 0);
+
+    let assembler = GpuAssembler::new(&ctx, &data, &plugins).unwrap();
+    let (a, s) = (assembler.memory_report(), solver(&ctx).unwrap());
+    let a = a.total(prisma::memory::MemSpace::Device);
+    assert!(s.device_bytes() < a);
+    // for the transfers, which are in portions of at most 64 MiB
+    let transfers = 2 * k.values.len() * 4;
+    let limited = |bytes: usize| GpuContext::with_memory_limit(bytes as u64).unwrap();
+    let both = assembler.device_bytes() + s.device_bytes();
+    let small = a.max(s.device_bytes()) + transfers / 4;
+    assert!(small < both);
+    let ctx = limited(small);
+    let (results, freed, kept) = run(&ctx).unwrap();
+    if freed == 0 {
+        eprintln!("the backend does not tell how much memory is in use");
+        return;
+    }
+    assert!(results == expected);
+    assert!(!kept, "K was freed, so there is none to download");
+
+    // K that was not downloaded yet stays, and there is no room for the solver
+    let ctx = limited(small);
+    let asm = GpuAssembler::new(&ctx, &data, &plugins).unwrap();
+    asm.assemble();
+    let Err(Error::GpuMemory(message)) = solver(&ctx).map(|_| ()) else {
+        panic!("the solver cannot fit");
+    };
+    assert!(message.contains("The linear solver needs"), "{message}");
+    assert_eq!(asm.download_stiffness().unwrap().values, expected[0].0);
+    solver(&ctx).unwrap();
+
+    // one of them alone is too large
+    let ctx = limited(a / 2);
+    let result = GpuAssembler::new(&ctx, &data, &plugins).map(|_| ());
+    assert!(matches!(result, Err(Error::GpuMemory(_))));
+}

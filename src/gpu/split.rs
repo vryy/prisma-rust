@@ -51,6 +51,20 @@ impl Split {
         start..(start + self.part_len).min(self.len)
     }
 
+    fn part_bytes(&self, part: usize) -> u64 {
+        (self.range(part).len() * self.entry_bytes).max(8) as u64
+    }
+
+    /// Size of all buffers.
+    pub fn bytes(&self) -> u64 {
+        (0..self.parts()).map(|p| self.part_bytes(p)).sum()
+    }
+
+    /// Size of the largest buffer.
+    pub fn largest(&self) -> u64 {
+        self.part_bytes(0)
+    }
+
     /// Declaration of the array and its access functions in WGSL. The first
     /// buffer has the binding `first`, the others follow from `more`.
     pub fn wgsl(&self, name: &str, ty: &str, first: u32, more: u32, writable: bool) -> String {
@@ -98,6 +112,18 @@ impl Split {
         s
     }
 
+    /// Layout entries for the bindings of [`wgsl`](Self::wgsl).
+    pub fn layout(
+        &self,
+        first: u32,
+        more: u32,
+        writable: bool,
+        entries: &mut Vec<wgpu::BindGroupLayoutEntry>,
+    ) {
+        let bindings = self.bindings(first, more);
+        entries.extend(bindings.map(|b| super::storage_entry(b, !writable)));
+    }
+
     fn bindings(&self, first: u32, more: u32) -> impl Iterator<Item = u32> + use<> {
         std::iter::once(first).chain((more..).take(self.parts() - 1))
     }
@@ -110,38 +136,31 @@ pub(crate) struct SplitBuffer {
 }
 
 impl SplitBuffer {
-    pub fn new(ctx: &GpuContext, label: &str, split: Split) -> Self {
-        let parts = (0..split.parts()).map(|p| {
-            ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (split.range(p).len() * split.entry_bytes).max(8) as u64,
-                usage: storage_usage(),
-                mapped_at_creation: false,
-            })
-        });
-        Self {
+    pub fn new(ctx: &GpuContext, label: &str, split: Split) -> Result<Self> {
+        let parts = (0..split.parts()).map(|p| ctx.storage(label, split.part_bytes(p)));
+        Ok(Self {
             split,
-            parts: parts.collect(),
-        }
+            parts: parts.collect::<Result<_>>()?,
+        })
     }
 
     pub fn size(&self) -> u64 {
         self.parts.iter().map(|b| b.size()).sum()
     }
 
-    /// Size of the largest buffer.
-    pub fn largest(&self) -> u64 {
-        self.parts.iter().map(|b| b.size()).max().unwrap_or(0)
-    }
-
     /// Fill the array; `bytes` returns the entries of a range.
-    pub fn upload(&self, up: &mut Uploader<'_>, bytes: impl Fn(Range<usize>) -> Vec<u8>) {
+    pub fn upload(
+        &self,
+        up: &mut Uploader<'_>,
+        bytes: impl Fn(Range<usize>) -> Vec<u8>,
+    ) -> Result<()> {
         for (p, buffer) in self.parts.iter().enumerate() {
             let Range { start, end } = self.split.range(p);
             up.write(buffer, end - start, self.split.entry_bytes, |r| {
                 bytes(start + r.start..start + r.end)
-            });
+            })?;
         }
+        Ok(())
     }
 
     /// Download the array buffer by buffer; `take` gets the bytes in order.
@@ -153,27 +172,16 @@ impl SplitBuffer {
         Ok(())
     }
 
-    /// Layout and bind group entries for the bindings of [`Split::wgsl`].
-    pub fn bind<'a>(
-        &'a self,
-        first: u32,
-        more: u32,
-        writable: bool,
-        layout: &mut Vec<wgpu::BindGroupLayoutEntry>,
-        entries: &mut Vec<wgpu::BindGroupEntry<'a>>,
-    ) {
-        for (buffer, binding) in self.parts.iter().zip(self.split.bindings(first, more)) {
-            layout.push(super::storage_entry(binding, !writable));
-            entries.push(wgpu::BindGroupEntry {
+    /// Bind group entries for the bindings of [`Split::wgsl`].
+    pub fn bind<'a>(&'a self, first: u32, more: u32, entries: &mut Vec<wgpu::BindGroupEntry<'a>>) {
+        let bindings = self.split.bindings(first, more);
+        entries.extend(self.parts.iter().zip(bindings).map(|(buffer, binding)| {
+            wgpu::BindGroupEntry {
                 binding,
                 resource: buffer.as_entire_binding(),
-            });
-        }
+            }
+        }));
     }
-}
-
-fn storage_usage() -> wgpu::BufferUsages {
-    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC
 }
 
 /// Error if a shader cannot use this many storage buffers.
@@ -209,20 +217,20 @@ impl<'c> Uploader<'c> {
         len: usize,
         entry_bytes: usize,
         bytes: impl Fn(Range<usize>) -> Vec<u8>,
-    ) {
+    ) -> Result<()> {
         let step = Self::PORTION / entry_bytes;
         for start in (0..len).step_by(step) {
             let data = bytes(start..(start + step).min(len));
             if self.pending + data.len() > Self::PORTION {
                 self.ctx.queue.submit([]);
-                // an error here is one of the device, which the next use reports
-                let _ = self.ctx.device.poll(wgpu::PollType::wait_indefinitely());
+                self.ctx.wait()?;
                 self.pending = 0;
             }
             self.pending += data.len();
             let offset = (start * entry_bytes) as u64;
-            self.ctx.queue.write_buffer(buffer, offset, &data);
+            self.ctx.write(buffer, offset, &data)?;
         }
+        Ok(())
     }
 }
 
