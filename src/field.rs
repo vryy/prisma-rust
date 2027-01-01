@@ -35,6 +35,8 @@ pub struct FieldSpec {
     pub ncomp: usize,
     /// Value used to initialise new storage.
     pub default: f64,
+    /// Only for the host: it has no copy on the GPU and no accessors in WGSL.
+    pub host_only: bool,
 }
 
 impl FieldSpec {
@@ -44,6 +46,7 @@ impl FieldSpec {
             location,
             ncomp,
             default: 0.0,
+            host_only: false,
         }
     }
     pub fn node(name: impl Into<String>, ncomp: usize) -> Self {
@@ -57,6 +60,10 @@ impl FieldSpec {
     }
     pub fn with_default(mut self, v: f64) -> Self {
         self.default = v;
+        self
+    }
+    pub fn host_only(mut self) -> Self {
+        self.host_only = true;
         self
     }
 }

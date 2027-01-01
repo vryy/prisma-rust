@@ -20,15 +20,40 @@ pub use matrix_free::{FreePreconditioner, GpuMatrixFree};
 pub use solver::{GpuCgStats, GpuMinres, GpuPcg, GpuPreconditioner, GpuSolveStats};
 
 use crate::coloring::ColorPlan;
+use crate::constitutive::COMMIT_STATE;
 use crate::data::GlobalData;
 use crate::error::{Error, Result};
-use crate::kernel::Stage;
+use crate::field::FieldSpec;
+use crate::kernel::{ElementOutput, Stage};
 use crate::memory::{MemSpace, MemoryReport};
 use crate::plugin::PluginManager;
 use crate::sparsity::{CsrMatrix, CsrPattern};
 use alloc::{Matrices as MatrixRegistry, Matrix, MatrixState, MatrixUser, SharedMatrix, explain};
 use codegen::{FieldArenaLayout, IndexArenaLayout, Matrices, WORKGROUP_SIZE};
 use split::{Split, SplitBuffer, Uploader, check_buffer_count, max_binding};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Elements that the host evaluates before it sends their values to the device.
+const HOST_CHUNK: usize = 4096;
+
+/// Fields that hold what the host computes for the kernels, see
+/// [`HostPoints`](crate::kernel::HostPoints). Fails if a kernel does not work on the GPU.
+fn device_fields(data: &GlobalData, plugins: &PluginManager) -> Result<Vec<FieldSpec>> {
+    let mut fields: Vec<FieldSpec> = Vec::new();
+    for name in data.blocks.iter().flat_map(|b| &b.kernels) {
+        let kernel = plugins.kernel(name)?;
+        if !kernel.on_device() && kernel.stage() != COMMIT_STATE {
+            return Err(Error::Gpu(format!("kernel '{name}' runs on the CPU only")));
+        }
+        if let Some(host) = kernel.host_points() {
+            let field = host.field();
+            if !fields.iter().any(|f| f.name == field.name) {
+                fields.push(field);
+            }
+        }
+    }
+    Ok(fields)
+}
 
 /// Device floating-point type used for fields, `K` and `R`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -231,6 +256,7 @@ pub struct GpuAssembler<'c> {
     precision: Precision,
     pattern: CsrPattern,
     fields: FieldArenaLayout,
+    host_micros: AtomicU64,
     num_dofs: usize,
     /// No `K`, no sparsity pattern and no scatter map.
     matrix_free: bool,
@@ -423,7 +449,7 @@ impl<'c> GpuAssembler<'c> {
             total: index.len(),
         };
 
-        let fields = FieldArenaLayout::new(data);
+        let fields = FieldArenaLayout::new(data, &device_fields(data, plugins)?);
         let limits = dev.limits();
         let map_split = Split::new(&limits, scatter.len(), 4);
         let k_split = Split::new(&limits, pattern.nnz(), precision.bytes());
@@ -439,7 +465,8 @@ impl<'c> GpuAssembler<'c> {
         // clear error instead of a wgpu validation panic.
         let field_bytes = Self::pack_fields(data, precision);
         check_storage_binding(&limits, "index arena", index.len() * 4)?;
-        check_storage_binding(&limits, "field arena", field_bytes.len())?;
+        let field_size = fields.total * precision.bytes();
+        check_storage_binding(&limits, "field arena", field_size)?;
         check_storage_binding(&limits, "residual", data.num_dofs() * precision.bytes())?;
         let buffers = 3 + map_split.parts() + k_split.parts();
         check_buffer_count(&limits, "the assembler", buffers)?;
@@ -450,13 +477,13 @@ impl<'c> GpuAssembler<'c> {
             ("K", k_split.bytes()),
             (
                 "mesh, fields and R",
-                (4 * index.len() + field_bytes.len() + r_bytes) as u64,
+                (4 * index.len() + field_size + r_bytes) as u64,
             ),
         ];
         let mk = |label, bytes: usize| ctx.storage(label, bytes.max(precision.bytes()) as u64);
         let small = || -> Result<_> {
             let index_buf = mk("the mesh", index.len() * 4)?;
-            let field_buf = mk("the fields", field_bytes.len())?;
+            let field_buf = mk("the fields", field_size)?;
             let r_buf = mk("the residual", r_bytes)?;
             let mut up = Uploader::new(ctx);
             up.write(&index_buf, index.len(), 4, |r| {
@@ -510,6 +537,9 @@ impl<'c> GpuAssembler<'c> {
         for (b, block) in data.blocks.iter().enumerate() {
             for kname in &block.kernels {
                 let kernel = plugins.kernel(kname)?;
+                if !kernel.on_device() {
+                    continue; // see `device_fields` and `commit`
+                }
                 let pipeline = match shaders.iter().position(|(n, _)| n == kname) {
                     Some(p) => p,
                     None => {
@@ -591,6 +621,7 @@ impl<'c> GpuAssembler<'c> {
             pattern,
             sizes,
             fields,
+            host_micros: AtomicU64::new(0),
             num_dofs: data.num_dofs(),
             matrix_free,
             field_buf,
@@ -687,7 +718,8 @@ impl<'c> GpuAssembler<'c> {
     }
 
     fn pack_fields(data: &GlobalData, p: Precision) -> Vec<u8> {
-        p.encode(data.fields.iter().flat_map(|(_, f)| f.data.iter().copied()))
+        let fields = data.fields.iter().filter(|(_, f)| !f.spec.host_only);
+        p.encode(fields.flat_map(|(_, f)| f.data.iter().copied()))
     }
 
     pub fn precision(&self) -> Precision {
@@ -699,12 +731,12 @@ impl<'c> GpuAssembler<'c> {
     }
 
     fn check_layout(&self, data: &GlobalData) -> Result<()> {
-        let same = data.fields.len() == self.fields.slots.len()
-            && data
-                .fields
-                .iter()
-                .zip(&self.fields.slots)
-                .all(|((_, f), s)| f.spec.name == s.name && f.data.len() == s.len);
+        let host = (data.fields.iter())
+            .filter(|(_, f)| !f.spec.host_only)
+            .map(|(_, f)| (&f.spec.name, f.data.len()));
+        let device = self.fields.slots[..self.fields.shared].iter();
+        let device = device.map(|s| (&s.name, s.len));
+        let same = host.eq(device);
         if same {
             Ok(())
         } else {
@@ -795,6 +827,89 @@ impl<'c> GpuAssembler<'c> {
     /// returns the error.
     pub fn assemble(&self) {
         self.run(true, Stage::Assemble);
+    }
+
+    /// Upload `displacement` and [`assemble`](Self::assemble), after the host has computed what
+    /// kernels need from it: stress and tangent of laws that exist only there, see
+    /// [`ConstitutiveLaw::host`](crate::ConstitutiveLaw::host). With such a law this is the only
+    /// way to assemble a new state; without one it is the same as the two calls.
+    ///
+    /// Returns `false` if a value from the host is not finite. The same then holds for `R` in
+    /// exact arithmetic, but not every GPU keeps to it.
+    pub fn assemble_state(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<bool> {
+        self.upload_field(data, crate::data::names::DISPLACEMENT)?;
+        let start = std::time::Instant::now();
+        let finite = self.evaluate_on_host(data, plugins)?;
+        let micros = start.elapsed().as_micros() as u64;
+        self.host_micros.fetch_add(micros, Ordering::Relaxed);
+        self.assemble();
+        Ok(finite)
+    }
+
+    /// Seconds that all calls of [`assemble_state`](Self::assemble_state) have spent on the
+    /// host, with the upload of the results.
+    pub fn host_seconds(&self) -> f64 {
+        self.host_micros.load(Ordering::Relaxed) as f64 * 1e-6
+    }
+
+    fn evaluate_on_host(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<bool> {
+        use rayon::prelude::*;
+        let mut finite = true;
+        for block in data.blocks.clone() {
+            for name in &block.kernels {
+                let kernel = plugins.kernel(name)?;
+                let Some(host) = kernel.host_points() else {
+                    continue;
+                };
+                let slot = self.fields.slot(&host.field().name)?;
+                for first in block.elems.clone().step_by(HOST_CHUNK) {
+                    let count = HOST_CHUNK.min(block.elems.end - first);
+                    let mut values = vec![0.0; count * slot.ncomp];
+                    let model = &*data;
+                    let run = |(i, v): (usize, &mut [f64])| host.evaluate(model, first + i, v);
+                    let writes: Vec<_> = match host.parallel() {
+                        true => (values.par_chunks_mut(slot.ncomp).enumerate().map(run)).collect(),
+                        false => (values.chunks_mut(slot.ncomp).enumerate().map(run)).collect(),
+                    };
+                    for (i, writes) in writes.into_iter().enumerate() {
+                        for (name, v) in writes {
+                            let field = data.field_mut(&name)?;
+                            field.entity_mut(first + i).copy_from_slice(&v);
+                        }
+                    }
+                    finite &= values.iter().all(|v| v.is_finite());
+                    let at = (slot.offset + first * slot.ncomp) * self.precision.bytes();
+                    let bytes = self.precision.encode(values.into_iter());
+                    self.ctx.write(&self.field_buf, at as u64, &bytes)?;
+                }
+            }
+        }
+        Ok(finite)
+    }
+
+    /// Accept the history of the last assembly, on the device and, for laws that exist only
+    /// there, on the host. It is [`COMMIT_STATE`] for all kernels.
+    pub fn commit(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<()> {
+        self.run_stage(COMMIT_STATE);
+        for block in data.blocks.clone() {
+            for name in &block.kernels {
+                let kernel = plugins.kernel(name)?;
+                if kernel.on_device() || kernel.stage() != COMMIT_STATE {
+                    continue;
+                }
+                let cpu = kernel
+                    .cpu()
+                    .ok_or_else(|| Error::UnknownKernel(name.clone()))?;
+                for e in block.elems.clone() {
+                    let mut out = ElementOutput::default();
+                    cpu.compute(data, e, &mut out);
+                    for (name, v) in out.field_writes {
+                        data.field_mut(&name)?.entity_mut(e).copy_from_slice(&v);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Run all kernels of a non-assembly stage (e.g. [`Stage::PostProcess`]).

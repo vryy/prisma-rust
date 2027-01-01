@@ -228,7 +228,7 @@ use crate::constitutive::{
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
-use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput, Stage};
+use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput, HostPoints, Stage};
 use crate::kinematics::{IDENTITY, KinematicPoint, Kinematics, SmallStrain, kinematic_point_wgsl};
 use crate::materials::LinearElastic;
 use crate::plugin::Plugin;
@@ -1294,6 +1294,67 @@ fn max_abs(v: &[f64]) -> f64 {
 /// Voigt index of the stress component `(i, j)`.
 const VOIGT: [[usize; 3]; 3] = [[0, 3, 5], [3, 1, 4], [5, 4, 2]];
 
+/// The law's shear modulus at zero strain.
+const SHEAR_MODULUS_WGSL: &str = "    var mp = MaterialPoint();
+    mp.elem = e;
+    mp.def_grad = mat3x3<real>(vec3<real>(1.0, 0.0, 0.0), vec3<real>(0.0, 1.0, 0.0), vec3<real>(0.0, 0.0, 1.0));
+    constitutive_law(&mp);
+    return (mp.tangent[21] + mp.tangent[28] + mp.tangent[35]) / 3.0;
+";
+
+/// Results of a law on the host for one element, on the device: for every point six stresses
+/// and the tangent, of a symmetric one the upper half by rows. Then the shear modulus at zero
+/// strain.
+struct HostValues {
+    nqp: usize,
+    symmetric: bool,
+}
+
+impl HostValues {
+    fn stride(&self) -> usize {
+        6 + if self.symmetric { 21 } else { 36 }
+    }
+    fn len(&self) -> usize {
+        self.nqp * self.stride() + 1
+    }
+    /// The same for all elements of this size, which share the field.
+    fn name(&self) -> String {
+        format!("host_points_{}", self.len())
+    }
+    fn write(&self, mp: &MaterialPoint, values: &mut [f64]) {
+        let (stress, tangent) = values.split_at_mut(6);
+        stress.copy_from_slice(&mp.stress);
+        let entries = (0..6).flat_map(|i| {
+            let first = if self.symmetric { i } else { 0 };
+            mp.tangent[i][first..].iter().copied()
+        });
+        tangent.iter_mut().zip(entries).for_each(|(t, v)| *t = v);
+    }
+    fn wgsl(&self) -> String {
+        let get = format!("{}_get", self.name());
+        let (first, mirror) = match self.symmetric {
+            true => ("i", " (*mp).tangent[6u * j + i] = v;"),
+            false => ("0u", ""),
+        };
+        format!(
+            "// computed on the host
+fn constitutive_law(mp: ptr<function, MaterialPoint>) {{
+    var at = {}u * (*mp).qp;
+    for (var i = 0u; i < 6u; i++) {{ (*mp).stress[i] = {get}((*mp).elem, at + i); }}
+    at += 6u;
+    for (var i = 0u; i < 6u; i++) {{
+        for (var j = {first}; j < 6u; j++) {{
+            let v = {get}((*mp).elem, at);
+            (*mp).tangent[6u * i + j] = v;{mirror}
+            at++;
+        }}
+    }}
+}}",
+            self.stride()
+        )
+    }
+}
+
 /// Kinematics and law of an element, known to be compatible.
 #[derive(Clone)]
 pub(super) struct Formulation {
@@ -1484,7 +1545,11 @@ impl Formulation {
     pub fn fields(&self) -> Vec<FieldSpec> {
         let mut f = self.law.fields();
         f.extend(self.kin.fields());
-        f.extend((self.law.averages().iter()).map(|(name, _)| FieldSpec::element(*name, 1)));
+        let average = |name: &str| FieldSpec {
+            host_only: self.law.host().is_some(),
+            ..FieldSpec::element(name, 1)
+        };
+        f.extend((self.law.averages().iter()).map(|(name, _)| average(name)));
         f
     }
     /// History variables per integration point: kinematics, then law.
@@ -1508,6 +1573,7 @@ impl Formulation {
             ncomp: nqp * ns,
             nen,
             dim,
+            on_host: self.law.host().is_some(),
         })
     }
 
@@ -1516,7 +1582,14 @@ impl Formulation {
     /// `<prefix>_point`, which evaluates both, and `<prefix>_shear_modulus(e)`,
     /// the law's shear modulus at zero strain.
     pub fn wgsl(&self, name: &str, prefix: &str) -> String {
-        let (nk, nl) = (self.kin.num_state(), self.law.num_state());
+        self.wgsl_with(name, prefix, None)
+    }
+    /// The same for a law on the host, whose results are in `values`.
+    fn wgsl_with(&self, name: &str, prefix: &str, values: Option<&HostValues>) -> String {
+        let (nk, nl) = match values {
+            Some(_) => (0, 0), // the history is on the host
+            None => (self.kin.num_state(), self.law.num_state()),
+        };
         let nonlocal = self.law.nonlocal();
         let (load_nonlocal, condense) = match nonlocal {
             true => (
@@ -1534,6 +1607,13 @@ impl Formulation {
                 store += &format!(" {head} {{ {name}_state_set({at}, (*{ptr}).state[i]); }}");
             }
         }
+        let (law, shear_modulus) = match values {
+            Some(v) => (
+                v.wgsl(),
+                format!("    return {}_get(e, {}u);\n", v.name(), v.len() - 1),
+            ),
+            None => (self.law.wgsl(), SHEAR_MODULUS_WGSL.to_string()),
+        };
         let args =
             "e: u32, q: u32, kp: ptr<function, KinematicPoint>, mp: ptr<function, MaterialPoint>";
         format!(
@@ -1542,18 +1622,13 @@ impl Formulation {
              // ---- kinematics ----\n{}\n\
              // ---- constitutive law ----\n{}\n\
              fn {prefix}_shear_modulus(e: u32) -> real {{
-    var mp = MaterialPoint();
-    mp.elem = e;
-    mp.def_grad = mat3x3<real>(vec3<real>(1.0, 0.0, 0.0), vec3<real>(0.0, 1.0, 0.0), vec3<real>(0.0, 0.0, 1.0));
-    constitutive_law(&mp);
-    return (mp.tangent[21] + mp.tangent[28] + mp.tangent[35]) / 3.0;
-}}
+{shear_modulus}}}
 const PLANE_STRESS: bool = {};
 const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
             kinematic_point_wgsl(self.kin.as_ref()),
             point_wgsl(nl, nonlocal),
             self.kin.wgsl(),
-            self.law.wgsl(),
+            law,
             self.plane_stress,
             (POINT_WGSL.replace("PREFIX", prefix))
                 .replace("POINT_LOAD_NONLOCAL", &load_nonlocal)
@@ -2533,8 +2608,149 @@ impl ElementKernel for Solid {
         let supported = self.num_modes().0 == 0 && !self.form.law.nonlocal();
         supported.then(|| self.source(true))
     }
+    fn on_device(&self) -> bool {
+        self.form.law.host().is_none() || self.host_values().is_some()
+    }
+    fn host_points(&self) -> Option<&dyn HostPoints> {
+        self.host_values().map(|_| self as &dyn HostPoints)
+    }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
         self.form.has_cpu().then_some(self as &dyn CpuElementKernel)
+    }
+}
+
+impl Solid {
+    /// Coordinates and displacements of the nodes, and the thickness.
+    fn element_data(&self, data: &GlobalData, e: usize) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, f64) {
+        let dim = self.shape.dim();
+        let at_nodes = |name: &str| -> Vec<[f64; 3]> {
+            let f = data.field(name).unwrap();
+            (data.element_nodes(e).iter())
+                .map(|&n| [0, 1, 2].map(|c| if c < dim { f.get(n as usize, c) } else { 0.0 }))
+                .collect()
+        };
+        let thickness = match dim {
+            2 if !self.is_axisymmetric() => data.field("thickness").unwrap().get(e, 0),
+            _ => 1.0,
+        };
+        (
+            at_nodes(names::COORDS),
+            at_nodes(names::DISPLACEMENT),
+            thickness,
+        )
+    }
+    /// How results of a law on the host get to the device. `None` if the law has WGSL, or if
+    /// the element iterates with it: for incompatible modes and in plane stress.
+    fn host_values(&self) -> Option<HostValues> {
+        let law = self.form.law.host()?;
+        let supported = self.num_modes().0 == 0
+            && !self.form.plane_stress
+            && !self.form.law.nonlocal()
+            && self.form.kin.num_state() == 0;
+        supported.then_some(HostValues {
+            nqp: self.points.len(),
+            symmetric: law.symmetric,
+        })
+    }
+    fn form_wgsl(&self) -> String {
+        (self.form).wgsl_with(&self.name, "solid", self.host_values().as_ref())
+    }
+    /// History variables whose averages the device computes.
+    fn device_averages(&self) -> Vec<(&str, usize)> {
+        match self.form.law.host() {
+            Some(_) => Vec::new(),
+            None => self.form.law.averages(),
+        }
+    }
+    /// The displacement gradient that the law gets at every point, and the volume of the point.
+    /// Not for incompatible modes.
+    fn displacement_gradients(&self, data: &GlobalData, e: usize) -> Vec<([[f64; 3]; 3], f64)> {
+        let (x, u, thickness) = self.element_data(data, e);
+        let (dim, nen) = (self.shape.dim(), x.len());
+        let axisymmetric = self.is_axisymmetric();
+        let points: Cow<[Point]> = match &self.composite {
+            Some(c) => c.points(dim, &x, axisymmetric).into(),
+            None => self.points.as_slice().into(),
+        };
+        if self.averages_dilatation() {
+            let finite = self.form.kin.terms().geometric;
+            let points = self.dilatation_points(&points, (&x, &u), thickness);
+            let (_, mean) = mean_dilatation(&points);
+            return (points.iter())
+                .map(|p| (p.averaged(mean, finite).1, p.vol))
+                .collect();
+        }
+        let mean = self.mean.as_ref().map(|full| mean_gradients(&x, full));
+        let mut g = vec![[0.0; 3]; nen];
+        (points.iter())
+            .map(|p| {
+                let mut vol = thickness;
+                match &mean {
+                    Some((mean, volume)) => {
+                        g.copy_from_slice(mean);
+                        vol *= volume;
+                    }
+                    None => vol *= gradients(dim, &x, &p.dn, &mut g) * p.weight,
+                }
+                let mut h = mat3(|i, j| (0..nen).map(|a| u[a][i] * g[a][j]).sum());
+                if axisymmetric {
+                    let r = radius(&p.n, &x);
+                    vol *= TAU * r;
+                    h[2][2] = p.n.iter().zip(&u).map(|(n, u)| n / r * u[0]).sum();
+                }
+                (h, vol)
+            })
+            .collect()
+    }
+}
+
+impl HostPoints for Solid {
+    fn field(&self) -> FieldSpec {
+        let v = self.host_values().expect("a law on the host");
+        FieldSpec::element(v.name(), v.len())
+    }
+    fn parallel(&self) -> bool {
+        self.form.law.host().is_some_and(|l| l.parallel)
+    }
+    fn evaluate(&self, data: &GlobalData, e: usize, values: &mut [f64]) -> Vec<(String, Vec<f64>)> {
+        let layout = self.host_values().expect("a law on the host");
+        let ns = self.form.num_state();
+        let old = match ns {
+            0 => &[][..],
+            _ => {
+                let name = format!("{}_state_old", self.name);
+                data.field(&name).unwrap().entity(e)
+            }
+        };
+        let averages = self.form.law.averages();
+        let (mut avg, mut volume) = (vec![0.0; averages.len()], 0.0);
+        let mut state = Vec::with_capacity(old.len());
+        let points = self.displacement_gradients(data, e);
+        for (q, ((h, vol), out)) in (points.into_iter())
+            .zip(values.chunks_mut(layout.stride()))
+            .enumerate()
+        {
+            let old = &old[q * ns..(q + 1) * ns];
+            let (_, mp) = self.form.evaluate(&self.name, data, (e, q), h, old);
+            layout.write(&mp, out);
+            for (a, (_, var)) in avg.iter_mut().zip(&averages) {
+                *a += vol * mp.state[*var];
+            }
+            volume += vol;
+            state.extend(mp.state);
+        }
+        let last = values.last_mut().expect("never empty");
+        *last = match self.hourglass {
+            Some(_) => self.form.shear_modulus(data, e),
+            None => 0.0,
+        };
+        let mut writes: Vec<_> = (averages.iter().zip(avg))
+            .map(|((name, _), a)| (name.to_string(), vec![a / volume]))
+            .collect();
+        if ns > 0 {
+            writes.push((format!("{}_state", self.name), state));
+        }
+        writes
     }
 }
 
@@ -2550,17 +2766,7 @@ impl CpuElementKernel for Solid {
             }
         };
         let axisymmetric = self.is_axisymmetric();
-        let thickness = match dim {
-            2 if !axisymmetric => data.field("thickness").unwrap().get(e, 0),
-            _ => 1.0,
-        };
-        let at_nodes = |name: &str| -> Vec<[f64; 3]> {
-            let f = data.field(name).unwrap();
-            (data.element_nodes(e).iter())
-                .map(|&n| [0, 1, 2].map(|c| if c < dim { f.get(n as usize, c) } else { 0.0 }))
-                .collect()
-        };
-        let (x, mut u) = (at_nodes(names::COORDS), at_nodes(names::DISPLACEMENT));
+        let (x, mut u, thickness) = self.element_data(data, e);
 
         // incompatible modes follow the nodes in `u`, `g` and the element matrix
         let (nim, na) = self.num_modes();
@@ -2835,7 +3041,29 @@ struct DilatationPoint {
     dilatation: f64,
 }
 
+/// Volume and average dilatation of the undeformed element.
+fn mean_dilatation(points: &[DilatationPoint]) -> (f64, f64) {
+    let volume: f64 = points.iter().map(|p| p.vol).sum();
+    let sum = points.iter().map(|p| p.vol * p.dilatation).sum::<f64>();
+    (volume, sum / volume)
+}
+
 impl DilatationPoint {
+    /// The displacement gradient with the average dilatation `mean`, and the factor of the
+    /// deformation gradient.
+    fn averaged(&self, mean: f64, finite: bool) -> (f64, [[f64; 3]; 3]) {
+        let c = match finite {
+            true => cbrt_minus_one((mean - self.dilatation) / (1.0 + self.dilatation)),
+            false => (mean - self.dilatation) / 3.0,
+        };
+        let scale = if finite { 1.0 + c } else { 1.0 };
+        let h = mat3(|i, j| {
+            let more = if finite { c * self.h[i][j] } else { 0.0 };
+            self.h[i][j] + more + c * IDENTITY[i][j]
+        });
+        (scale, h)
+    }
+
     /// `z_a` with the hoop part.
     fn gradient(&self, a: usize) -> [f64; 3] {
         let z = self.z[a];
@@ -2844,26 +3072,17 @@ impl DilatationPoint {
 }
 
 impl Solid {
-    /// Force, stiffness, stress and history of element `e` with the nodes `x`, `u`. Returns
-    /// the stress of every integration point and its volume.
-    #[allow(clippy::too_many_arguments)]
-    fn add_mean_dilatation(
+    /// Gradients, volume and dilatation at the points.
+    fn dilatation_points(
         &self,
-        data: &GlobalData,
-        e: usize,
         points: &[Point],
         (x, u): (&[[f64; 3]], &[[f64; 3]]),
         thickness: f64,
-        state_old: &[f64],
-        state: &mut Vec<f64>,
-        out: &mut ElementOutput,
-    ) -> Vec<([f64; 6], f64)> {
+    ) -> Vec<DilatationPoint> {
         let (dim, nen) = (self.shape.dim(), x.len());
-        let (nd, ns) = (nen * dim, self.form.num_state());
         // the kinematics of finite strain are those with a geometric stiffness
         let finite = self.form.kin.terms().geometric;
-
-        let points: Vec<DilatationPoint> = (points.iter())
+        (points.iter())
             .map(|p| {
                 let mut g = vec![[0.0; 3]; nen];
                 let mut vol = gradients(dim, x, &p.dn, &mut g) * p.weight * thickness;
@@ -2894,11 +3113,32 @@ impl Solid {
                     dilatation,
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// Force, stiffness, stress and history of element `e` with the nodes `x`, `u`. Returns
+    /// the stress of every integration point and its volume.
+    #[allow(clippy::too_many_arguments)]
+    fn add_mean_dilatation(
+        &self,
+        data: &GlobalData,
+        e: usize,
+        points: &[Point],
+        (x, u): (&[[f64; 3]], &[[f64; 3]]),
+        thickness: f64,
+        state_old: &[f64],
+        state: &mut Vec<f64>,
+        out: &mut ElementOutput,
+    ) -> Vec<([f64; 6], f64)> {
+        let (dim, nen) = (self.shape.dim(), x.len());
+        let (nd, ns) = (nen * dim, self.form.num_state());
+        // the kinematics of finite strain are those with a geometric stiffness
+        let finite = self.form.kin.terms().geometric;
+
+        let points = self.dilatation_points(points, (x, u), thickness);
 
         // averages over the undeformed element, and of the gradients over the deformed one
-        let volume: f64 = points.iter().map(|p| p.vol).sum();
-        let mean = points.iter().map(|p| p.vol * p.dilatation).sum::<f64>() / volume;
+        let (volume, mean) = mean_dilatation(&points);
         let weight = |p: &DilatationPoint| match finite {
             true => p.vol * (1.0 + p.dilatation) / (volume * (1.0 + mean)),
             false => p.vol / volume,
@@ -2912,15 +3152,7 @@ impl Solid {
         let mut stresses = Vec::with_capacity(points.len());
         let mut pressures = Vec::with_capacity(points.len());
         for (q, pt) in points.iter().enumerate() {
-            let c = match finite {
-                true => cbrt_minus_one((mean - pt.dilatation) / (1.0 + pt.dilatation)),
-                false => (mean - pt.dilatation) / 3.0,
-            };
-            let scale = if finite { 1.0 + c } else { 1.0 };
-            let h = mat3(|i, j| {
-                let more = if finite { c * pt.h[i][j] } else { 0.0 };
-                pt.h[i][j] + more + c * IDENTITY[i][j]
-            });
+            let (scale, h) = pt.averaged(mean, finite);
             let old = &state_old[q * ns..(q + 1) * ns];
             let (kp, mp) = self.form.evaluate(&self.name, data, (e, q), h, old);
             state.extend_from_slice(&kp.state);
@@ -3079,7 +3311,7 @@ impl Solid {
         let modes = nim > 0;
         // [K_aa | K_au | R_a]
         let naug = if modes { na + nd + 1 } else { 1 };
-        let averages = self.form.law.averages();
+        let averages = self.device_averages();
         let (mut add_averages, mut store_averages) = (String::new(), String::new());
         for (i, (name, var)) in averages.iter().enumerate() {
             add_averages += &format!("                avg[{i}] += dvol * mp.state[{var}];\n");
@@ -3142,7 +3374,7 @@ impl Solid {
             nfull,
             size(on),
             if on { nen * nen } else { 1 },
-            self.form.wgsl(&self.name, "solid"),
+            self.form_wgsl(),
             [
                 if composite {
                     COMPOSITE_WGSL
@@ -3197,12 +3429,12 @@ impl Solid {
              fn solid_shape_full(q: u32, a: u32) -> real {{ return {table}; }}\n{}",
             nen,
             nqp,
-            self.form.law.averages().len().max(1),
+            self.device_averages().len().max(1),
             self.hourglass.as_ref().map_or(0.0, |h| h.coefficient),
             composite.as_ref().map_or(0, |c| c.full.len()),
             if on { nqp } else { 1 },
             if on { nen * nen } else { 1 },
-            self.form.wgsl(&self.name, "solid"),
+            self.form_wgsl(),
             [
                 match composite {
                     Some(_) => COMPOSITE_WGSL,
@@ -3236,6 +3468,8 @@ pub(super) struct CommitState {
     ncomp: usize,
     nen: usize,
     dim: usize,
+    /// The history has no copy on the device.
+    on_host: bool,
 }
 
 impl ElementKernel for CommitState {
@@ -3252,10 +3486,12 @@ impl ElementKernel for CommitState {
         COMMIT_STATE
     }
     fn fields(&self) -> Vec<FieldSpec> {
-        vec![
-            FieldSpec::element(&self.state, self.ncomp),
-            FieldSpec::element(&self.state_old, self.ncomp),
-        ]
+        ([&self.state, &self.state_old].into_iter())
+            .map(|name| FieldSpec {
+                host_only: self.on_host,
+                ..FieldSpec::element(name, self.ncomp)
+            })
+            .collect()
     }
     fn wgsl(&self) -> String {
         format!(
@@ -3266,6 +3502,9 @@ impl ElementKernel for CommitState {
             old = self.state_old,
             new = self.state,
         )
+    }
+    fn on_device(&self) -> bool {
+        !self.on_host
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
         Some(self)

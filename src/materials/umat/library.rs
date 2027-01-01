@@ -98,12 +98,13 @@ pub(super) struct Call<'a> {
 
 /// A user subroutine UMAT, loaded into the program.
 ///
-/// Calls are made one at a time, because many UMATs keep data in `COMMON` blocks or in
-/// local arrays that the compiler makes static.
+/// Calls are made one at a time, unless [`parallel`](Self::parallel) is set, because many UMATs
+/// keep data in `COMMON` blocks or in local arrays that the compiler makes static.
 pub struct UserLibrary {
     path: PathBuf,
     umat: UmatFn,
     lock: Mutex<()>,
+    parallel: bool,
     refused: AtomicUsize,
     // dropped in this order: a library must be closed before its file is deleted
     _library: libloading::Library,
@@ -299,10 +300,21 @@ impl UserLibrary {
             path: path.to_path_buf(),
             umat,
             lock: Mutex::new(()),
+            parallel: false,
             refused: AtomicUsize::new(0),
             _library: library,
             _folder: folder,
         })
+    }
+    /// Allow calls from several threads at the same time. The subroutine must not have `SAVE`
+    /// variables, or variables in `COMMON` that change. Local arrays are safe if this crate
+    /// has compiled the file.
+    pub fn parallel(mut self) -> Self {
+        self.parallel = true;
+        self
+    }
+    pub fn is_parallel(&self) -> bool {
+        self.parallel
     }
     /// The file given to [`open`](Self::open).
     pub fn path(&self) -> &Path {
@@ -340,7 +352,7 @@ impl UserLibrary {
         let (mut layer, mut kspt, mut kinc) = (1, 1, c.increment as c_int);
         // number, static, NLGEOM, no perturbation
         let mut jstep = [c.step as c_int, 1, c.finite as c_int, 0];
-        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = (!self.parallel).then(|| self.lock.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: the arguments are those of the interface of UMAT, with the lengths it gives
         // for `ntens`, `nstatv` and `nprops`, and live until it returns.
         unsafe {
