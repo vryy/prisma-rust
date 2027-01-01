@@ -1544,17 +1544,18 @@ cargo run --release --example cantilever            # 80x6x6 steel cantilever un
 cargo run --release --example cantilever -- --f64   # f64 device precision
 cargo run --release --example cantilever -- --jacobi  # Jacobi-PCG instead of SA-AMG-PCG
 cargo run --release --example cantilever -- --gpu-solve  # run the PCG iteration on the GPU
+cargo run --release --example cantilever -- --matrix-free --f64  # without the stiffness matrix, in a fraction of the memory; also necking, upsetting, solver_bench
 cargo run --release --example cantilever -- --shape h20  # another element, see below
 cargo run --release --example cantilever -- --total-lagrangian  # finite strain, or --updated-lagrangian; the same here, because it hardly bends
 cargo run --release --example cantilever -- --load tip --updated-lagrangian  # large bending of a soft beam, Newton with adaptive load steps and AMG-PCG on the GPU (or --total-lagrangian, --small-strain; --fbar, or --bbar with small strain; --cpu-solve, --no-line-search, --one-step)
 cargo run --release --example cantilever -- --dynamics --shape h20  # swings under its weight, which acts at once, by Newmark's method (--newmark, --beta, --gamma) or --explicit; --load-history, --t, --dt, any load and strain
 cargo run --release --example cantilever -- --e cantilever.inp  # export the problem as an input file instead of solving it, also upsetting, perforated_sheet, necking, strip_footing, shell
 python3 scripts/plot/cantilever.py                  # runs it with both methods and plots them
-cargo run --release --example necking              # necking of a bar in tension, against CalculiX (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --e, --no-line-search, --f32 or --f64, --cpu)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --e, --no-line-search, --f32 or --f64, --cpu, --matrix-free)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --length for the nonlocal version, --no-coalescence, --no-voids, --amg)
 cargo run --release --example perforated_sheet     # a sheet with a hole tears, GTN in plane stress (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --elongation, --steps, --f0, --fN, --no-coalescence, --no-voids, --amg, --e, --f32 or --f64, --cpu)
-cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --e, --no-line-search, --f32 or --f64, --cpu)
+cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --e, --no-line-search, --f32 or --f64, --cpu, --matrix-free)
 cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --e, --out, --f32 or --f64, --cpu)
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
 cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (--cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32 or --f64, --cpu)
@@ -1587,7 +1588,7 @@ cargo run --release --example beam_crack           # cohesive crack in a notched
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32 or --f64, --cpu)
 cargo run --release -- --i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release -- --i examples/decks/dynamics.inp --o dynamics --vtk  # the same with a dynamic step
-cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi, --f32 or --f64)
+cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi, --matrix-free, --f32 or --f64)
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
 
@@ -1905,6 +1906,34 @@ let stats = g.solve(&k, &rhs, &mut du, 1e-8, 1000)?;          // iteration: GPU
 
 `examples/solver_bench.rs` compares, on the same K, CPU Jacobi-PCG, CPU SA-AMG-PCG and GPU Jacobi/SA-AMG-PCG in f32 and f64. For each it reports setup and median solve times, iterations, true residual and the deviation from the CPU AMG solution. The GPU solver was developed and verified on Mesa lavapipe, which runs "GPU" kernels on the CPU, so the timings there say nothing about real hardware. Run the benchmark on your GPU to measure.
 
+### Matrix-free
+
+`gpu::GpuMatrixFree` solves without `K`, which needs by far the most memory. Conjugate gradients only need products with `K`, and these are computed element by element on the GPU. `cantilever`, `necking`, `upsetting` and `solver_bench` do it with `--matrix-free`.
+
+```rust
+let asm = gpu::GpuAssembler::matrix_free(&ctx, &data, &plugins, Precision::F64)?;   // assembles R only
+let pre = gpu::FreePreconditioner::default();                                       // multigrid, or Jacobi
+let mut solver = gpu::GpuMatrixFree::new(&ctx, &asm, &data, &plugins, pre)?;
+let mut linear = |d: &GlobalData, rhs: &[f64], bc: &[(usize, f64)], du: &mut [f64]| {
+    Ok(solver.solve(d, rhs, bc, du, 1e-8, 2000)?.iterations)
+};
+Statics::new(&mut data, &plugins, &bc).gpu(Some(&asm)).matrix_free(&mut linear).solve(&options)?;
+```
+
+| Hex8 48×24×24 (91,875 dofs), f64 | GPU memory | AMG-PCG iterations |
+|---|---|---|
+| with `K`, `GpuPcg::new` | 155 MiB | 52 |
+| with `K`, `GpuPcg::sharing` | 102 MiB | 52 |
+| matrix-free, multigrid | 25 MiB | 52 |
+
+Without what is only there for a moment: the readback of `K`, or 16 MiB for a batch of element matrices.
+
+* **Products.** `Solid` applies the tangent at the integration points (`ElementKernel::product_wgsl`). For incompatible modes and kernels of other elements all entries of the element matrix are computed in every product: right, but several times slower.
+* **Multigrid** is the [smoothed aggregation](#linear-solver) above with about the same iterations. The smoothed prolongator to the finest level is applied as an operator, which takes 7 instead of 5 products with `K` per iteration. The matrix of the next level is built from batches of element matrices. All of this is new for every `K`.
+* **Speed.** Not known on a real GPU. On the CPU a direct product took 1 to 3 times as long as one with an assembled matrix for elastic materials, and about 9 times for von Mises plasticity, because the stress is computed again in every product. Use it if `K` does not fit.
+* **Precision.** f32 has no iterative refinement, so the error of a slender structure can be larger than with `K`. Use f64.
+* **Not covered:** unsymmetric or indefinite `K` (Mohr–Coulomb, GTN, arc-length method), tied dofs, contact, dynamics, pore water, and the CPU.
+
 ## Performance benchmarks
 
 `benches/cpu_vs_gpu.rs` measures how long the main steps of an analysis take on the CPU, with one and with all threads, and on the GPU, in f32 and, where supported, f64. Every backend gets the same problem, and the results are compared, so the suite also checks that CPU and GPU agree.
@@ -2141,6 +2170,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
 | GPU PCG (`tests/gpu_solver_tests.rs`) | f64 device AMG-PCG matches the host iteration count (±1) and solution (1e-8); f32 + refinement and Jacobi reach 1e-10 true residual; Chebyshev-relaxed coarse level and Jacobi smoother; bit-identical repeat solves; matrices split into several buffers give bit-identical `K` and solutions; so do an assembler and a solver that do not fit into the memory together; too little memory is an error |
 | GPU MINRES (`tests/gpu_solver_tests.rs`, `tests/arc_length_tests.rs`) | system with 11 negative eigenvalues, on which PCG breaks down: AMG and Jacobi, f32 and f64, equal LDLᵀ (1e-6); iterations as on the host in f64; bit-identical repeat solves; whole path of the arch with the limit loads of the direct solver (1e-5) |
+| Matrix-free (`tests/matrix_free_tests.rs`) | products equal those with `K` (1e-15 in f64, 3e-7 in f32) for all integrations and stress states of solids, in small and finite strain and plasticity; coarse matrix equals the Galerkin product with `K` (1e-12); same solution as with `K` (1e-9) with at most 1 more iteration; Newton's method with plasticity and B-bar reaches the same states |
 | SA-AMG (`tests/amg_tests.rs`) | rigid-body modes in ker K; `P_tent B_c = B` with orthonormal columns; symmetric SPD V-cycle for all smoothers; same solution as Jacobi-PCG and as the eliminated system; bit-identical on 1 and 3 threads |
 
 ## Memory footprint

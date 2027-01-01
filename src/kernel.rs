@@ -66,6 +66,17 @@ pub trait ElementKernel: Send + Sync {
     }
     /// WGSL source defining `fn element_kernel(e: u32)`.
     fn wgsl(&self) -> String;
+    /// WGSL source defining `fn element_kernel(e: u32)` that adds the product of the
+    /// element matrix with a vector `v`, without the matrix, for
+    /// [`GpuMatrixFree`](crate::gpu::GpuMatrixFree). In addition to the symbols of
+    /// [`wgsl`](Self::wgsl) it has `direction(e, j)`, the entry of `v` for local dof `j`,
+    /// and `add_product(e, i, v)`, which adds to the result; `add_r` and `add_k` do nothing.
+    ///
+    /// Without it, every `add_k` of [`wgsl`](Self::wgsl) is multiplied with `v` instead:
+    /// always right, but several times slower.
+    fn product_wgsl(&self) -> Option<String> {
+        None
+    }
     /// Optional host implementation, used for verification and CPU fallback.
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
         None

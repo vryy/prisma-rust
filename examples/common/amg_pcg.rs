@@ -3,7 +3,8 @@
 
 use prisma::amg::{Amg, AmgOptions};
 use prisma::gpu::{
-    GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision, StiffnessBuffer,
+    FreePreconditioner, GpuAssembler, GpuContext, GpuMatrixFree, GpuPcg, GpuPreconditioner,
+    Precision, StiffnessBuffer,
 };
 use prisma::ilu::{BlockIlu, IluPattern};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
@@ -31,6 +32,8 @@ pub struct Solver<'a> {
     amg_report: String,
     memory: MemoryReport,
     gpu_memory: Option<MemoryReport>,
+    /// On the device, freed before the iteration.
+    setup_bytes: usize,
     totals: Totals,
 }
 
@@ -81,6 +84,7 @@ impl<'a> Solver<'a> {
             amg_report: String::new(),
             memory: MemoryReport::new(""),
             gpu_memory: None,
+            setup_bytes: 0,
             totals: Totals::default(),
         }
     }
@@ -113,6 +117,54 @@ impl<'a> Solver<'a> {
     fn method(&self) -> &'static str {
         if self.gmres { "GMRES" } else { "CG" }
     }
+    /// The preconditioner for `--matrix-free`.
+    #[allow(dead_code)] // not every example needs it
+    pub fn free_preconditioner(&self) -> FreePreconditioner {
+        match self.jacobi {
+            true => FreePreconditioner::Jacobi,
+            false => FreePreconditioner::default(),
+        }
+    }
+    /// The same as [`solve`](Self::solve) without `K`, for the state that is on the device,
+    /// with the values `bc` of prescribed dofs.
+    #[allow(dead_code)]
+    pub fn solve_free(
+        &mut self,
+        operator: &mut GpuMatrixFree,
+        data: &GlobalData,
+        rhs: &[f64],
+        bc: &[(usize, f64)],
+        du: &mut [f64],
+    ) -> Result<usize> {
+        let max_iter = if self.jacobi { 20_000 } else { 2000 };
+        let result = operator.solve(data, rhs, bc, du, self.rtol, max_iter);
+        let (setup, iteration) = operator.seconds();
+        self.totals.solves += 1;
+        self.totals.amg_setup += setup;
+        self.totals.iteration += iteration;
+        self.amg_report = operator.report().to_string();
+        let mut device = operator.memory_report();
+        self.memory = MemoryReport::new("Solver without K (host)");
+        let vectors = "f64: R, rhs, du, and 4 of the solver";
+        let bytes = 7 * rhs.len() * 8;
+        self.memory.add("vectors", MemSpace::Host, bytes, vectors);
+        for i in device.items.iter().filter(|i| i.space == MemSpace::Host) {
+            self.memory.add(&i.name, i.space, i.bytes, &i.detail);
+        }
+        device.items.retain(|i| i.space == MemSpace::Device);
+        self.gpu_memory = Some(device);
+        self.setup_bytes = operator.setup_bytes();
+        let stats = result?;
+        if !(stats.converged || stats.rel_residual < 1e-5) {
+            return Err(Error::Solver(format!(
+                "PCG without K stalled at a relative residual of {:.1e}",
+                stats.rel_residual
+            )));
+        }
+        self.totals.cg += stats.iterations;
+        Ok(stats.iterations)
+    }
+
     /// Solves `k du = rhs`; returns the iterations. CG fails if `k` is not positive
     /// definite.
     pub fn solve(
@@ -288,8 +340,12 @@ impl<'a> Solver<'a> {
         let solver_dev = gpu_solver.map_or(0, |m| m.total(MemSpace::Device));
         // not at the same time if the matrix of the assembler had to make room
         let freed = asm.map_or(0, |a| a.freed_bytes());
+        let mut items = gpu_solver.iter().flat_map(|m| &m.items);
+        let setup_vectors = items.find(|i| i.name == "vectors for single products");
+        let setup_vectors = setup_vectors.map_or(0, |i| i.bytes);
         let peak = match freed {
-            0 => persistent + solver_dev + staging,
+            // the setup without K needs the vectors for products, but not yet the rest
+            0 => persistent + (solver_dev + staging).max(self.setup_bytes + setup_vectors),
             _ => (persistent + staging).max(persistent - freed + solver_dev),
         };
         for (name, space, bytes) in [
@@ -307,14 +363,22 @@ impl<'a> Solver<'a> {
             ("GPU assembler buffers", MemSpace::Device, persistent),
             ("GPU solver buffers", MemSpace::Device, solver_dev),
             ("transient staging (peak)", MemSpace::Device, staging),
+            ("transient solver setup", MemSpace::Device, self.setup_bytes),
         ] {
             if bytes > 0 {
-                all.add(name, space, bytes, "");
+                let detail = match name {
+                    "transient solver setup" => "element matrices, freed before the solve",
+                    _ => "",
+                };
+                all.add(name, space, bytes, detail);
             } else if name == "GPU solver buffers" && asm.is_some() {
                 all.add(name, space, 0, "none, the linear solver runs on the CPU");
             }
         }
         print!("{all}");
+        if self.setup_bytes > 0 {
+            println!("  At most {} on the GPU at a time", fmt_bytes(peak));
+        }
         if freed > 0 {
             println!(
                 "  The GPU memory was full: {} of the assembler (scatter map, K) were freed for the\n  \

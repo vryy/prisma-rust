@@ -9,10 +9,12 @@
 mod alloc;
 pub mod codegen;
 pub mod gmres;
+pub mod matrix_free;
 pub mod solver;
 mod split;
 
 pub use gmres::{GmresStats, GpuGmres};
+pub use matrix_free::{FreePreconditioner, GpuMatrixFree};
 pub use solver::{GpuCgStats, GpuMinres, GpuPcg, GpuPreconditioner, GpuSolveStats};
 
 use crate::coloring::ColorPlan;
@@ -22,8 +24,8 @@ use crate::kernel::Stage;
 use crate::memory::{MemSpace, MemoryReport};
 use crate::plugin::PluginManager;
 use crate::sparsity::{CsrMatrix, CsrPattern};
-use alloc::{Matrices, Matrix, MatrixState, MatrixUser, SharedMatrix, explain};
-use codegen::{FieldArenaLayout, IndexArenaLayout, WORKGROUP_SIZE};
+use alloc::{Matrices as MatrixRegistry, Matrix, MatrixState, MatrixUser, SharedMatrix, explain};
+use codegen::{FieldArenaLayout, IndexArenaLayout, Matrices, WORKGROUP_SIZE};
 use split::{Split, SplitBuffer, Uploader, check_buffer_count, max_binding};
 
 /// Device floating-point type used for fields, `K` and `R`.
@@ -71,7 +73,7 @@ pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     /// Of the assemblers, which can be freed if the memory is full.
-    matrices: Matrices,
+    matrices: MatrixRegistry,
     /// Bytes that all buffers together may have.
     memory_limit: u64,
 }
@@ -128,7 +130,7 @@ impl GpuContext {
             adapter,
             device,
             queue,
-            matrices: Matrices::default(),
+            matrices: MatrixRegistry::default(),
             memory_limit: u64::MAX,
         })
     }
@@ -178,12 +180,16 @@ impl GpuContext {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct DispatchInfo {
     first: u32,
     count: u32,
     threads_x: u32,
-    _pad: u32,
+    /// Of products: ignore the entries of fixed dofs; offsets of the vector and the product.
+    only_free: u32,
+    x: u32,
+    y: u32,
+    _pad: [u32; 2],
 }
 
 struct DispatchCmd {
@@ -224,6 +230,8 @@ pub struct GpuAssembler<'c> {
     pattern: CsrPattern,
     fields: FieldArenaLayout,
     num_dofs: usize,
+    /// No `K`, no sparsity pattern and no scatter map.
+    matrix_free: bool,
     field_buf: wgpu::Buffer,
     index_buf: wgpu::Buffer,
     uniform_buf: wgpu::Buffer,
@@ -238,6 +246,8 @@ pub struct GpuAssembler<'c> {
     pipelines: Vec<wgpu::ComputePipeline>,
     init_r: DispatchCmd,
     cmds: Vec<DispatchCmd>,
+    /// Ranges of the color list for each block.
+    colors: Vec<Vec<std::ops::Range<usize>>>,
     /// Number of colors used per block (diagnostics).
     pub colors_per_block: Vec<usize>,
     sizes: DeviceSizes,
@@ -287,6 +297,43 @@ pub(crate) fn check_storage_binding(limits: &wgpu::Limits, what: &str, bytes: us
     Ok(())
 }
 
+/// Pipeline of an element kernel; an error names the line in the generated source.
+fn compile(
+    ctx: &GpuContext,
+    layout: &wgpu::PipelineLayout,
+    name: &str,
+    src: &str,
+) -> Result<wgpu::ComputePipeline> {
+    let dev = &ctx.device;
+    let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(name),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    });
+    let pipeline = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(name),
+        layout: Some(layout),
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    if let Some(err) = pollster::block_on(scope.pop()) {
+        let info = pollster::block_on(module.get_compilation_info());
+        let mut msg = format!("compiling kernel '{name}': {err}");
+        for m in info.messages {
+            let line = m.location.map(|l| l.line_number).unwrap_or(0);
+            let src_line = src
+                .lines()
+                .nth(line.saturating_sub(1) as usize)
+                .unwrap_or("");
+            msg += &format!("\n  line {line}: {}\n    | {}", m.message, src_line.trim());
+        }
+        return Err(Error::Gpu(msg));
+    }
+    Ok(pipeline)
+}
+
 /// Non-empty byte view (zero-sized storage buffers are invalid).
 fn bytes_or_pad<T: bytemuck::Pod>(v: &[T]) -> Vec<u8> {
     let mut b = bytemuck::cast_slice(v).to_vec();
@@ -310,6 +357,27 @@ impl<'c> GpuAssembler<'c> {
         plugins: &PluginManager,
         precision: Precision,
     ) -> Result<Self> {
+        Self::build(ctx, data, plugins, precision, false)
+    }
+
+    /// For [`GpuMatrixFree`]: assembles only `R`, and has no memory for `K`, its pattern
+    /// and the scatter map. [`download_stiffness`](Self::download_stiffness) is an error.
+    pub fn matrix_free(
+        ctx: &'c GpuContext,
+        data: &GlobalData,
+        plugins: &PluginManager,
+        precision: Precision,
+    ) -> Result<Self> {
+        Self::build(ctx, data, plugins, precision, true)
+    }
+
+    fn build(
+        ctx: &'c GpuContext,
+        data: &GlobalData,
+        plugins: &PluginManager,
+        precision: Precision,
+        matrix_free: bool,
+    ) -> Result<Self> {
         if precision == Precision::F64 && !ctx.supports_f64() {
             return Err(Error::Gpu(format!(
                 "{} does not support SHADER_F64",
@@ -319,14 +387,20 @@ impl<'c> GpuAssembler<'c> {
         let dev = &ctx.device;
         let block = |e| data.element_nodes(e).len() * (data.element_nodes(e).len() + 1);
         let entries: usize = (0..data.num_elements()).map(block).sum();
-        if entries > u32::MAX as usize {
+        if !matrix_free && entries > u32::MAX as usize {
             return Err(Error::Gpu(format!(
                 "the scatter map has {entries} entries, above the storage buffer limit of u32 \
                  indices; use a smaller mesh or split it across several assemblers"
             )));
         }
-        let pattern = CsrPattern::from_mesh(data);
-        let (map_ptr, scatter) = pattern.scatter_map(data);
+        let (pattern, (map_ptr, scatter)) = match matrix_free {
+            true => (CsrPattern::default(), Default::default()),
+            false => {
+                let pattern = CsrPattern::from_mesh(data);
+                let map = pattern.scatter_map(data);
+                (pattern, map)
+            }
+        };
         let colors = ColorPlan::build(data);
 
         // ---- u32 index arena ----
@@ -351,7 +425,13 @@ impl<'c> GpuAssembler<'c> {
         let limits = dev.limits();
         let map_split = Split::new(&limits, scatter.len(), 4);
         let k_split = Split::new(&limits, pattern.nnz(), precision.bytes());
-        let prelude = codegen::prelude(data, &fields, &idx, &map_split, &k_split, precision)?;
+        let matrices = match matrix_free {
+            true => Matrices::Ignore,
+            false => Matrices::Assemble,
+        };
+        let prelude = codegen::prelude(
+            data, &fields, &idx, &map_split, &k_split, precision, matrices,
+        )?;
 
         // Mobile GPUs often allow only ~128 MiB per storage binding; fail with a
         // clear error instead of a wgpu validation panic.
@@ -404,7 +484,7 @@ impl<'c> GpuAssembler<'c> {
                 first: first as u32,
                 count: count as u32,
                 threads_x: gx * WORKGROUP_SIZE,
-                _pad: 0,
+                ..Default::default()
             };
             let off = uniforms.len() as u32;
             uniforms.extend_from_slice(bytemuck::bytes_of(&info));
@@ -491,33 +571,7 @@ impl<'c> GpuAssembler<'c> {
 
         let mut pipelines = Vec::with_capacity(shaders.len());
         for (name, src) in &shaders {
-            let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
-            let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
-            });
-            let pipeline = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(name),
-                layout: Some(&layout),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            if let Some(err) = pollster::block_on(scope.pop()) {
-                let info = pollster::block_on(module.get_compilation_info());
-                let mut msg = format!("compiling kernel '{name}': {err}");
-                for m in info.messages {
-                    let line = m.location.map(|l| l.line_number).unwrap_or(0);
-                    let src_line = src
-                        .lines()
-                        .nth(line.saturating_sub(1) as usize)
-                        .unwrap_or("");
-                    msg += &format!("\n  line {line}: {}\n    | {}", m.message, src_line.trim());
-                }
-                return Err(Error::Gpu(msg));
-            }
-            pipelines.push(pipeline);
+            pipelines.push(compile(ctx, &layout, name, src)?);
         }
 
         let sizes = DeviceSizes {
@@ -536,6 +590,7 @@ impl<'c> GpuAssembler<'c> {
             sizes,
             fields,
             num_dofs: data.num_dofs(),
+            matrix_free,
             field_buf,
             index_buf,
             uniform_buf,
@@ -552,11 +607,15 @@ impl<'c> GpuAssembler<'c> {
             pipelines,
             init_r,
             cmds,
+            colors: colors.per_block.clone(),
             colors_per_block: colors.per_block.iter().map(|c| c.len()).collect(),
         };
         let matrix = explain(asm.build_matrix(&scatter), "The assembly", &need)?;
         asm.matrix.lock().unwrap().matrix = Some(matrix);
-        ctx.matrices.register(&asm.matrix);
+        if !matrix_free {
+            // without K there is nothing to free
+            ctx.matrices.register(&asm.matrix);
+        }
         Ok(asm)
     }
 
@@ -631,6 +690,10 @@ impl<'c> GpuAssembler<'c> {
 
     pub fn precision(&self) -> Precision {
         self.precision
+    }
+    /// Whether it is without `K`, see [`matrix_free`](Self::matrix_free).
+    pub fn is_matrix_free(&self) -> bool {
+        self.matrix_free
     }
 
     fn check_layout(&self, data: &GlobalData) -> Result<()> {
@@ -764,12 +827,14 @@ impl<'c> GpuAssembler<'c> {
                 l.total - l.map_ptr
             ),
         );
-        m.add(
-            "scatter map",
-            MemSpace::Device,
-            s.map as usize,
-            "u32: element node pair -> CSR slot",
-        );
+        if !self.matrix_free {
+            m.add(
+                "scatter map",
+                MemSpace::Device,
+                s.map as usize,
+                "u32: element node pair -> CSR slot",
+            );
+        }
         let mut in_fields = 0;
         for f in &self.fields.slots {
             let bytes = f.len * pb;
@@ -793,12 +858,11 @@ impl<'c> GpuAssembler<'c> {
                 "",
             );
         }
-        m.add(
-            "K values",
-            MemSpace::Device,
-            s.k as usize,
-            format!("{real}: nnz = {}", self.pattern.nnz()),
-        );
+        let (what, bytes) = match self.matrix_free {
+            true => ("placeholders for K".to_string(), s.k + s.map),
+            false => (format!("{real}: nnz = {}", self.pattern.nnz()), s.k),
+        };
+        m.add("K values", MemSpace::Device, bytes as usize, what);
         m.add(
             "residual R",
             MemSpace::Device,
@@ -843,6 +907,11 @@ impl<'c> GpuAssembler<'c> {
     /// Afterwards, `K` on the device may be freed if another buffer needs the memory. A
     /// second download then fails until the next [`assemble`](Self::assemble).
     pub fn download_stiffness(&self) -> Result<CsrMatrix> {
+        if self.matrix_free {
+            return Err(Error::Gpu(
+                "there is no K with GpuAssembler::matrix_free".into(),
+            ));
+        }
         self.check_failed()?;
         let mut state = self.matrix.lock().unwrap();
         let (Some(matrix), false) = (&state.matrix, state.lost) else {

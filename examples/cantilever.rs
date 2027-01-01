@@ -93,9 +93,13 @@
 //! the assembly precision, `--f32` (default) or `--f64`, with f64 iterative refinement in f32
 //! mode.
 //!
+//! `--matrix-free` solves on the GPU without `K`: products with `K` are computed element by
+//! element, and the finest level of the multigrid has no matrix. It needs a fraction of the
+//! memory, with as many iterations. Use it with `--f64`, because there is no refinement.
+//!
 //! # Running
 //!
-//! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f32 | --f64] [--jacobi] [--cpu-solve | --gpu-solve] [--no-line-search] [--one-step] [--out <folder>] [--e <file>]`
+//! `cargo run --release --example cantilever -- [--cells <nx> <ny> <nz>] [--load <weight | tip>] [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar] [--shape <name>] [--f32 | --f64] [--jacobi] [--cpu-solve | --gpu-solve | --matrix-free] [--no-line-search] [--one-step] [--out <folder>] [--e <file>]`
 //!
 //! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--load-history <step | ramp>] [--t <s>] [--dt <s>] [--vtk | --vtk-every <n>] [...]`
 //!
@@ -132,7 +136,7 @@ use amg_pcg::Solver;
 use lagrangian::Strain;
 use prisma::dynamics::{Dynamics, DynamicsMethod, DynamicsOptions, LoadHistory, Newmark};
 use prisma::elements::{Integration, Shape, Solid, SolidPlugin};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, GpuContext, GpuMatrixFree, Precision};
 use prisma::materials::{LinearElastic, NeoHookean};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
 use prisma::model::{ElementType, Gravity, Increments, Law, Material, Step, StepProcedure};
@@ -207,6 +211,7 @@ struct Args {
     precision: Precision,
     gpu_solve: bool,
     jacobi: bool,
+    matrix_free: bool,
     line_search: bool,
     one_step: bool,
     dynamics: Option<TimeStepping>,
@@ -312,6 +317,7 @@ impl Args {
             precision: Precision::F32,
             gpu_solve: !strain.is_small(),
             jacobi: false,
+            matrix_free: false,
             line_search: true,
             one_step: false,
             dynamics: None,
@@ -338,6 +344,7 @@ impl Args {
                     a.precision = wanted.unwrap_or_default();
                 }
                 "--jacobi" => a.jacobi = true,
+                "--matrix-free" => a.matrix_free = true,
                 "--cpu-solve" | "--gpu-solve" => {
                     a.gpu_solve = arg == "--gpu-solve";
                     if device.replace(a.gpu_solve) == Some(!a.gpu_solve) {
@@ -378,6 +385,12 @@ impl Args {
                 return Strain::no_mean_dilatation(&a.element.name(), "h8 or q4");
             }
             a.element.mean_dilatation = true;
+        }
+        if a.matrix_free {
+            if dynamics || device == Some(false) {
+                return bad("--matrix-free is not for --dynamics and --cpu-solve".into());
+            }
+            a.gpu_solve = true;
         }
         if dynamics {
             if a.jacobi || device == Some(true) || a.one_step || !a.line_search {
@@ -792,9 +805,24 @@ impl Beam<'_> {
     }
 
     /// Small strain: one linear solve, `K du = -R`.
-    fn solve_linear(&self, data: &mut GlobalData, solver: &mut Solver) -> Result<()> {
+    fn solve_linear(
+        &self,
+        data: &mut GlobalData,
+        solver: &mut Solver,
+        free: Option<&mut GpuMatrixFree>,
+    ) -> Result<()> {
         self.set_load(data, self.full())?;
         self.asm.assemble();
+        if let Some(operator) = free {
+            let rhs: Vec<f64> = self.asm.download_residual()?.iter().map(|r| -r).collect();
+            let mut du = vec![0.0; rhs.len()];
+            let t = Instant::now();
+            let its = solver.solve_free(operator, data, &rhs, &self.bc, &mut du)?;
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            println!("\nsolve   : {its} CG iterations in {ms:.0} ms (incl. setup), without K");
+            data.field_mut(names::DISPLACEMENT)?.data = du;
+            return Ok(());
+        }
         let mut k = self.asm.download_stiffness()?;
         let mut rhs: Vec<f64> = self.asm.download_residual()?.iter().map(|r| -r).collect();
         solver::apply_dirichlet(&mut k, &mut rhs, &self.bc);
@@ -820,6 +848,7 @@ impl Beam<'_> {
         data: &mut GlobalData,
         plugins: &PluginManager,
         solver: &mut Solver,
+        mut free: Option<&mut GpuMatrixFree>,
         options: &StaticsOptions,
         one_step: bool,
     ) -> Result<()> {
@@ -846,15 +875,28 @@ impl Beam<'_> {
             self.set_load(data, next)?;
             // every linear solve: tip before it, CG iterations
             let mut solves = Vec::new();
-            let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
-                let its = solver.solve(k, d, rhs, du)?;
-                solves.push((self.tip_of(d), its));
-                Ok(its)
+            let result = if let Some(operator) = free.as_deref_mut() {
+                let mut linear =
+                    |d: &GlobalData, rhs: &[f64], bc: &[(usize, f64)], du: &mut [f64]| {
+                        let its = solver.solve_free(operator, d, rhs, bc, du)?;
+                        solves.push((self.tip_of(d), its));
+                        Ok(its)
+                    };
+                Statics::new(data, plugins, &self.bc)
+                    .gpu(Some(self.asm))
+                    .matrix_free(&mut linear)
+                    .solve(options)
+            } else {
+                let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
+                    let its = solver.solve(k, d, rhs, du)?;
+                    solves.push((self.tip_of(d), its));
+                    Ok(its)
+                };
+                Statics::new(data, plugins, &self.bc)
+                    .gpu(Some(self.asm))
+                    .linear_solver(&mut linear)
+                    .solve(options)
             };
-            let result = Statics::new(data, plugins, &self.bc)
-                .gpu(Some(self.asm))
-                .linear_solver(&mut linear)
-                .solve(options);
             match result {
                 Ok(stats) => {
                     let newton = &stats.newton;
@@ -1415,12 +1457,18 @@ fn main() -> Result<()> {
     );
     host::print(8);
     let t = Instant::now();
-    let asm = GpuAssembler::with_precision(&ctx, &data, &plugins, precision)?;
+    let asm = match args.matrix_free {
+        true => GpuAssembler::matrix_free(&ctx, &data, &plugins, precision)?,
+        false => GpuAssembler::with_precision(&ctx, &data, &plugins, precision)?,
+    };
     println!(
-        "mesh    : {kernel}, {} elems, {} dofs, nnz(K) = {}, {} colors  (setup {:.0} ms)",
+        "mesh    : {kernel}, {} elems, {} dofs, {}, {} colors  (setup {:.0} ms)",
         data.num_elements(),
         data.num_dofs(),
-        asm.pattern().nnz(),
+        match args.matrix_free {
+            true => "no K".to_string(),
+            false => format!("nnz(K) = {}", asm.pattern().nnz()),
+        },
         asm.colors_per_block[0],
         t.elapsed().as_secs_f64() * 1e3
     );
@@ -1451,7 +1499,7 @@ fn main() -> Result<()> {
     );
     if !(args.dynamics).is_some_and(|d| d.method == DynamicsMethod::Explicit) {
         println!(
-            "solver  : {}{}-PCG on the {}",
+            "solver  : {}{}-PCG on the {}{}",
             match (
                 strain.is_small() && args.dynamics.is_none(),
                 args.line_search
@@ -1466,6 +1514,11 @@ fn main() -> Result<()> {
                 (true, true) => "GPU",
                 _ if args.dynamics.is_some() => "CPU",
                 _ => "CPU, --gpu-solve for the GPU",
+            },
+            if args.matrix_free {
+                ", matrix-free"
+            } else {
+                ""
             }
         );
     }
@@ -1478,14 +1531,27 @@ fn main() -> Result<()> {
     }
     asm.sync()?;
     println!(
-        "assembly: {:.2} ms per K+R assembly on GPU",
-        t.elapsed().as_secs_f64() * 1e3 / REPS as f64
+        "assembly: {:.2} ms per {} assembly on GPU",
+        t.elapsed().as_secs_f64() * 1e3 / REPS as f64,
+        if args.matrix_free { "R" } else { "K+R" }
     );
+    if args.matrix_free && precision == Precision::F32 {
+        println!(
+            "note    : without K there is no iterative refinement in f32; --f64 is more accurate"
+        );
+    }
 
     let device = args.gpu_solve.then_some((&ctx, precision));
     let mut solver = Solver::new(device, beam.bc.capacity());
     solver.jacobi = args.jacobi;
     solver.shared = Some(asm.stiffness_buffer());
+    let mut free = match args.matrix_free {
+        true => {
+            let pre = solver.free_preconditioner();
+            Some(GpuMatrixFree::new(&ctx, &asm, &data, &plugins, pre)?)
+        }
+        false => None,
+    };
     let tol = match precision {
         Precision::F32 => 1e-4,
         Precision::F64 => 1e-8,
@@ -1495,7 +1561,7 @@ fn main() -> Result<()> {
         beam.solve_dynamics(&mut data, &plugins, element, strain, stepping, tol, &csv)?;
     } else if strain.is_small() {
         solver.rtol = 1e-10; // no Newton iteration corrects what is left
-        beam.solve_linear(&mut data, &mut solver)?;
+        beam.solve_linear(&mut data, &mut solver, free.as_mut())?;
     } else {
         let options = StaticsOptions {
             tol,
@@ -1506,7 +1572,14 @@ fn main() -> Result<()> {
             },
             ..Default::default()
         };
-        beam.solve_nonlinear(&mut data, &plugins, &mut solver, &options, args.one_step)?;
+        beam.solve_nonlinear(
+            &mut data,
+            &plugins,
+            &mut solver,
+            free.as_mut(),
+            &options,
+            args.one_step,
+        )?;
     }
     if args.dynamics.is_none() {
         solver.print_summary();

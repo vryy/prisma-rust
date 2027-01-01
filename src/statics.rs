@@ -34,6 +34,12 @@ use crate::sparsity::CsrMatrix;
 pub type LinearSolver<'a> =
     dyn FnMut(&CsrMatrix, &GlobalData, &[f64], &mut [f64]) -> Result<usize> + 'a;
 
+/// Solves for the tangent at the current state without a matrix: the arguments are the model,
+/// the right-hand side, the prescribed `(dof, value)` and the solution, zero on entry.
+/// Returns the iterations. See [`GpuMatrixFree::solve`](crate::gpu::GpuMatrixFree::solve).
+pub type MatrixFreeSolver<'a> =
+    dyn FnMut(&GlobalData, &[f64], &[(usize, f64)], &mut [f64]) -> Result<usize> + 'a;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LineSearch {
     Never,
@@ -127,6 +133,7 @@ pub struct Statics<'a> {
     ties: &'a [(usize, usize)],
     gpu: Option<&'a GpuAssembler<'a>>,
     linear_solver: Option<&'a mut LinearSolver<'a>>,
+    matrix_free: Option<&'a mut MatrixFreeSolver<'a>>,
 }
 
 /// The dof that decides over each dof. Fails if tied dofs are not equal in `x`.
@@ -167,6 +174,7 @@ impl<'a> Statics<'a> {
             ties: &[],
             gpu: None,
             linear_solver: None,
+            matrix_free: None,
         }
     }
     /// Keep dofs equal to others, given as `(slave, master)`, see [`solver::tie_dofs`]. They
@@ -187,6 +195,13 @@ impl<'a> Statics<'a> {
         self
     }
 
+    /// Solve without `K`, for an assembler on the GPU. Not with [`ties`](Self::ties), pore
+    /// pressure or a nonlocal variable.
+    pub fn matrix_free(mut self, solver: &'a mut MatrixFreeSolver<'a>) -> Self {
+        self.matrix_free = Some(solver);
+        self
+    }
+
     /// Find the equilibrium, starting from `displacement`. After an error
     /// `displacement` is the one before, so the load can be raised in smaller
     /// increments.
@@ -202,11 +217,19 @@ impl<'a> Statics<'a> {
         let extra = self.data.ndof_per_node == dim + 1;
         let nonlocal = extra && crate::elements::implicit_gradient::is_nonlocal(self.data);
         let pressure = extra.then_some((dim, hi - lo));
+        if self.matrix_free.is_some() && (self.gpu.is_none() || extra || !self.ties.is_empty()) {
+            return Err(Error::Solver(
+                "the solution without K needs an assembler on the GPU, and is not for tied dofs, \
+                 pore pressure or a nonlocal variable"
+                    .into(),
+            ));
+        }
         let mut problem = Equilibrium {
             data: self.data,
             plugins: self.plugins,
             gpu: self.gpu,
             linear_solver: self.linear_solver,
+            matrix_free: self.matrix_free,
             fixed: self.prescribed.iter().map(|&(d, _)| (d, 0.0)).collect(),
             ties: self.ties,
             masters,
@@ -246,6 +269,7 @@ struct Equilibrium<'a> {
     plugins: &'a PluginManager,
     gpu: Option<&'a GpuAssembler<'a>>,
     linear_solver: Option<&'a mut LinearSolver<'a>>,
+    matrix_free: Option<&'a mut MatrixFreeSolver<'a>>,
     /// Prescribed dofs with their increment, zero.
     fixed: Vec<(usize, f64)>,
     /// `(slave, master)`, and the dof that decides over each dof.
@@ -318,6 +342,9 @@ impl Equilibrium<'_> {
         dx: &mut [f64],
         prescribed: &[(usize, f64)],
     ) -> Result<usize> {
+        if let Some(solve) = &mut self.matrix_free {
+            return solve(self.data, rhs, prescribed, dx);
+        }
         let mut k = match (self.k.take(), self.gpu) {
             (None, Some(asm)) => asm.download_stiffness()?,
             (k, _) => k.expect("assembled with the residual"),

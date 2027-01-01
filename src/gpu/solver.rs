@@ -28,6 +28,11 @@
 //! Dot products use a fixed reduction tree (1024 entries per workgroup, then one
 //! workgroup over the partials), so results do not depend on scheduling.
 //!
+//! **Without `K`.** For [`GpuMatrixFree`] a product with `K` is one dispatch per color of
+//! the element kernels, between two of this module. Binding 2 then has a bit for each fixed
+//! dof, and the prolongator to the finest level is `P = (I − ω D⁻¹K) P_t`, applied as an
+//! operator.
+//!
 //! **Blocks.** The dofs of a node have the same columns, so matrices are stored with
 //! one column index per block, e.g. 3×3 for `K` in 3-D and 3×6 for the first
 //! prolongator. The values stay in the order of CSR.
@@ -42,8 +47,12 @@
 //! solved on the GPU to ~1e-5), so f64 accuracy is still reached on devices
 //! without `SHADER_F64` (Metal, WebGPU, most mobile GPUs).
 
+use super::matrix_free::GpuMatrixFree;
 use super::split::{Split, SplitBuffer, Uploader, check_buffer_count};
-use super::{GpuContext, MatrixUser, Precision, StiffnessBuffer, alloc::explain};
+use super::{
+    DispatchInfo, GpuContext, MatrixUser, Precision, StiffnessBuffer, alloc::explain, storage_entry,
+};
+use crate::amg::matrix_free::FinestLevel;
 use crate::amg::smoother::chebyshev_coefficients;
 use crate::amg::{Amg, COARSE_RELAX, CoarseSolve, CsrRef, Smoother};
 use crate::error::{Error, Result};
@@ -132,9 +141,13 @@ enum Kernel {
     MrUpdate,
     SpmvRowK,
     SpmvVecK,
+    ProductBegin,
+    ProductEnd,
+    SmoothRestriction,
+    SmoothProlongation,
 }
 
-const KERNELS: [(Kernel, &str); 22] = [
+const KERNELS: [(Kernel, &str); 26] = [
     (Kernel::SpmvRow, "spmv_row"),
     (Kernel::SpmvVec, "spmv_vec"),
     (Kernel::DenseMv, "dense_mv"),
@@ -157,6 +170,10 @@ const KERNELS: [(Kernel, &str); 22] = [
     (Kernel::MrUpdate, "mr_update"),
     (Kernel::SpmvRowK, "spmv_row_k"),
     (Kernel::SpmvVecK, "spmv_vec_k"),
+    (Kernel::ProductBegin, "product_begin"),
+    (Kernel::ProductEnd, "product_end"),
+    (Kernel::SmoothRestriction, "smooth_restriction"),
+    (Kernel::SmoothProlongation, "smooth_prolongation"),
 ];
 
 const SHADER: &str = r#"
@@ -451,14 +468,54 @@ fn spmv_vecSUFFIX(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
 }
 "#;
 
+/// Before and after the element kernels of a product without `K`.
+const PRODUCT: &str = r#"
+// y = 0      (y = v1)
+@compute @workgroup_size(256)
+fn product_begin(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i < p.n) { vv[p.v1 + i] = real(0.0); }
+}
+
+// The rows of fixed dofs are those of the unit matrix. Then as `write_y`.
+@compute @workgroup_size(256)
+fn product_end(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    var y = vv[p.v1 + i];
+    if ((fixed_dofs[i / 32u] >> (i % 32u) & 1u) != 0u) { y = vv[p.v0 + i]; }
+    if (p.mode == 2u) { y = vv[p.v2 + i] - y; }
+    vv[p.v1 + i] = y;
+}
+
+// y = ω D⁻¹ x      (x = v0, y = v1)
+@compute @workgroup_size(256)
+fn smooth_restriction(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i < p.n) { vv[p.v1 + i] = va_real(p.c_off) * va_real(p.dinv + i) * vv[p.v0 + i]; }
+}
+
+// x += t - ω D⁻¹ s      (t = v0, s = K t = v1, x = v2)
+@compute @workgroup_size(256)
+fn smooth_prolongation(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    let s = va_real(p.c_off) * va_real(p.dinv + i) * vv[p.v1 + i];
+    vv[p.v2 + i] = vv[p.v2 + i] + vv[p.v0 + i] - s;
+}
+"#;
+
 /// The complete shader, without the definition of `real`.
-fn shader() -> String {
+fn shader(free: bool) -> String {
     let spmv = |suffix: &str, value: &str| {
         let s = SPMV.replace("RowSUFFIX", &format!("Row{suffix}"));
         let s = s.replace("row_SUFFIX", &format!("block_row{suffix}"));
         s.replace("SUFFIX", suffix).replace("VALUE", value)
     };
-    [SHADER, &spmv("", "va_real"), &spmv("_k", "kv_at")].concat()
+    match free {
+        false => [SHADER, &spmv("", "va_real"), &spmv("_k", "kv_at")].concat(),
+        true => [SHADER, &spmv("", "va_real"), PRODUCT].concat(),
+    }
 }
 
 /// Rows and columns of the largest blocks for which all rows of a block row have the same
@@ -536,9 +593,44 @@ pub struct GpuSolveStats {
     pub converged: bool,
 }
 
+/// The matrix that is solved with.
+enum System<'s> {
+    Matrix(&'s CsrMatrix, Option<&'s StiffnessBuffer>),
+    Free(&'s GpuMatrixFree<'s>),
+}
+
+/// The preconditioner to upload.
+enum Pre<'h> {
+    /// `D⁻¹`
+    Jacobi(Vec<f64>),
+    /// With a finest level that has no matrix, `Amg` has the levels below it.
+    Amg(Option<&'h FinestLevel>, &'h Amg<'h>),
+}
+
+impl<'h> Pre<'h> {
+    fn of(pre: &GpuPreconditioner<'h>, k: &CsrMatrix) -> Self {
+        match pre {
+            GpuPreconditioner::Amg(amg) => Pre::Amg(None, amg),
+            GpuPreconditioner::Jacobi => {
+                let d = CsrRef::from(k).diagonal();
+                let inverse = |&d: &f64| if d != 0.0 { 1.0 / d } else { 1.0 };
+                Pre::Jacobi(d.iter().map(inverse).collect())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Shader {
+    Solver(Kernel),
+    /// Product with the matrices of the elements of one color, see
+    /// [`GpuMatrixFree::dispatches`].
+    Elements(usize),
+}
+
 #[derive(Clone, Copy)]
 struct Cmd {
-    kernel: Kernel,
+    shader: Shader,
     offset: u32,
     groups: (u32, u32),
 }
@@ -552,8 +644,17 @@ struct DevMat {
     br: u32,
     bc: u32,
     vectorised: bool,
-    /// `K`, whose values have their own buffer.
-    fine: bool,
+    source: Source,
+}
+
+/// Where the values of a matrix are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    /// `K`, which has its own buffer
+    K,
+    /// `K`, which does not exist
+    Elements,
+    Hierarchy,
 }
 
 #[derive(Clone, Copy)]
@@ -581,6 +682,8 @@ fn matrix_detail(a: &CsrRef<'_>, br: usize, bc: usize) -> String {
 
 /// Host-side recorder of arenas and dispatches.
 struct Builder {
+    /// Dispatches of a product without `K`: shader, first element of the color list, count.
+    elements: Vec<(usize, u32, u32)>,
     idx: Vec<u32>,
     val: Vec<f32>,
     vec_len: usize,
@@ -598,7 +701,7 @@ impl Builder {
         let val = self.values(a.val, name, matrix_detail(&a, br, bc));
         DevMat {
             val,
-            fine: false,
+            source: Source::Hierarchy,
             ..self.pattern(a, br, bc)
         }
     }
@@ -622,7 +725,7 @@ impl Builder {
             br: br as u32,
             bc: bc as u32,
             vectorised: a.nnz() as f64 >= VEC_SPMV_MIN_NNZ_PER_ROW * a.nrows.max(1) as f64,
-            fine: true,
+            source: Source::K,
         }
     }
 
@@ -685,7 +788,7 @@ impl Builder {
         self.uniforms
             .resize(self.uniforms.len().next_multiple_of(self.align), 0);
         list.push(Cmd {
-            kernel,
+            shader: Shader::Solver(kernel),
             offset,
             groups: (gx, gy),
         });
@@ -710,13 +813,46 @@ impl Builder {
             bc: a.bc,
             ..Default::default()
         };
-        let (kernel, groups) = match (a.vectorised, a.fine) {
+        if a.source == Source::Elements {
+            self.push(list, Kernel::ProductBegin, p, Self::rows(a.n));
+            self.elements(list, x, y);
+            self.push(list, Kernel::ProductEnd, p, Self::rows(a.n));
+            return;
+        }
+        let (kernel, groups) = match (a.vectorised, a.source == Source::K) {
             (true, true) => (Kernel::SpmvVecK, (a.n * LANES).div_ceil(WG)),
             (true, false) => (Kernel::SpmvVec, (a.n * LANES).div_ceil(WG)),
             (false, true) => (Kernel::SpmvRowK, Self::rows(a.n)),
             (false, false) => (Kernel::SpmvRow, Self::rows(a.n)),
         };
         self.push(list, kernel, p, groups);
+    }
+
+    /// `y += K x`, without the columns and with undefined rows of fixed dofs.
+    fn elements(&mut self, list: &mut Vec<Cmd>, x: u32, y: u32) {
+        for i in 0..self.elements.len() {
+            let (shader, first, count) = self.elements[i];
+            let groups = count.div_ceil(super::WORKGROUP_SIZE).max(1);
+            let gx = groups.min(self.max_groups);
+            let info = DispatchInfo {
+                first,
+                count,
+                threads_x: gx * super::WORKGROUP_SIZE,
+                only_free: 1,
+                x,
+                y,
+                ..Default::default()
+            };
+            let offset = self.uniforms.len() as u32;
+            self.uniforms.extend_from_slice(bytemuck::bytes_of(&info));
+            let size = self.uniforms.len().next_multiple_of(self.align);
+            self.uniforms.resize(size, 0);
+            list.push(Cmd {
+                shader: Shader::Elements(shader),
+                offset,
+                groups: (gx, groups.div_ceil(gx)),
+            });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -815,6 +951,8 @@ struct DevAmgLevel {
     r: DevMat,
     pre: DevSmoother,
     post: DevSmoother,
+    /// For a prolongator that is smoothed as it is applied: position of ω, work vector.
+    omega: Option<(u32, u32)>,
 }
 
 /// Everything recorded for the preconditioner.
@@ -845,7 +983,11 @@ pub struct GpuPcg<'c> {
     /// If `K` is in the buffers of an assembler, which then keeps them.
     _k_user: Option<MatrixUser>,
     bind_group: wgpu::BindGroup,
-    pipelines: Vec<wgpu::ComputePipeline>,
+    /// `None` for those that this solver does not use.
+    pipelines: Vec<Option<wgpu::ComputePipeline>>,
+    /// Of a product without `K`.
+    elements: Vec<wgpu::ComputePipeline>,
+    element_group: Option<wgpu::BindGroup>,
     init: Vec<Cmd>,
     iter: Vec<Cmd>,
     x_off: u32,
@@ -869,7 +1011,8 @@ impl<'c> GpuPcg<'c> {
         pre: GpuPreconditioner<'_>,
         precision: Precision,
     ) -> Result<Self> {
-        Self::with_method(ctx, k, pre, precision, Method::Cg, None)
+        let system = System::Matrix(k, None);
+        Self::with_method(ctx, system, Pre::of(&pre, k), precision, Method::Cg)
     }
 
     /// As [`new`](Self::new), but the values of `k` go into the buffer that the
@@ -887,16 +1030,30 @@ impl<'c> GpuPcg<'c> {
         k: &CsrMatrix,
         pre: GpuPreconditioner<'_>,
     ) -> Result<Self> {
-        Self::with_method(ctx, k, pre, buffer.precision, Method::Cg, Some(buffer))
+        let system = System::Matrix(k, Some(buffer));
+        Self::with_method(ctx, system, Pre::of(&pre, k), buffer.precision, Method::Cg)
+    }
+
+    /// Without `K`, preconditioned with multigrid, or Jacobi if `levels` has `D⁻¹` only.
+    pub(super) fn free(
+        ctx: &'c GpuContext,
+        operator: &GpuMatrixFree<'_>,
+        levels: std::result::Result<(&FinestLevel, &Amg<'_>), Vec<f64>>,
+    ) -> Result<Self> {
+        let pre = match levels {
+            Ok((finest, amg)) => Pre::Amg(Some(finest), amg),
+            Err(dinv) => Pre::Jacobi(dinv),
+        };
+        let precision = operator.precision();
+        Self::with_method(ctx, System::Free(operator), pre, precision, Method::Cg)
     }
 
     fn with_method(
         ctx: &'c GpuContext,
-        k: &CsrMatrix,
-        pre: GpuPreconditioner<'_>,
+        system: System<'_>,
+        pre: Pre<'_>,
         precision: Precision,
         method: Method,
-        shared: Option<&StiffnessBuffer>,
     ) -> Result<Self> {
         if precision == Precision::F64 && !ctx.supports_f64() {
             return Err(Error::Gpu(format!(
@@ -907,8 +1064,16 @@ impl<'c> GpuPcg<'c> {
         let t0 = Instant::now();
         let dev = &ctx.device;
         let limits = dev.limits();
-        let n = k.nrows();
+        let free = matches!(system, System::Free(_));
+        let n = match &system {
+            System::Matrix(k, _) => k.nrows(),
+            System::Free(operator) => operator.num_dofs(),
+        };
         let mut bld = Builder {
+            elements: match &system {
+                System::Matrix(..) => Vec::new(),
+                System::Free(operator) => operator.dispatches().to_vec(),
+            },
             idx: Vec::new(),
             val: Vec::new(),
             vec_len: 0,
@@ -918,33 +1083,78 @@ impl<'c> GpuPcg<'c> {
             part_len: 1,
             val_items: Vec::new(),
         };
-        let (br, bc) = block_size(&CsrRef::from(k));
-        let kmat = bld.pattern(CsrRef::from(k), br, bc);
+        let (kmat, k_detail) = match &system {
+            System::Matrix(k, _) => {
+                let k = CsrRef::from(*k);
+                let (br, bc) = block_size(&k);
+                (bld.pattern(k, br, bc), matrix_detail(&k, br, bc))
+            }
+            System::Free(_) => {
+                let k = DevMat {
+                    n: n as u32,
+                    ptr: 0,
+                    idx: 0,
+                    val: 0,
+                    br: 1,
+                    bc: 1,
+                    vectorised: false,
+                    source: Source::Elements,
+                };
+                (k, String::new())
+            }
+        };
         let [x, b, r, z, pv, ap] = std::array::from_fn(|_| bld.vector(n));
         let nu = n as u32;
 
         // ---- preconditioner data ----
         let mut dense_inverse: Option<(u32, Vec<f64>)> = None;
         let (prec, description) = match pre {
-            GpuPreconditioner::Jacobi => {
-                let d: Vec<f64> = CsrRef::from(k)
-                    .diagonal()
-                    .iter()
-                    .map(|&d| if d != 0.0 { 1.0 / d } else { 1.0 })
-                    .collect();
+            Pre::Jacobi(d) => {
                 let dinv = bld.values(&d, "D⁻¹ (Jacobi)", format!("{n} values"));
                 (DevPrecond::Jacobi { dinv }, "Jacobi".to_string())
             }
-            GpuPreconditioner::Amg(amg) => {
+            Pre::Amg(finest, amg) => {
                 let h = amg.hierarchy();
                 let o = h.options;
-                if h.levels.first().map_or(h.coarse.nrows, |l| l.a.nrows) != n {
+                let largest = h.levels.first().map_or(h.coarse.nrows, |l| l.a.nrows);
+                if largest != finest.map_or(n, |f| f.coarse.nrows) {
                     return Err(Error::Gpu(
                         "AMG hierarchy was built for a different matrix size".into(),
                     ));
                 }
                 let mut levels = Vec::new();
+                if let Some(f) = finest {
+                    let p = bld.matrix(f.tentative.view(), "P0, not smoothed");
+                    let rm = bld.matrix(f.restriction.view(), "R0, not smoothed");
+                    let dinv = bld.values(&f.dinv, "D0⁻¹", format!("{n} values"));
+                    let pre = bld.smoother(o.smoother, o.pre_sweeps, f.lmax, 0)?;
+                    let omega = (f.omega != 0.0).then(|| {
+                        let c = bld.values(&[f.omega], "damping of P0", "1 value".into());
+                        (c, bld.vector(n))
+                    });
+                    levels.push(DevAmgLevel {
+                        lv: DevLevel {
+                            n: nu,
+                            a: kmat,
+                            dinv,
+                            x: z,
+                            b: r,
+                            r: bld.vector(n),
+                            d: bld.vector(n),
+                        },
+                        p,
+                        r: rm,
+                        pre,
+                        post: DevSmoother {
+                            sweeps: o.post_sweeps as u32,
+                            ..pre
+                        },
+                        omega,
+                    });
+                }
+                let above = levels.len();
                 for (l, lev) in h.levels.iter().enumerate() {
+                    let l = l + above;
                     let a = if l == 0 {
                         kmat
                     } else {
@@ -983,6 +1193,7 @@ impl<'c> GpuPcg<'c> {
                         r: rm,
                         pre,
                         post,
+                        omega: None,
                     });
                 }
                 let nl = levels.len();
@@ -1001,7 +1212,7 @@ impl<'c> GpuPcg<'c> {
                         br: 1,
                         bc: 1,
                         vectorised: false,
-                        fine: false,
+                        source: Source::Hierarchy,
                     }
                 } else {
                     bld.matrix(h.coarse, &format!("A{nl}"))
@@ -1144,17 +1355,27 @@ impl<'c> GpuPcg<'c> {
         }
         let idx_split = Split::new(&limits, bld.idx.len(), 4);
         let val_split = Split::new(&limits, bld.val.len(), 4);
-        let shared = shared.and_then(|s| s.take(k.values.len()));
-        let k_split = match &shared {
-            Some((k, _)) => k.split,
-            None => Split::new(&limits, k.values.len(), pb),
+        // K, if there is one: its values, how they are split, and the buffers if they are shared
+        let matrix = match &system {
+            System::Free(_) => None,
+            System::Matrix(k, shared) => {
+                let shared = shared.and_then(|s| s.take(k.values.len()));
+                let split = match &shared {
+                    Some((k, _)) => k.split,
+                    None => Split::new(&limits, k.values.len(), pb),
+                };
+                Some((&k.values, split, shared))
+            }
         };
+        let k_split = matrix.as_ref().map(|m| m.1);
+        // without K, the bits of the fixed dofs are in its place
+        let k_parts = k_split.map_or(1, |s| s.parts());
         let further_k = FURTHER_BINDINGS + idx_split.parts() as u32 - 1;
-        let further_val = further_k + k_split.parts() as u32 - 1;
-        let buffers = 3 + idx_split.parts() + k_split.parts() + val_split.parts();
+        let further_val = further_k + k_parts as u32 - 1;
+        let buffers = 3 + idx_split.parts() + k_parts + val_split.parts();
         check_buffer_count(&limits, "the GPU solver", buffers)?;
         let need = [
-            ("K", k_split.bytes()),
+            ("K", k_split.map_or(0, |s| s.bytes())),
             ("matrix values of the preconditioner", val_split.bytes()),
             ("matrix indices", idx_split.bytes()),
             ("vectors", (bld.vec_len * pb) as u64),
@@ -1162,9 +1383,13 @@ impl<'c> GpuPcg<'c> {
         let inverse_bytes = dense_inverse.as_ref().map_or(0, |d| d.1.len() * pb);
         let buffers = || -> Result<_> {
             // the large ones first, to find out early if they do not fit
-            let (k_buf, user) = match shared {
-                Some((k, user)) => (k, Some(user)),
-                None => (SplitBuffer::new(ctx, "K of the solver", k_split)?, None),
+            let (k_buf, user) = match matrix {
+                None => (None, None),
+                Some((values, _, Some((k, user)))) => (Some((k, values)), Some(user)),
+                Some((values, split, None)) => {
+                    let k = SplitBuffer::new(ctx, "K of the solver", split)?;
+                    (Some((k, values)), None)
+                }
             };
             let idx_buf = SplitBuffer::new(ctx, "the matrix indices of the solver", idx_split)?;
             let val_buf = SplitBuffer::new(ctx, "the matrix values of the solver", val_split)?;
@@ -1181,7 +1406,10 @@ impl<'c> GpuPcg<'c> {
                 ctx.write(&vec_buf, *offset as u64 * pb as u64, &bytes)?;
             }
             let mut up = Uploader::new(ctx);
-            k_buf.upload(&mut up, |r| precision.encode(k.values[r].iter().copied()))?;
+            if let Some((k, values)) = &k_buf {
+                k.upload(&mut up, |r| precision.encode(values[r].iter().copied()))?;
+            }
+            let k_buf = k_buf.map(|k| k.0);
             idx_buf.upload(&mut up, |r| bytemuck::cast_slice(&bld.idx[r]).to_vec())?;
             val_buf.upload(&mut up, |r| bytemuck::cast_slice(&bld.val[r]).to_vec())?;
             Ok((
@@ -1207,9 +1435,9 @@ impl<'c> GpuPcg<'c> {
                 },
                 count: None,
             },
-            super::storage_entry(3, false),
-            super::storage_entry(4, false),
-            super::storage_entry(5, false),
+            storage_entry(3, false),
+            storage_entry(4, false),
+            storage_entry(5, false),
         ];
         let mut entries = vec![
             wgpu::BindGroupEntry {
@@ -1234,10 +1462,20 @@ impl<'c> GpuPcg<'c> {
             },
         ];
         idx_split.layout(1, FURTHER_BINDINGS, false, &mut layout_entries);
-        k_split.layout(2, further_k, false, &mut layout_entries);
+        match &k_split {
+            Some(k) => k.layout(2, further_k, false, &mut layout_entries),
+            None => layout_entries.push(storage_entry(2, true)),
+        }
         val_split.layout(6, further_val, false, &mut layout_entries);
         idx_buf.bind(1, FURTHER_BINDINGS, &mut entries);
-        k_buf.bind(2, further_k, &mut entries);
+        match (&k_buf, &system) {
+            (Some(k), _) => k.bind(2, further_k, &mut entries),
+            (None, System::Free(operator)) => entries.push(wgpu::BindGroupEntry {
+                binding: 2,
+                resource: operator.fixed_dofs().as_entire_binding(),
+            }),
+            (None, _) => unreachable!("K has buffers"),
+        }
         val_buf.bind(6, further_val, &mut entries);
         let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("solver"),
@@ -1258,24 +1496,35 @@ impl<'c> GpuPcg<'c> {
             Precision::F64 => "enable wgpu_f64;\nalias real = f64;\n",
         };
         let ia = idx_split.wgsl("ia", "u32", 1, FURTHER_BINDINGS, false);
-        let kv = k_split.wgsl("kv", "real", 2, further_k, false);
+        let kv = match &k_split {
+            Some(k) => k.wgsl("kv", "real", 2, further_k, false),
+            None => "@group(0) @binding(2) var<storage, read> fixed_dofs: array<u32>;\n".into(),
+        };
         let va = val_split.wgsl("va", "f32", 6, further_val, false);
-        let src = format!("{real}{ia}{kv}{va}{}", shader());
+        let src = format!("{real}{ia}{kv}{va}{}", shader(free));
         let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("solver"),
             source: wgpu::ShaderSource::Wgsl(src.as_str().into()),
         });
-        let pipelines: Vec<wgpu::ComputePipeline> = KERNELS
+        let pipelines: Vec<Option<wgpu::ComputePipeline>> = KERNELS
             .iter()
-            .map(|(_, entry)| {
-                dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&layout),
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
+            .map(|&(kernel, entry)| {
+                use Kernel::*;
+                let used = match kernel {
+                    SpmvRowK | SpmvVecK => !free,
+                    ProductBegin | ProductEnd | SmoothRestriction | SmoothProlongation => free,
+                    _ => true,
+                };
+                used.then(|| {
+                    dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(entry),
+                        layout: Some(&layout),
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    })
                 })
             })
             .collect();
@@ -1304,12 +1553,17 @@ impl<'c> GpuPcg<'c> {
             idx_buf.size() as usize,
             "u32: pointers + column indices of the blocks of every matrix",
         );
-        let own = if k_user.is_some() { 0 } else { k_buf.size() };
-        let detail = match &k_user {
-            Some(_) => "in the buffer of the assembler".into(),
-            None => format!("{real}: {}", matrix_detail(&CsrRef::from(k), br, bc)),
+        if let Some(k) = &k_buf {
+            let (own, detail) = match &k_user {
+                Some(_) => (0, "in the buffer of the assembler".into()),
+                None => (k.size(), format!("{real}: {k_detail}")),
+            };
+            report.add("values K", MemSpace::Device, own as usize, detail);
+        }
+        let own = match (&k_buf, &k_user) {
+            (Some(k), None) => k.size(),
+            _ => 0,
         };
-        report.add("values K", MemSpace::Device, own as usize, detail);
         for (name, len, detail) in &bld.val_items {
             report.add(
                 format!("values {name}"),
@@ -1365,10 +1619,19 @@ impl<'c> GpuPcg<'c> {
             + part_buf.size()
             + uni_buf.size()) as usize;
 
+        let (elements, element_group) = match &system {
+            System::Matrix(..) => (Vec::new(), None),
+            System::Free(operator) => (
+                operator.pipelines().to_vec(),
+                Some(operator.bind_group(&uni_buf, &vec_buf)),
+            ),
+        };
         Ok(Self {
             ctx,
             _k_user: k_user,
             method,
+            elements,
+            element_group,
             zeroed,
             precision,
             n,
@@ -1419,7 +1682,18 @@ impl<'c> GpuPcg<'c> {
                     bld.smooth(list, lv, al.pre, true);
                     bld.spmv(list, &lv.a, lv.x, lv.r, lv.b, 2);
                     let next_b = levels.get(l + 1).map_or(coarse.b, |n| n.lv.b);
-                    bld.spmv(list, &al.r, lv.r, next_b, 0, 0);
+                    let residual = match al.omega {
+                        None => lv.r,
+                        // P^T r = P_t^T (r - K ω D^-1 r)
+                        Some((omega, work)) => {
+                            let kernel = Kernel::SmoothRestriction;
+                            let v = [lv.r, lv.d, 0, 0];
+                            bld.vec_op(list, kernel, lv.n, v, lv.dinv, omega, 0);
+                            bld.spmv(list, &lv.a, lv.d, work, lv.r, 2);
+                            work
+                        }
+                    };
+                    bld.spmv(list, &al.r, residual, next_b, 0, 0);
                 }
                 match coarse_solve {
                     DevCoarse::Dense { inv } => {
@@ -1436,7 +1710,17 @@ impl<'c> GpuPcg<'c> {
                 }
                 for (l, al) in levels.iter().enumerate().rev() {
                     let next_x = levels.get(l + 1).map_or(coarse.x, |n| n.lv.x);
-                    bld.spmv(list, &al.p, next_x, al.lv.x, 0, 1);
+                    match al.omega {
+                        None => bld.spmv(list, &al.p, next_x, al.lv.x, 0, 1),
+                        Some((omega, work)) => {
+                            let lv = &al.lv;
+                            bld.spmv(list, &al.p, next_x, lv.d, 0, 0);
+                            bld.spmv(list, &lv.a, lv.d, work, 0, 0);
+                            let kernel = Kernel::SmoothProlongation;
+                            let v = [lv.d, work, lv.x, 0];
+                            bld.vec_op(list, kernel, lv.n, v, lv.dinv, omega, 0);
+                        }
+                    }
                     bld.smooth(list, &al.lv, al.post, false);
                 }
             }
@@ -1481,8 +1765,15 @@ impl<'c> GpuPcg<'c> {
         });
         for _ in 0..repeat {
             for c in cmds {
-                pass.set_pipeline(&self.pipelines[c.kernel as usize]);
-                pass.set_bind_group(0, &self.bind_group, &[c.offset]);
+                let (pipeline, group) = match c.shader {
+                    Shader::Solver(k) => (self.pipelines[k as usize].as_ref(), &self.bind_group),
+                    Shader::Elements(i) => (
+                        self.elements.get(i),
+                        self.element_group.as_ref().expect("a solver without K"),
+                    ),
+                };
+                pass.set_pipeline(pipeline.expect("only shaders that are compiled"));
+                pass.set_bind_group(0, group, &[c.offset]);
                 pass.dispatch_workgroups(c.groups.0, c.groups.1, 1);
             }
         }
@@ -1587,6 +1878,22 @@ impl<'c> GpuPcg<'c> {
         max_iter: usize,
     ) -> Result<GpuSolveStats> {
         let a = CsrRef::from(k);
+        let residual = |x: &[f64], r: &mut [f64]| {
+            a.residual(b, x, r);
+            Ok(())
+        };
+        self.refine(residual, b, x, rtol, max_iter)
+    }
+
+    /// [`solve`](Self::solve) with `residual(x, r)` for `r = b − K x`.
+    pub(super) fn refine(
+        &self,
+        mut residual: impl FnMut(&[f64], &mut [f64]) -> Result<()>,
+        b: &[f64],
+        x: &mut [f64],
+        rtol: f64,
+        max_iter: usize,
+    ) -> Result<GpuSolveStats> {
         let bnorm = crate::amg::sparse::dot(b, b).sqrt().max(f64::MIN_POSITIVE);
         let mut r = vec![0.0; self.n];
         let mut c = vec![0.0; self.n];
@@ -1594,7 +1901,7 @@ impl<'c> GpuPcg<'c> {
         let mut solves = 0;
         let (mut best, mut stalled) = (f64::INFINITY, 0);
         loop {
-            a.residual(b, x, &mut r);
+            residual(x, &mut r)?;
             let rel = crate::amg::sparse::dot(&r, &r).sqrt() / bnorm;
             if rel < 0.5 * best {
                 stalled = 0;
@@ -1648,7 +1955,8 @@ impl<'c> GpuMinres<'c> {
         pre: GpuPreconditioner<'_>,
         precision: Precision,
     ) -> Result<Self> {
-        GpuPcg::with_method(ctx, k, pre, precision, Method::Minres, None).map(Self)
+        let system = System::Matrix(k, None);
+        GpuPcg::with_method(ctx, system, Pre::of(&pre, k), precision, Method::Minres).map(Self)
     }
 
     /// Solve `k x = b` to `‖b − k x‖ ≤ rtol‖b‖`, measured in f64 on the host, with

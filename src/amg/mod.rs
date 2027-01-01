@@ -28,6 +28,7 @@
 
 pub mod aggregate;
 pub mod dense;
+pub mod matrix_free;
 pub mod nullspace;
 pub mod schwarz;
 pub mod smoother;
@@ -188,16 +189,21 @@ impl<'a> Amg<'a> {
     /// which only have their unit diagonal left, are detected and kept out of
     /// coarsening.
     pub fn for_model(k: &'a CsrMatrix, data: &GlobalData, opts: &AmgOptions) -> Result<Self> {
-        let n = data.num_dofs();
+        let ns = Self::near_nullspace(data);
+        let blocks = DofBlocks::uniform(data.num_dofs(), data.ndof_per_node);
+        Self::new(k, &blocks, &ns, opts)
+    }
+
+    /// The near-nullspace that [`for_model`](Self::for_model) chooses.
+    pub fn near_nullspace(data: &GlobalData) -> NearNullspace {
         let ndof = data.ndof_per_node;
-        let ns = if ndof == data.dim && (ndof == 2 || ndof == 3) {
+        if ndof == data.dim && (ndof == 2 || ndof == 3) {
             NearNullspace::rigid_body_modes(&data.coords().data, data.dim)
         } else if ndof == 6 && data.dim == 3 {
             NearNullspace::shell_rigid_body_modes(&data.coords().data)
         } else {
-            NearNullspace::constant(n, ndof)
-        };
-        Self::new(k, &DofBlocks::uniform(n, ndof), &ns, opts)
+            NearNullspace::constant(data.num_dofs(), ndof)
+        }
     }
 
     /// Hierarchy for the SPD matrix `a`. `blocks` groups dofs into mesh nodes;
