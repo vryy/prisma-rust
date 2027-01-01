@@ -1,6 +1,6 @@
 //! Solid elements of any [`Shape`] with any [`Kinematics`]
 //! and [`ConstitutiveLaw`]: T3, T6, T15, Q4, Q8, Q9 (plane strain, plane stress or
-//! axisymmetric), T4, T10, H8, H20, H27, with full integration, reduced
+//! axisymmetric), T4, T10, H8, H20, H27, W6, W15, P5, P13, with full integration, reduced
 //! integration (Q8, Q9, T10, H8, H20, H27; [`Solid::reduced`]), incompatible
 //! modes (Q4, H8; [`Solid::incompatible`]), mean dilatation, which is B-bar and F-bar
 //! (Q4, H8; [`Solid::mean_dilatation`]), or modified for contact and plastic flow
@@ -2235,8 +2235,8 @@ impl Solid {
     }
     /// The same element with reduced integration and the default hourglass
     /// control of its shape; `h20r_...` instead of `h20_...`. See the
-    /// [module docs](self). Fails for T3, T6, T15, Q4 and T4. Replaces incompatible
-    /// modes.
+    /// [module docs](self). Fails for T3, T6, T15, Q4, T4, wedges
+    /// and pyramids. Replaces incompatible modes.
     pub fn reduced(self) -> Result<Self> {
         let c = self.shape.hourglass();
         self.reduced_with(c)

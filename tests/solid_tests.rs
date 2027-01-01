@@ -1,5 +1,5 @@
-//! The `Solid` elements (T3, T6, T15, Q4, Q8, Q9, T4, T10, H8, H20, H27), with full and
-//! reduced integration, incompatible modes and mean dilatation (B-bar and F-bar), at element
+//! The `Solid` elements (T3, T6, T15, Q4, Q8, Q9, T4, T10, H8, H20, H27, W6, W15, P5, P13), with
+//! full and reduced integration, incompatible modes and mean dilatation (B-bar and F-bar), at element
 //! level. Plane stress
 //! and axisymmetry are in `stress_state_tests.rs`.
 //! Comparisons with CalculiX are in `inp_model_tests.rs`.
@@ -117,7 +117,7 @@ fn model(n: usize, distort: f64, element: Solid) -> (GlobalData, PluginManager) 
 fn deform(data: &mut GlobalData, f: &Mat, scale: f64, noise: f64) {
     let dim = data.dim;
     let noise = match data.element_nodes(0).len() {
-        15 => roughness(Shape::T15) * noise,
+        15 if dim == 2 => roughness(Shape::T15) * noise,
         _ => noise,
     };
     let u: Vec<f64> = (data.coords().data.chunks(dim))
@@ -176,7 +176,15 @@ fn names_and_generated_meshes() {
     assert_eq!(small(Kind(Shape::T10, RED)).name(), "t10r_elastic");
     let twice = neo_ul(Kind(Shape::H20, RED)).reduced_with(0.1).unwrap();
     assert_eq!(twice.name(), "h20r_ul_neo_hooke");
-    for s in [Shape::T3, Shape::T6, Shape::T15, Shape::Q4, Shape::T4] {
+    for s in [
+        Shape::T3,
+        Shape::T6,
+        Shape::T15,
+        Shape::Q4,
+        Shape::T4,
+        Shape::W15,
+        Shape::P13,
+    ] {
         assert!(Solid::new(s, LinearElastic).reduced().is_err());
     }
     assert_eq!(small(Kind(Shape::H8, FULL)).name(), "h8_elastic");
@@ -189,6 +197,8 @@ fn names_and_generated_meshes() {
         Shape::Q8,
         Shape::T4,
         Shape::H20,
+        Shape::W6,
+        Shape::P5,
     ] {
         assert!(Solid::new(s, LinearElastic).incompatible().is_err());
         assert!(Solid::new(s, LinearElastic).mean_dilatation().is_err());
@@ -205,7 +215,14 @@ fn names_and_generated_meshes() {
     assert_eq!(nodes(Shape::T4), 3 * 4 * 5);
     assert_eq!(nodes(Shape::T10), 5 * 7 * 9);
     assert_eq!(nodes(Shape::H27), 5 * 7 * 9);
-    assert_eq!(nodes(Shape::H20), 60 + 2 * 20 + 3 * 15 + 4 * 12);
+    let h20 = 60 + 2 * 20 + 3 * 15 + 4 * 12;
+    assert_eq!(nodes(Shape::H20), h20);
+    assert_eq!(nodes(Shape::W6), 60);
+    // a diagonal in every cell of five levels
+    assert_eq!(nodes(Shape::W15), h20 + 6 * 5);
+    // the centres, and the midside nodes towards them
+    assert_eq!(nodes(Shape::P5), 60 + 24);
+    assert_eq!(nodes(Shape::P13), h20 + 24 + 8 * 24);
 }
 
 #[test]
@@ -270,26 +287,16 @@ fn finite_strain_is_invariant_under_rotation() {
 
 /// Moves midside, face and centre nodes to where the corners put them.
 fn straighten(d: &mut GlobalData, s: Shape) {
-    let corners = if s.dim() == 3 && s != Shape::T10 {
-        8
-    } else {
-        4
-    };
+    let linear = s.corners();
+    let corners = linear.num_nodes();
     let nodes = s.node_coords();
     for e in 0..d.num_elements() {
         let conn: Vec<usize> = d.element_nodes(e).iter().map(|&n| n as usize).collect();
         let x = d.field_mut(names::COORDS).unwrap();
         for (n, xi) in nodes.iter().enumerate().skip(corners) {
-            let weight = |a: usize| -> f64 {
-                match s {
-                    Shape::T10 => Shape::T4.eval(*xi).0[a],
-                    _ => (0..s.dim())
-                        .map(|i| 0.5 * (1.0 + nodes[a][i] * xi[i]))
-                        .product(),
-                }
-            };
+            let weight = linear.eval(*xi).0;
             for c in 0..s.dim() {
-                let v = (0..corners).map(|a| weight(a) * x.get(conn[a], c)).sum();
+                let v = (0..corners).map(|a| weight[a] * x.get(conn[a], c)).sum();
                 x.set(conn[n], c, v);
             }
         }
@@ -297,7 +304,7 @@ fn straighten(d: &mut GlobalData, s: Shape) {
 }
 
 /// A linear displacement field on a distorted mesh gives the exact uniform stress and no force on interior nodes.
-/// Edges may be curved, except for T10 and reduced integration in 3-D, whose
+/// Edges may be curved, except for T10, W15, P13 and reduced integration in 3-D, whose
 /// few points do not integrate curved elements exactly.
 #[test]
 fn patch_test() {
@@ -321,7 +328,7 @@ fn patch_test() {
                     *x += 0.02 * roughness(*s) * rnd(i);
                 }
             }
-            if *s == Shape::T10 || (s.1 == RED && s.dim() == 3) {
+            if matches!(*s, Shape::T10 | Shape::W15 | Shape::P13) || (s.1 == RED && s.dim() == 3) {
                 straighten(&mut d, *s);
             }
             deform(&mut d, &STRETCH, scale, 0.0);
@@ -847,8 +854,201 @@ fn shapes_can_be_mixed() {
     close(&asm.download_residual().unwrap(), &r, 1e-5, "R");
 }
 
+/// Three unit cells along x: a hexahedron, two wedges, and five pyramids around a node in the
+/// third cell, whose last face has two tetrahedra instead. Returns the coordinates and the
+/// connectivity of each shape.
+fn mixed_mesh() -> (Vec<f64>, Vec<(Shape, Vec<u32>)>) {
+    let mut x = Vec::new();
+    for i in 0..4 {
+        for (y, z) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            x.extend([i as f64, y, z]);
+        }
+    }
+    x.extend([2.45, 0.55, 0.48]);
+    let n = |i: u32, k: u32| 4 * i + k;
+    let h8 = vec![
+        n(0, 0),
+        n(1, 0),
+        n(1, 1),
+        n(0, 1),
+        n(0, 3),
+        n(1, 3),
+        n(1, 2),
+        n(0, 2),
+    ];
+    let w6 = vec![
+        n(1, 0),
+        n(2, 0),
+        n(2, 1),
+        n(1, 3),
+        n(2, 3),
+        n(2, 2), //
+        n(1, 0),
+        n(2, 1),
+        n(1, 1),
+        n(1, 3),
+        n(2, 2),
+        n(1, 2),
+    ];
+    let c = 16;
+    let p5 = vec![
+        n(2, 0),
+        n(2, 1),
+        n(2, 2),
+        n(2, 3),
+        c, // left
+        n(2, 0),
+        n(3, 0),
+        n(3, 1),
+        n(2, 1),
+        c, // bottom
+        n(2, 3),
+        n(2, 2),
+        n(3, 2),
+        n(3, 3),
+        c, // top
+        n(2, 0),
+        n(2, 3),
+        n(3, 3),
+        n(3, 0),
+        c, // front
+        n(2, 1),
+        n(3, 1),
+        n(3, 2),
+        n(2, 2),
+        c, // back
+    ];
+    let t4 = vec![
+        n(3, 0),
+        n(3, 3),
+        n(3, 2),
+        c, //
+        n(3, 0),
+        n(3, 2),
+        n(3, 1),
+        c,
+    ];
+    let blocks = vec![
+        (Shape::H8, h8),
+        (Shape::W6, w6),
+        (Shape::P5, p5),
+        (Shape::T4, t4),
+    ];
+    (x, blocks)
+}
+
+/// The same with midside nodes: H20, W15, P13 and T10.
+fn mixed_quadratic_mesh() -> (Vec<f64>, Vec<(Shape, Vec<u32>)>) {
+    let (mut x, blocks) = mixed_mesh();
+    let mut ids = std::collections::HashMap::new();
+    let blocks = (blocks.into_iter())
+        .map(|(linear, conn)| {
+            let s = match linear {
+                Shape::H8 => Shape::H20,
+                Shape::W6 => Shape::W15,
+                Shape::P5 => Shape::P13,
+                _ => Shape::T10,
+            };
+            let corners = linear.num_nodes();
+            let mut out = Vec::new();
+            for e in conn.chunks(corners) {
+                out.extend(e);
+                for xi in &s.node_coords()[corners..] {
+                    let w = linear.eval(*xi).0;
+                    let ends: Vec<u32> =
+                        (0..corners).filter(|&a| w[a] > 0.1).map(|a| e[a]).collect();
+                    let (a, b) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
+                    assert_eq!(ends.len(), 2);
+                    out.push(*ids.entry((a, b)).or_insert_with(|| {
+                        for c in 0..3 {
+                            x.push(0.5 * (x[3 * a as usize + c] + x[3 * b as usize + c]));
+                        }
+                        x.len() as u32 / 3 - 1
+                    }));
+                }
+            }
+            (s, out)
+        })
+        .collect();
+    (x, blocks)
+}
+
+/// The patch test on a mesh of hexahedra, wedges, pyramids and tetrahedra, and for the
+/// quadratic ones pure bending, both on a skewed mesh. They pass only if the displacement is
+/// continuous at the faces.
+#[test]
+fn hexahedra_wedges_pyramids_and_tetrahedra_fit_together() {
+    for quadratic in [false, true] {
+        let (mut coords, blocks) = match quadratic {
+            false => mixed_mesh(),
+            true => mixed_quadratic_mesh(),
+        };
+        for x in coords.chunks_mut(3) {
+            x[0] += 0.2 * x[1] - 0.1 * x[2];
+        }
+        let mut d = GlobalData::new(3, 3, coords).unwrap();
+        let mut p = PluginManager::new();
+        for (s, conn) in &blocks {
+            let e = small(full(*s));
+            d.add_block(s.name(), s.num_nodes(), conn, &[e.name()])
+                .unwrap();
+            p.add(SolidPlugin::from(e)).unwrap();
+        }
+        p.setup(&mut d).unwrap();
+        d.field_mut("youngs_modulus").unwrap().fill(E);
+        d.field_mut("poisson_ratio").unwrap().fill(NU);
+        let volume: f64 = (0..d.num_elements())
+            .map(|e| {
+                let s = Shape::ALL
+                    .into_iter()
+                    .find(|s| s.dim() == 3 && s.num_nodes() == d.element_nodes(e).len());
+                let nodes = d.element_nodes(e).iter();
+                let x: Vec<[f64; 3]> = nodes
+                    .map(|&n| d.coords().entity(n as usize).try_into().unwrap())
+                    .collect();
+                let w = s.unwrap().lumped_mass_weights(&x, false).unwrap();
+                w.iter().sum::<f64>()
+            })
+            .sum();
+        assert!((volume - 3.0).abs() < 1e-12, "{volume}");
+
+        let (k, _) = cpu::assemble(&mut d, &p).unwrap();
+        assert_eq!(zero_modes(&k), 6);
+        let exact = |x: &[f64]| -> [f64; 3] {
+            let c = if quadratic { 1e-2 } else { 0.0 };
+            let (x, y, z) = (x[0], x[1], x[2]);
+            [
+                1e-3 * (x + 2.0 * y - z) - c * x * y,
+                1e-3 * (0.5 * x - y) + 0.5 * c * (x * x + NU * (y * y - z * z)),
+                1e-3 * (y + 3.0 * z) + c * NU * y * z,
+            ]
+        };
+        let u: Vec<f64> = d.coords().data.chunks(3).flat_map(exact).collect();
+        // prescribed on the surface, which has all corners but the centre
+        let inside: Vec<usize> = (d.coords().data.chunks(3).enumerate())
+            .filter(|(_, x)| {
+                let x0 = x[0] - 0.2 * x[1] + 0.1 * x[2];
+                let on = |v: f64, end: f64| v.abs() < 1e-9 || (v - end).abs() < 1e-9;
+                !(on(x0, 3.0) || on(x[1], 1.0) || on(x[2], 1.0))
+            })
+            .map(|(n, _)| n)
+            .collect();
+        assert!(inside.contains(&16));
+        let bc: Vec<(usize, f64)> = (0..d.num_dofs())
+            .filter(|i| !inside.contains(&(i / 3)))
+            .map(|i| (i, u[i]))
+            .collect();
+        let (mut k, r) = cpu::assemble(&mut d, &p).unwrap();
+        let mut rhs: Vec<f64> = r.iter().map(|r| -r).collect();
+        solver::apply_dirichlet(&mut k, &mut rhs, &bc);
+        let mut v = vec![0.0; u.len()];
+        solver::pcg(&k, &rhs, &mut v, 1e-14, 1000).unwrap();
+        close(&v, &u, 1e-11, "displacement");
+    }
+}
+
 /// Cantilever under an end load, solved with SA-AMG-PCG: Timoshenko beam
-/// theory, except for T4 and H8, which are too stiff in bending.
+/// theory, except for T4, H8, W6 and P5, which are too stiff in bending.
 #[test]
 fn cantilever_with_amg() {
     let (l, load) = (8.0, 1e-3);
@@ -890,8 +1090,12 @@ fn cantilever_with_amg() {
         solver::apply_dirichlet(&mut k, &mut rhs, &bc);
         let mut u = vec![0.0; d.num_dofs()];
         let stats = solver::amg_pcg(&k, &d, &rhs, &mut u, 1e-10, 200).unwrap();
-        // the matrix of T15 is worse conditioned
-        let limit = if *s == Shape::T15 { 110 } else { 60 };
+        // the matrices of these are worse conditioned
+        let limit = match *s {
+            Shape::T15 => 110,
+            Shape::W15 | Shape::P13 => 90,
+            _ => 60,
+        };
         assert!(stats.iterations < limit, "{s:?} {stats:?}");
         let tip_u = tip.iter().map(|n| u[dim * n + 1]).sum::<f64>() / tip.len() as f64;
         let em = if dim == 2 { E / (1.0 - NU * NU) } else { E };
@@ -905,6 +1109,7 @@ fn cantilever_with_amg() {
         let expected = match *s {
             Shape::T4 => 0.3..0.95,
             Shape::H8 if s.1 == FULL => 0.8..0.95,
+            Shape::W6 | Shape::P5 => 0.3..0.95,
             Shape::H8 if s.1 == BAR => 0.96..0.98,
             Shape::T10 if s.1 == MOD => 1.01..1.04,
             _ => 0.98..1.011,

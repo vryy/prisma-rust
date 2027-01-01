@@ -33,7 +33,7 @@ pub struct Element {
 }
 
 impl Element {
-    const ALL: [(&'static str, Shape, Rule); 21] = [
+    const ALL: [(&'static str, Shape, Rule); 25] = [
         ("t3", Shape::T3, Rule::Full),
         ("t6", Shape::T6, Rule::Full),
         ("t6m", Shape::T6, Rule::Modified),
@@ -55,6 +55,10 @@ impl Element {
         ("t10", Shape::T10, Rule::Full),
         ("t10r", Shape::T10, Rule::Reduced),
         ("t10m", Shape::T10, Rule::Modified),
+        ("w6", Shape::W6, Rule::Full),
+        ("w15", Shape::W15, Rule::Full),
+        ("p5", Shape::P5, Rule::Full),
+        ("p13", Shape::P13, Rule::Full),
     ];
 
     /// The values of `--shape`, `q8r` if it is not given, and
@@ -88,7 +92,7 @@ impl Element {
     /// What to expect from an element that is not suited to plastic flow.
     pub fn note(self) -> Option<&'static str> {
         match (self.shape, self.rule) {
-            (Shape::T3 | Shape::Q4 | Shape::H8 | Shape::T4, Rule::Full)
+            (Shape::T3 | Shape::Q4 | Shape::H8 | Shape::T4 | Shape::W6 | Shape::P5, Rule::Full)
             | (Shape::T10, Rule::Reduced) => {
                 Some("this element is too stiff in plastic flow; the force will be too large")
             }

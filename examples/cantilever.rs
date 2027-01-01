@@ -103,12 +103,13 @@
 //!
 //! `cargo run --release --example cantilever -- --dynamics [--newmark [--beta <b>] [--gamma <g>] | --explicit] [--load-history <step | ramp>] [--t <s>] [--dt <s>] [--vtk | --vtk-every <n>] [...]`
 //!
-//! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, `t10m`, or in plane strain
-//! `t3`, `t6`, `t6m`, `q4`, `q8`, `q9`; `h8r`, `h20r`, `h27r`, `t10r`, `q8r` and `q9r` use reduced
-//! integration. `--cells` are those along the length, width and height; a cell
-//! has six tetrahedra or two triangles, and 2-D ignores `ny`. `t3` and `t4` are too stiff
-//! in bending. `t6m` and `t10m` are the modified elements for contact (`Solid::modified`);
-//! `t10m` is a little too soft in bending. Writes `cantilever.vtk` to `output/cantilever` or the folder of `--out`.
+//! `--shape` is `h8` (default), `h20`, `h27`, `t4`, `t10`, `t10m`, `w6`, `w15` (wedges), `p5`,
+//! `p13` (pyramids), or in plane strain `t3`, `t6`, `t6m`, `q4`, `q8`, `q9`; `h8r`, `h20r`,
+//! `h27r`, `t10r`, `q8r` and `q9r` use reduced integration. `--cells` are those along the
+//! length, width and height; a cell has six tetrahedra or pyramids, or two wedges or triangles,
+//! and 2-D ignores `ny`. `t3`, `t4`, `w6` and `p5` are too stiff in bending. `t6m` and `t10m` are
+//! the modified elements for contact (`Solid::modified`); `t10m` is a little too soft in
+//! bending. Writes `cantilever.vtk` to `output/cantilever` or the folder of `--out`.
 //!
 //! `--e <file>` only exports the model as an Abaqus input file, which `prisma --i <file>` runs.
 //! `--total-lagrangian` gives the same file as `--updated-lagrangian`. In dynamics the weight is
@@ -435,7 +436,8 @@ impl Element {
     /// `h8`, `h20`, `h20r`, ...
     fn parse(name: &str) -> Result<Self> {
         use Shape::*;
-        let full = [H8, H20, H27, T4, T10, T3, T6, Q4, Q8, Q9].map(|s| (s, false));
+        let full =
+            [H8, H20, H27, W6, W15, P5, P13, T4, T10, T3, T6, Q4, Q8, Q9].map(|s| (s, false));
         let reduced = [H8, H20, H27, T10, Q8, Q9].map(|s| (s, true));
         let all = (full.into_iter().chain(reduced)).map(|(shape, reduced)| Self {
             shape,
@@ -731,9 +733,9 @@ fn end_face(data: &GlobalData, element: Element, cells: [usize; 3]) -> Vec<(usiz
         Shape::T6 | Shape::Q8 | Shape::Q9 => (3, 2, [1.0 / 6.0, 4.0 / 6.0, 0.0]),
         Shape::T4 => (3, 3, [1.0 / 3.0, 0.0, 0.0]),
         Shape::T10 => (6, 3, [0.0, 1.0 / 3.0, 0.0]),
-        Shape::H20 => (8, 4, [-1.0 / 12.0, 1.0 / 3.0, 0.0]),
+        Shape::H20 | Shape::W15 | Shape::P13 => (8, 4, [-1.0 / 12.0, 1.0 / 3.0, 0.0]),
         Shape::H27 => (9, 4, [1.0 / 36.0, 1.0 / 9.0, 4.0 / 9.0]),
-        // H8; --shape takes no shape that is not in this list
+        // H8, W6, P5; --shape takes no shape that is not in this list
         _ => (4, 4, [0.25, 0.0, 0.0]),
     };
     let faces = match element.shape {

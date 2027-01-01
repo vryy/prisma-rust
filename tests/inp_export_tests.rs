@@ -200,6 +200,8 @@ fn cantilever_small_strain() {
     cantilever("--cells 12 2 2", &ELASTIC);
     cantilever("--load tip --shape h20r --cells 6 1 2", &ELASTIC);
     cantilever("--shape t10 --cells 6 1 1", &ELASTIC);
+    cantilever("--shape w15 --cells 6 1 1", &ELASTIC);
+    cantilever("--shape p5 --cells 6 2 2", &ELASTIC);
     cantilever("--shape q8 --cells 8 1 2", &ELASTIC);
     cantilever("--load tip --shape t6 --cells 8 1 2", &ELASTIC);
     cantilever("--shape t6m --cells 8 1 2", &ELASTIC);

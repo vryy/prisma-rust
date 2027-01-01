@@ -407,6 +407,8 @@ fn failed_step_leaves_the_state_unchanged() {
 fn unsuitable_models_are_rejected() {
     assert!(CahnHilliardPlugin::new(Shape::T4).is_err());
     assert!(CahnHilliardPlugin::new(Shape::T10).is_err());
+    assert!(CahnHilliardPlugin::new(Shape::W15).is_err());
+    assert!(CahnHilliardPlugin::new(Shape::P5).is_err());
     // one dof per node
     let (coords, conn) = box_mesh(Shape::Q4, [2, 2, 0], [1.0; 3]);
     let mut data = GlobalData::new(2, 1, coords).unwrap();
