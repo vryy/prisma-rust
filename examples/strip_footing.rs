@@ -167,7 +167,7 @@
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
 //! | `--e <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; `--bbar`, `--fbar`: for `prisma` only; hardening soil: for `prisma` only, 2-D shapes | |
 //! | `--out <folder>` | for all results | `output/strip_footing` |
-//! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
+//! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
 //!
 //! `--shape` is `t3`, `t6`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`: a slice of
 //! one cell without strain across it, which is the same problem. Append `r` for reduced
@@ -200,6 +200,8 @@ mod host;
 mod lagrangian;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
+#[path = "common/precision.rs"]
+mod precision;
 #[path = "common/series.rs"]
 mod series;
 
@@ -209,7 +211,7 @@ use prisma::elements::pore_water::{begin_step, idle_dofs, interpolate_pressure, 
 use prisma::elements::{
     Integration, PoreWater, PoreWaterParameters, PoreWaterPlugin, Shape, Solid, SolidPlugin,
 };
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, Precision};
 use prisma::materials::{
     FiniteHardeningSoil, FiniteMohrCoulomb, HardeningSoil, HardeningSoilParameters, MohrCoulomb,
     MohrCoulombParameters,
@@ -453,7 +455,6 @@ fn arguments() -> Result<(bool, usize)> {
         "--unload",
         "--rough",
         "--amg",
-        "--f32",
         "--cpu",
     ];
     let mut cells = None;
@@ -474,12 +475,14 @@ fn arguments() -> Result<(bool, usize)> {
             }
             args.next();
         } else if !flags.contains(&a)
+            && !precision::FLAGS.contains(&a)
             && !Strain::FLAGS.contains(&a)
             && !Strain::MEAN_DILATATION_FLAGS.contains(&a)
         {
             return bad(mesh_args::unknown(a, "--cells <n>"));
         }
     }
+    precision::wanted().map_err(Error::Input)?;
     Ok((hardening, cells.unwrap_or(6)))
 }
 fn flag(name: &str) -> bool {
@@ -860,16 +863,7 @@ fn main() -> Result<()> {
         |r: &[f64]| surcharge - footing.iter().map(|&d| r[d] - initial[d]).sum::<f64>() / area;
 
     // device
-    let ctx = match flag("--cpu") {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("{e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(c) if !c.supports_f64() || flag("--f32") => Precision::F32,
-        _ => Precision::F64,
-    };
+    let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
     let asm = (ctx.as_ref())
         .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
         .transpose()?;

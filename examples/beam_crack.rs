@@ -17,13 +17,13 @@
 //!
 //! Run: `cargo run --release --example beam_crack -- [--size <mm>]
 //! [--crack rotating|fixed|plane] [--shape t4|t3|q4|h8] [--limit <l>] [--distort <d>]
-//! [--width <w>] [--end <u>] [--step <du>] [--shear <b>] [--out <folder>] [--f32] [--cpu]
+//! [--width <w>] [--end <u>] [--step <du>] [--shear <b>] [--out <folder>] [--f32 | --f64] [--cpu]
 //! [--no-line-search] [--verbose]`
 //!
 //! The defaults are `--size 10`, the size of the elements in mm, `--crack rotating`, `--shape t4`, `--limit 0.2`,
 //! `--distort 0.15`, `--width 50`, `--end 0.8`, `--step 0.02` and `--shear 1`. The size has
 //! to divide the notch and the width. Assembly and linear solver run on the GPU, in f64 if
-//! it can (`--f32` turns that off). Without a GPU, or with `--cpu`, the CPU does both.
+//! it can (`--f32`, `--f64` choose). Without a GPU, or with `--cpu`, the CPU does both.
 //!
 //! # Cracks
 //!
@@ -88,8 +88,10 @@ mod crack;
 mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
+#[path = "common/precision.rs"]
+mod precision;
 
-use crack::{Problem, device, largest_opening, print_memory, print_search, print_solver};
+use crack::{Problem, largest_opening, print_memory, print_search, print_solver};
 use prisma::elements::embedded_crack::{alignment, commit, insert, orient, principal};
 use prisma::elements::{EmbeddedCrackPlugin, Shape};
 use prisma::gpu::GpuContext;
@@ -135,7 +137,6 @@ struct Args {
     step: f64,
     shear: f64,
     out: std::path::PathBuf,
-    f32: bool,
     line_search: bool,
     verbose: bool,
     cpu: bool,
@@ -153,7 +154,6 @@ fn parse_args() -> std::result::Result<Args, String> {
         step: 0.02,
         shear: 1.0,
         out: "output/beam_crack".into(),
-        f32: false,
         line_search: true,
         verbose: false,
         cpu: false,
@@ -190,7 +190,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--step" => a.step = number(value()?)?,
             "--shear" => a.shear = number(value()?)?,
             "--out" => a.out = value()?.into(),
-            "--f32" => a.f32 = true,
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--no-line-search" => a.line_search = false,
             "--verbose" => a.verbose = true,
             "--cpu" => a.cpu = true,
@@ -525,7 +525,7 @@ fn main() -> Result<()> {
     }
     fixed.extend(load.iter().map(|&d| (d, 0.0)));
 
-    let (ctx, precision) = device(args.cpu, args.f32);
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64)?;
     let name = ctx.as_ref().map_or("CPU".into(), GpuContext::describe);
     println!("device    : {name}  [{precision:?}]");
     host::print(10);

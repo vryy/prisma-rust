@@ -47,7 +47,7 @@
 //!
 //! Run: `cargo run --release --example overload_stop -- [--refinement <n>]
 //! [--updated-lagrangian | --total-lagrangian | --small-strain] [--friction <mu>]
-//! [--force <N/mm>] [--steps <n>] [--swap] [--out <folder>] [--cpu]`
+//! [--force <N/mm>] [--steps <n>] [--swap] [--out <folder>] [--f32 | --f64] [--cpu]`
 //!
 //! * `--refinement` (default 1), a whole number, multiplies the number of elements in each direction.
 //! * `--force` (default 120) is the largest force, reached in `--steps` (default 12) equal
@@ -58,8 +58,8 @@
 //! * **Strain** is finite by default (`--updated-lagrangian`), with a neo-Hookean material,
 //!   which is linear elasticity here, where the strain stays small.
 //!
-//! Elements are Q4 with incompatible modes. Assembly and linear solver run on the GPU in f64.
-//! Without a GPU that has f64, or with `--cpu`, the CPU does both.
+//! Elements are Q4 with incompatible modes. Assembly and linear solver run on the GPU in f64,
+//! or with `--f32` in f32. Without a GPU that has f64, or with `--cpu`, the CPU does both.
 //!
 //! In `target/overload_stop`:
 //!
@@ -69,7 +69,7 @@
 
 use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
 use prisma::elements::{Shape, SolidPlugin};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::GpuAssembler;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
@@ -84,6 +84,8 @@ mod hertz;
 mod host;
 #[path = "../common/mesh_args.rs"]
 mod mesh_args;
+#[path = "../common/precision.rs"]
+mod precision;
 use hertz::{explain_newton, print_newton};
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
@@ -154,6 +156,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--refinement" => a.refinement = mesh_args::count(&arg, &mut args)?,
             _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
@@ -374,34 +377,18 @@ fn main() -> Result<()> {
         contact = contact.friction(args.friction);
     }
 
-    let ctx = match args.cpu {
-        true => None,
-        false => match GpuContext::new() {
-            Ok(ctx) if ctx.supports_f64() => Some(ctx),
-            Ok(ctx) => {
-                println!("warning   : no f64 on {}; using the CPU", ctx.describe());
-                None
-            }
-            Err(e) => {
-                println!("warning   : {e}; using the CPU");
-                None
-            }
-        },
-    };
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64OrCpu)?;
     let asm = match &ctx {
         Some(ctx) => Some(GpuAssembler::with_precision(
-            ctx,
-            &data,
-            &plugins,
-            Precision::F64,
+            ctx, &data, &plugins, precision,
         )?),
         None => None,
     };
     let mut contact = contact.gpu(ctx.as_ref().zip(asm.as_ref()));
 
     match &ctx {
-        Some(ctx) => println!("device    : {}, f64", ctx.describe()),
-        None => println!("device    : CPU, f64"),
+        Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
+        None => println!("device    : CPU, F64"),
     }
     host::print(10);
     println!(
@@ -426,7 +413,7 @@ fn main() -> Result<()> {
     let dir = &args.out;
     std::fs::create_dir_all(dir).map_err(io_error)?;
     let opts = ContactOptions {
-        tol: 1e-7,
+        tol: precision::tolerance(precision, 1e-7, 1e-4),
         // with friction convergence is linear
         max_iter: 80,
         line_search: LineSearch::WhenNeeded,

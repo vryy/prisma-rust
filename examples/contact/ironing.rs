@@ -35,7 +35,7 @@
 //! [--friction <mu>]
 //! [--press <distance>] [--slide <distance>] [--steps <pressing> <sliding>]
 //! [--speed <speed>] [--shape <element>] [--shape-die <element>] [--shape-slab <element>]
-//! [--out <folder>] [--cpu]`
+//! [--out <folder>] [--f32 | --f64] [--cpu]`
 //!
 //! * `--refinement` (default 1) multiplies the number of elements in each direction.
 //! * `--friction <mu>` turns friction on. Without it, or with 0, there is none.
@@ -59,7 +59,8 @@
 //! would be expensive, and make the die too stiff; use `--shape-slab` to change the slab only.
 //!
 //! The slab is the slave surface, as the softer body. Assembly and linear solver run on the
-//! GPU in f64. Without a GPU that has f64, or with `--cpu`, the CPU does both.
+//! GPU in f64, or with `--f32` in f32. Without a GPU that has f64, or with `--cpu`, the CPU
+//! does both.
 //!
 //! # Two dimensions
 //!
@@ -155,7 +156,7 @@
 
 use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
 use prisma::elements::{Shape, Solid, SolidPlugin};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::GpuAssembler;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
@@ -169,6 +170,8 @@ mod hertz;
 mod host;
 #[path = "../common/mesh_args.rs"]
 mod mesh_args;
+#[path = "../common/precision.rs"]
+mod precision;
 use hertz::{PerBody, explain_newton, print_newton};
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
@@ -354,6 +357,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--speed" => a.speed = number(value()?)?,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--refinement" => a.refinement = number(value()?)?,
             _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
@@ -596,34 +600,18 @@ fn main() -> Result<()> {
         contact = contact.friction(mu);
     }
 
-    let ctx = match args.cpu {
-        true => None,
-        false => match GpuContext::new() {
-            Ok(ctx) if ctx.supports_f64() => Some(ctx),
-            Ok(ctx) => {
-                println!("warning   : no f64 on {}; using the CPU", ctx.describe());
-                None
-            }
-            Err(e) => {
-                println!("warning   : {e}; using the CPU");
-                None
-            }
-        },
-    };
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64OrCpu)?;
     let asm = match &ctx {
         Some(ctx) => Some(GpuAssembler::with_precision(
-            ctx,
-            &data,
-            &plugins,
-            Precision::F64,
+            ctx, &data, &plugins, precision,
         )?),
         None => None,
     };
     let mut contact = contact.gpu(ctx.as_ref().zip(asm.as_ref()));
 
     match &ctx {
-        Some(ctx) => println!("device    : {}, f64", ctx.describe()),
-        None => println!("device    : CPU, f64"),
+        Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
+        None => println!("device    : CPU, F64"),
     }
     host::print(10);
     println!(
@@ -662,7 +650,7 @@ fn main() -> Result<()> {
     let dir = &args.out;
     std::fs::create_dir_all(dir).map_err(io_error)?;
     let opts = ContactOptions {
-        tol: 1e-6,
+        tol: precision::tolerance(precision, 1e-6, 1e-4),
         // With friction convergence is linear, and slow on fine meshes when the last nodes
         // begin to slip.
         max_iter: 200,

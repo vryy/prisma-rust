@@ -23,12 +23,12 @@
 //!
 //! Run: `cargo run --release --example l_panel_crack -- [--size <mm>]
 //! [--shape t3|q4] [--end <u>] [--step <du>] [--shear <b>] [--energy <G_f>]
-//! [--out <folder>] [--f32] [--cpu]
+//! [--out <folder>] [--f32 | --f64] [--cpu]
 //! [--no-line-search] [--verbose]`
 //!
 //! The defaults are `--size 10`, the size of the elements in mm, `--shape t3`, `--end 1`, `--step 0.005` and `--shear 1`. The size has to
 //! divide 10 mm, so that there is a node under the load. Assembly and
-//! linear solver run on the GPU, in f64 if it can (`--f32` turns that off). Without a
+//! linear solver run on the GPU, in f64 if it can (`--f32`, `--f64` choose). Without a
 //! GPU, or with `--cpu`, the CPU does both.
 //!
 //! # Method
@@ -143,8 +143,10 @@ mod crack;
 mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
+#[path = "common/precision.rs"]
+mod precision;
 
-use crack::{Problem, device, largest_opening, print_memory, print_search, print_solver};
+use crack::{Problem, largest_opening, print_memory, print_search, print_solver};
 use prisma::elements::embedded_crack::{commit, faces, insert};
 use prisma::elements::{EmbeddedCrackPlugin, Shape};
 use prisma::gpu::GpuContext;
@@ -180,7 +182,6 @@ struct Args {
     energy: f64,
     out: std::path::PathBuf,
     cpu: bool,
-    f32: bool,
     line_search: bool,
     verbose: bool,
 }
@@ -195,7 +196,6 @@ fn parse_args() -> std::result::Result<Args, String> {
         energy: 0.065,
         out: std::path::PathBuf::new(),
         cpu: false,
-        f32: false,
         line_search: true,
         verbose: false,
     };
@@ -220,7 +220,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--energy" => a.energy = number(value()?)?,
             "--out" => a.out = value()?.into(),
             "--cpu" => a.cpu = true,
-            "--f32" => a.f32 = true,
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--no-line-search" => a.line_search = false,
             "--verbose" => a.verbose = true,
             "--size" => a.h = number(value()?)?,
@@ -645,7 +645,7 @@ fn main() -> Result<()> {
         .collect();
     fixed.push((load, 0.0));
 
-    let (ctx, precision) = device(args.cpu, args.f32);
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64)?;
     let device = ctx.as_ref().map_or("CPU".into(), GpuContext::describe);
     println!("device    : {device}  [{precision:?}]");
     host::print(10);

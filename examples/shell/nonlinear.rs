@@ -2,9 +2,10 @@
 //! which also follows the shell where it snaps through.
 
 use crate::lagrangian::Strain;
+use crate::precision;
 use crate::solve::{Model, Options, max_von_mises};
 use prisma::arc_length::{ArcLengthOptions, PathStep};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::GpuAssembler;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::statics::{self, LoadPath, PathSolver};
 use prisma::*;
@@ -26,18 +27,11 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
     let force = &mut data.field_mut(names::EXTERNAL_FORCE)?.data;
     force.iter_mut().for_each(|f| *f *= target);
 
-    // f32 is too inaccurate for thin shells
-    let ctx = match opts.cpu {
-        true => None,
-        false => GpuContext::new().ok().filter(|c| c.supports_f64()),
-    };
+    // f32 is inaccurate for thin shells, so not by default
+    let (ctx, precision) = precision::device(opts.cpu, precision::Default::F64OrCpu)?;
+    precision::warn_if_thin(precision);
     let asm = match &ctx {
-        Some(c) => Some(GpuAssembler::with_precision(
-            c,
-            &data,
-            &plugins,
-            Precision::F64,
-        )?),
+        Some(c) => Some(GpuAssembler::with_precision(c, &data, &plugins, precision)?),
         None => None,
     };
     println!("problem   : {}", opts.problem.title());
@@ -60,7 +54,7 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
     );
     println!("load      : up to {target} times that of the linear problem");
     println!(
-        "assembly  : {} in f64",
+        "assembly  : {} [{precision:?}]",
         (ctx.as_ref()).map_or("CPU".into(), |c| c.describe())
     );
     crate::host::print(10);
@@ -75,7 +69,7 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
     let options = ArcLengthOptions {
         first_load: opts.first_load,
         // a thin shell is limited by round-off, about 1e-16 (radius / thickness)^2
-        tol: 1e-7,
+        tol: precision::tolerance(precision, 1e-7, 1e-4),
         max_step: 0.1 / opts.first_load,
         ..Default::default()
     };
@@ -107,7 +101,7 @@ corrects displacement and load together.
 
     let timer = Instant::now();
     let mut solver: Box<PathSolver> = match (opts.minres, &ctx) {
-        (true, Some(c)) => Box::new(statics::solve_amg_minres_gpu(c, Precision::F64)),
+        (true, Some(c)) => Box::new(statics::solve_amg_minres_gpu(c, precision)),
         (true, None) => Box::new(statics::solve_amg_minres),
         (false, _) => Box::new(statics::solve_direct),
     };

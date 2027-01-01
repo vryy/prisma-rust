@@ -32,7 +32,7 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example perforated_sheet -- [--cells <n>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--f0 <porosity>] [--fN <porosity>] [--no-coalescence] [--no-voids] [--amg] [--f32] [--cpu] [--out <folder>] [--e <file>]`
+//! `cargo run --release --example perforated_sheet -- [--cells <n>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--shape <name>] [--elongation <mm>] [--steps <n>] [--f0 <porosity>] [--fN <porosity>] [--no-coalescence] [--no-voids] [--amg] [--f32 | --f64] [--cpu] [--out <folder>] [--e <file>]`
 //!
 //! * `--cells`: along an eighth of the hole, twice as many from the hole to the edge. Default 6,
 //!   for linear elements 12.
@@ -63,13 +63,15 @@ mod host;
 mod lagrangian;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
+#[path = "common/precision.rs"]
+mod precision;
 #[path = "common/series.rs"]
 mod series;
 
 use amg_pcg::Solver;
 use lagrangian::Strain;
 use prisma::elements::{Integration, Shape, SolidPlugin, StressState};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, Precision};
 use prisma::materials::{Gtn, GtnParameters, IsotropicHardening};
 use prisma::mesh_gen::{convert, extrude_q4, midpoint, on_circles};
 use prisma::model::{ElementType, Increments, Law, Material, Plasticity, Step, StepProcedure};
@@ -147,7 +149,8 @@ fn cells() -> Result<Option<usize>> {
         "--out",
         "--e",
     ];
-    let mut flags = vec!["--no-coalescence", "--no-voids", "--amg", "--f32", "--cpu"];
+    let mut flags = vec!["--no-coalescence", "--no-voids", "--amg", "--cpu"];
+    flags.extend(precision::FLAGS);
     flags.extend(Strain::FLAGS);
     let mut cells = None;
     let mut args = std::env::args().skip(1);
@@ -160,6 +163,7 @@ fn cells() -> Result<Option<usize>> {
             return Err(Error::Input(mesh_args::unknown(&a, "--cells <n>")));
         }
     }
+    precision::wanted().map_err(Error::Input)?;
     Ok(cells)
 }
 
@@ -428,16 +432,7 @@ fn main() -> Result<()> {
         .collect();
 
     // device and solver
-    let ctx = match flag("--cpu") {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("{e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(c) if !c.supports_f64() || flag("--f32") => Precision::F32,
-        _ => Precision::F64,
-    };
+    let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
     let asm = (ctx.as_ref())
         .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
         .transpose()?;

@@ -31,7 +31,7 @@
 //! The simulation is quasi-static. The speed enters through the yield stress
 //! only, there is no inertia. The heat stays where it is produced (adiabatic).
 //!
-//! Run: `cargo run --release --example upsetting -- [--cells <n>] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32] [--cpu] [--out <folder>] [--e <file>]`
+//! Run: `cargo run --release --example upsetting -- [--cells <n>] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32 | --f64] [--cpu] [--out <folder>] [--e <file>]`
 //!
 //! `--cells` are those along the radius, default 8, in 3-D 3, and twice that for linear elements.
 //! `--rate` is the nominal strain rate, plate speed over height; default 1000.
@@ -66,13 +66,15 @@ mod mesh_args;
 mod newton_log;
 #[path = "common/output.rs"]
 mod output;
+#[path = "common/precision.rs"]
+mod precision;
 
 use amg_pcg::Solver;
 use cylinder::Element;
 use lagrangian::Strain;
 use newton_log::NewtonLog;
 use prisma::elements::SolidPlugin;
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, Precision};
 use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters};
 use prisma::model::{Increments, Law, Material, Plasticity, Step, StepProcedure};
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
@@ -125,7 +127,6 @@ fn cells() -> Result<Option<usize>> {
         "--isothermal",
         "--mises",
         "--no-line-search",
-        "--f32",
         "--cpu",
     ];
     let mut cells = None;
@@ -137,12 +138,14 @@ fn cells() -> Result<Option<usize>> {
         } else if values.contains(&name) {
             args.next();
         } else if !flags.contains(&name)
+            && !precision::FLAGS.contains(&name)
             && !Strain::FLAGS.contains(&name)
             && !Strain::MEAN_DILATATION_FLAGS.contains(&name)
         {
             return Err(Error::Input(mesh_args::unknown(name, "--cells <n>")));
         }
     }
+    precision::wanted().map_err(Error::Input)?;
     Ok(cells)
 }
 fn max(data: &GlobalData, field: &str) -> f64 {
@@ -321,16 +324,7 @@ fn main() -> Result<()> {
     let file = output::folder("upsetting")?.join("upsetting.vtk");
 
     // device
-    let ctx = match flag("--cpu") {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("{e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(c) if !c.supports_f64() || flag("--f32") => Precision::F32,
-        _ => Precision::F64,
-    };
+    let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
     let asm = (ctx.as_ref())
         .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
         .transpose()?;

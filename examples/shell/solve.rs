@@ -3,6 +3,7 @@
 
 use crate::lagrangian::Strain;
 use crate::mesh_args;
+use crate::precision;
 use prisma::amg::{Amg, AmgOptions};
 use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
 use prisma::memory::{MemSpace, MemoryReport, fmt_bytes, process_rss};
@@ -203,7 +204,10 @@ impl Options {
                 },
                 "--cpu" => o.cpu = true,
                 "--out" => _ = args.next(), // read by `output::folder`
-                "--f32" => o.f32 = true,
+                a if precision::FLAGS.contains(&a) => {
+                    let wanted = precision::wanted().map_err(Error::Input)?;
+                    o.f32 = wanted == Some(Precision::F32);
+                }
                 "--jacobi" => o.jacobi = true,
                 "--gpu-solve" => o.gpu_solve = true,
                 "--degree" => match args.next().and_then(|a| a.parse().ok()) {
@@ -263,12 +267,12 @@ impl Options {
             return error("--hardening needs --yield");
         }
         o.plasticity = yield_stress.map(|y| [y, hardening.unwrap_or(0.0)]);
-        if discrete_kirchhoff && (o.nonlinear() || o.f32) {
-            return error("--discrete-kirchhoff supports small-strain f64 assembly only");
+        if discrete_kirchhoff && o.nonlinear() {
+            return error("--discrete-kirchhoff is for small strain without plasticity");
         }
         if o.nonlinear() {
-            if o.f32 || o.jacobi || o.gpu_solve {
-                return error("--f32, --jacobi and --gpu-solve are for the linear problem");
+            if o.jacobi || o.gpu_solve {
+                return error("--jacobi and --gpu-solve are for the linear problem");
             }
             o.load.get_or_insert(o.problem.large_load());
             if o.first_load > 1.0 {

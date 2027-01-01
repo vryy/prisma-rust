@@ -1529,23 +1529,23 @@ cargo run --release --example cantilever -- --load tip --updated-lagrangian  # l
 cargo run --release --example cantilever -- --dynamics --shape h20  # swings under its weight, which acts at once, by Newmark's method (--newmark, --beta, --gamma) or --explicit; --load-history, --t, --dt, any load and strain
 cargo run --release --example cantilever -- --e cantilever.inp  # export the problem as an input file instead of solving it, also upsetting, perforated_sheet, necking, strip_footing, shell
 python3 scripts/plot/cantilever.py                  # runs it with both methods and plots them
-cargo run --release --example necking              # necking of a bar in tension, against CalculiX (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --e, --no-line-search, --f32, --cpu)
+cargo run --release --example necking              # necking of a bar in tension, against CalculiX (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --steps, --elongation, --e, --no-line-search, --f32 or --f64, --cpu)
 cargo run --release --example necking -- --johnson-cook  # the same with Johnson-Cook (--rate, --isothermal); --mises is the default
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --length for the nonlocal version, --no-coalescence, --no-voids, --amg)
-cargo run --release --example perforated_sheet     # a sheet with a hole tears, GTN in plane stress (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --elongation, --steps, --f0, --fN, --no-coalescence, --no-voids, --amg, --e, --f32, --cpu)
-cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --e, --no-line-search, --f32, --cpu)
-cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --e, --out, --f32, --cpu)
+cargo run --release --example perforated_sheet     # a sheet with a hole tears, GTN in plane stress (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --elongation, --steps, --f0, --fN, --no-coalescence, --no-voids, --amg, --e, --f32 or --f64, --cpu)
+cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --e, --no-line-search, --f32 or --f64, --cpu)
+cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --e, --out, --f32 or --f64, --cpu)
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
-cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (--cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32, --cpu)
-cargo run --release --example triaxial            # triaxial test, undrained or --drained, and oedometer test, against the exact solutions, on Modified Cam Clay (--cells, --triaxial, --oedometer, --undrained, --drained, --path, --permeability, --duration, --stage-duration, --bulk-modulus, --m, --lambda, --kappa, --ocr, --void-ratio, --poisson, --cell-pressure, --strain, --steps, --rough, --pressures, --stage-steps, --shape, --out, --f32, --cpu)
+cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (--cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32 or --f64, --cpu)
+cargo run --release --example triaxial            # triaxial test, undrained or --drained, and oedometer test, against the exact solutions, on Modified Cam Clay (--cells, --triaxial, --oedometer, --undrained, --drained, --path, --permeability, --duration, --stage-duration, --bulk-modulus, --m, --lambda, --kappa, --ocr, --void-ratio, --poisson, --cell-pressure, --strain, --steps, --rough, --pressures, --stage-steps, --shape, --out, --f32 or --f64, --cpu)
 cargo run --release --example triaxial -- --casm  # the same on the Clay And Sand Model (as Modified Cam Clay, with --n, --r, --k0 or --rowe, --state-parameter)
 cargo run --release --example triaxial -- --mohr-coulomb  # the same on Mohr-Coulomb (instead of --m, --lambda, --kappa, --ocr: --friction, --dilatancy, --cohesion, --young)
 cargo run --release --example triaxial -- --hardening-soil  # the same on hardening soil (as Mohr-Coulomb, with --ocr, and instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio)
 cargo run --release --example strip_footing -- --hardening-soil  # the same on hardening soil with initial stress (instead of --young: --e50, --eoed, --eur, --power, --pref, --k0, --failure-ratio, --surcharge, --weight, --ocr)
-cargo run --release --example snap_through         # slender frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --rise, --step, --cpu, --minres, --vtk)
-cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; --cells per edge, --shape h27|h20|t10, or q4|t3 for shells, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
-cargo run --release --example snap_back            # Lee's frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --step, --cpu, --minres, --vtk)
-cargo run --release --example cylinder_buckling    # a thin cylinder is pushed down until it buckles, Kirchhoff-Love shell (--imperfection, --bias, --cells around the quarter, --degree, --radius, --length, --thickness, --yield and --hardening, or --elastic, --press for the way of the plate in mm, --no-contact, --step, --max-steps, --total-lagrangian or --updated-lagrangian, --cpu, --minres, --vtk)
+cargo run --release --example snap_through         # slender frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --rise, --step, --f32 or --f64, --cpu, --minres, --vtk)
+cargo run --release --example cylindrical_roof     # the same in 3-D (--thickness 6.35 also snaps back; --cells per edge, --shape h27|h20|t10, or q4|t3 for shells, --total-lagrangian or --updated-lagrangian, --step, --f32 or --f64, --cpu, --minres, --vtk)
+cargo run --release --example snap_back            # Lee's frame, arc-length method (--cells per bar, --shape, --rows, --total-lagrangian or --updated-lagrangian, --step, --f32 or --f64, --cpu, --minres, --vtk)
+cargo run --release --example cylinder_buckling    # a thin cylinder is pushed down until it buckles, Kirchhoff-Love shell (--imperfection, --bias, --cells around the quarter, --degree, --radius, --length, --thickness, --yield and --hardening, or --elastic, --press for the way of the plate in mm, --no-contact, --step, --max-steps, --total-lagrangian or --updated-lagrangian, --f32 or --f64, --cpu, --minres, --vtk)
 cargo run --release --example navier_stokes        # flow around a cylinder, steady, liquid
 cargo run --release --example navier_stokes -- --re 100                  # vortex street; add --mach 0.2 for a gas
 cargo run --release --example navier_stokes -- --re 500 --mach 3         # bow shock
@@ -1553,20 +1553,20 @@ cargo run --release --example navier_stokes -- --re 100 --domain box     # vorte
 cargo run --release --example navier_stokes -- --case tunnel --shape q9  # cylinder between walls, quadratic elements
 cargo run --release --example navier_stokes -- --dim 3 --re 100          # sphere, 3-D; add --mach 2 for a bow shock
 cargo run --release --example navier_stokes -- --case channel --fluid bingham   # also power-law, carreau, sutherland
-cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--cells, --dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f64, --cpu)
-cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, --refinement 2 for a finer mesh, --radius or --press, --shape, or --shape-die and --shape-slab, --swap, --f32, --cpu)
+cargo run --release --example cahn_hilliard        # spinodal decomposition, 128x128 Q4 (--cells, --dim 3 for 32x32x32 H8, --mean 0.4 for droplets, --shape, --f32 or --f64, --cpu)
+cargo run --release --example hertz_contact        # cylinder on a block, mortar contact (--dim 3 for a sphere, --refinement 2 for a finer mesh, --radius or --press, --shape, or --shape-die and --shape-slab, --swap, --f32 or --f64, --cpu)
 cargo run --release --example frictional_contact   # pushed sideways, stick and slip (--press, --slide or --ratio, --steps 2 4, --cycle for fretting, --friction, --dim 3, --shape, or --shape-die and --shape-slab, ...)
-cargo run --release --example self_contact         # a long beam rolls up into a spiral until its turns lie on each other (--friction, --unwind, --turns, --length, --steps, --creep, --line-search, --swap, --log, --total-lagrangian, --refinement 2 for a finer mesh, --cpu)
-cargo run --release --example overload_stop        # an arm bends until it touches the block it belongs to, compared with the theory of beams (--force, --steps, --friction, --swap, --total-lagrangian or --small-strain, --refinement 2 for a finer mesh, --cpu)
-cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --press, --slide, --steps 7 10, --refinement, --shape, or --shape-die and --shape-slab, --cpu)
-cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (--cells 32 for a coarser mesh, --shape t3, --problem cylinder or hemisphere, --cpu, --f32, --jacobi, --gpu-solve)
+cargo run --release --example self_contact         # a long beam rolls up into a spiral until its turns lie on each other (--friction, --unwind, --turns, --length, --steps, --creep, --line-search, --swap, --log, --total-lagrangian, --refinement 2 for a finer mesh, --f32 or --f64, --cpu)
+cargo run --release --example overload_stop        # an arm bends until it touches the block it belongs to, compared with the theory of beams (--force, --steps, --friction, --swap, --total-lagrangian or --small-strain, --refinement 2 for a finer mesh, --f32 or --f64, --cpu)
+cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --press, --slide, --steps 7 10, --refinement, --shape, or --shape-die and --shape-slab, --f32 or --f64, --cpu)
+cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (--cells 32 for a coarser mesh, --shape t3, --problem cylinder or hemisphere, --f32 or --f64, --cpu, --jacobi, --gpu-solve)
 cargo run --release --example shell -- --problem hemisphere --total-lagrangian  # finite strain, 16x16 (--updated-lagrangian, --yield and --hardening for plasticity, --load, --step, --minres)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above, also --total-lagrangian and --yield)
-cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--size, --crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32, --cpu)
-cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32, --cpu)
+cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--size, --crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32 or --f64, --cpu)
+cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32 or --f64, --cpu)
 cargo run --release -- --i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
 cargo run --release -- --i examples/decks/dynamics.inp --o dynamics.vtk  # the same with a dynamic step
-cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi)
+cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi, --f32 or --f64)
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
 
@@ -1601,6 +1601,17 @@ Every example but `cylinder_buckling`, which is on NURBS, takes `--shape`. `t3` 
 | `cahn_hilliard`, `navier_stokes` | 2-D |
 | `beam_crack` (needs `--crack plane`), `l_panel_crack` (default) | plane stress |
 | `shell` (not with `--kirchhoff-love`, which is on NURBS), `cylindrical_roof` | Reissner–Mindlin shell |
+
+**Precision of the examples.** Every example takes `--f32` or `--f64` for the GPU. The CPU always computes in f64.
+
+| Without the option | |
+|---|---|
+| f32 | `cantilever`, `cahn_hilliard`, `navier_stokes` |
+| f64, or f32 if the GPU has no f64 | `necking`, `perforated_sheet`, `upsetting`, `strip_footing`, `consolidation`, `triaxial`, `hertz_contact`, `frictional_contact`, `beam_crack`, `l_panel_crack` |
+| f64, on the CPU if the GPU has no f64 | `shell`, `snap_through`, `snap_back`, `cylindrical_roof`, `cylinder_buckling`, `ironing`, `self_contact`, `overload_stop` |
+| both | `solver_bench` |
+
+With `--f64` on a GPU without f64, the CPU does the work after a warning; `cantilever` and `solver_bench` need the GPU and stop with an error. In f32 Newton's method stops at a looser tolerance, about 1e-4. Thin structures need f64: in f32 `snap_through` fails after the first limit load, and `snap_back` shows limit loads that do not exist.
 
 `t6`, the quadratic triangle, is a value of `--shape` in `cantilever`, `solver_bench`, `strip_footing` (also with `--permeability`), `necking`, `upsetting`, `triaxial`, `consolidation`, `snap_back`, `snap_through`, `perforated_sheet`, `cahn_hilliard` and `navier_stokes`. It is not in the contact, shell and crack examples, whose methods need linear elements.
 

@@ -28,22 +28,6 @@ const OUTPUT: [&str; 5] = [
     "crack_modes",
 ];
 
-/// The GPU, unless it is not wanted or there is none, and the precision: f64 if the
-/// device has it and f32 is not asked for.
-pub fn device(cpu: bool, f32: bool) -> (Option<GpuContext>, Precision) {
-    let ctx = match cpu {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("warning   : {e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(ctx) if f32 || !ctx.supports_f64() => Precision::F32,
-        _ => Precision::F64,
-    };
-    (ctx, precision)
-}
-
 /// Largest opening of the crack in an element so far, 0 if it has not opened.
 pub fn largest_opening(data: &GlobalData, e: usize) -> f64 {
     let k = data.field("crack_max_opening").expect("always there");

@@ -9,18 +9,20 @@ mod lagrangian;
 mod mesh_args;
 #[path = "output.rs"]
 mod output;
+#[path = "precision.rs"]
+mod precision;
 
 use lagrangian::Strain;
 use prisma::arc_length::{ArcLengthOptions, PathStep};
 use prisma::elements::{Shape, Shell, Solid};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::GpuAssembler;
 use prisma::materials::StVenantKirchhoff;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::statics::{self, LoadPath, PathSolver};
 use prisma::*;
 use std::io::Write;
 
-/// `[--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>] [--shape <name>] [--name <value>]... [--cells <n>]`
+/// `[--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>] [--shape <name>] [--name <value>]... [--cells <n>]`
 pub struct Args {
     /// 0 if not given.
     pub cells: usize,
@@ -97,6 +99,10 @@ impl Args {
                     true
                 }
                 _ if Strain::FLAGS.contains(&a.as_str()) => true,
+                _ if precision::FLAGS.contains(&a.as_str()) => match precision::wanted() {
+                    Ok(_) => true,
+                    Err(e) => wrong(&e),
+                },
                 _ if a.starts_with("--") => {
                     let value = args.next().and_then(|v| v.parse().ok());
                     value.is_some_and(|v: f64| v > 0.0 && v.is_finite() && extra(&a, v))
@@ -167,19 +173,16 @@ pub fn follow(
     )
     .map_err(io_error)?;
 
-    // f32 is too inaccurate for thin structures
-    let ctx = match args.cpu {
-        true => None,
-        false => GpuContext::new().ok().filter(|c| c.supports_f64()),
+    // f32 is inaccurate for thin structures, so not by default
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64OrCpu)?;
+    precision::warn_if_thin(precision);
+    let opts = &ArcLengthOptions {
+        tol: precision::tolerance(precision, opts.tol, opts.tol.max(1e-4)),
+        ..*opts
     };
     let device = (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe());
     let asm = match &ctx {
-        Some(ctx) => Some(GpuAssembler::with_precision(
-            ctx,
-            data,
-            plugins,
-            Precision::F64,
-        )?),
+        Some(ctx) => Some(GpuAssembler::with_precision(ctx, data, plugins, precision)?),
         None => None,
     };
     println!(
@@ -189,7 +192,7 @@ pub fn follow(
         data.num_dofs()
     );
     println!("strain    : {}", args.strain.describe());
-    println!("assembly  : {device}");
+    println!("assembly  : {device} [{precision:?}]");
     host::print(10);
     println!(
         "solver    : {}",
@@ -232,7 +235,7 @@ an equilibrium, so Newton's method corrects displacement and load together.
     }];
     let mut steps: Vec<PathStep> = Vec::new();
     let mut solver: Box<PathSolver> = match (args.minres, &ctx) {
-        (true, Some(ctx)) => Box::new(statics::solve_amg_minres_gpu(ctx, Precision::F64)),
+        (true, Some(ctx)) => Box::new(statics::solve_amg_minres_gpu(ctx, precision)),
         (true, None) => Box::new(statics::solve_amg_minres),
         (false, _) => Box::new(statics::solve_direct),
     };

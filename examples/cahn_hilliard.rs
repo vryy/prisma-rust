@@ -9,7 +9,7 @@
 //!
 //! Run: `cargo run --release --example cahn_hilliard -- [--cells <nx> <ny> [<nz>]] [--dim <2|3>]
 //! [--shape <name>] [--mean <c>] [--interface <width>] [--end <t>]
-//! [--dt <first step>] [--f64] [--cpu] [--no-line-search] [--verbose]
+//! [--dt <first step>] [--f32 | --f64] [--cpu] [--no-line-search] [--verbose]
 //! [--out <folder>] [--vtk]`
 //!
 //! | `--dim` | `--shape` | `--cells` | `--interface` | `--end` |
@@ -24,7 +24,7 @@
 //!
 //! `--mean` is the mean concentration
 //! between -1 and 1: 0 (default) gives a labyrinth, 0.4 droplets. Without a GPU
-//! the CPU assembles; `--cpu` forces that.
+//! the CPU assembles; `--cpu` forces that. The GPU uses f32 (`--f32`), or with `--f64` f64.
 //!
 //! # Energy
 //!
@@ -80,10 +80,11 @@
 mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
+#[path = "common/precision.rs"]
+mod precision;
 
 use prisma::cahn_hilliard::CahnHilliard;
 use prisma::elements::{CahnHilliardPlugin, Shape};
-use prisma::gpu::{GpuContext, Precision};
 use prisma::memory::{fmt_bytes, process_rss};
 use prisma::newton::NewtonStats;
 use prisma::{MemSpace, *};
@@ -104,7 +105,6 @@ struct Args {
     end: f64,
     dt: Option<f64>,
     out: std::path::PathBuf,
-    f64: bool,
     cpu: bool,
     line_search: bool,
     verbose: bool,
@@ -120,7 +120,6 @@ fn parse_args() -> std::result::Result<Args, String> {
         end: 0.0,
         dt: None,
         out: "output/cahn_hilliard".into(),
-        f64: false,
         cpu: false,
         line_search: true,
         verbose: false,
@@ -152,7 +151,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--end" => end = Some(number(value()?)?),
             "--dt" => a.dt = Some(number(value()?)?),
             "--out" => a.out = value()?.into(),
-            "--f64" => a.f64 = true,
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--cpu" => a.cpu = true,
             "--no-line-search" => a.line_search = false,
             "--verbose" => a.verbose = true,
@@ -232,16 +231,7 @@ fn main() -> Result<()> {
     data.field_mut("gradient_energy")?
         .fill(0.5 * args.interface * args.interface);
 
-    let ctx = match args.cpu {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("warning   : {e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match args.f64 {
-        true => Precision::F64,
-        false => Precision::F32,
-    };
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F32)?;
     match &ctx {
         Some(ctx) => println!("device    : {}  [{precision:?}]", ctx.describe()),
         None => println!("device    : CPU  [F64]"),
@@ -391,9 +381,7 @@ fn main() -> Result<()> {
     );
     // ---- solver summary (always printed) ----
     let n = ch.last_newton();
-    println!(
-        "\n=== solver summary ==="
-    );
+    println!("\n=== solver summary ===");
     println!(
         "final Newton iteration: {iters} iterations, {li} GMRES total, residual {res:.2e}",
         iters = n.iterations,
@@ -412,9 +400,7 @@ fn main() -> Result<()> {
     let amg_reports = ch.amg_report();
     if amg_reports.iter().any(|r| r.is_some()) {
         let setups = n.linear_iterations;
-        println!(
-            "\nAMG       : {setups} linear solves completed. The last operators:"
-        );
+        println!("\nAMG       : {setups} linear solves completed. The last operators:");
         for (idx, opt) in amg_reports.iter().enumerate() {
             if let Some(report) = opt {
                 print!("  operator {}:\n", idx + 1);
@@ -429,9 +415,7 @@ fn main() -> Result<()> {
     let _ne = ch.data().num_elements();
     let _ndof = ch.data().num_dofs();
     let reports = vec![ch.data().memory_report(), ch.gpu_memory_report()];
-    println!(
-        "\n================ memory footprint ================"
-    );
+    println!("\n================ memory footprint ================");
     for report in &reports {
         println!("{report}");
     }

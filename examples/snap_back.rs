@@ -34,9 +34,13 @@
 //!     nonlinear FE analysis, (1986)
 //!
 //! Run: `cargo run --release --example snap_back -- [--cells <n>]
-//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>]`
 //!
 //! `--cells` is the number of elements per bar, a multiple of 5.
+//!
+//! Assembly is on the GPU in f64 (`--f64`), or on the CPU if the GPU has none or with `--cpu`.
+//! `--f32` is inaccurate for such slender bars: the path is rough and shows limit loads that
+//! do not exist.
 //!
 //! Prints down as y (factor: -1) displacement of the loading point, and right as x (factor: 1)
 //! displacement of the point at x = LEN + LOAD_AT and HEIGHT / 2.0

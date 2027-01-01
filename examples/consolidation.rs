@@ -37,7 +37,7 @@
 //! | `--steps <n>` | time steps, each longer than the last by the same factor | 60 |
 //! | `--shape <name>` | `q8`, `q9`, `t6`, `h20`, `h27`, `t10`; append `r` for reduced integration (not `t6`) | `q8r` |
 //! | `--out <folder>` | for all results | `output/consolidation` |
-//! | `--f32`, `--cpu` | assemble in f32, on the CPU | GPU, f64 if it can |
+//! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
 //!
 //! The first step is `h^2 / (6 cv)` with the cell height `h`: shorter ones make the pressure
 //! overshoot below the surface, because the mesh cannot resolve the thin layer that has drained.
@@ -75,6 +75,8 @@ mod amg_pcg;
 mod host;
 #[path = "common/mesh_args.rs"]
 mod mesh_args;
+#[path = "common/precision.rs"]
+mod precision;
 #[path = "common/series.rs"]
 mod series;
 
@@ -83,7 +85,7 @@ use prisma::elements::pore_water::{begin_step, idle_dofs, interpolate_pressure, 
 use prisma::elements::{
     PoreWater, PoreWaterParameters, PoreWaterPlugin, Shape, Solid, SolidPlugin,
 };
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::{GpuAssembler, Precision};
 use prisma::materials::LinearElastic;
 use prisma::newton::Criterion;
 use prisma::statics::{Statics, StaticsOptions};
@@ -134,10 +136,11 @@ fn cells() -> Result<usize> {
             cells = Some(mesh_args::count(&a, &mut args).map_err(Error::Input)?);
         } else if OPTIONS.contains(&a.as_str()) {
             args.next();
-        } else if a != "--f32" && a != "--cpu" {
+        } else if a != "--cpu" && !precision::FLAGS.contains(&a.as_str()) {
             return Err(Error::Input(mesh_args::unknown(&a, "--cells <n>")));
         }
     }
+    precision::wanted().map_err(Error::Input)?;
     Ok(cells.unwrap_or(20))
 }
 fn element() -> Result<Solid> {
@@ -275,16 +278,7 @@ fn main() -> Result<()> {
     }
 
     // device
-    let ctx = match flag("--cpu") {
-        true => None,
-        false => GpuContext::new()
-            .inspect_err(|e| println!("{e}; using the CPU"))
-            .ok(),
-    };
-    let precision = match &ctx {
-        Some(c) if !c.supports_f64() || flag("--f32") => Precision::F32,
-        _ => Precision::F64,
-    };
+    let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
     let asm = (ctx.as_ref())
         .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
         .transpose()?;

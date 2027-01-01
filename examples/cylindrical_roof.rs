@@ -39,9 +39,13 @@
 //!     shells, (2004)
 //!
 //! Run: `cargo run --release --example cylindrical_roof -- [--cells <n>]
-//! [--shape <name>] [--thickness <mm>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//! [--shape <name>] [--thickness <mm>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>]`
 //!
 //! `--cells` is the number of elements per edge.
+//!
+//! Assembly is on the GPU in f64 (`--f64`), or on the CPU if the GPU has none or with `--cpu`.
+//! `--f32` is enough for the default problem, with the same limit loads to 0.1 %, but less
+//! accurate the thinner the roof.
 //!
 //! Writes `output/cylindrical_roof/path.csv`, with the load and the deflection of the centre,
 //! and `path.vtk`, or with `--vtk` a file for every step. `--out` sets another folder.

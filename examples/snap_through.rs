@@ -37,9 +37,13 @@
 //!     jointed plane framework with finite deflections, (1964)
 //!
 //! Run: `cargo run --release --example snap_through -- [--cells <n>] [--rise <in>]
-//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>]`
 //!
 //! `--cells` is the number of elements per bar.
+//!
+//! Assembly is on the GPU in f64 (`--f64`), or on the CPU if the GPU has none or with `--cpu`.
+//! `--f32` is too inaccurate for such a slender frame: the default problem stops with an error
+//! soon after the first limit load.
 //!
 //! Prints sideways and down as x (factor: 1) and y (factor: -1) displacement of the loading point
 //!
