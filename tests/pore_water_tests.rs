@@ -33,13 +33,15 @@ const OPTIONS: StaticsOptions = StaticsOptions {
     line_search: statics::LineSearch::WhenNeeded,
     criterion: Criterion::Residual,
 };
-const QUADRATIC: [Shape; 6] = [
+const QUADRATIC: [Shape; 8] = [
     Shape::T6,
     Shape::Q8,
     Shape::Q9,
     Shape::T10,
     Shape::H20,
     Shape::H27,
+    Shape::W15,
+    Shape::P13,
 ];
 
 /// Deterministic pseudo-random numbers in [-1, 1].
@@ -164,8 +166,8 @@ impl Soil {
 
 fn variants(law: impl Fn(Shape) -> Solid) -> Vec<Solid> {
     let mut v: Vec<Solid> = QUADRATIC.iter().map(|&s| law(s)).collect();
-    // the first has no reduced integration
-    v.extend((QUADRATIC[1..].iter()).map(|&s| law(s).reduced().unwrap()));
+    // the first, wedges and pyramids have no reduced integration
+    v.extend((QUADRATIC[1..6].iter()).map(|&s| law(s).reduced().unwrap()));
     v.push(law(Shape::T6).axisymmetric().unwrap());
     v.push(law(Shape::Q8).axisymmetric().unwrap());
     v.push(law(Shape::Q9).reduced().unwrap().axisymmetric().unwrap());
@@ -395,6 +397,8 @@ fn consolidation_of_a_column_follows_terzaghi() {
         reduced(Shape::Q8),
         elastic(Shape::T6),
         elastic(Shape::T10),
+        elastic(Shape::W15),
+        elastic(Shape::P13),
         reduced(Shape::H20),
         elastic(Shape::Q9),
     ] {
@@ -749,7 +753,7 @@ fn small_forces_out_of_balance_end_the_iteration() {
 
 #[test]
 fn wrong_use_is_an_error() {
-    for shape in [Shape::Q4, Shape::T4, Shape::H8] {
+    for shape in [Shape::Q4, Shape::T4, Shape::H8, Shape::W6, Shape::P5] {
         let e = PoreWater::new(shape).err().unwrap().to_string();
         assert!(e.contains("quadratic"), "{e}");
     }

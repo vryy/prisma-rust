@@ -26,8 +26,8 @@
 //! * **Every [`Shape`]**, with the same interpolation for all unknowns. Quadratic ones
 //!   need fewer nodes in smooth flow. Linear ones are better for shocks, next to which
 //!   the others overshoot more.
-//!   Tetrahedra have more integration points than in [`Solid`](super::Solid), because
-//!   there is a mass matrix.
+//!   Tetrahedra, wedges and pyramids have more integration points than in
+//!   [`Solid`](super::Solid), because there is a mass matrix.
 //! * **Fluxes and conserved quantities** are interpolated from their nodal values
 //!   (group finite elements). The scheme is then conservative, as shocks require,
 //!   while the equations are not integrated by parts, except for the viscous part.
@@ -300,12 +300,7 @@ fn element_kernel(e: u32) {
         // ---- stabilisation, from the frozen state ----
         let lawf = viscosity_law(e, flow_rate2(flow_strain(gradf)), f.t);
         let heatf = select(f.cp * lawf.x / prandtl, conductivity, conductivity > 0.0);
-        var metric = jit * transpose(jit);
-        if (SIMPLEX) {      // so that all corners are equal
-            let sum = jit[0] + jit[1] + jit[2];
-            metric += mat3x3<real>(sum * sum.x, sum * sum.y, sum * sum.z);
-        }
-        metric = metric * real(METRIC);
+        let metric = flow_metric(jit);
         var trace = metric[0][0] + metric[1][1];
         var gg = dot(metric[0].xy, metric[0].xy) + dot(metric[1].xy, metric[1].xy);
         if (DIM == 3u) {
@@ -682,6 +677,48 @@ fn faces(shape: Shape) -> Vec<Vec<([f64; 3], [f64; 3])>> {
             edge(|a| [0.0, a, 0.0], unit(0, -1.0)),
         ];
     }
+    // both coordinates from -1 to 1
+    let square =
+        || (line.into_iter()).flat_map(move |(a, wa)| line.map(|(b, wb)| ([a, b], wa * wb)));
+    if shape.is_wedge() {
+        let triangle = |t: f64| {
+            (triangle_points().into_iter())
+                .map(|([r, s], w)| ([r, s, t], unit(2, t * w)))
+                .collect()
+        };
+        // the line from `start` to `end`, with the outward normal
+        let side = |start: [f64; 2], end: [f64; 2], normal: [f64; 2]| {
+            square()
+                .map(|([a, t], w)| {
+                    let at = |i: usize| start[i] + 0.5 * (1.0 + a) * (end[i] - start[i]);
+                    let [n0, n1] = normal.map(|n| 0.5 * w * n);
+                    ([at(0), at(1), t], [n0, n1, 0.0])
+                })
+                .collect()
+        };
+        return vec![
+            triangle(-1.0),
+            triangle(1.0),
+            side([0.0, 0.0], [1.0, 0.0], [0.0, -1.0]),
+            side([1.0, 0.0], [0.0, 1.0], [1.0, 1.0]),
+            side([0.0, 1.0], [0.0, 0.0], [-1.0, 0.0]),
+        ];
+    }
+    if shape.is_pyramid() {
+        let base = square().map(|([a, b], w)| ([a, b, 0.0], unit(2, -w)));
+        let mut faces: Vec<Vec<_>> = vec![base.collect()];
+        for (k, sign) in [(0, -1.0), (0, 1.0), (1, -1.0), (1, 1.0)] {
+            // the plane `sign x_k + t = 1`, seen along x_k
+            let place = |([r, s], w): ([f64; 2], f64)| {
+                let (mut x, mut normal) = ([0.0, 0.0, s], [0.0, 0.0, 2.0 * w]);
+                (x[k], x[1 - k]) = (sign * (1.0 - s), 2.0 * r + s - 1.0);
+                normal[k] = sign * 2.0 * w;
+                (x, normal)
+            };
+            faces.push(triangle_points().into_iter().map(place).collect());
+        }
+        return faces;
+    }
     let mut faces = Vec::new();
     for k in 0..shape.dim() {
         for s in [-1.0, 1.0] {
@@ -855,16 +892,14 @@ impl ElementKernel for Flow {
     fn wgsl(&self) -> String {
         format!(
             "const NEN: u32 = {}u;\nconst NQP: u32 = {}u;\n\
-             const QUADRATIC: bool = {};\nconst SIMPLEX: bool = {};\n\
-             const METRIC: f32 = {:?};\n\
+             const QUADRATIC: bool = {};\n\
              const SMOOTH_JUMP: real = {SMOOTH_JUMP:?};\n{POW_WGSL}\n\
-             // ---- viscosity law ----\n{}\n{}",
+             // ---- viscosity law ----\n{}\n{}\n{}",
             self.shape.num_nodes(),
             self.shape.mass_quadrature().len(),
             self.shape.is_quadratic(),
-            self.shape.is_simplex(),
-            metric_factor(self.shape),
             self.law.wgsl(),
+            metric_wgsl(self.shape),
             WGSL.replace("SHAPE", &format!("{}_flow", self.shape.name())),
         )
     }
@@ -1094,20 +1129,51 @@ impl CpuElementKernel for Flow {
     }
 }
 
-/// Factor for natural coordinates that are not from -1 to 1 or have nodes between.
-fn metric_factor(shape: Shape) -> f64 {
-    let simplex = if shape.is_simplex() { 2.0 } else { 1.0 };
+/// Linear functions of the natural coordinates whose gradients make up the [`metric`], each
+/// with a factor for those that do not go from -1 to 1 or have nodes between. Triangles and
+/// tetrahedra have all barycentric coordinates, so that all corners are equal.
+fn metric_functions(shape: Shape) -> Vec<([f64; 3], f64)> {
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let mut f = if shape.is_wedge() {
+        vec![(x, 2.0), (y, 2.0), ([1.0, 1.0, 0.0], 2.0), (z, 1.0)]
+    } else if shape.is_pyramid() {
+        vec![(x, 1.0), (y, 1.0), (z, 4.0)]
+    } else {
+        let mut all = [x, y, z][..shape.dim()].to_vec();
+        if shape.is_simplex() {
+            all.push([0, 1, 2].map(|i| if i < shape.dim() { 1.0 } else { 0.0 }));
+        }
+        let factor = if shape.is_simplex() { 2.0 } else { 1.0 };
+        all.into_iter().map(|c| (c, factor)).collect()
+    };
     // (number of intervals between the nodes of an edge)^2
     let order = match shape {
         Shape::T15 => 16.0,
         s if s.is_quadratic() => 4.0,
         _ => 1.0,
     };
-    simplex * order
+    f.iter_mut().for_each(|f| f.1 *= order);
+    f
 }
 
-/// `sum_k dxi_k/dx_i dxi_k/dx_j` over the natural coordinates, or all barycentric
-/// ones, times the [factor](metric_factor): nodes are about `2 / sqrt(metric)` apart.
+/// WGSL twin of [`metric`], from the gradients of the natural coordinates in the columns.
+fn metric_wgsl(shape: Shape) -> String {
+    let sum: String = (metric_functions(shape).iter())
+        .map(|([x, y, z], factor)| {
+            format!(
+                "    g = jit * vec3<real>({x:?}, {y:?}, {z:?});\n    \
+                 m += mat3x3<real>(g * g.x, g * g.y, g * g.z) * real({factor:?});\n"
+            )
+        })
+        .collect();
+    format!(
+        "fn flow_metric(jit: mat3x3<real>) -> mat3x3<real> {{\n    \
+         var m = mat3x3<real>();\n    var g: vec3<real>;\n{sum}    return m;\n}}"
+    )
+}
+
+/// `sum_k factor_k df_k/dx_i df_k/dx_j` over the [functions](metric_functions) of the natural
+/// coordinates: nodes are about `2 / sqrt(metric)` apart.
 fn metric(shape: Shape, x: &[[f64; 3]], dn: &[[f64; 3]]) -> [[f64; 3]; 3] {
     let dim = shape.dim();
     // the gradients of functions with the natural derivatives e_k
@@ -1120,14 +1186,11 @@ fn metric(shape: Shape, x: &[[f64; 3]], dn: &[[f64; 3]]) -> [[f64; 3]; 3] {
         }
     }
     gradients(dim, &columns, &unit, &mut inverse);
-    let mut rows = inverse[..dim].to_vec();
-    if shape.is_simplex() {
-        rows.push([0, 1, 2].map(|i| inverse.iter().map(|r| r[i]).sum()));
-    }
     let mut m = [[0.0; 3]; 3];
-    for r in rows {
+    for (c, factor) in metric_functions(shape) {
+        let r = [0, 1, 2].map(|i| (0..dim).map(|k| c[k] * inverse[k][i]).sum::<f64>());
         for i in 0..dim {
-            (0..dim).for_each(|l| m[i][l] += metric_factor(shape) * r[i] * r[l]);
+            (0..dim).for_each(|l| m[i][l] += factor * r[i] * r[l]);
         }
     }
     m

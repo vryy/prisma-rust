@@ -172,9 +172,10 @@
 //! | `--out <folder>` | for all results | `output/strip_footing` |
 //! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
 //!
-//! `--shape` is `t3`, `t6`, `t6m`, `t15`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`, `t10m`: a slice of
-//! one cell without strain across it, which is the same problem. Append `r` for reduced
-//! integration (not `t3`, `t6`, `t15`, `q4`, `t4`); `m` is for the modified elements, without `--permeability`. `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
+//! `--shape` is `t3`, `t6`, `t6m`, `t15`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`,
+//! `t10m`, `w6`, `w15`, `p5`, `p13`: a slice of one cell without strain across it, which is the
+//! same problem. Append `r` for reduced integration (not `t3`, `t6`, `t15`, `q4`, `t4`,
+//! wedges and pyramids); `m` is for the modified elements, without `--permeability`. `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
 //! linear elements are too stiff by far, with `--bbar` or `--fbar` less so. Incompatible modes
 //! do not work with these laws.
 //!
@@ -527,6 +528,10 @@ fn element(soil: &Soil, strain: Strain) -> Result<(Solid, Shape)> {
         "h27" => Shape::H27,
         "t4" => Shape::T4,
         "t10" => Shape::T10,
+        "w6" => Shape::W6,
+        "w15" => Shape::W15,
+        "p5" => Shape::P5,
+        "p13" => Shape::P13,
         _ => return Err(Error::Input(format!("--shape: unknown element '{name}'"))),
     };
     let e = soil.solid(shape, strain)?;

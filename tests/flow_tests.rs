@@ -306,6 +306,8 @@ fn converges_with_the_order_of_the_shape() {
         (Shape::Q9, 8, [3.0, 3.0], 1.5e-4),
         (Shape::T10, 4, [3.0, 3.0], 4e-3),
         (Shape::H20, 4, [3.0, 3.0], 3e-3),
+        (Shape::W15, 4, [3.0, 3.0], 3e-3),
+        (Shape::P13, 4, [3.0, 3.0], 3e-3),
     ] {
         let error = [n, 2 * n].map(|n| kovasznay(shape, n));
         let order = [0, 1].map(|i| (error[0][i] / error[1][i]).log2());

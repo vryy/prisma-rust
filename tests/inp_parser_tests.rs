@@ -323,8 +323,8 @@ fn element() {
     assert!(m.warnings.iter().any(|w| w.contains("hourglass")));
 
     for ty in [
-        "C3D8H", "C3D8RH", "C3D6", "C3D10R", "C3D9", "CPE6H", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
-        "CPE9I", "CPS15R", "CPS15M", "C3D15", "SC8R", "S3",
+        "C3D8H", "C3D8RH", "C3D6H", "C3D10R", "C3D9", "CPE6H", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
+        "CPE9I", "CPS15R", "CPS15M", "C3D15H", "SC8R", "S3",
     ] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
     }
@@ -366,6 +366,9 @@ fn other_element_types() {
         ("CPE8", Shape::Q8),
         ("C3D4", Shape::T4),
         ("C3D10", Shape::T10),
+        ("C3D5", Shape::P5),
+        ("C3D6", Shape::W6),
+        ("C3D15", Shape::W15),
         ("C3D20", Shape::H20),
         ("C3D27", Shape::H27),
     ] {

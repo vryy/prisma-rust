@@ -59,7 +59,7 @@
 //!
 //! | | |
 //! |---|---|
-//! | 3-D | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D10M`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` |
+//! | 3-D | `C3D4`, `C3D5`, `C3D6`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D10M`, `C3D15`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` |
 //! | plane strain | `CPE3`, `CPE4`, `CPE4I`, `CPE6`, `CPE6M`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`, `CPE15` |
 //! | plane stress | `CPS3`, `CPS4`, `CPS4I`, `CPS6`, `CPS6M`, `CPS8`, `CPS8R`, `CPS9`, `CPS9R`, `CPS15` |
 //! | Reissner-Mindlin shells | `S4`, `S4R`, see [`shell`] |
@@ -234,11 +234,12 @@ const OUTPUT: &[&str] = &[
 ];
 
 /// The names that [`element_type`] knows.
-const TYPES: [&str; 42] = [
+const TYPES: [&str; 45] = [
     "C3D4", "C3D8", "C3D8I", "C3D8R", "C3D10", "C3D20", "C3D20R", "C3D27", "C3D27R", "CPE4",
     "CPE4I", "CPE8", "CPE8R", "CPE9", "CPE9R", "CPS4", "CPS4I", "CPS8", "CPS8R", "CPS9", "CPS9R",
     "CAX4", "CAX4I", "CAX8", "CAX8R", "CAX9", "CAX9R", "CPE3", "CPS3", "CAX3", "CPE6", "CPS6",
-    "CAX6", "C3D10M", "CPE6M", "CPS6M", "CAX6M", "CPE15", "CPS15", "CAX15", "S4", "S4R",
+    "CAX6", "C3D10M", "CPE6M", "CPS6M", "CAX6M", "CPE15", "CPS15", "CAX15", "C3D5", "C3D6",
+    "C3D15", "S4", "S4R",
 ];
 
 /// The element for an Abaqus type, and how it differs from Abaqus' if it does.
@@ -280,6 +281,9 @@ fn element_type(ty: &str) -> Option<(ElementType, Option<&'static str>)> {
         ("C3D", "4") => (Shape::T4, Full, None),
         ("C3D", "10") => (Shape::T10, Full, None),
         ("C3D", "10M") => (Shape::T10, Modified, Some(MODIFIED)),
+        ("C3D", "5") => (Shape::P5, Full, None),
+        ("C3D", "6") => (Shape::W6, Full, None),
+        ("C3D", "15") => (Shape::W15, Full, None),
         ("C3D", "20") => (Shape::H20, Full, None),
         ("C3D", "20R") => (Shape::H20, Reduced, None),
         ("C3D", "27") => (Shape::H27, Full, None),
@@ -608,8 +612,8 @@ impl Parser {
         let ty = b.require("TYPE")?;
         let Some((mut elem_type, mut difference)) = element_type(&ty) else {
             return b.err(format!(
-                "element type {ty} is not supported, only C3D4, C3D8, C3D8I, C3D8R, C3D10, C3D10M, \
-                 C3D20, C3D20R, C3D27, C3D27R and, in plane strain (CPE), plane stress (CPS) and \
+                "element type {ty} is not supported, only C3D4, C3D5, C3D6, C3D8, C3D8I, C3D8R, C3D10, \
+                 C3D10M, C3D15, C3D20, C3D20R, C3D27, C3D27R and, in plane strain (CPE), plane stress (CPS) and \
                  axisymmetry (CAX), 3, 4, 4I, 6, 6M, 8, 8R, 9, 9R and 15, e.g. CPS8R, and the shells S4 \
                  and S4R. Kirchhoff-Love shells are given by *NURBS SURFACE, TYPE=KIRCHHOFF-LOVE"
             ));

@@ -609,7 +609,7 @@ fn vtk_export_of_a_deck() {
 /// for C3D8I the elements are parallelepipeds. Labels are `i + 1`.
 fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
     let n = match shape {
-        Shape::T3 | Shape::T4 | Shape::Q4 => [12, 2, 2],
+        Shape::T3 | Shape::T4 | Shape::Q4 | Shape::W6 => [12, 2, 2],
         Shape::H8 => [8, 2, 2],
         // the hourglass modes of a single row of C3D20R are nearly free
         Shape::H20 if ty.ends_with('R') => [4, 2, 2],
@@ -679,7 +679,19 @@ fn shape_deck(ty: &str, shape: Shape, nlgeom: bool) -> String {
 #[test]
 fn other_elements_match_calculix() {
     type Tip = [f64; 3];
-    let cases: [(&str, Shape, Tip, Tip); 9] = [
+    let cases: [(&str, Shape, Tip, Tip); 11] = [
+        (
+            "C3D6",
+            Shape::W6,
+            [3.620210e-2, -9.383802e-1, 9.354155e-5],
+            [-2.517086e-2, -1.034870, 6.990912e-5],
+        ),
+        (
+            "C3D15",
+            Shape::W15,
+            [8.643270e-2, -2.008210, 0.0],
+            [-1.895766e-1, -2.105283, 0.0],
+        ),
         (
             "CPE3",
             Shape::T3,
@@ -1172,6 +1184,10 @@ fn vtk_cell_types() {
         (Shape::H8, 12),
         (Shape::H20, 25),
         (Shape::H27, 29),
+        (Shape::W6, 13),
+        (Shape::W15, 26),
+        (Shape::P5, 14),
+        (Shape::P13, 27),
     ];
     for (s, cell) in types {
         let (x, conn) = mesh_gen::box_mesh(s, [1; 3], [1.; 3]);

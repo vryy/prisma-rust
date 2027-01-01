@@ -154,7 +154,7 @@ fn values<'a>(data: &'a GlobalData, field: &str) -> &'a [f64] {
     &data.field(field).unwrap().data
 }
 
-const VARIANTS: [(&str, Shape, Variant); 11] = [
+const VARIANTS: [(&str, Shape, Variant); 13] = [
     ("q4", Shape::Q4, |e| e),
     ("q8r", Shape::Q8, REDUCED),
     ("q8r_ax", Shape::Q8, |e| {
@@ -171,6 +171,8 @@ const VARIANTS: [(&str, Shape, Variant); 11] = [
     ("t6", Shape::T6, |e| e),
     ("t15", Shape::T15, |e| e),
     ("t10", Shape::T10, |e| e),
+    ("w15", Shape::W15, |e| e),
+    ("p13", Shape::P13, |e| e),
     ("h8", Shape::H8, |e| e),
     ("h20r", Shape::H20, REDUCED),
 ];

@@ -60,7 +60,11 @@ pub fn write_vtk(data: &GlobalData, path: impl AsRef<std::path::Path>) -> std::i
             (2, 15) => 69,        // Lagrange triangle, here of order 4
             (2, 8) => 23,         // quadratic quad
             (2, 9) => 28,         // biquadratic quad
+            (3, 5) => 14,         // pyramid
+            (3, 6) => 13,         // wedge
             (3, 10) => 24,        // quadratic tetra
+            (3, 13) => 27,        // quadratic pyramid
+            (3, 15) => 26,        // quadratic wedge
             (3, 20) => 25,        // quadratic hexahedron
             (3, 27) => 29,        // triquadratic hexahedron
             _ => 2,               // poly-vertex fallback

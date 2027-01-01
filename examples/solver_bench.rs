@@ -15,9 +15,10 @@
 //! `--matrix-free` adds the solution without `K`, in the precision in which K is assembled: f64 if
 //! the device supports it.
 //!
-//! `--shape` is `h8`, `h20`, `h27`, `t4`, `t10`, or in plane strain `t3`, `t6`, `q4`, `q8`, `q9`,
+//! `--shape` is `h8`, `h20`, `h27`, `t4`, `t10`, `w6`, `w15`, `p5`, `p13`, or in
+//! plane strain `t3`, `t6`, `q4`, `q8`, `q9`,
 //! which ignore `ny`. The default is `--cells 120 12 12`, half as many in each direction with
-//! quadratic shapes. A cell has six tetrahedra or two triangles.
+//! quadratic shapes. A cell has six tetrahedra or pyramids, or two wedges or triangles.
 //!
 //! Note: with a very tight `--rtol` on stiff problems the true residual has an
 //! f64 round-off floor (about 1e-10 on these beams); GPU solves then report

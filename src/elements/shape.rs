@@ -14,6 +14,10 @@
 //! | [`H8`](Shape::H8) | trilinear hexahedron | 8 | 2x2x2 | 3 |
 //! | [`H20`](Shape::H20) | serendipity hexahedron | 20 | 3x3x3 | 5 |
 //! | [`H27`](Shape::H27) | triquadratic hexahedron | 27 | 3x3x3 | 5 |
+//! | [`W6`](Shape::W6) | linear wedge | 6 | 1x2 | 1 |
+//! | [`W15`](Shape::W15) | quadratic wedge | 15 | 3x3 | 2 |
+//! | [`P5`](Shape::P5) | linear pyramid | 5 | 2x2x1 | 1 |
+//! | [`P13`](Shape::P13) | quadratic pyramid | 13 | 3x3x2 | 3 |
 //!
 //! # Node order
 //!
@@ -33,6 +37,31 @@
 //!   1-2, 2-3, 3-4, 4-1, of the top edges 5-6, 6-7, 7-8, 8-5 and of the
 //!   vertical edges 1-5, 2-6, 3-7, 4-8; then for H27 the centres of the
 //!   faces -x, +x, -y, +y, -z, +z and of the element.
+//! * **W6, W15:** the triangle 1-2-3, and 4-5-6 above it on the side that 1-2-3 circles
+//!   counter-clockwise; midside nodes of 1-2, 2-3, 3-1, of 4-5, 5-6, 6-4 and of 1-4, 2-5, 3-6.
+//! * **P5, P13:** the base 1-2-3-4, and the apex 5 on the side that the base circles
+//!   counter-clockwise; midside nodes of 1-2, 2-3, 3-4, 4-1 and of 1-5, 2-5, 3-5, 4-5.
+//!
+//! # Wedges and pyramids
+//!
+//! They join triangles and quadrilaterals: a W6 fits H8, T4 and P5, and a W15 fits H20, T10 and P13,
+//! if the faces have the same nodes. A wedge is a triangle in the first two natural
+//! coordinates, `r, s >= 0, r + s <= 1`, times the line `-1 <= t <= 1`.
+//!
+//! The pyramid has the base `-1 <= r, s <= 1` at `t = 0` and the apex at `t = 1`. Polynomials alone
+//! cannot fit the neighbours on all five faces. The shape functions are rational (Bedrosian,
+//! IJNME 35, 1992), with `w = 1 - t`:
+//!
+//! ```text
+//! P5     N_a = (w + r_a r) (w + s_a s) / (4 w),   N_5 = t
+//! P13    each of these times a linear function
+//! ```
+//!
+//! In `a = r / w`, `b = s / w` and `w` they and their derivatives are polynomials. The
+//! points are therefore those of a product rule in these coordinates: Gauss-Legendre in `a`
+//! and `b`, Gauss-Jacobi with the weight `w^2` in `w`. The gradients of a P5 do not depend
+//! on `w`, so one point in that direction is enough. At the apex itself the derivatives
+//! depend on the direction; [`Shape::eval`] gives those along the axis.
 //!
 //! # Reduced integration
 //!
@@ -46,7 +75,8 @@
 //! | H27 | 2x2x2 | 27 | 0.1 |
 //!
 //! See [`Solid::reduced`](super::Solid::reduced). There is none for T6, whose three points
-//! are as few as it can have without modes that produce no strain, and none for T15.
+//! are as few as it can have without modes that produce no strain, and none for T15, wedges and
+//! pyramids.
 //!
 //! Quadrature points of quadrilaterals and hexahedra are numbered with the
 //! first natural coordinate running fastest.
@@ -70,6 +100,12 @@ pub enum Shape {
     H8,
     H20,
     H27,
+    /// Wedge, a triangle times a line.
+    W6,
+    W15,
+    /// Pyramid on a quadrilateral.
+    P5,
+    P13,
 }
 
 /// Natural coordinates of the corners, midside nodes, faces and centre of a
@@ -134,10 +170,35 @@ const TRI_15: [[u8; 3]; 15] = [
 ];
 /// Two-point Gauss rule: `(sign(x) x^2, weight)`.
 const GAUSS_2: [(f64, f64); 2] = [(-1.0 / 3.0, 1.0), (1.0 / 3.0, 1.0)];
+const GAUSS_3: [(f64, f64); 3] = [(-0.6, 5.0 / 9.0), (0.0, 8.0 / 9.0), (0.6, 5.0 / 9.0)];
 /// The corners each midside node of a T10 lies between. The first three are those of a T6.
 const TET_EDGES: [[usize; 2]; 6] = [[0, 1], [1, 2], [2, 0], [0, 3], [1, 3], [2, 3]];
+const TRI_CORNERS: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
 /// Derivatives of the barycentric coordinates of a triangle.
 const TRI_GRAD: [[f64; 3]; 3] = [[-1.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+/// The corners each midside node of a W15 lies between.
+const WEDGE_EDGES: [[usize; 2]; 9] = [
+    [0, 1],
+    [1, 2],
+    [2, 0],
+    [3, 4],
+    [4, 5],
+    [5, 3],
+    [0, 3],
+    [1, 4],
+    [2, 5],
+];
+/// The same of a P13.
+const PYRAMID_EDGES: [[usize; 2]; 8] = [
+    [0, 1],
+    [1, 2],
+    [2, 3],
+    [3, 0],
+    [0, 4],
+    [1, 4],
+    [2, 4],
+    [3, 4],
+];
 const TET_GRAD: [[f64; 3]; 4] = [
     [-1.0, -1.0, -1.0],
     [1.0, 0.0, 0.0],
@@ -146,7 +207,7 @@ const TET_GRAD: [[f64; 3]; 4] = [
 ];
 
 impl Shape {
-    pub const ALL: [Shape; 11] = [
+    pub const ALL: [Shape; 15] = [
         Shape::T3,
         Shape::T6,
         Shape::T15,
@@ -158,6 +219,10 @@ impl Shape {
         Shape::H8,
         Shape::H20,
         Shape::H27,
+        Shape::W6,
+        Shape::W15,
+        Shape::P5,
+        Shape::P13,
     ];
 
     /// Lower-case name, the start of the kernel names.
@@ -174,6 +239,10 @@ impl Shape {
             Shape::H8 => "h8",
             Shape::H20 => "h20",
             Shape::H27 => "h27",
+            Shape::W6 => "w6",
+            Shape::W15 => "w15",
+            Shape::P5 => "p5",
+            Shape::P13 => "p13",
         }
     }
     /// 2 or 3.
@@ -187,18 +256,20 @@ impl Shape {
         match self {
             Shape::T3 => 3,
             Shape::Q4 | Shape::T4 => 4,
-            Shape::T6 => 6,
+            Shape::P5 => 5,
+            Shape::T6 | Shape::W6 => 6,
             Shape::Q8 | Shape::H8 => 8,
             Shape::Q9 => 9,
             Shape::T10 => 10,
-            Shape::T15 => 15,
+            Shape::P13 => 13,
+            Shape::T15 | Shape::W15 => 15,
             Shape::H20 => 20,
             Shape::H27 => 27,
         }
     }
     /// Whether the edges have nodes between the corners: the quadratic shapes and T15.
     pub fn is_quadratic(self) -> bool {
-        !matches!(self, Shape::T3 | Shape::Q4 | Shape::T4 | Shape::H8)
+        self != self.corners()
     }
     /// The linear shape with the same corners, which are its first nodes.
     pub fn corners(self) -> Shape {
@@ -207,6 +278,8 @@ impl Shape {
             Shape::Q4 | Shape::Q8 | Shape::Q9 => Shape::Q4,
             Shape::T4 | Shape::T10 => Shape::T4,
             Shape::H8 | Shape::H20 | Shape::H27 => Shape::H8,
+            Shape::W6 | Shape::W15 => Shape::W6,
+            Shape::P5 | Shape::P13 => Shape::P5,
         }
     }
     pub(crate) fn is_triangle(self) -> bool {
@@ -214,6 +287,12 @@ impl Shape {
     }
     pub(crate) fn is_tetrahedron(self) -> bool {
         matches!(self, Shape::T4 | Shape::T10)
+    }
+    pub(crate) fn is_wedge(self) -> bool {
+        matches!(self, Shape::W6 | Shape::W15)
+    }
+    pub(crate) fn is_pyramid(self) -> bool {
+        matches!(self, Shape::P5 | Shape::P13)
     }
     /// Triangle or tetrahedron.
     pub(crate) fn is_simplex(self) -> bool {
@@ -230,7 +309,8 @@ impl Shape {
     }
 
     /// Natural coordinates of the nodes: `[-1, 1]` in each direction, or
-    /// `r, s, t >= 0, r + s + t <= 1` for triangles and tetrahedra. Unused ones are zero.
+    /// `r, s, t >= 0, r + s + t <= 1` for triangles and tetrahedra; those of wedges and pyramids
+    /// are in the [module docs](self). Unused ones are zero.
     pub fn node_coords(self) -> Vec<[f64; 3]> {
         let n = self.num_nodes();
         if self == Shape::T15 {
@@ -242,6 +322,23 @@ impl Shape {
             let mut nodes = vec![[0.0; 3]];
             nodes.extend(&self.barycentric()[1..]);
             for &[a, b] in &TET_EDGES[..n - nodes.len()] {
+                nodes.push([0, 1, 2].map(|i| 0.5 * (nodes[a][i] + nodes[b][i])));
+            }
+            return nodes;
+        }
+        if self.is_wedge() || self.is_pyramid() {
+            let (mut nodes, edges) = match self.is_wedge() {
+                true => {
+                    let level = |t| TRI_CORNERS.map(|[r, s]| [r, s, t]);
+                    ([level(-1.0), level(1.0)].concat(), &WEDGE_EDGES[..])
+                }
+                false => {
+                    let mut x: Vec<_> = QUAD[..4].iter().map(|x| x.map(f64::from)).collect();
+                    x.push([0.0, 0.0, 1.0]);
+                    (x, &PYRAMID_EDGES[..])
+                }
+            };
+            for &[a, b] in &edges[..n - nodes.len()] {
                 nodes.push([0, 1, 2].map(|i| 0.5 * (nodes[a][i] + nodes[b][i])));
             }
             return nodes;
@@ -285,15 +382,20 @@ impl Shape {
                     })
                     .collect();
             }
+            Shape::W6 => return wedge_rule(&Shape::T3.quadrature(), &GAUSS_2),
+            Shape::W15 => return wedge_rule(&Shape::T6.quadrature(), &GAUSS_3),
+            Shape::P5 => return pyramid_rule(Shape::Q4, &[(0.75, 1.0 / 3.0)]),
+            Shape::P13 => return pyramid_rule(Shape::Q8, &jacobi_2()),
             Shape::Q4 | Shape::H8 => &GAUSS_2,
-            _ => &[(-0.6, 5.0 / 9.0), (0.0, 8.0 / 9.0), (0.6, 5.0 / 9.0)],
+            _ => &GAUSS_3,
         };
         self.tensor_rule(line)
     }
 
     /// Integration points for products of shape functions, such as a mass matrix:
-    /// [`quadrature`](Self::quadrature), but more points for triangles and tetrahedra.
-    /// Exact to order 2 for T3 and T4, 5 for T6 and T10, and 8 for T15.
+    /// [`quadrature`](Self::quadrature), but more points for triangles, tetrahedra, wedges and
+    /// pyramids. Exact to order 2 for T3, T4 and W6, 3 for P5, 5 for T6, T10, W15 and
+    /// P13, and 8 for T15.
     pub(crate) fn mass_quadrature(self) -> Vec<([f64; 3], f64)> {
         match self {
             Shape::T3 => Shape::T6.quadrature(),
@@ -345,15 +447,20 @@ impl Shape {
                 }
                 points
             }
+            Shape::W6 => wedge_rule(&Shape::T3.mass_quadrature(), &GAUSS_2),
+            Shape::W15 => wedge_rule(&Shape::T6.mass_quadrature(), &GAUSS_3),
+            Shape::P5 => pyramid_rule(Shape::Q4, &jacobi_2()),
+            Shape::P13 => pyramid_rule(Shape::Q8, &JACOBI_3),
             _ => self.quadrature(),
         }
     }
 
-    /// Integration points of the reduced element, `None` for T3, T6, T15, Q4 and T4, and
-    /// for H8, which averages over the element instead.
+    /// Integration points of the reduced element, `None` for T3, T6, T15, Q4, T4, wedges
+    /// and pyramids, and for H8, which averages over the element instead.
     pub fn reduced_quadrature(self) -> Option<Vec<([f64; 3], f64)>> {
         match self {
             Shape::T3 | Shape::T6 | Shape::T15 | Shape::Q4 | Shape::T4 | Shape::H8 => None,
+            Shape::W6 | Shape::W15 | Shape::P5 | Shape::P13 => None,
             Shape::T10 => Some(Shape::T4.quadrature()),
             _ => Some(self.tensor_rule(&GAUSS_2)),
         }
@@ -424,6 +531,22 @@ impl Shape {
                 (l[a] * (2.0 * l[a] - 1.0), d)
             });
             return corners.chain(mids).unzip();
+        }
+        if self.is_wedge() || self.is_pyramid() {
+            let linear = match self.is_wedge() {
+                true => wedge(x),
+                false => pyramid(x),
+            };
+            if !self.is_quadratic() {
+                return linear.into_iter().unzip();
+            }
+            // a linear shape function times a linear function
+            return (self.factors().into_iter())
+                .map(|(a, [c0, c @ ..])| {
+                    let ((n, dn), f) = (linear[a], c0 + dot(c, x));
+                    (n * f, [0, 1, 2].map(|i| dn[i] * f + n * c[i]))
+                })
+                .unzip();
         }
         let dim = self.dim();
         (self.node_coords().iter().take(n))
@@ -565,6 +688,42 @@ impl Shape {
         (!points.is_empty()).then_some(v)
     }
 
+    /// The shape functions of W15 and P13: corner `a` and the coefficients of
+    /// `c0 + c1 r + c2 s + c3 t`, by which the linear shape function of `a` is multiplied.
+    fn factors(self) -> Vec<(usize, [f64; 4])> {
+        let x = self.corners().node_coords();
+        if self.is_wedge() {
+            // barycentric coordinate of the triangle that is 1 at corner a
+            let l = |a: usize| {
+                let g = TRI_GRAD[a % 3];
+                [if a.is_multiple_of(3) { 1.0 } else { 0.0 }, g[0], g[1], 0.0]
+            };
+            let corners = (0..6).map(|a| {
+                let l = l(a);
+                (a, [2.0 * l[0] - 2.0, 2.0 * l[1], 2.0 * l[2], x[a][2]])
+            });
+            let mids = (WEDGE_EDGES.iter().enumerate()).map(|(k, &[a, b])| match k < 6 {
+                true => (a, l(b).map(|c| 4.0 * c)),
+                false => (a, [2.0, 0.0, 0.0, -2.0 * x[a][2]]),
+            });
+            return corners.chain(mids).collect();
+        }
+        let corners = (0..5).map(|a| match a {
+            4 => (a, [-1.0, 0.0, 0.0, 2.0]),
+            _ => (a, [-1.0, x[a][0], x[a][1], 0.0]),
+        });
+        let mids = PYRAMID_EDGES.iter().map(|&[a, b]| {
+            if b == 4 {
+                return (a, [0.0, 0.0, 0.0, 4.0]);
+            }
+            let mut c = [2.0, 0.0, 0.0, -2.0];
+            let along = if x[a][0] != x[b][0] { 0 } else { 1 };
+            c[1 + along] = -2.0 * x[a][along];
+            (a, c)
+        });
+        corners.chain(mids).collect()
+    }
+
     /// `integral(N_a) dV` for each node of an element with nodes at `x`, the
     /// consistent nodal weights of a uniform body force (area in 2-D, or the
     /// volume of the ring if `axisymmetric`). `None` if the element is inverted
@@ -686,6 +845,64 @@ fn symmetric_points(centre: &[f64], three: &[[f64; 2]], six: &[[f64; 3]]) -> Vec
     points
 }
 
+/// Shape functions of a W6 and their derivatives.
+fn wedge([r, s, t]: [f64; 3]) -> Vec<(f64, [f64; 3])> {
+    let l = [1.0 - r - s, r, s];
+    (0..6)
+        .map(|a| {
+            let (l, g) = (l[a % 3], TRI_GRAD[a % 3]);
+            let sign = if a < 3 { -1.0 } else { 1.0 };
+            let h = 0.5 * (1.0 + sign * t);
+            (l * h, [g[0] * h, g[1] * h, 0.5 * sign * l])
+        })
+        .collect()
+}
+
+/// Shape functions of a P5 and their derivatives, at the apex those along the axis.
+fn pyramid([r, s, t]: [f64; 3]) -> Vec<(f64, [f64; 3])> {
+    let w = 1.0 - t;
+    let (a, b) = if w > 0.0 { (r / w, s / w) } else { (0.0, 0.0) };
+    let base = QUAD[..4].iter().map(|x| {
+        let [p, q, _] = x.map(f64::from);
+        let (f, g) = (1.0 + p * a, 1.0 + q * b);
+        let d = [0.25 * p * g, 0.25 * q * f, -0.25 * (1.0 - p * q * a * b)];
+        (0.25 * w * f * g, d)
+    });
+    base.chain([(t, [0.0, 0.0, 1.0])]).collect()
+}
+
+/// Two points for `integral w^2 f(w) dw` from 0 to 1, as `(w, weight)`.
+fn jacobi_2() -> [(f64, f64); 2] {
+    let d = (2.0f64 / 45.0).sqrt();
+    [-d, d].map(|d| (2.0 / 3.0 + d, 1.0 / 6.0 + 1.0 / (72.0 * d)))
+}
+/// Three points for the same.
+const JACOBI_3: [(f64, f64); 3] = [
+    (0.294_997_790_111_501_6, 0.029_950_703_008_580_7),
+    (0.652_996_233_961_648_1, 0.146_246_269_259_866_02),
+    (0.927_005_975_926_850_3, 0.157_136_361_064_886_6),
+];
+
+/// Product of a rule on the triangle and one on a line, `(sign(x) x^2, weight)`.
+fn wedge_rule(triangle: &[([f64; 3], f64)], line: &[(f64, f64)]) -> Vec<([f64; 3], f64)> {
+    (line.iter())
+        .flat_map(|&(t, wt)| {
+            let t = t.abs().sqrt().copysign(t);
+            (triangle.iter()).map(move |&([r, s, _], w)| ([r, s, t], w * wt))
+        })
+        .collect()
+}
+
+/// Product of the rule of a quadrilateral and one with the weight `w^2`, for `w = 1 - t`.
+fn pyramid_rule(base: Shape, height: &[(f64, f64)]) -> Vec<([f64; 3], f64)> {
+    let base = base.quadrature();
+    (height.iter())
+        .flat_map(|&(w, ww)| {
+            (base.iter()).map(move |&([a, b, _], wb)| ([a * w, b * w, 1.0 - w], wb * ww))
+        })
+        .collect()
+}
+
 /// Radius at a point of an axisymmetric element with shape functions `n`.
 pub(crate) fn radius(n: &[f64], x: &[[f64; 3]]) -> f64 {
     n.iter().zip(x).map(|(n, x)| n * x[0]).sum()
@@ -800,43 +1017,58 @@ mod tests {
         }
     }
 
-    /// Every monomial up to the degree in the module docs.
+    /// Every monomial up to the degree in the module docs, and up to that of `mass_quadrature`.
     #[test]
     fn quadrature_is_exact_to_its_order() {
         let factorial = |n: i32| (1..=n).map(f64::from).product::<f64>();
         for s in Shape::ALL {
             let order = match s {
                 Shape::Q4 | Shape::H8 => 3,
-                Shape::T3 | Shape::T4 => 1,
-                Shape::T6 | Shape::T10 => 2,
+                Shape::T3 | Shape::T4 | Shape::W6 | Shape::P5 => 1,
+                Shape::T6 | Shape::T10 | Shape::W15 => 2,
                 Shape::T15 => 6,
+                Shape::P13 => 3,
                 _ => 5,
             };
-            for i in 0..=order {
-                for j in 0..=order - i {
-                    for k in 0..=if s.dim() == 3 { order - i - j } else { 0 } {
-                        let q: f64 = (s.quadrature().iter())
-                            .map(|(x, w)| w * x[0].powi(i) * x[1].powi(j) * x[2].powi(k))
-                            .sum();
-                        let line = |n: i32| {
-                            if n % 2 == 0 {
-                                2.0 / f64::from(n + 1)
-                            } else {
-                                0.0
-                            }
-                        };
-                        let exact = match (s.is_tetrahedron(), s.dim()) {
-                            (true, _) => {
-                                factorial(i) * factorial(j) * factorial(k)
-                                    / factorial(i + j + k + 3)
-                            }
-                            _ if s.is_triangle() => {
-                                factorial(i) * factorial(j) / factorial(i + j + 2)
-                            }
-                            (_, 2) => line(i) * line(j),
-                            _ => line(i) * line(j) * line(k),
-                        };
-                        assert!((q - exact).abs() < 1e-14, "{s:?} {i}{j}{k}: {q} {exact}");
+            let mass_order = match s {
+                Shape::T3 | Shape::T4 | Shape::W6 => 2,
+                Shape::Q4 | Shape::H8 | Shape::P5 => 3,
+                _ => 5,
+            };
+            for (order, points) in [(order, s.quadrature()), (mass_order, s.mass_quadrature())] {
+                for i in 0..=order {
+                    for j in 0..=order - i {
+                        for k in 0..=if s.dim() == 3 { order - i - j } else { 0 } {
+                            let q: f64 = (points.iter())
+                                .map(|(x, w)| w * x[0].powi(i) * x[1].powi(j) * x[2].powi(k))
+                                .sum();
+                            let line = |n: i32| {
+                                if n % 2 == 0 {
+                                    2.0 / f64::from(n + 1)
+                                } else {
+                                    0.0
+                                }
+                            };
+                            let exact = match (s.is_tetrahedron(), s.dim()) {
+                                (true, _) => {
+                                    factorial(i) * factorial(j) * factorial(k)
+                                        / factorial(i + j + k + 3)
+                                }
+                                _ if s.is_triangle() => {
+                                    factorial(i) * factorial(j) / factorial(i + j + 2)
+                                }
+                                (_, 2) => line(i) * line(j),
+                                _ if s.is_wedge() => {
+                                    factorial(i) * factorial(j) / factorial(i + j + 2) * line(k)
+                                }
+                                _ if s.is_pyramid() => {
+                                    line(i) * line(j) * factorial(i + j + 2) * factorial(k)
+                                        / factorial(i + j + k + 3)
+                                }
+                                _ => line(i) * line(j) * line(k),
+                            };
+                            assert!((q - exact).abs() < 1e-14, "{s:?} {i}{j}{k}: {q} {exact}");
+                        }
                     }
                 }
             }

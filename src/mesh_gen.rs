@@ -46,8 +46,9 @@ pub fn box_hex8(
 }
 
 /// Box `[0,lx]x[0,ly]x[0,lz]` meshed with elements of any [`Shape`]:
-/// `n[0]*n[1]*n[2]` cells of one quadrilateral or hexahedron, two
-/// triangles, or six tetrahedra each. The diagonals of the triangles alternate. For 2-D
+/// `n[0]*n[1]*n[2]` cells of one quadrilateral or hexahedron, two triangles or wedges, or
+/// six tetrahedra or pyramids each. The triangles of the wedges are in planes of constant z,
+/// and the pyramids meet in the centre of the cell. The diagonals of triangles and wedges alternate. For 2-D
 /// shapes the third entries are ignored, and `coords` has two components per node. Returns `(coords, connectivity)`.
 pub fn box_mesh(shape: Shape, n: [usize; 3], l: [f64; 3]) -> (Vec<f64>, Vec<u32>) {
     if shape == Shape::T3 {
@@ -74,6 +75,9 @@ pub fn box_mesh(shape: Shape, n: [usize; 3], l: [f64; 3]) -> (Vec<f64>, Vec<u32>
             })
             .collect();
         return (coords, conn);
+    }
+    if shape.is_wedge() || shape.is_pyramid() {
+        return convert(shape, box_mesh(Shape::H8, n, l), midpoint);
     }
     let dim = shape.dim();
     let n = if dim == 2 { [n[0], n[1], 0] } else { n };
@@ -418,14 +422,15 @@ pub fn extrude_q4(coords: &[f64], conn: &[u32], n: usize, depth: f64) -> (Vec<f6
 }
 
 /// Other elements from a mesh of Q4 or H8 elements: the shapes of the same dimension,
-/// with six tetrahedra for each H8 and two triangles for each Q4.
+/// with six tetrahedra, six pyramids or two wedges for each H8 and two triangles for each Q4.
 ///
 /// `place` gives the position of an additional node from those of the corners that it
 /// lies between; [`midpoint`] is their mean, and [`on_circles`] suits meshes of rings
 /// and shells. For T15 it is called again for the nodes between those of a T6.
 ///
-/// For tetrahedra the numbers of the nodes must ascend in the same order on the lower and
-/// upper faces of all H8, as they do in layered meshes.
+/// The triangles of the wedges are on the lower and upper faces of the H8, the nodes 1 to 4 and
+/// 5 to 8. For tetrahedra and wedges the numbers of the nodes must ascend in the same order on the
+/// lower and upper faces of all H8, as they do in layered meshes.
 pub fn convert(
     shape: Shape,
     mesh: (Vec<f64>, Vec<u32>),
@@ -448,6 +453,8 @@ fn add_nodes(
         Shape::T3 | Shape::T6 => (Shape::T3, triangles(&conn)),
         Shape::T4 | Shape::T10 => (Shape::T4, tetrahedra(&coords, &conn)),
         Shape::H8 | Shape::H20 | Shape::H27 => (Shape::H8, conn),
+        Shape::W6 | Shape::W15 => (Shape::W6, wedges(&conn)),
+        Shape::P5 | Shape::P13 => (Shape::P5, pyramids(&mut coords, &conn, &place)),
         _ => (Shape::Q4, conn),
     };
     if shape == corners {
@@ -544,6 +551,49 @@ pub fn triangles(conn: &[u32]) -> Vec<u32> {
             true => [q[0], q[1], q[3], q[1], q[2], q[3]],
             false => [q[0], q[1], q[2], q[0], q[2], q[3]],
         });
+    }
+    out
+}
+
+/// Two wedges for each H8, with the [`triangles`] of its lower face.
+fn wedges(conn: &[u32]) -> Vec<u32> {
+    let lower: Vec<u32> = conn.chunks(8).flat_map(|e| &e[..4]).copied().collect();
+    let mut out = Vec::with_capacity(conn.len() / 8 * 12);
+    for (e, two) in conn.chunks(8).zip(triangles(&lower).chunks(6)) {
+        for t in two.chunks(3) {
+            let above = |n: &u32| e[4 + e[..4].iter().position(|m| m == n).expect("a node of e")];
+            out.extend(t);
+            out.extend(t.iter().map(above));
+        }
+    }
+    out
+}
+
+/// Six pyramids for each H8, one on each face, with a new node in the middle.
+fn pyramids(
+    coords: &mut Vec<f64>,
+    conn: &[u32],
+    place: impl Fn(&[&[f64]]) -> Vec<f64>,
+) -> Vec<u32> {
+    // counter-clockwise seen from inside
+    const BASES: [[usize; 4]; 6] = [
+        [0, 1, 2, 3],
+        [4, 7, 6, 5],
+        [0, 4, 5, 1],
+        [1, 5, 6, 2],
+        [2, 6, 7, 3],
+        [3, 7, 4, 0],
+    ];
+    let mut out = Vec::with_capacity(conn.len() / 8 * 30);
+    for e in conn.chunks(8) {
+        let at = |n: &u32| &coords[*n as usize * 3..(*n as usize + 1) * 3];
+        let centre = place(&e.iter().map(at).collect::<Vec<_>>());
+        let apex = (coords.len() / 3) as u32;
+        coords.extend(centre);
+        for base in BASES {
+            out.extend(base.map(|a| e[a]));
+            out.push(apex);
+        }
     }
     out
 }
@@ -651,6 +701,20 @@ mod tests {
             Shape::T3 | Shape::T6 | Shape::T15 => &[&[0, 1], &[1, 2], &[2, 0]],
             Shape::Q4 | Shape::Q8 | Shape::Q9 => &[&[0, 1], &[1, 2], &[2, 3], &[3, 0]],
             Shape::T4 | Shape::T10 => &[&[0, 1, 2], &[0, 1, 3], &[1, 2, 3], &[0, 2, 3]],
+            Shape::W6 | Shape::W15 => &[
+                &[0, 1, 2],
+                &[3, 4, 5],
+                &[0, 1, 4, 3],
+                &[1, 2, 5, 4],
+                &[2, 0, 3, 5],
+            ],
+            Shape::P5 | Shape::P13 => &[
+                &[0, 1, 2, 3],
+                &[0, 1, 4],
+                &[1, 2, 4],
+                &[2, 3, 4],
+                &[3, 0, 4],
+            ],
             _ => &[
                 &[0, 1, 2, 3],
                 &[4, 5, 6, 7],
