@@ -1,0 +1,48 @@
+C     Compressible neo-Hookean material, from DFGRD1. Needs NLGEOM.
+C     W = G/2 (tr C - 3) - G ln J + LAM/2 (ln J)**2
+C     PROPS: Young's modulus, Poisson's ratio. No state variables.
+      SUBROUTINE UMAT(STRESS,STATEV,DDSDDE,SSE,SPD,SCD,
+     1 RPL,DDSDDT,DRPLDE,DRPLDT,
+     2 STRAN,DSTRAN,TIME,DTIME,TEMP,DTEMP,PREDEF,DPRED,CMNAME,
+     3 NDI,NSHR,NTENS,NSTATV,PROPS,NPROPS,COORDS,DROT,PNEWDT,
+     4 CELENT,DFGRD0,DFGRD1,NOEL,NPT,LAYER,KSPT,JSTEP,KINC)
+C
+      INCLUDE 'ABA_PARAM.INC'
+C
+      CHARACTER*80 CMNAME
+      DIMENSION STRESS(NTENS),STATEV(NSTATV),
+     1 DDSDDE(NTENS,NTENS),DDSDDT(NTENS),DRPLDE(NTENS),
+     2 STRAN(NTENS),DSTRAN(NTENS),TIME(2),PREDEF(1),DPRED(1),
+     3 PROPS(NPROPS),COORDS(3),DROT(3,3),DFGRD0(3,3),DFGRD1(3,3),
+     4 JSTEP(4)
+      DIMENSION IR(6),IC(6),BM(3,3),D(3,3)
+      DATA IR/1,2,3,1,1,2/, IC/1,2,3,2,3,3/
+C
+      EG = PROPS(1)/(2.D0*(1.D0+PROPS(2)))
+      ELAM = 2.D0*EG*PROPS(2)/(1.D0-2.D0*PROPS(2))
+      DET = DFGRD1(1,1)*(DFGRD1(2,2)*DFGRD1(3,3)-DFGRD1(2,3)*DFGRD1(3,2))
+     1     -DFGRD1(1,2)*(DFGRD1(2,1)*DFGRD1(3,3)-DFGRD1(2,3)*DFGRD1(3,1))
+     2     +DFGRD1(1,3)*(DFGRD1(2,1)*DFGRD1(3,2)-DFGRD1(2,2)*DFGRD1(3,1))
+      BM = MATMUL(DFGRD1,TRANSPOSE(DFGRD1))
+C
+C     Cauchy stress
+      DO K1=1,NTENS
+        STRESS(K1) = EG*BM(IR(K1),IC(K1))/DET
+        IF (K1.LE.NDI) STRESS(K1) = STRESS(K1)+(ELAM*LOG(DET)-EG)/DET
+      END DO
+C
+C     Jaumann rate of the Kirchhoff stress over J, for a unit strain D
+      DO K2=1,NTENS
+        D = 0.D0
+        D(IR(K2),IC(K2)) = 0.5D0
+        D(IC(K2),IR(K2)) = D(IC(K2),IR(K2))+0.5D0
+        IF (K2.LE.NDI) D(K2,K2) = 1.D0
+        D = MATMUL(D,BM)
+        DO K1=1,NTENS
+          DDSDDE(K1,K2) = EG*(D(IR(K1),IC(K1))+D(IC(K1),IR(K1)))/DET
+          IF (K1.LE.NDI.AND.K2.LE.NDI)
+     1      DDSDDE(K1,K2) = DDSDDE(K1,K2)+ELAM/DET
+        END DO
+      END DO
+      RETURN
+      END

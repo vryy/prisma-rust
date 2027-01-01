@@ -898,6 +898,7 @@ impl Model {
                 let kernels = match (ty, ty.shape()) {
                     (_, Some(shape)) => {
                         let e = match umat {
+                            Some(umat) if nlgeom => shape.finite(umat.clone())?,
                             Some(umat) => shape.small(umat.clone())?,
                             None => element(shape, law, plasticity, voids, nlgeom, points)?,
                         };
@@ -1180,9 +1181,6 @@ impl Model {
             if mat.law.is_some() || mat.plasticity.is_some() || mat.voids.is_some() {
                 return fail("a user material cannot be combined with another material behaviour");
             }
-            if nlgeom {
-                return fail("a UMAT is only supported in small strain, without NLGEOM");
-            }
             if shells {
                 return fail("a UMAT is not supported for shells");
             }
@@ -1199,6 +1197,9 @@ impl Model {
             }
             // kernels are named after the law
             let mut law = Umat::new(library.clone(), name, user.clone());
+            if nlgeom {
+                law = law.finite_strain();
+            }
             if laws.values().any(|l| l.name() == law.name()) {
                 law = law.with_suffix(laws.len());
             }

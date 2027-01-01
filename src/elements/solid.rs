@@ -2257,6 +2257,10 @@ impl Solid {
             .map(|p| [0, 1, 2].map(|c| if c < dim { at(p, c) } else { 0.0 }))
             .collect()
     }
+    /// Shape functions of the nodes at each of the [`integration_points`](Self::integration_points).
+    pub(crate) fn shape_values(&self) -> Vec<Vec<f64>> {
+        self.points.iter().map(|p| p.n.clone()).collect()
+    }
     /// The kernel that commits the history, if there is any.
     fn commit_kernel(&self) -> Option<CommitState> {
         let (dim, nen) = (self.shape.dim(), self.shape.num_nodes());

@@ -36,7 +36,7 @@
 //! | `*VOID NUCLEATION` | mean strain, standard deviation and volume fraction, after `*POROUS METAL PLASTICITY` |
 //! | `*POROUS FAILURE CRITERIA` | porosity at failure, critical porosity, after `*POROUS METAL PLASTICITY` |
 //! | `*HARDENING SOIL` | an extension, see [below](#hardening-soil) |
-//! | `*USER MATERIAL` | `CONSTANTS`, `UNSYMM`, `TYPE=MECHANICAL`; a UMAT in small strain, see [below](#user-material) |
+//! | `*USER MATERIAL` | `CONSTANTS`, `UNSYMM`, `TYPE=MECHANICAL`; a UMAT, see [below](#user-material) |
 //! | `*DEPVAR` | number of state variables; further lines, with names, are ignored |
 //! | `*DENSITY` | one temperature |
 //! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |

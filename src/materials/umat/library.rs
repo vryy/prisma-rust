@@ -90,6 +90,10 @@ pub(super) struct Call<'a> {
     pub point: usize,
     pub step: usize,
     pub increment: usize,
+    /// Finite strain.
+    pub finite: bool,
+    /// `DROT`, `DFGRD0` and `DFGRD1`, `[column][row]`.
+    pub deformation: [[[f64; 3]; 3]; 3],
 }
 
 /// A user subroutine UMAT, loaded into the program.
@@ -327,16 +331,15 @@ impl UserLibrary {
         };
         let mut props = c.props.to_vec();
         props.resize(props.len().max(1), 0.0);
-        let identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        let (mut drot, mut dfgrd0, mut dfgrd1) = (identity, identity, identity);
+        let [mut drot, mut dfgrd0, mut dfgrd1] = c.deformation;
         let [mut sse, mut spd, mut scd] = c.energies;
         let (mut rpl, mut drpldt, mut pnewdt) = (0.0, 0.0, 1.0);
         let (mut ddsddt, mut drplde) = ([0.0; 6], [0.0; 6]);
         let (mut temp, mut dtemp, mut predef, mut dpred) = (0.0, 0.0, [0.0; 1], [0.0; 1]);
         let (mut noel, mut npt) = (c.element as c_int, c.point as c_int);
         let (mut layer, mut kspt, mut kinc) = (1, 1, c.increment as c_int);
-        // number, static, small strain, no perturbation
-        let mut jstep = [c.step as c_int, 1, 0, 0];
+        // number, static, NLGEOM, no perturbation
+        let mut jstep = [c.step as c_int, 1, c.finite as c_int, 0];
         let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the arguments are those of the interface of UMAT, with the lengths it gives
         // for `ntens`, `nstatv` and `nprops`, and live until it returns.
@@ -368,11 +371,11 @@ impl UserLibrary {
                 props.as_mut_ptr(),
                 &mut nprops,
                 c.coords.as_mut_ptr(),
-                drot.as_mut_ptr(),
+                drot.as_flattened_mut().as_mut_ptr(),
                 &mut pnewdt,
                 &mut c.length,
-                dfgrd0.as_mut_ptr(),
-                dfgrd1.as_mut_ptr(),
+                dfgrd0.as_flattened_mut().as_mut_ptr(),
+                dfgrd1.as_flattened_mut().as_mut_ptr(),
                 &mut noel,
                 &mut npt,
                 &mut layer,
