@@ -177,7 +177,7 @@ fn nonlinear_deck_runs_in_increments() {
         .replace("1.0, 1.0\n", "0.1, 1.0\n");
     std::fs::write(dir.join("a.inp"), &deck).unwrap();
     let out = succeeds(&dir, &["--i", "a.inp", "--o", "xxx", "--cpu"]);
-    assert!(out.contains("increment 10/10"), "{out}");
+    assert!(out.contains(" 10/10 "), "{out}");
     assert!((max_u(&out) / 6.53796 - 1.0).abs() < 1e-5, "{out}"); // CalculiX
 
     // far too much load for one increment: an error, not a result
@@ -268,6 +268,17 @@ fn errors_leave_no_output_behind() {
     assert_eq!(files(&dir), ["bad.inp"]);
 }
 
+fn solve_rows(out: &str) -> impl Iterator<Item = Vec<&str>> {
+    out.lines()
+        .skip_while(|line| {
+            line.split_whitespace().nth(1) != Some("time")
+                || !line.trim_start().starts_with("increment ")
+        })
+        .skip(1)
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .take_while(|row| row.first().is_some_and(|value| value.contains('/')))
+}
+
 /// Bends far in a single increment, which full Newton steps cannot do.
 #[test]
 fn large_bending_uses_the_line_search() {
@@ -306,7 +317,12 @@ fn large_bending_uses_the_line_search() {
         succeeds(&dir, &["--i", "a.inp", "--cpu"])
     };
     let (one, many) = (run(1.0), run(0.05));
-    assert!(one.contains("with line search"), "{one}");
+    assert!(one.contains("LS = substeps using line search"), "{one}");
+    assert!(!one.contains("solve   :"), "{one}");
+    assert!(
+        solve_rows(&one).any(|row| row[5] == "1" && row[6].parse::<f64>().unwrap() <= 1.0),
+        "{one}"
+    );
     assert!(max_u(&one) > 5.0, "{one}");
     assert!(
         (max_u(&one) / max_u(&many) - 1.0).abs() < 1e-5,
@@ -380,12 +396,12 @@ fn strip_footing() {
     std::fs::write(dir.join("a.inp"), deck).unwrap();
     // vertical force on the footing after the last increment, kN
     let force = |out: &str| -> f64 {
-        let line = out.lines().rfind(|l| l.starts_with("solve ")).expect(out);
-        line.split_whitespace().last().unwrap().parse().unwrap()
+        let line = solve_rows(out).last().expect(out);
+        line.last().unwrap().parse().unwrap()
     };
     for args in [&["--i", "a.inp", "--cpu"][..], &["--i", "a.inp"]] {
         let out = succeeds(&dir, args);
-        assert!(out.contains("increment 60/60"), "{out}");
+        assert!(out.contains(" 60/60 "), "{out}");
         assert!((force(&out) / -153.11 - 1.0).abs() < 1e-3, "{out}");
     }
     let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();
@@ -405,7 +421,10 @@ fn strip_footing() {
     let coarse = coarse.replace("\n20.0, 10.0\n", "\n20.0, 20.0\n");
     std::fs::write(dir.join("b.inp"), &coarse).unwrap();
     let out = succeeds(&dir, &["--i", "b.inp", "--cpu"]);
-    assert!(out.contains("halved"), "{out}");
+    assert!(
+        solve_rows(&out).any(|row| row[8] != "0" && row[9] != "1"),
+        "{out}"
+    );
     assert!((force(&out) / -154.0 - 1.0).abs() < 2e-3, "{out}");
 
     // no smaller increment allowed
@@ -420,9 +439,11 @@ fn strip_footing() {
 fn necking() {
     let dir = folder("necking");
     let force = |out: &str, increment: &str| -> f64 {
-        let start = format!("solve   : increment {increment}/");
-        let line = out.lines().find(|l| l.starts_with(&start)).expect(out);
-        line.split_whitespace().last().unwrap().parse().unwrap()
+        let start = format!("{increment}/");
+        let line = solve_rows(out)
+            .find(|row| row[0].starts_with(&start))
+            .expect(out);
+        line.last().unwrap().parse().unwrap()
     };
     let gtn = include_str!("../examples/decks/necking_gtn.inp");
     let mises = include_str!("../examples/decks/necking.inp");
@@ -472,8 +493,8 @@ fn necking() {
 
 /// Vertical force on the footing after the last increment, kN.
 fn footing_force(out: &str) -> f64 {
-    let line = out.lines().rfind(|l| l.starts_with("solve ")).expect(out);
-    line.split_whitespace().last().unwrap().parse().unwrap()
+    let line = solve_rows(out).last().expect(out);
+    line.last().unwrap().parse().unwrap()
 }
 
 /// The deck written by the example `strip_footing --hardening-soil --cells 4 --e`, up to a tenth of
@@ -489,7 +510,7 @@ fn strip_footing_on_hardening_soil() {
     std::fs::write(dir.join("a.inp"), &short).unwrap();
     for args in [&["--i", "a.inp", "--cpu"][..], &["--i", "a.inp"]] {
         let out = succeeds(&dir, args);
-        assert!(out.contains("increment 10/10"), "{out}");
+        assert!(out.contains(" 10/10 "), "{out}");
         assert!(!out.contains("balanced in"), "{out}");
         assert!((footing_force(&out) / -72.4115 - 1.0).abs() < 1e-3, "{out}");
         let vtk = std::fs::read_to_string(dir.join("a.vtk")).unwrap();

@@ -86,6 +86,8 @@ cd /opt/prisma/bin
 
 From the source tree, `cargo run --release -- --i a.inp --o xxx` does the same without installing.
 
+For static solves, each row summarizes one requested increment. `time` is the end time and `min_dt` is the smallest accepted substep. `cuts` counts step halvings and `parts` counts accepted substeps. `LS` counts accepted substeps that used line search. `min_alpha` gives the shortest Newton step fraction used during line search (a dash means no search). `discard` counts Newton iterations discarded when restarting those substeps with line search.
+
 ## Global data
 
 | Data | Storage |

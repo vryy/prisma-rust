@@ -227,8 +227,19 @@ fn same_force(runs: &Runs, table: &str, component: usize, factor: f64) {
     let csv = std::fs::read_to_string(runs.native.with_file_name(table)).unwrap();
     let last = csv.lines().last().unwrap();
     let native: f64 = last.split(',').nth(1).unwrap().parse().unwrap();
-    let force = runs.log.rsplit(", force ").next().unwrap();
-    let force = force.split_whitespace().nth(component).unwrap();
+    let mut lines = runs.log.lines();
+    let header = lines
+        .find(|line| line.trim_start().starts_with("increment ") && line.contains("force_x"))
+        .unwrap();
+    let offset = header
+        .split_whitespace()
+        .position(|label| label == "force_x")
+        .unwrap();
+    let force = lines
+        .take_while(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        .last()
+        .unwrap();
+    let force = force.split_whitespace().nth(offset + component).unwrap();
     let exported = factor * force.parse::<f64>().unwrap();
     // the program prints five digits
     assert!(
