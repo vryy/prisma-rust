@@ -25,6 +25,33 @@ pub fn run_stage(
 ) -> Result<(CsrMatrix, Vec<f64>)> {
     let pattern = CsrPattern::from_mesh(data);
     let mut k = CsrMatrix::zeros(pattern);
+    let r = visit_stage(data, plugins, stage, |_, dofs, ke| {
+        for (&gi, row) in dofs.iter().zip(ke.chunks(dofs.len())) {
+            for (&gj, &value) in dofs.iter().zip(row) {
+                let slot = k.pattern.find(gi, gj).unwrap();
+                k.values[slot] += value;
+            }
+        }
+    })?;
+    Ok((k, r))
+}
+
+/// Run a stage without allocating a global stiffness matrix. Returns the residual.
+pub fn run_stage_without_matrix(
+    data: &mut GlobalData,
+    plugins: &PluginManager,
+    stage: Stage,
+) -> Result<Vec<f64>> {
+    visit_stage(data, plugins, stage, |_, _, _| {})
+}
+
+/// Consume each local tangent before moving on to the next element.
+pub(crate) fn visit_stage(
+    data: &mut GlobalData,
+    plugins: &PluginManager,
+    stage: Stage,
+    mut tangent: impl FnMut(usize, &[usize], Vec<f64>),
+) -> Result<Vec<f64>> {
     let ndpn = data.ndof_per_node;
     let mut r: Vec<f64> = if stage == Stage::Assemble {
         data.field(names::EXTERNAL_FORCE)?
@@ -54,19 +81,11 @@ pub fn run_stage(
                     .iter()
                     .flat_map(|&n| (0..ndpn).map(move |c| n as usize * ndpn + c))
                     .collect();
-                let nd = dofs.len();
-                if !out.re.is_empty() {
-                    for (i, &gi) in dofs.iter().enumerate() {
-                        r[gi] += out.re[i];
-                    }
+                for (&gi, value) in dofs.iter().zip(out.re) {
+                    r[gi] += value;
                 }
                 if !out.ke.is_empty() {
-                    for (i, &gi) in dofs.iter().enumerate() {
-                        for (j, &gj) in dofs.iter().enumerate() {
-                            let slot = k.pattern.find(gi, gj).unwrap();
-                            k.values[slot] += out.ke[i * nd + j];
-                        }
-                    }
+                    tangent(e, &dofs, out.ke);
                 }
                 writes.extend(out.field_writes.into_iter().map(|(n, v)| (e, n, v)));
             }
@@ -75,7 +94,7 @@ pub fn run_stage(
     for (e, name, v) in writes {
         data.field_mut(&name)?.entity_mut(e).copy_from_slice(&v);
     }
-    Ok((k, r))
+    Ok(r)
 }
 
 /// Host assembly of `K` and `R`.

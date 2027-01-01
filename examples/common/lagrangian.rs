@@ -12,7 +12,7 @@
 #![allow(dead_code)] // no example uses all of it
 
 use prisma::elements::{Shape, Solid};
-use prisma::materials::PullBack;
+use prisma::materials::{LinearElastic, NeoHookean, PullBack};
 use prisma::*;
 
 /// Strain measure and configuration chosen on the command line.
@@ -98,6 +98,16 @@ impl Strain {
             Self::Small => Ok(Solid::new(shape, law)),
             Self::Total => Solid::with_kinematics(shape, TotalLagrangian, PullBack(law)),
             Self::Updated => Solid::with_kinematics(shape, UpdatedLagrangian, law),
+        }
+    }
+    /// Linear elasticity at small strain and neo-Hookean elasticity at finite strain.
+    pub fn elastic_element(self, shape: Shape) -> Result<Solid> {
+        match self {
+            Strain::Small => Ok(Solid::new(shape, LinearElastic)),
+            Strain::Total => Solid::with_kinematics(shape, TotalLagrangian, NeoHookean::Material),
+            Strain::Updated => {
+                Solid::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)
+            }
         }
     }
 }

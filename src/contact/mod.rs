@@ -106,6 +106,7 @@
 //! * Axisymmetric elements need [`Contact::axisymmetric`]. The force along the radius that
 //!   [`Contact::force`] then returns is a sum over the ring without direction.
 
+mod matrix_free;
 pub mod mortar;
 pub mod shell;
 
@@ -298,6 +299,7 @@ pub struct Contact<'a> {
     touch: f64,
     gpu: Option<(&'a GpuContext, &'a GpuAssembler<'a>)>,
     cpu: Option<CpuAssembler>,
+    free: Option<matrix_free::Operator<'a>>,
     log: Vec<Iteration>,
     /// Of the last linear solve.
     hierarchy: String,
@@ -372,15 +374,39 @@ impl<'a> Contact<'a> {
             touch: 1e-10 * size,
             gpu: None,
             cpu: None,
+            free: None,
             log: Vec::new(),
             hierarchy: String::new(),
             memory: Vec::new(),
         })
     }
-    /// Assemble and run the linear solver on the GPU, in the precision of `asm`. The
-    /// constraints are eliminated on the CPU, where the AMG is set up, too.
+    /// Use the GPU for assembly and the assembled solve. With
+    /// [`GpuAssembler::matrix_free`], the GPU evaluates element products and
+    /// the host applies the constraints and runs Jacobi PCG.
     pub fn gpu(mut self, gpu: Option<(&'a GpuContext, &'a GpuAssembler<'a>)>) -> Self {
         self.gpu = gpu;
+        self.free = gpu
+            .filter(|(_, asm)| asm.is_matrix_free())
+            .map(|_| Default::default());
+        self
+    }
+
+    /// Run PCG on the GPU for either assembler. With a matrix-free assembler,
+    /// apply the mortar and friction maps on the device in every iteration.
+    pub fn gpu_solve(self, ctx: &'a GpuContext, asm: &'a GpuAssembler<'a>) -> Self {
+        let mut contact = self.gpu(Some((ctx, asm)));
+        if let Some(op) = &mut contact.free {
+            op.device_solve = true;
+        }
+        contact
+    }
+
+    /// Use element products and Jacobi PCG on the host without global stiffness
+    /// storage. On the GPU, select this path with GpuAssembler::matrix_free.
+    pub fn matrix_free(mut self) -> Self {
+        self.gpu = None;
+        self.free = Some(Default::default());
+        self.cpu = None;
         self
     }
 
@@ -699,9 +725,20 @@ impl<'a> Contact<'a> {
                 )));
             }
         }
-        if let Some((_, asm)) = self.gpu {
+        if let Some((ctx, asm)) = self.gpu {
+            if let Some(op) = &mut self.free
+                && op.gpu.is_none()
+            {
+                op.gpu = Some(crate::gpu::GpuMatrixFree::new(
+                    ctx,
+                    asm,
+                    data,
+                    plugins,
+                    crate::gpu::FreePreconditioner::Jacobi,
+                )?);
+            }
             asm.upload_field(data, names::EXTERNAL_FORCE)?;
-        } else if self.cpu.is_none() {
+        } else if self.cpu.is_none() && self.free.is_none() {
             self.cpu = Some(CpuAssembler::new(data));
         }
         let start = data.field(names::DISPLACEMENT)?.data.clone();
@@ -805,10 +842,13 @@ impl<'a> Contact<'a> {
                 };
             }
             if self.stiffness.is_empty() {
-                let k = self.assembled_stiffness()?;
+                let diagonal = match &self.free {
+                    Some(op) => op.diagonal(data)?,
+                    None => CsrRef::from(&self.assembled_stiffness()?).diagonal(),
+                };
                 let mean = |n: u32| {
                     let dofs = (0..dim).map(|c| data.dof(n as usize, c));
-                    dofs.map(|d| k.get(d, d)).sum::<f64>() / dim as f64
+                    dofs.map(|d| diagonal[d]).sum::<f64>() / dim as f64
                 };
                 self.stiffness = self.slave.facets.iter().map(|&n| (n, mean(n))).collect();
             }
@@ -963,7 +1003,6 @@ impl<'a> Contact<'a> {
                 )));
             }
 
-            let k = self.assembled_stiffness()?;
             let across = self.slides_across(u.len(), dim, &tangents, &slides);
             if let Some(g) = &across {
                 // the friction that the present slip causes across its direction
@@ -977,11 +1016,21 @@ impl<'a> Contact<'a> {
                 g.view().transpose().view().spmv_add(&w, &mut loaded);
             }
             let system = (&t, &transposed, across.as_ref());
-            let (mut condensed, mut rhs) = self.condense(data, &k, &loaded, system, &removed, &c);
             let jump: Vec<_> = prescribed.iter().map(|&(d, v)| (d, v - u[d])).collect();
-            apply_dirichlet(&mut condensed, &mut rhs, &jump);
             let mut v = vec![0.0; u.len()];
-            self.linear_solve(data, &condensed, &rhs, &mut v, &removed, opts, clock, stats)?;
+            let assembled = if self.free.is_some() {
+                self.solve_free(
+                    data, system, &removed, &loaded, &c, &jump, &mut v, opts, clock, stats,
+                )?;
+                None
+            } else {
+                let k = self.assembled_stiffness()?;
+                let (mut condensed, mut rhs) =
+                    self.condense(data, &k, &loaded, system, &removed, &c);
+                apply_dirichlet(&mut condensed, &mut rhs, &jump);
+                self.linear_solve(data, &condensed, &rhs, &mut v, &removed, opts, clock, stats)?;
+                Some(k)
+            };
             stats.iterations += 1;
             let mut du = c;
             t.view().spmv_add(&v, &mut du);
@@ -996,7 +1045,13 @@ impl<'a> Contact<'a> {
             // the change of a correction this small may be round-off
             let search = stats.line_search && !small;
             let mut predicted = vec![0.0; u.len()];
-            CsrRef::from(&k).spmv(&du, &mut predicted);
+            if search {
+                if let Some(k) = &assembled {
+                    CsrRef::from(k).spmv(&du, &mut predicted);
+                } else {
+                    predicted = self.free.as_ref().unwrap().product(&du)?;
+                }
+            }
             // Smooth friction: its work along the step, for a step length and as predicted
             let sliding = self.relative(dim, &tangents, &du);
             let creep = self.creep;
@@ -1089,6 +1144,9 @@ impl<'a> Contact<'a> {
                 asm.upload_field(data, names::DISPLACEMENT)?;
                 asm.assemble();
                 asm.download_residual()?
+            }
+            (None, _) if self.free.is_some() => {
+                self.free.as_mut().unwrap().assemble(data, plugins)?
             }
             (_, Some(cpu)) => {
                 cpu.assemble(data, plugins)?;

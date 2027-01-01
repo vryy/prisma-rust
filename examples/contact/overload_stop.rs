@@ -46,8 +46,12 @@
 //! contact is therefore not fitted to the theory. Both agree within about 1 % after that.
 //!
 //! Run: `cargo run --release --example overload_stop -- [--refinement <n>]
-//! [--updated-lagrangian | --total-lagrangian | --small-strain] [--friction <mu>]
-//! [--force <N/mm>] [--steps <n>] [--swap] [--out <folder>] [--f32 | --f64] [--cpu]`
+//! [--shape q4i|q4|t3|t6m] [--updated-lagrangian | --total-lagrangian | --small-strain] [--friction <mu>]
+//! [--force <N/mm>] [--steps <n>] [--swap] [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//!
+//! `--matrix-free` applies element tangents without assembling global stiffness.
+//! With `--matrix-free`, contact transformations and Jacobi PCG run on the host
+//! unless `--gpu-solve` moves both to the GPU. `--gpu-solve` requires a GPU adapter.
 //!
 //! * `--refinement` (default 1), a whole number, multiplies the number of elements in each direction.
 //! * `--force` (default 120) is the largest force, reached in `--steps` (default 12) equal
@@ -58,7 +62,7 @@
 //! * **Strain** is finite by default (`--updated-lagrangian`), with a neo-Hookean material,
 //!   which is linear elasticity here, where the strain stays small.
 //!
-//! Elements are Q4 with incompatible modes. Assembly and linear solver run on the GPU in f64,
+//! The default element is Q4 with incompatible modes. By default, assembly and the linear solver run on the GPU in f64,
 //! or with `--f32` in f32. Without a GPU that has f64, or with `--cpu`, the CPU does both.
 //!
 //! In `target/overload_stop`:
@@ -67,8 +71,9 @@
 //!   Warp by `displacement`;
 //! * `forces.csv`: the table at the end.
 
+use hertz::Element;
 use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
-use prisma::elements::{Shape, SolidPlugin};
+use prisma::elements::SolidPlugin;
 use prisma::gpu::GpuAssembler;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
@@ -114,6 +119,7 @@ const END: f64 = 1.0;
 
 struct Args {
     refinement: usize,
+    element: Element,
     strain: Strain,
     friction: f64,
     force: f64,
@@ -121,11 +127,14 @@ struct Args {
     swap: bool,
     out: std::path::PathBuf,
     cpu: bool,
+    matrix_free: bool,
+    gpu_solve: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         refinement: 1,
+        element: Element::Q4Incompatible,
         strain: Strain::from_args(&[Strain::Updated, Strain::Total, Strain::Small])
             .map_err(|e| e.to_string())?,
         friction: 0.0,
@@ -134,6 +143,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         swap: false,
         out: "target/overload_stop".into(),
         cpu: false,
+        matrix_free: false,
+        gpu_solve: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -152,9 +163,12 @@ fn parse_args() -> std::result::Result<Args, String> {
             }
             "--force" => a.force = number(value()?)?,
             "--steps" => a.steps = mesh_args::count(&arg, &mut args)?,
+            "--shape" => a.element = Element::plane(&value()?)?,
             "--swap" => a.swap = true,
             flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--out" => a.out = value()?.into(),
+            "--gpu-solve" => a.gpu_solve = true,
+            "--matrix-free" => a.matrix_free = true,
             "--cpu" => a.cpu = true,
             flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--refinement" => a.refinement = mesh_args::count(&arg, &mut args)?,
@@ -315,7 +329,7 @@ fn write_step(
             }
         }
         None => {
-            cpu::run_stage(data, plugins, Stage::PostProcess)?;
+            cpu::run_stage_without_matrix(data, plugins, Stage::PostProcess)?;
         }
     }
     io::write_vtk(data, dir.join(format!("overload_stop_{step:03}.vtk")))
@@ -330,10 +344,14 @@ fn main() -> Result<()> {
     let io_error = |e: std::io::Error| Error::Input(e.to_string());
     let timer = Instant::now();
 
-    let (coords, conn) = mesh(args.refinement);
+    let (coords, conn) = mesh_gen::convert(
+        args.element.shape(),
+        mesh(args.refinement),
+        mesh_gen::midpoint,
+    );
     let mut data = GlobalData::new(2, 2, coords)?;
     let steel = Material::linear(YOUNG);
-    let solid = steel.element(Shape::Q4, args.strain)?.incompatible()?;
+    let solid = args.element.solid(args.strain)?;
     let name = ElementKernel::name(&solid).to_string();
     let mut plugins = PluginManager::new();
     plugins.add(SolidPlugin::from(solid))?;
@@ -343,7 +361,7 @@ fn main() -> Result<()> {
         plugins.add(VonMisesPlugin)?;
         kernels.push("von_mises");
     }
-    let block = data.add_block("block", 4, &conn, &kernels)?;
+    let block = data.add_block("block", args.element.shape().num_nodes(), &conn, &kernels)?;
     plugins.setup(&mut data)?;
     steel.apply(&mut data, block.clone())?;
 
@@ -377,14 +395,14 @@ fn main() -> Result<()> {
         contact = contact.friction(args.friction);
     }
 
-    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64OrCpu)?;
-    let asm = match &ctx {
-        Some(ctx) => Some(GpuAssembler::with_precision(
-            ctx, &data, &plugins, precision,
-        )?),
-        None => None,
-    };
-    let mut contact = contact.gpu(ctx.as_ref().zip(asm.as_ref()));
+    let (ctx, precision) = hertz::device(args.cpu, args.gpu_solve, precision::Default::F64OrCpu)?;
+    let asm = hertz::assembler(ctx.as_ref(), &data, &plugins, precision, args.matrix_free)?;
+    let (mut contact, solver) = hertz::solver(
+        contact,
+        ctx.as_ref().zip(asm.as_ref()),
+        args.matrix_free,
+        args.gpu_solve,
+    );
 
     match &ctx {
         Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
@@ -572,9 +590,8 @@ fn main() -> Result<()> {
         sum(&|s| s.linear_iterations as f64),
     );
     println!(
-        "\nsolve     : {} PCG with SA-AMG, {solves} linear systems, {iterations} iterations \
+        "\nsolve     : {solver}, {solves} linear systems, {iterations} iterations \
          ({:.1} per system)",
-        if asm.is_some() { "GPU" } else { "CPU" },
         iterations / solves.max(1.0)
     );
     println!(
@@ -586,7 +603,9 @@ fn main() -> Result<()> {
         sum(&|s| s.solve_seconds)
     );
     println!("            {cuts} times a step was cut into halves");
-    println!("            {solves} AMG setups, one for each system; the last one:");
+    if !args.matrix_free {
+        println!("            {solves} AMG setups, one for each system; the last one:");
+    }
     for l in contact.hierarchy().lines() {
         println!("            {l}");
     }

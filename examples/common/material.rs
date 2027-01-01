@@ -2,11 +2,8 @@
 
 use crate::lagrangian::Strain;
 use prisma::elements::{Shape, Solid};
-use prisma::materials::{
-    IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic, MetalPlasticity,
-    NeoHookean,
-};
-use prisma::{GlobalData, Result, TotalLagrangian, UpdatedLagrangian};
+use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters, MetalPlasticity};
+use prisma::{GlobalData, Result};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,13 +137,7 @@ impl Material {
     pub fn element(&self, shape: Shape, strain: Strain) -> Result<Solid> {
         let hardening = IsotropicHardening::linear();
         match (self.law, strain) {
-            (Law::Linear, Strain::Small) => Ok(Solid::new(shape, LinearElastic)),
-            (Law::Linear, Strain::Total) => {
-                Solid::with_kinematics(shape, TotalLagrangian, NeoHookean::Material)
-            }
-            (Law::Linear, Strain::Updated) => {
-                Solid::with_kinematics(shape, UpdatedLagrangian, NeoHookean::Spatial)
-            }
+            (Law::Linear, _) => strain.elastic_element(shape),
             (Law::Mises, Strain::Small) => {
                 strain.solid(shape, MetalPlasticity::small_strain(hardening))
             }

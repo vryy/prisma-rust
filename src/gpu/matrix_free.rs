@@ -358,6 +358,16 @@ impl<'a> GpuMatrixFree<'a> {
         Ok(())
     }
 
+    pub(crate) fn set_fixed(&self, prescribed: &[(usize, f64)]) -> Result<()> {
+        let n = self.num_dofs();
+        let mut bits = vec![0u32; n.div_ceil(32).max(1)];
+        for &(d, _) in prescribed {
+            bits[d / 32] |= 1 << (d % 32);
+        }
+        let bytes = bytemuck::cast_slice(&bits);
+        self.ctx.write(&self.fixed, 0, bytes)
+    }
+
     /// Solve `K x = rhs` for the state on the device to `‖r‖ ≤ rtol ‖rhs‖`, with the values
     /// `prescribed` for some dofs; `rhs` is not used there. Starts from zero.
     ///
@@ -379,13 +389,10 @@ impl<'a> GpuMatrixFree<'a> {
         }
         let clock = Instant::now();
         let mut fixed = vec![false; n];
-        let mut bits = vec![0u32; n.div_ceil(32).max(1)];
         for &(d, _) in prescribed {
             fixed[d] = true;
-            bits[d / 32] |= 1 << (d % 32);
         }
-        let bytes = bytemuck::cast_slice(&bits);
-        self.ctx.write(&self.fixed, 0, bytes)?;
+        self.set_fixed(prescribed)?;
         let vectors = self.output_buffer(2 * n * self.precision().bytes())?;
 
         // the forces of the prescribed values
