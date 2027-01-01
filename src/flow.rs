@@ -378,8 +378,8 @@ impl<'c> Step<'_, 'c> {
                 planned = true;
                 // free the memory first
                 *self.multigrid = None;
-                let matrix = asm.device_buffers().0;
-                let solver = GpuGmres::new(ctx, &k.pattern, &plan, Some(matrix), asm.precision())?;
+                let matrix = asm.device_buffers()?.0;
+                let solver = GpuGmres::new(ctx, &k.pattern, &plan, Some(&matrix), asm.precision())?;
                 self.linear.levels = solver.levels().to_vec();
                 self.linear.hierarchy = plan.report();
                 self.linear.plan_bytes = plan.memory_bytes();

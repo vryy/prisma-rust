@@ -277,7 +277,12 @@ impl<'a> Solver<'a> {
         let persistent = asm.map_or(0, |a| a.device_bytes());
         let staging = gpu.total(MemSpace::Device) - persistent;
         let solver_dev = gpu_solver.map_or(0, |m| m.total(MemSpace::Device));
-        let peak = persistent + solver_dev + staging;
+        // not at the same time if the matrix of the assembler had to make room
+        let freed = asm.map_or(0, |a| a.freed_bytes());
+        let peak = match freed {
+            0 => persistent + solver_dev + staging,
+            _ => (persistent + staging).max(persistent - freed + solver_dev),
+        };
         for (name, space, bytes) in [
             ("global data", MemSpace::Host, host.total(MemSpace::Host)),
             (
@@ -299,6 +304,14 @@ impl<'a> Solver<'a> {
             }
         }
         print!("{all}");
+        if freed > 0 {
+            println!(
+                "  The GPU memory was full: the scatter map and K of the assembler ({}) were freed\n  \
+                 for the solver, and built again for the next assembly. In use at a time: {}",
+                fmt_bytes(freed),
+                fmt_bytes(peak)
+            );
+        }
         let (ne, n) = (data.num_elements(), data.num_dofs());
         let total = all.total(MemSpace::Host);
         println!(

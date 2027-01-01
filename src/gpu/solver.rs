@@ -19,6 +19,8 @@
 //! @binding(3) storage  vector arena  real: PCG or MINRES vectors and V-cycle work vectors
 //! @binding(4) storage  scalars       real: dot products, coefficients, tolerance, status
 //! @binding(5) storage  partial sums  real: per-workgroup dot-product partials
+//! @binding(6..)         further buffers of the index arena, then of the value arena,
+//!                       if they exceed the device's limit for one
 //! ```
 //!
 //! Dot products use a fixed reduction tree (1024 entries per workgroup, then one
@@ -30,14 +32,14 @@
 //! solved on the GPU to ~1e-5), so f64 accuracy is still reached on devices
 //! without `SHADER_F64` (Metal, WebGPU, most mobile GPUs).
 
-use super::{GpuContext, Precision, bytes_or_pad};
+use super::split::{Split, SplitBuffer, Uploader, check_buffer_count};
+use super::{GpuContext, Precision, alloc::explain};
 use crate::amg::smoother::chebyshev_coefficients;
 use crate::amg::{Amg, COARSE_RELAX, CoarseSolve, CsrRef, Smoother};
 use crate::error::{Error, Result};
 use crate::memory::{MemSpace, MemoryReport};
 use crate::sparsity::CsrMatrix;
 use std::time::Instant;
-use wgpu::util::DeviceExt;
 
 const WG: u32 = 256;
 /// Threads per row in the vectorised SpMV (rows with many nonzeros).
@@ -48,6 +50,8 @@ const DOT_CHUNK: u32 = 1024;
 const VEC_SPMV_MIN_NNZ_PER_ROW: f64 = 12.0;
 /// Largest coarse level applied as a dense inverse on the device.
 const MAX_DENSE_COARSE: usize = 2048;
+/// Bindings from here on are for arenas split into several buffers.
+const FURTHER_BINDINGS: u32 = 6;
 /// Default relative tolerance of each device solve inside f32 iterative refinement.
 /// With `K` rounded to f32 one device solve improves the true f64 residual by
 /// only ~30× on stiff elasticity, whatever its own tolerance, so solving each
@@ -144,8 +148,6 @@ struct Params {
     pad0: u32, pad1: u32, pad2: u32,
 };
 @group(0) @binding(0) var<uniform> p: Params;
-@group(0) @binding(1) var<storage, read> ia: array<u32>;
-@group(0) @binding(2) var<storage, read> va: array<real>;
 @group(0) @binding(3) var<storage, read_write> vv: array<real>;
 @group(0) @binding(4) var<storage, read_write> sc: array<real>;
 @group(0) @binding(5) var<storage, read_write> part: array<real>;
@@ -170,11 +172,11 @@ fn write_y(i: u32, acc: real) {
 fn spmv_row(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = tid(gid);
     if (i >= p.n) { return; }
-    let s = ia[p.a_ptr + i];
-    let e = ia[p.a_ptr + i + 1u];
+    let s = ia_at(p.a_ptr + i);
+    let e = ia_at(p.a_ptr + i + 1u);
     var acc = real(0.0);
     for (var k = s; k < e; k = k + 1u) {
-        acc = acc + va[p.a_val + k] * vv[p.v0 + ia[p.a_idx + k]];
+        acc = acc + va_at(p.a_val + k) * vv[p.v0 + ia_at(p.a_idx + k)];
     }
     write_y(i, acc);
 }
@@ -187,10 +189,10 @@ fn spmv_vec(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: v
     let lane = l % 8u;
     var acc = real(0.0);
     if (i < p.n) {
-        let s = ia[p.a_ptr + i];
-        let e = ia[p.a_ptr + i + 1u];
+        let s = ia_at(p.a_ptr + i);
+        let e = ia_at(p.a_ptr + i + 1u);
         for (var k = s + lane; k < e; k = k + 8u) {
-            acc = acc + va[p.a_val + k] * vv[p.v0 + ia[p.a_idx + k]];
+            acc = acc + va_at(p.a_val + k) * vv[p.v0 + ia_at(p.a_idx + k)];
         }
     }
     sh[l] = acc;
@@ -209,7 +211,7 @@ fn dense_mv(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= p.n) { return; }
     var acc = real(0.0);
     for (var j = 0u; j < p.n; j = j + 1u) {
-        acc = acc + va[p.a_val + j * p.n + i] * vv[p.v0 + j];
+        acc = acc + va_at(p.a_val + j * p.n + i) * vv[p.v0 + j];
     }
     vv[p.v1 + i] = acc;
 }
@@ -219,7 +221,7 @@ fn dense_mv(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn smooth_first(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = tid(gid);
     if (i >= p.n) { return; }
-    let d = va[p.c_off] * va[p.dinv + i] * vv[p.v0 + i];
+    let d = va_at(p.c_off) * va_at(p.dinv + i) * vv[p.v0 + i];
     vv[p.v1 + i] = d;
     if (p.mode == 0u) {
         vv[p.v2 + i] = d;
@@ -233,7 +235,7 @@ fn smooth_first(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn smooth_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = tid(gid);
     if (i >= p.n) { return; }
-    let d = va[p.c_off] * vv[p.v1 + i] + va[p.c_off + 1u] * va[p.dinv + i] * vv[p.v0 + i];
+    let d = va_at(p.c_off) * vv[p.v1 + i] + va_at(p.c_off + 1u) * va_at(p.dinv + i) * vv[p.v0 + i];
     vv[p.v1 + i] = d;
     vv[p.v2 + i] = vv[p.v2 + i] + d;
 }
@@ -243,7 +245,7 @@ fn smooth_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn scale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = tid(gid);
     if (i >= p.n) { return; }
-    vv[p.v1 + i] = va[p.dinv + i] * vv[p.v0 + i];
+    vv[p.v1 + i] = va_at(p.dinv + i) * vv[p.v0 + i];
 }
 
 @compute @workgroup_size(256)
@@ -1012,113 +1014,109 @@ impl<'c> GpuPcg<'c> {
                 Ok(())
             }
         };
-        check("index arena", bld.idx.len() * 4)?;
-        check("value arena", bld.val.len() * pb)?;
         check("vector arena", bld.vec_len * pb)?;
         if bld.idx.len() > u32::MAX as usize || bld.val.len() > u32::MAX as usize {
-            return Err(Error::Gpu("GPU solver arenas exceed u32 indexing".into()));
+            return Err(Error::Gpu(
+                "GPU solver arenas exceed the storage buffer limit of u32 indices".into(),
+            ));
         }
-        let storage = wgpu::BufferUsages::STORAGE;
-        let rw = storage | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
-        let idx_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("solver_index_arena"),
-            contents: &bytes_or_pad(&bld.idx),
-            usage: storage,
-        });
-        let val_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("solver_value_arena"),
-            contents: &precision.encode(bld.val.iter().copied()),
-            usage: storage,
-        });
-        let vec_buf = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("solver_vector_arena"),
-            size: (bld.vec_len.max(1) * pb) as u64,
-            usage: rw,
-            mapped_at_creation: false,
-        });
-        let scal_buf = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("solver_scalars"),
-            size: (N_SCALARS * pb) as u64,
-            usage: rw,
-            mapped_at_creation: false,
-        });
-        let part_buf = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("solver_partials"),
-            size: (bld.part_len.max(1) * pb) as u64,
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        let uni_buf = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("solver_dispatch_table"),
-            contents: &bld.uniforms,
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
+        let idx_split = Split::new(&limits, bld.idx.len(), 4);
+        let val_split = Split::new(&limits, bld.val.len(), pb);
+        let further_val = FURTHER_BINDINGS + idx_split.parts() as u32 - 1;
+        let buffers = 3 + idx_split.parts() + val_split.parts();
+        check_buffer_count(&limits, "the GPU solver", buffers)?;
+        let need = [
+            ("matrix values", val_split.bytes()),
+            ("matrix indices", idx_split.bytes()),
+            ("vectors", (bld.vec_len * pb) as u64),
+        ];
+        let buffers = || -> Result<_> {
+            // the large ones first, to find out early if they do not fit
+            let idx_buf = SplitBuffer::new(ctx, "the matrix indices of the solver", idx_split)?;
+            let val_buf = SplitBuffer::new(ctx, "the matrix values of the solver", val_split)?;
+            let bytes = |len: usize| (len.max(1) * pb) as u64;
+            let vec_buf = ctx.storage("the vectors of the solver", bytes(bld.vec_len))?;
+            let scal_buf = ctx.storage("the scalars of the solver", bytes(N_SCALARS))?;
+            let part_buf = ctx.storage("the partial sums of the solver", bytes(bld.part_len))?;
+            let usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+            let table = &bld.uniforms;
+            let uni_buf = ctx.buffer("the dispatch table", table.len() as u64, usage)?;
+            ctx.write(&uni_buf, 0, table)?;
+            let mut up = Uploader::new(ctx);
+            idx_buf.upload(&mut up, |r| bytemuck::cast_slice(&bld.idx[r]).to_vec())?;
+            val_buf.upload(&mut up, |r| precision.encode(bld.val[r].iter().copied()))?;
+            Ok((idx_buf, val_buf, vec_buf, scal_buf, part_buf, uni_buf))
+        };
+        let (idx_buf, val_buf, vec_buf, scal_buf, part_buf, uni_buf) =
+            explain(buffers(), "The linear solver", &need)?;
+        // several GB on large meshes
+        bld.idx = Vec::new();
+        bld.val = Vec::new();
 
         // ---- pipelines ----
         let psize = std::mem::size_of::<Params>() as u64;
+        let mut layout_entries = vec![
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(psize),
+                },
+                count: None,
+            },
+            super::storage_entry(3, false),
+            super::storage_entry(4, false),
+            super::storage_entry(5, false),
+        ];
+        let mut entries = vec![
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uni_buf,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(psize),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: vec_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: scal_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: part_buf.as_entire_binding(),
+            },
+        ];
+        idx_split.layout(1, FURTHER_BINDINGS, false, &mut layout_entries);
+        val_split.layout(2, further_val, false, &mut layout_entries);
+        idx_buf.bind(1, FURTHER_BINDINGS, &mut entries);
+        val_buf.bind(2, further_val, &mut entries);
         let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("solver"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(psize),
-                    },
-                    count: None,
-                },
-                super::storage_entry(1, true),
-                super::storage_entry(2, true),
-                super::storage_entry(3, false),
-                super::storage_entry(4, false),
-                super::storage_entry(5, false),
-            ],
+            entries: &layout_entries,
         });
         let bind_group = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("solver"),
             layout: &bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &uni_buf,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(psize),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: idx_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: val_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: vec_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: scal_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: part_buf.as_entire_binding(),
-                },
-            ],
+            entries: &entries,
         });
         let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("solver"),
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let src = match precision {
-            Precision::F32 => format!("alias real = f32;\n{SHADER}"),
-            Precision::F64 => format!("enable wgpu_f64;\nalias real = f64;\n{SHADER}"),
+        let real = match precision {
+            Precision::F32 => "alias real = f32;\n",
+            Precision::F64 => "enable wgpu_f64;\nalias real = f64;\n",
         };
+        let ia = idx_split.wgsl("ia", "u32", 1, FURTHER_BINDINGS, false);
+        let va = val_split.wgsl("va", "real", 2, further_val, false);
+        let src = format!("{real}{ia}{va}{SHADER}");
         let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("solver"),
@@ -1342,27 +1340,27 @@ impl<'c> GpuPcg<'c> {
         }
         let pb = self.precision.bytes() as u64;
         let q = &self.ctx.queue;
-        q.write_buffer(
+        self.ctx.write(
             &self.vec_buf,
             self.b_off as u64 * pb,
             &self.precision.encode(b.iter().copied()),
-        );
-        q.write_buffer(
+        )?;
+        self.ctx.write(
             &self.vec_buf,
             self.x_off as u64 * pb,
             &self.precision.encode(x.iter().copied()),
-        );
+        )?;
         let mut enc = self.ctx.device.create_command_encoder(&Default::default());
         for &v in &self.zeroed {
             enc.clear_buffer(&self.vec_buf, v as u64 * pb, Some(self.n as u64 * pb));
         }
         let mut sc = [0.0; N_SCALARS];
         sc[S_RTOL2] = rtol * rtol;
-        q.write_buffer(
+        self.ctx.write(
             &self.scal_buf,
             0,
             &self.precision.encode(sc.iter().copied()),
-        );
+        )?;
 
         self.encode_pass(&mut enc, &self.init, 1);
         q.submit([enc.finish()]);

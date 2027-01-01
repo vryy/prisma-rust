@@ -20,6 +20,8 @@ pub enum Error {
     Kinematics(String),
     /// GPU adapter / device / shader / buffer problem.
     Gpu(String),
+    /// The buffers do not fit into the memory of the GPU.
+    GpuMemory(String),
     /// Linear solver failed to converge.
     Solver(String),
 }
@@ -35,6 +37,7 @@ impl fmt::Display for Error {
             Error::UnknownKernel(n) => write!(f, "no plugin provides element kernel '{n}'"),
             Error::Kinematics(m) => write!(f, "kinematics error: {m}"),
             Error::Gpu(m) => write!(f, "GPU error: {m}"),
+            Error::GpuMemory(m) => write!(f, "out of GPU memory: {m}"),
             Error::Solver(m) => write!(f, "solver error: {m}"),
         }
     }

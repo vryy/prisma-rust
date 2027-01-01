@@ -75,15 +75,23 @@ impl CsrPattern {
     ///
     /// Returns `(map_ptr, map)`; element `e` owns `map[map_ptr[e]..map_ptr[e+1]]`.
     pub fn scatter_map(&self, data: &GlobalData) -> (Vec<u32>, Vec<u32>) {
-        let ndpn = data.ndof_per_node;
-        let ne = data.num_elements();
+        self.scatter_map_of(&data.elem_ptr, &data.connectivity, data.ndof_per_node)
+    }
+
+    pub(crate) fn scatter_map_of(
+        &self,
+        elem_ptr: &[u32],
+        connectivity: &[u32],
+        ndpn: usize,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let ne = elem_ptr.len() - 1;
         let mut map_ptr = Vec::with_capacity(ne + 1);
         map_ptr.push(0u32);
         let mut map = Vec::new();
         let mut dofs = Vec::new();
         for e in 0..ne {
             dofs.clear();
-            for &n in data.element_nodes(e) {
+            for &n in &connectivity[elem_ptr[e] as usize..elem_ptr[e + 1] as usize] {
                 for c in 0..ndpn {
                     dofs.push(n as usize * ndpn + c);
                 }
