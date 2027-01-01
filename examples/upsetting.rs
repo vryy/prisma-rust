@@ -32,7 +32,7 @@
 //! The simulation is quasi-static. The speed enters through the yield stress
 //! only, there is no inertia. The heat stays where it is produced (adiabatic).
 //!
-//! Run: `cargo run --release --example upsetting -- [--cells <n>] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32 | --f64] [--cpu] [--out <folder>] [--e <file>]`
+//! Run: `cargo run --release --example upsetting -- [--cells <n>] [--shape <name>] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal] [--mises] [--no-line-search] [--f32 | --f64] [--cpu | --matrix-free] [--out <folder>] [--e <file>]`
 //!
 //! `--cells` are those along the radius, default 8, in 3-D 3, and twice that for linear elements.
 //! `--rate` is the nominal strain rate, plate speed over height; default 1000.
@@ -46,7 +46,8 @@
 //!
 //! Increments are solved with Newton's method with line search (turned off by
 //! `--no-line-search`) and SA-AMG-preconditioned CG, assembled and solved on the GPU,
-//! or with `--cpu` on the CPU. Prints the residual, the step length and the CG
+//! or with `--cpu` on the CPU. `--matrix-free` solves on the GPU without the stiffness
+//! matrix, which needs a fraction of the memory. Prints the residual, the step length and the CG
 //! iterations of every Newton iteration, and at the end the results, a summary of the
 //! solvers and the memory footprint. Writes `upsetting.vtk` to
 //! `output/upsetting` or the folder of `--out`.
@@ -75,7 +76,7 @@ use cylinder::Element;
 use lagrangian::Strain;
 use newton_log::NewtonLog;
 use prisma::elements::SolidPlugin;
-use prisma::gpu::{GpuAssembler, Precision};
+use prisma::gpu::{GpuAssembler, GpuMatrixFree, Precision};
 use prisma::materials::{IsotropicHardening, JohnsonCook, JohnsonCookParameters};
 use prisma::model::{Increments, Law, Material, Plasticity, Step, StepProcedure};
 use prisma::statics::{LineSearch, Statics, StaticsOptions};
@@ -128,6 +129,7 @@ fn cells() -> Result<Option<usize>> {
         "--isothermal",
         "--mises",
         "--no-line-search",
+        "--matrix-free",
         "--cpu",
     ];
     let mut cells = None;
@@ -326,8 +328,15 @@ fn main() -> Result<()> {
 
     // device
     let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
+    let matrix_free = flag("--matrix-free");
+    if matrix_free && ctx.is_none() {
+        return Err(Error::Input("--matrix-free needs a GPU".into()));
+    }
     let asm = (ctx.as_ref())
-        .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
+        .map(|c| match matrix_free {
+            true => GpuAssembler::matrix_free(c, &data, &plugins, precision),
+            false => GpuAssembler::with_precision(c, &data, &plugins, precision),
+        })
         .transpose()?;
     let device = (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe());
     println!("device  : {device} [{precision:?}]");
@@ -362,7 +371,9 @@ fn main() -> Result<()> {
         } else {
             "on"
         },
-        if ctx.is_some() {
+        if matrix_free {
+            "GPU, matrix-free (AMG setup on the CPU)"
+        } else if ctx.is_some() {
             "GPU (AMG setup on the CPU)"
         } else {
             "CPU"
@@ -371,6 +382,14 @@ fn main() -> Result<()> {
     let num_bc = fixed.len() + plate.len();
     let mut solver = Solver::new(ctx.as_ref().map(|c| (c, precision)), num_bc);
     solver.shared = asm.as_ref().map(|a| a.stiffness_buffer());
+    let mut free = match &asm {
+        Some(asm) if matrix_free => {
+            let ctx = ctx.as_ref().expect("the assembler has a device");
+            let pre = solver.free_preconditioner();
+            Some(GpuMatrixFree::new(ctx, asm, &data, &plugins, pre)?)
+        }
+        _ => None,
+    };
     let mut newton = NewtonLog::default();
     let mut table = Vec::new(); // printed at the end
     let time = Instant::now();
@@ -381,15 +400,24 @@ fn main() -> Result<()> {
             .chain((plate.iter()).map(|&i| (dim * i + up, (height - 1.0) * HEIGHT)))
             .collect();
         newton.start(&format!("reduction {:.1} %", 100.0 * (1.0 - height)));
-        let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
-            newton.solve(rhs, || solver.solve(k, d, rhs, du))
+        let stats = if let Some(operator) = &mut free {
+            let mut linear = |d: &GlobalData, rhs: &[f64], bc: &[(usize, f64)], du: &mut [f64]| {
+                newton.solve(rhs, || solver.solve_free(operator, d, rhs, bc, du))
+            };
+            Statics::new(&mut data, &plugins, &bc)
+                .gpu(asm.as_ref())
+                .matrix_free(&mut linear)
+                .solve(&options)
+        } else {
+            let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
+                newton.solve(rhs, || solver.solve(k, d, rhs, du))
+            };
+            Statics::new(&mut data, &plugins, &bc)
+                .gpu(asm.as_ref())
+                .linear_solver(&mut linear)
+                .solve(&options)
         };
-        let stats = Statics::new(&mut data, &plugins, &bc)
-            .gpu(asm.as_ref())
-            .linear_solver(&mut linear)
-            .solve(&options)
-            .inspect_err(|e| newton.failed(e, true))?
-            .newton;
+        let stats = stats.inspect_err(|e| newton.failed(e, true))?.newton;
         newton.converged(&stats);
 
         // force on the plate, before the history moves on

@@ -7,7 +7,7 @@ use crate::memory::{MemSpace, MemoryReport, vec_bytes};
 use rayon::prelude::*;
 
 /// Compressed-sparse-row pattern (structure only).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct CsrPattern {
     pub nrows: usize,
     pub row_ptr: Vec<u32>,

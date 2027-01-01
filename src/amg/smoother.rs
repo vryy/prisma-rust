@@ -1,6 +1,7 @@
 //! Smoothers. All are symmetric, so the V-cycle is a valid PCG preconditioner.
 
 use super::sparse::{CsrRef, dot};
+use crate::error::Result;
 use rayon::prelude::*;
 
 /// Relaxation used on every level except the coarsest.
@@ -151,9 +152,22 @@ pub fn chebyshev_coefficients(lmax_est: f64, ratio: f64, degree: usize) -> (f64,
 /// Largest eigenvalue of D⁻¹A (A SPD), by Lanczos on D^{-1/2} A D^{-1/2}.
 /// `steps` Lanczos steps; the Ritz value is a lower bound, callers add a margin.
 pub fn lambda_max_dinv_a(a: CsrRef<'_>, dinv: &[f64], steps: usize) -> f64 {
-    let n = a.nrows;
+    let product = |x: &[f64], y: &mut [f64]| {
+        a.spmv(x, y);
+        Ok(())
+    };
+    lambda_max_of(product, dinv, steps).expect("the product cannot fail")
+}
+
+/// As [`lambda_max_dinv_a`], with `product(x, y)` for `y = A x`.
+pub fn lambda_max_of(
+    mut product: impl FnMut(&[f64], &mut [f64]) -> Result<()>,
+    dinv: &[f64],
+    steps: usize,
+) -> Result<f64> {
+    let n = dinv.len();
     if n == 0 {
-        return 1.0;
+        return Ok(1.0);
     }
     let s: Vec<f64> = dinv.iter().map(|d| d.abs().sqrt()).collect();
     // Deterministic pseudo-random start vector.
@@ -178,7 +192,7 @@ pub fn lambda_max_dinv_a(a: CsrRef<'_>, dinv: &[f64], steps: usize) -> f64 {
             .zip(&q)
             .zip(&s)
             .for_each(|((t, q), s)| *t = q * s);
-        a.spmv(&t, &mut w);
+        product(&t, &mut w)?;
         w.par_iter_mut().zip(&s).for_each(|(w, s)| *w *= s);
         let al = dot(&w, &q);
         w.par_iter_mut()
@@ -195,7 +209,7 @@ pub fn lambda_max_dinv_a(a: CsrRef<'_>, dinv: &[f64], steps: usize) -> f64 {
         q.par_iter_mut().zip(&w).for_each(|(q, w)| *q = w / be);
         b_prev = be;
     }
-    tridiag_max_eig(&alpha, &beta[..alpha.len() - 1])
+    Ok(tridiag_max_eig(&alpha, &beta[..alpha.len() - 1]))
 }
 
 /// Largest eigenvalue of a symmetric tridiagonal matrix by bisection (Sturm count).

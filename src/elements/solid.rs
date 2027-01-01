@@ -367,7 +367,7 @@ fn solid_prepare(x: ptr<function, array<vec3<real>, NEN>>) {
 
 // Gradients are not stored but recomputed as gmap[q] * dN_a, which keeps the
 // function-local memory small: an H27 has 27 x 27 of them.
-const WGSL: &str = r#"
+const HELPERS_WGSL: &str = r#"
 // element dof of displacement i; a node may have more dofs than displacements
 fn solid_dof(i: u32) -> u32 { return i / DIM * NDOF_PER_NODE + i % DIM; }
 
@@ -402,7 +402,9 @@ fn solid_natural(q: u32, a: u32, mean: ptr<function, array<vec3<real>, NEN_MEAN>
     if (MEAN) { return (*mean)[a % NEN_MEAN]; }
     return solid_dshape(q, a);
 }
+"#;
 
+const WGSL: &str = r#"
 fn element_kernel(e: u32) {
     var x: array<vec3<real>, NEN>;
     var u: array<vec3<real>, NEN>;
@@ -807,8 +809,9 @@ fn solid_hourglass(e: u32, x: ptr<function, array<vec3<real>, NEN>>,
                    khg: ptr<function, array<real, NEN2_HG>>) {}
 ";
 
-/// The whole element with mean dilatation, WGSL twin of [`Solid::add_mean_dilatation`].
-const MEAN_DILATATION_WGSL: &str = r#"
+/// Where [`MEAN_DILATATION_WGSL`] goes on with the integration points.
+const MEAN_DILATATION_POINTS: &str = "    var wsig: array<mat3x3<real>, NQP>;     // w * stress";
+const MEAN_DILATATION_HELPERS_WGSL: &str = r#"
 SOLID_HOURGLASS
 // c with (1 + c)^3 = 1 + s
 fn solid_cbrt_minus_one(s: real) -> real {
@@ -820,7 +823,10 @@ fn solid_cbrt_minus_one(s: real) -> real {
     }
     return c;
 }
+"#;
 
+/// The whole element with mean dilatation, WGSL twin of [`Solid::add_mean_dilatation`].
+const MEAN_DILATATION_WGSL: &str = r#"
 fn element_kernel(e: u32) {
     let I3 = mat3x3<real>(vec3<real>(1.0, 0.0, 0.0), vec3<real>(0.0, 1.0, 0.0), vec3<real>(0.0, 0.0, 1.0));
     var x: array<vec3<real>, NEN>;
@@ -1066,6 +1072,219 @@ SOLID_ADD_AVERAGES    }
     }
     for (var c = 0u; c < 6u; c++) { stress_set(e, c, sig[c] / volume); }
 SOLID_STORE_AVERAGES}
+"#;
+
+/// `K v` of an element without its matrix: the derivative of the internal forces in the
+/// direction `v`, point by point. The same terms as in [`WGSL`]; not for incompatible modes.
+const PRODUCT_WGSL: &str = r#"
+fn element_kernel(e: u32) {
+    var x: array<vec3<real>, NEN>;
+    var u: array<vec3<real>, NEN>;
+    var v: array<vec3<real>, NEN>;
+    for (var a = 0u; a < NEN; a++) {
+        let n = node_of(e, a);
+        for (var c = 0u; c < DIM; c++) {
+            x[a][c] = coords_get(n, c);
+            u[a][c] = displacement_get(n, c);
+            v[a][c] = direction(e, NDOF_PER_NODE * a + c);
+        }
+    }
+    solid_prepare(&x);
+    var mean: array<vec3<real>, NEN_MEAN>;
+    let vmean = solid_mean(&x, &mean);
+    var jred: array<mat3x3<real>, NQP_HG>;   // J^{-T}
+    var df: array<vec3<real>, NEN>;
+    for (var q = 0u; q < NQP; q++) {
+        var c0 = vec3<real>(0.0);   // columns of J
+        var c1 = vec3<real>(0.0);
+        var c2 = vec3<real>(0.0);
+        if (DIM == 2u) { c2.z = 1.0; }
+        var du = mat3x3<real>();    // du/dxi and dv/dxi
+        var dv = mat3x3<real>();
+        var r = real(1.0);
+        var ur = real(0.0);
+        var vr = real(0.0);
+        for (var a = 0u; a < NEN; a++) {
+            let d = solid_natural(q, a, &mean);
+            c0 += x[a] * d.x;  c1 += x[a] * d.y;  c2 += x[a] * d.z;
+            du[0] += u[a] * d.x;  du[1] += u[a] * d.y;  du[2] += u[a] * d.z;
+            dv[0] += v[a] * d.x;  dv[1] += v[a] * d.y;  dv[2] += v[a] * d.z;
+            if (AXISYMMETRIC) {
+                let n = solid_shape(q, a);
+                r += n * x[a].x;  ur += n * u[a].x;  vr += n * v[a].x;
+            }
+        }
+        if (AXISYMMETRIC) { r -= 1.0; }
+        let det = dot(c0, cross(c1, c2));
+        let jit = mat3x3<real>(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * (1.0 / det);
+        var w = det * THICKNESS;
+        if (MEAN) { w *= vmean; } else { w *= solid_weight(q); }
+        var grad_u = du * transpose(jit);
+        if (AXISYMMETRIC) {
+            w *= TAU * r;
+            grad_u[2][2] = ur / r;
+        }
+
+        var kp = KinematicPoint();
+        var mp = MaterialPoint();
+        solid_point(e, q, grad_u, &kp, &mp);
+        w *= kp.vol;
+        if (USE_HOURGLASS) { jred[q] = jit; }
+        var gmap = jit;             // g_a = gmap * dN_a
+        if (USE_GRAD_MAP) { gmap = kp.grad_map * jit; }
+        let g = dv * transpose(gmap);           // sum of v_b g_b^T
+        var h = g;
+        if (USE_DISP_MAP) { h = transpose(kp.disp_map) * g; }
+        // d strain_zz / d h_zz, as in the matrix
+        let ap = kp.disp_map[2][2] * kp.grad_map[2][2];
+        if (AXISYMMETRIC) { h[2][2] += ap * vr / r; }
+        let s = solid_stress_increment(&mp, h, w);
+        var fmap = s;
+        if (USE_DISP_MAP) { fmap = kp.disp_map * s; }
+        if (USE_GEOMETRIC) { fmap += g * solid_stress(&mp, w); }
+        fmap = fmap * gmap;
+        for (var a = 0u; a < NEN; a++) { df[a] += fmap * solid_natural(q, a, &mean); }
+        if (AXISYMMETRIC) {
+            var f = ap * s[2][2];
+            if (USE_GEOMETRIC) { f += kp.grad_map[2][2] * kp.grad_map[2][2] * w * mp.stress[2] * vr / r; }
+            for (var a = 0u; a < NEN; a++) { df[a].x += solid_shape(q, a) / r * f; }
+        }
+    }
+    if (USE_HOURGLASS) {
+        var khg: array<real, NEN2_HG>;
+        solid_hourglass(e, &x, &jred, &mean, vmean, &khg);
+        for (var a = 0u; a < NEN; a++) {
+            for (var b = 0u; b < NEN; b++) { df[a] += khg[NEN * a + b] * v[b]; }
+        }
+    }
+    for (var a = 0u; a < NEN; a++) {
+        for (var i = 0u; i < DIM; i++) { add_product(e, NDOF_PER_NODE * a + i, df[a][i]); }
+    }
+}
+"#;
+
+/// Of both products: `w * stress`, and `w C de` for the strain `de` of `h`.
+const INCREMENT_WGSL: &str = "
+fn solid_stress(mp: ptr<function, MaterialPoint>, w: real) -> mat3x3<real> {
+    return mat3x3<real>(
+        vec3<real>((*mp).stress[0], (*mp).stress[3], (*mp).stress[5]),
+        vec3<real>((*mp).stress[3], (*mp).stress[1], (*mp).stress[4]),
+        vec3<real>((*mp).stress[5], (*mp).stress[4], (*mp).stress[2])) * w;
+}
+fn solid_stress_increment(mp: ptr<function, MaterialPoint>, h: mat3x3<real>, w: real) -> mat3x3<real> {
+    let de = array<real, 6>(h[0][0], h[1][1], h[2][2],
+        h[1][0] + h[0][1], h[2][1] + h[1][2], h[2][0] + h[0][2]);
+    var s: array<real, 6>;
+    for (var i = 0u; i < 6u; i++) {
+        for (var j = 0u; j < 6u; j++) { s[i] += (*mp).tangent[6u * i + j] * de[j]; }
+    }
+    return mat3x3<real>(vec3<real>(s[0], s[3], s[5]), vec3<real>(s[3], s[1], s[4]),
+        vec3<real>(s[5], s[4], s[2])) * w;
+}
+";
+
+/// The same for the mean dilatation: the terms of [`MEAN_DILATATION_WGSL`], summed over the
+/// nodes `b` with `v_b` first.
+const MEAN_DILATATION_PRODUCT_WGSL: &str = r#"
+    var v: array<vec3<real>, NEN>;
+    var mv = real(0.0);                     // sum of m_b . v_b
+    for (var a = 0u; a < NEN; a++) {
+        for (var c = 0u; c < DIM; c++) { v[a][c] = direction(e, NDOF_PER_NODE * a + c); }
+        mv += dot(m[a], v[a]);
+    }
+    var total = real(0.0);
+    var zvs: array<mat3x3<real>, NQP>;      // sum of v_b z_b^T, without the hoop part
+    var pressures: array<vec3<real>, NQP>;  // pres, sum of z_b . v_b, radial part of v
+    var df: array<vec3<real>, NEN>;
+    for (var q = 0u; q < NQP; q++) {
+        var c = (mean - dil[q]) / 3.0;
+        var h = grad[q];
+        var gm = gmap[q];
+        if (USE_GEOMETRIC) {
+            c = solid_cbrt_minus_one((mean - dil[q]) / (1.0 + dil[q]));
+            h += c * h;
+            gm = gm * (1.0 + c);
+            rinv[q] *= 1.0 + c;
+        }
+        h += c * I3;
+        var kp = KinematicPoint();
+        var mp = MaterialPoint();
+        solid_point(e, q, h, &kp, &mp);
+        let w = vol[q] * kp.vol;
+        let ws = solid_stress(&mp, w);
+        gm = kp.grad_map * gm;
+        let hoop = rinv[q] * kp.grad_map[2][2];
+        let am = kp.disp_map;
+        var d = I3;                         // d strain / dt
+        if (USE_GEOMETRIC) { d = transpose(am) * (I3 + h) * transpose(kp.grad_map); }
+        var pres = real(0.0);               // w stress : d
+        for (var i = 0u; i < 3u; i++) { pres += dot(ws[i], d[i]); }
+        total += pres / 3.0;
+
+        var dv = mat3x3<real>();            // sum of v_b dN_b^T
+        var vr = real(0.0);
+        for (var a = 0u; a < NEN; a++) {
+            let n = solid_dshape(q, a);
+            dv[0] += v[a] * n.x;  dv[1] += v[a] * n.y;  dv[2] += v[a] * n.z;
+            if (AXISYMMETRIC) { vr += solid_shape(q, a) * v[a].x; }
+        }
+        let gv = dv * transpose(gm);        // sum of v_b g_b^T, and the same for z_b
+        let zv = dv * transpose(zmap[q]);
+        var z = zv[0][0] + zv[1][1] + zv[2][2];
+        if (AXISYMMETRIC) { z += hz[q] * vr; }
+        let y = (mv - z) / 3.0;             // increment of t
+        var hv = transpose(am) * gv;
+        if (AXISYMMETRIC) { hv[2][2] += am[2][2] * hoop * vr; }
+        let s = solid_stress_increment(&mp, hv + d * y, w);
+        var sum = real(0.0);
+        for (var i = 0u; i < 3u; i++) { sum += dot(s[i], d[i]); }
+        if (USE_GEOMETRIC) {
+            var fv = real(0.0);             // sum of f_b . v_b
+            for (var i = 0u; i < 3u; i++) { fv += dot(ws[i], hv[i]); }
+            sum += 2.0 * fv + 2.0 * pres * y;
+        }
+        var fmap = am * s;
+        if (USE_GEOMETRIC) { fmap += gv * ws + am * ws * (2.0 * y); }
+        fmap = fmap * gm;
+        var fr = am[2][2] * hoop * s[2][2];
+        if (USE_GEOMETRIC) { fr += hoop * (hoop * vr + 2.0 * y * am[2][2]) * ws[2][2]; }
+        for (var a = 0u; a < NEN; a++) {
+            let n = solid_dshape(q, a);
+            df[a] += fmap * n + (m[a] - zmap[q] * n) * (sum / 3.0);
+            if (AXISYMMETRIC) { df[a].x += solid_shape(q, a) * (fr - hz[q] * sum / 3.0); }
+        }
+        zvs[q] = zv;
+        pressures[q] = vec3<real>(pres, z, vr);
+    }
+    if (USE_GEOMETRIC) {
+        for (var q = 0u; q < NQP; q++) {
+            let on_mean = total * share[q];
+            let on_point = pressures[q].x / 3.0 - on_mean;
+            let vr = pressures[q].z;
+            for (var a = 0u; a < NEN; a++) {
+                let z0 = zmap[q] * solid_dshape(q, a);
+                var z = z0;
+                if (AXISYMMETRIC) { z.x += hz[q] * solid_shape(q, a); }
+                df[a] += (on_mean * pressures[q].y) * z + on_point * (transpose(zvs[q]) * z0);
+                if (AXISYMMETRIC) { df[a].x += on_point * hz[q] * hz[q] * vr * solid_shape(q, a); }
+            }
+        }
+        for (var a = 0u; a < NEN; a++) { df[a] -= (total * mv) * m[a]; }
+    }
+    if (USE_HOURGLASS) {
+        var khg: array<real, NEN2_HG>;
+        var unit: array<mat3x3<real>, NQP_HG>;
+        for (var q = 0u; q < NQP_HG; q++) { unit[q] = I3; }
+        var none: array<vec3<real>, NEN_MEAN>;
+        solid_hourglass(e, &x, &unit, &none, 1.0, &khg);
+        for (var a = 0u; a < NEN; a++) {
+            for (var b = 0u; b < NEN; b++) { df[a] += khg[(NEN * a + b) % NEN2_HG] * v[b]; }
+        }
+    }
+    for (var a = 0u; a < NEN; a++) {
+        for (var i = 0u; i < DIM; i++) { add_product(e, NDOF_PER_NODE * a + i, df[a][i]); }
+    }
+}
 "#;
 
 fn max_abs(v: &[f64]) -> f64 {
@@ -2302,118 +2521,13 @@ impl ElementKernel for Solid {
         self.commit_kernel().map(|c| c.name).into_iter().collect()
     }
     fn wgsl(&self) -> String {
-        let nqp = self.points.len();
-        let terms = self.form.kin.terms();
-        let size = |used: bool| if used { nqp } else { 1 };
-        let axisymmetric = self.is_axisymmetric();
-        let thickness = match self.shape.dim() {
-            2 if !axisymmetric => "thickness_get(e, 0u)",
-            _ => "1.0",
-        };
-        let hourglass = match self.hourglass {
-            Some(_) if self.mean.is_some() => GAMMA_WGSL,
-            Some(_) => HOURGLASS_WGSL,
-            None => NO_HOURGLASS_WGSL,
-        };
-        let nen = self.shape.num_nodes();
-        let on = self.hourglass.is_some();
-        let (mean, mean_wgsl) = match self.mean {
-            Some(_) => (true, MEAN_WGSL),
-            None => (false, NO_MEAN_WGSL),
-        };
-        let reduced = self.integration == Integration::Reduced && !mean;
-        let nfull = match (&self.mean, &self.hourglass) {
-            _ if self.composite.is_some() => self.composite.as_ref().map_or(0, |c| c.full.len()),
-            (Some(full), _) => full.len(),
-            (_, h) => h.as_ref().map_or(0, |h| h.full.len()),
-        };
-        let (nim, na) = self.num_modes();
-        let nd = nen * self.shape.dim();
-        let modes = nim > 0;
-        // [K_aa | K_au | R_a]
-        let naug = if modes { na + nd + 1 } else { 1 };
-        let averages = self.form.law.averages();
-        let (mut add_averages, mut store_averages) = (String::new(), String::new());
-        for (i, (name, var)) in averages.iter().enumerate() {
-            add_averages += &format!("                avg[{i}] += dvol * mp.state[{var}];\n");
-            store_averages += &format!("    {name}_set(e, 0u, avg[{i}] / volume);\n");
-        }
-        if self.averages_dilatation() {
-            return self.mean_dilatation_wgsl(thickness, &add_averages, &store_averages);
-        }
-        let mut helpers = format!(
-            "const NAVG1: u32 = {}u;\nconst MEAN: bool = {mean};\nconst NEN_MEAN: u32 = {}u;\n\
-             const INCOMPATIBLE: bool = {modes};\nconst AXISYMMETRIC: bool = {axisymmetric};\n\
-             const TAU: real = {TAU:?};\nconst MAX_MODE_ITER: u32 = {MAX_MODE_ITER}u;\n\
-             const NIM: u32 = {nim}u;\nconst NIM1: u32 = {}u;\nconst NA: u32 = {na}u;\nconst NA1: u32 = {}u;\n\
-             const NT: u32 = {}u;\nconst ND: u32 = {nd}u;\nconst ND_INC: u32 = {}u;\nconst NAUG: u32 = {naug}u;\n\
-             const NQP_INC: u32 = {}u;\nconst NQP_AX: u32 = {}u;\n{XI_WGSL}",
-            averages.len().max(1),
-            if mean { nen } else { 1 },
-            nim.max(1),
-            na.max(1),
-            nen + nim,
-            if modes { nd } else { 1 },
-            size(modes),
-            size(axisymmetric),
-        );
-        // shape functions are tabulated only where they are needed
-        let composite = self.composite.is_some();
-        for (name, prefix, used) in [
-            ("solid_shape", self.prefix(reduced), axisymmetric),
-            (
-                "solid_shape_full",
-                self.prefix(false),
-                axisymmetric && (on || composite),
-            ),
-        ] {
-            let value = match used {
-                true if composite && name == "solid_shape" => "solid_cn[q * NEN + a]".into(),
-                true => format!("{prefix}_shape_get(0u, q * NEN + a)"),
-                false => "real(0.0)".into(),
-            };
-            helpers += &format!("fn {name}(q: u32, a: u32) -> real {{ return {value}; }}\n");
-        }
-        helpers += HOOP_WGSL;
-        let mut add_nonlocal = "";
-        let mut corner = String::new(); // before `solid_point`, which needs it
-        if self.form.law.nonlocal() {
-            add_nonlocal = NONLOCAL_WGSL;
-            let nc = self.shape.corners().num_nodes();
-            corner = format!("const NC: u32 = {nc}u;{CORNER_WGSL}");
-            corner = corner.replace("SHAPE", &self.prefix(reduced));
-        }
-        format!(
-            "const NEN: u32 = {nen}u;\nconst NQP: u32 = {nqp}u;\n\
-             const NQP_GEO: u32 = {}u;\nconst NQP_DISP: u32 = {}u;\n\
-             const USE_HOURGLASS: bool = {on};\nconst HOURGLASS: real = {:?};\n\
-             const NFULL: u32 = {}u;\nconst NQP_HG: u32 = {}u;\nconst NEN2_HG: u32 = {}u;\n\
-             {corner}{}// ---- element ----\n{helpers}{}",
-            size(terms.geometric),
-            size(terms.disp_map),
-            self.hourglass.as_ref().map_or(0.0, |h| h.coefficient),
-            nfull,
-            size(on),
-            if on { nen * nen } else { 1 },
-            self.form.wgsl(&self.name, "solid"),
-            [
-                if composite {
-                    COMPOSITE_WGSL
-                } else {
-                    DSHAPE_WGSL
-                },
-                WGSL
-            ]
-            .concat()
-            .replace("SOLID_HOURGLASS", hourglass)
-            .replace("SOLID_MEAN", mean_wgsl)
-            .replace("SOLID_ADD_NONLOCAL", add_nonlocal)
-            .replace("SOLID_ADD_AVERAGES", &add_averages)
-            .replace("SOLID_STORE_AVERAGES", &store_averages)
-            .replace("SHAPE", &self.prefix(reduced))
-            .replace("FULL_", &format!("{}_", self.prefix(false)))
-            .replace("THICKNESS", thickness),
-        )
+        self.source(false)
+    }
+    /// Not for incompatible modes, which are condensed with the matrix, nor for a dof
+    /// besides the displacements.
+    fn product_wgsl(&self) -> Option<String> {
+        let supported = self.num_modes().0 == 0 && !self.form.law.nonlocal();
+        supported.then(|| self.source(true))
     }
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
         self.form.has_cpu().then_some(self as &dyn CpuElementKernel)
@@ -2929,12 +3043,138 @@ impl Solid {
     }
 
     /// WGSL twin of [`Solid::add_mean_dilatation`], the whole element.
+    /// The shader for `R` and `K`, or for the product of `K` with a vector.
+    fn source(&self, product: bool) -> String {
+        let nqp = self.points.len();
+        let terms = self.form.kin.terms();
+        let size = |used: bool| if used { nqp } else { 1 };
+        let axisymmetric = self.is_axisymmetric();
+        let thickness = match self.shape.dim() {
+            2 if !axisymmetric => "thickness_get(e, 0u)",
+            _ => "1.0",
+        };
+        let hourglass = match self.hourglass {
+            Some(_) if self.mean.is_some() => GAMMA_WGSL,
+            Some(_) => HOURGLASS_WGSL,
+            None => NO_HOURGLASS_WGSL,
+        };
+        let nen = self.shape.num_nodes();
+        let on = self.hourglass.is_some();
+        let (mean, mean_wgsl) = match self.mean {
+            Some(_) => (true, MEAN_WGSL),
+            None => (false, NO_MEAN_WGSL),
+        };
+        let reduced = self.integration == Integration::Reduced && !mean;
+        let nfull = match (&self.mean, &self.hourglass) {
+            _ if self.composite.is_some() => self.composite.as_ref().map_or(0, |c| c.full.len()),
+            (Some(full), _) => full.len(),
+            (_, h) => h.as_ref().map_or(0, |h| h.full.len()),
+        };
+        let (nim, na) = self.num_modes();
+        let nd = nen * self.shape.dim();
+        let modes = nim > 0;
+        // [K_aa | K_au | R_a]
+        let naug = if modes { na + nd + 1 } else { 1 };
+        let averages = self.form.law.averages();
+        let (mut add_averages, mut store_averages) = (String::new(), String::new());
+        for (i, (name, var)) in averages.iter().enumerate() {
+            add_averages += &format!("                avg[{i}] += dvol * mp.state[{var}];\n");
+            store_averages += &format!("    {name}_set(e, 0u, avg[{i}] / volume);\n");
+        }
+        if self.averages_dilatation() {
+            return self.mean_dilatation_wgsl(thickness, &add_averages, &store_averages, product);
+        }
+        let mut helpers = format!(
+            "const NAVG1: u32 = {}u;\nconst MEAN: bool = {mean};\nconst NEN_MEAN: u32 = {}u;\n\
+             const INCOMPATIBLE: bool = {modes};\nconst AXISYMMETRIC: bool = {axisymmetric};\n\
+             const TAU: real = {TAU:?};\nconst MAX_MODE_ITER: u32 = {MAX_MODE_ITER}u;\n\
+             const NIM: u32 = {nim}u;\nconst NIM1: u32 = {}u;\nconst NA: u32 = {na}u;\nconst NA1: u32 = {}u;\n\
+             const NT: u32 = {}u;\nconst ND: u32 = {nd}u;\nconst ND_INC: u32 = {}u;\nconst NAUG: u32 = {naug}u;\n\
+             const NQP_INC: u32 = {}u;\nconst NQP_AX: u32 = {}u;\n{XI_WGSL}",
+            averages.len().max(1),
+            if mean { nen } else { 1 },
+            nim.max(1),
+            na.max(1),
+            nen + nim,
+            if modes { nd } else { 1 },
+            size(modes),
+            size(axisymmetric),
+        );
+        // shape functions are tabulated only where they are needed
+        let composite = self.composite.is_some();
+        for (name, prefix, used) in [
+            ("solid_shape", self.prefix(reduced), axisymmetric),
+            (
+                "solid_shape_full",
+                self.prefix(false),
+                axisymmetric && (on || composite),
+            ),
+        ] {
+            let value = match used {
+                true if composite && name == "solid_shape" => "solid_cn[q * NEN + a]".into(),
+                true => format!("{prefix}_shape_get(0u, q * NEN + a)"),
+                false => "real(0.0)".into(),
+            };
+            helpers += &format!("fn {name}(q: u32, a: u32) -> real {{ return {value}; }}\n");
+        }
+        helpers += HOOP_WGSL;
+        let mut add_nonlocal = "";
+        let mut corner = String::new(); // before `solid_point`, which needs it
+        if self.form.law.nonlocal() {
+            add_nonlocal = NONLOCAL_WGSL;
+            let nc = self.shape.corners().num_nodes();
+            corner = format!("const NC: u32 = {nc}u;{CORNER_WGSL}");
+            corner = corner.replace("SHAPE", &self.prefix(reduced));
+        }
+        format!(
+            "const NEN: u32 = {nen}u;\nconst NQP: u32 = {nqp}u;\n\
+             const NQP_GEO: u32 = {}u;\nconst NQP_DISP: u32 = {}u;\n\
+             const USE_HOURGLASS: bool = {on};\nconst HOURGLASS: real = {:?};\n\
+             const NFULL: u32 = {}u;\nconst NQP_HG: u32 = {}u;\nconst NEN2_HG: u32 = {}u;\n\
+             {corner}{}// ---- element ----\n{helpers}{}",
+            size(terms.geometric),
+            size(terms.disp_map),
+            self.hourglass.as_ref().map_or(0.0, |h| h.coefficient),
+            nfull,
+            size(on),
+            if on { nen * nen } else { 1 },
+            self.form.wgsl(&self.name, "solid"),
+            [
+                if composite {
+                    COMPOSITE_WGSL
+                } else {
+                    DSHAPE_WGSL
+                },
+                HELPERS_WGSL,
+                if product { INCREMENT_WGSL } else { "" },
+                if product { PRODUCT_WGSL } else { WGSL },
+            ]
+            .concat()
+            .replace("SOLID_HOURGLASS", hourglass)
+            .replace("SOLID_MEAN", mean_wgsl)
+            .replace("SOLID_ADD_NONLOCAL", add_nonlocal)
+            .replace("SOLID_ADD_AVERAGES", &add_averages)
+            .replace("SOLID_STORE_AVERAGES", &store_averages)
+            .replace("SHAPE", &self.prefix(reduced))
+            .replace("FULL_", &format!("{}_", self.prefix(false)))
+            .replace("THICKNESS", thickness),
+        )
+    }
     fn mean_dilatation_wgsl(
         &self,
         thickness: &str,
         add_averages: &str,
         store_averages: &str,
+        product: bool,
     ) -> String {
+        // both start with the average of the gradients
+        let (average, _) = MEAN_DILATATION_WGSL
+            .split_once(MEAN_DILATATION_POINTS)
+            .expect("the loop over the points");
+        let element = match product {
+            true => [INCREMENT_WGSL, average, MEAN_DILATATION_PRODUCT_WGSL].concat(),
+            false => MEAN_DILATATION_WGSL.to_string(),
+        };
         let axisymmetric = self.is_axisymmetric();
         let table = match axisymmetric {
             true => format!("{}_shape_get(0u, q * NEN + a)", self.prefix(false)),
@@ -2964,7 +3204,8 @@ impl Solid {
                     Some(_) => COMPOSITE_WGSL,
                     None => DSHAPE_WGSL,
                 },
-                MEAN_DILATATION_WGSL,
+                MEAN_DILATATION_HELPERS_WGSL,
+                &element,
             ]
             .concat()
             .replace(

@@ -8,9 +8,12 @@
 //! The GPU solves in f32 and, if it can, in f64. `--f32` or `--f64` is for only one of them,
 //! in which K is then also assembled.
 //!
-//! Run: `cargo run --release --example solver_bench -- [--cells <nx> <ny> <nz>] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--f32 | --f64] [--shape h8] [--out <folder>]`
+//! Run: `cargo run --release --example solver_bench -- [--cells <nx> <ny> <nz>] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--matrix-free] [--f32 | --f64] [--shape h8] [--out <folder>]`
 //!
 //! Writes the table as `solver_bench.csv` to `output/solver_bench` or the folder of `--out`.
+//!
+//! `--matrix-free` adds the solution without `K`, in the precision in which K is assembled: f64 if
+//! the device supports it.
 //!
 //! `--shape` is `h8`, `h20`, `h27`, `t4`, `t10`, or in plane strain `t3`, `t6`, `q4`, `q8`, `q9`,
 //! which ignore `ny`. The default is `--cells 120 12 12`, half as many in each direction with
@@ -31,7 +34,10 @@ mod precision;
 
 use prisma::amg::{Amg, AmgOptions};
 use prisma::elements::{Shape, SolidPlugin};
-use prisma::gpu::{GpuAssembler, GpuContext, GpuPcg, GpuPreconditioner, Precision};
+use prisma::gpu::{
+    FreePreconditioner, GpuAssembler, GpuContext, GpuMatrixFree, GpuPcg, GpuPreconditioner,
+    Precision,
+};
 use prisma::materials::LinearElastic;
 use prisma::*;
 use std::time::Instant;
@@ -69,7 +75,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() -> Result<()> {
-    let (mut rtol, mut reps, mut skip_jacobi) = (1e-8, 3, false);
+    let (mut rtol, mut reps, mut skip_jacobi, mut matrix_free) = (1e-8, 3, false, false);
     let mut only = None; // --f32 or --f64
     let (mut name, mut sizes) = ("h8".to_string(), Vec::new());
     let mut args = std::env::args().skip(1).peekable();
@@ -86,6 +92,7 @@ fn main() -> Result<()> {
             flag if precision::FLAGS.contains(&flag) => {
                 only = precision::wanted().map_err(Error::Input)?;
             }
+            "--matrix-free" => matrix_free = true,
             "--shape" => name = args.next().unwrap_or_default().to_lowercase(),
             "--out" => _ = args.next(), // read by `output::folder`
             _ => {
@@ -190,6 +197,40 @@ fn main() -> Result<()> {
         None if ctx.supports_f64() => vec![Precision::F32, Precision::F64],
         None => vec![Precision::F32],
     };
+    let mut free_report = None;
+    if matrix_free {
+        let free = GpuAssembler::matrix_free(&ctx, &data, &plugins, asm_prec)?;
+        for pre in [FreePreconditioner::default(), FreePreconditioner::Jacobi] {
+            let jacobi = matches!(pre, FreePreconditioner::Jacobi);
+            if jacobi && skip_jacobi {
+                continue;
+            }
+            let mut g = GpuMatrixFree::new(&ctx, &free, &data, &plugins, pre)?;
+            let mut u = vec![0.0; n];
+            let mut times = Vec::new();
+            let mut st = None;
+            for _ in 0..reps.max(1) {
+                st = Some(g.solve(&data, &rhs, &bc, &mut u, rtol, 200_000)?);
+                times.push(g.seconds());
+            }
+            let st = st.expect("at least one solution");
+            rows.push(Row {
+                name: format!(
+                    "GPU  {} {asm_prec:?}, matrix-free",
+                    if jacobi { "Jacobi" } else { "SA-AMG" }
+                ),
+                setup: median(times.iter().map(|t| t.0).collect()),
+                solve: median(times.iter().map(|t| t.1).collect()),
+                iterations: st.iterations,
+                refinements: st.refinements,
+                res: true_res(&k, &rhs, &u),
+                diff: rel_diff(&u, &u_ref),
+            });
+            if !jacobi {
+                free_report = Some((free.memory_report(), g.memory_report(), g.setup_bytes()));
+            }
+        }
+    }
     let mut gpu_report = None;
     for prec in precs {
         for use_amg in [true, false] {
@@ -281,6 +322,13 @@ fn main() -> Result<()> {
     println!("the table is in {}", file.display());
     if let Some(r) = gpu_report {
         println!("\n{r}");
+    }
+    if let Some((assembler, solver, setup)) = free_report {
+        println!("\nmatrix-free:\n{assembler}\n{solver}");
+        println!(
+            "  and {} for the element matrices during the setup, freed before the solve",
+            memory::fmt_bytes(setup)
+        );
     }
     Ok(())
 }

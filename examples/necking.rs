@@ -108,12 +108,15 @@
 //!
 //! # Running
 //!
-//! `cargo run --release --example necking -- [--cells <n>] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32 | --f64] [--cpu] [--out <folder>]`
+//! `cargo run --release --example necking -- [--cells <n>] [--mises | --johnson-cook | --gtn] [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar] [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search] [--f32 | --f64] [--cpu | --matrix-free] [--out <folder>]`
 //! and the options of the materials.
 //!
 //! `--cells` are those along the radius, four times as many along half the length. The default is 5,
 //! in 3-D 3, and twice that for linear elements. The default elongation is 14 mm, for
 //! `--gtn` in small strain 24 mm, in 100 increments.
+//!
+//! `--matrix-free` solves on the GPU without the stiffness matrix, which needs a fraction of
+//! the memory; not for `--gtn`, whose matrix is unsymmetric.
 //!
 //! `--e <file>` only writes the model as an Abaqus input file (with `--fbar` or `--bbar` for
 //! the program `prisma` only), for example
@@ -150,7 +153,7 @@ use cylinder::Element;
 use lagrangian::Strain;
 use newton_log::NewtonLog;
 use prisma::elements::{SolidPlugin, implicit_gradient};
-use prisma::gpu::{GpuAssembler, Precision};
+use prisma::gpu::{GpuAssembler, GpuMatrixFree, Precision};
 use prisma::materials::{
     Gtn, GtnParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters,
 };
@@ -247,10 +250,10 @@ fn arguments() -> Result<(Material, Option<usize>)> {
     flags.extend(Strain::FLAGS);
     flags.extend(Strain::MEAN_DILATATION_FLAGS);
     match material {
-        Material::Mises => flags.push("--no-line-search"),
+        Material::Mises => flags.extend(["--no-line-search", "--matrix-free"]),
         Material::JohnsonCook => {
             values.push("--rate");
-            flags.extend(["--no-line-search", "--isothermal"]);
+            flags.extend(["--no-line-search", "--isothermal", "--matrix-free"]);
         }
         Material::Gtn => {
             values.extend([
@@ -677,8 +680,15 @@ fn main() -> Result<()> {
 
     // device and solvers
     let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
+    let matrix_free = flag("--matrix-free");
+    if matrix_free && ctx.is_none() {
+        return Err(Error::Input("--matrix-free needs a GPU".into()));
+    }
     let asm = (ctx.as_ref())
-        .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
+        .map(|c| match matrix_free {
+            true => GpuAssembler::matrix_free(c, &data, &plugins, precision),
+            false => GpuAssembler::with_precision(c, &data, &plugins, precision),
+        })
         .transpose()?;
     let tol = |f64: f64| match precision {
         Precision::F64 => f64,
@@ -708,6 +718,14 @@ fn main() -> Result<()> {
         false => Solver::new(ctx.as_ref().map(|c| (c, precision)), num_bc),
     };
     solver.shared = asm.as_ref().map(|a| a.stiffness_buffer());
+    let mut free = match &asm {
+        Some(asm) if matrix_free => {
+            let ctx = ctx.as_ref().expect("the assembler has a device");
+            let pre = solver.free_preconditioner();
+            Some(GpuMatrixFree::new(ctx, asm, &data, &plugins, pre)?)
+        }
+        _ => None,
+    };
 
     let device = (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe());
     println!("device    : {device} [{precision:?}]");
@@ -755,6 +773,7 @@ fn main() -> Result<()> {
         match &ctx {
             _ if gtn && flag("--amg") => "SA-AMG-GMRES on the CPU",
             _ if gtn => "GMRES with an incomplete LU on the CPU (SA-AMG if that fails)",
+            Some(_) if matrix_free => "SA-AMG-PCG on the GPU, matrix-free (AMG setup on the CPU)",
             Some(_) => "SA-AMG-PCG on the GPU (AMG setup on the CPU)",
             None => "SA-AMG-PCG on the CPU",
         }
@@ -806,17 +825,29 @@ fn main() -> Result<()> {
             if !gtn {
                 log.start(&format!("elongation {:.2} mm", done + increment));
             }
-            let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
-                solves += 1;
-                match gtn {
-                    true => solver.solve(k, d, rhs, du),
-                    false => log.solve(rhs, || solver.solve(k, d, rhs, du)),
-                }
+            let result = if let Some(operator) = &mut free {
+                let mut linear =
+                    |d: &GlobalData, rhs: &[f64], bc: &[(usize, f64)], du: &mut [f64]| {
+                        solves += 1;
+                        log.solve(rhs, || solver.solve_free(operator, d, rhs, bc, du))
+                    };
+                Statics::new(&mut data, &plugins, &bc)
+                    .gpu(asm.as_ref())
+                    .matrix_free(&mut linear)
+                    .solve(&options)
+            } else {
+                let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
+                    solves += 1;
+                    match gtn {
+                        true => solver.solve(k, d, rhs, du),
+                        false => log.solve(rhs, || solver.solve(k, d, rhs, du)),
+                    }
+                };
+                Statics::new(&mut data, &plugins, &bc)
+                    .gpu(asm.as_ref())
+                    .linear_solver(&mut linear)
+                    .solve(&options)
             };
-            let result = Statics::new(&mut data, &plugins, &bc)
-                .gpu(asm.as_ref())
-                .linear_solver(&mut linear)
-                .solve(&options);
             let e = match result {
                 Ok(stats) => break stats.newton,
                 Err(e) => e,
