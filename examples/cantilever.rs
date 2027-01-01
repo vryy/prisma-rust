@@ -1426,6 +1426,7 @@ fn main() -> Result<()> {
             match (args.gpu_solve, args.jacobi) {
                 (true, false) => "GPU (AMG setup on the CPU)",
                 (true, true) => "GPU",
+                _ if args.dynamics.is_some() => "CPU",
                 _ => "CPU, --gpu-solve for the GPU",
             }
         );
