@@ -31,7 +31,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "\
-Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk] [--cpu]
+Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
+              [--cpu] [--gpu-solve] [--umat-parallel]
 
   --i, --input <file>  Abaqus input file to run
   --o, --output <name> VTK series base name (`<name>_000.vtk` and
@@ -40,7 +41,11 @@ Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk] [--cpu]
       --umat <file>    user subroutine UMAT for *USER MATERIAL: a Fortran file
                        (.f, .for, .f90), compiled with gfortran or the
                        compiler in FC, or a library (.so, .dylib, .dll)
+      --umat-parallel  call the UMAT from several threads at once; it must
+                       not change SAVE variables or COMMON blocks
       --cpu            assemble on the CPU even if there is a GPU
+      --gpu-solve      solve the linear systems on the GPU too, not for an
+                       unsymmetric stiffness
       --vtk            write every converged increment as a VTK series, like
                        Abaqus field output with FREQUENCY=1
   -h, --help           show this help
@@ -56,6 +61,8 @@ struct Args {
     input: PathBuf,
     output: PathBuf,
     umat: Option<PathBuf>,
+    umat_parallel: bool,
+    gpu_solve: bool,
     cpu: bool,
     vtk: bool,
 }
@@ -64,6 +71,7 @@ struct Args {
 fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Option<Args>, String> {
     let (mut input, mut output, mut umat) = (None, None, None);
     let (mut cpu, mut vtk) = (false, false);
+    let (mut umat_parallel, mut gpu_solve) = (false, false);
     let mut args = args;
     while let Some(a) = args.next() {
         let a = a.to_string_lossy().into_owned();
@@ -73,6 +81,14 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             "--umat" => &mut umat,
             "--cpu" => {
                 cpu = true;
+                continue;
+            }
+            "--umat-parallel" => {
+                umat_parallel = true;
+                continue;
+            }
+            "--gpu-solve" => {
+                gpu_solve = true;
                 continue;
             }
             "--vtk" => {
@@ -98,12 +114,17 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             _ => return Err(format!("{a} needs a value")),
         }
     }
+    if umat_parallel && umat.is_none() {
+        return Err("--umat-parallel needs --umat".into());
+    }
     let input = input.ok_or("no input file, use --i <file.inp>")?;
     let output = output_path(&input, output);
     Ok(Some(Args {
         input,
         output,
         umat,
+        umat_parallel,
+        gpu_solve,
         cpu,
         vtk,
     }))
@@ -327,7 +348,7 @@ impl<'c> Assembler<'c> {
     /// Accept the history of the last assembly as the start of the next increment.
     fn commit(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<()> {
         match self {
-            Assembler::Gpu(asm) => asm.run_stage(COMMIT_STATE),
+            Assembler::Gpu(asm) => asm.commit(data, plugins)?,
             Assembler::Cpu => {
                 let mut kernels = data.blocks.iter().flat_map(|b| &b.kernels);
                 if kernels.any(|k| plugins.kernel(k).is_ok_and(|k| k.stage() == COMMIT_STATE)) {
@@ -341,7 +362,7 @@ impl<'c> Assembler<'c> {
     fn residual(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<Vec<f64>> {
         match self {
             Assembler::Gpu(asm) => {
-                asm.assemble();
+                asm.assemble_state(data, plugins)?;
                 asm.download_residual()
             }
             Assembler::Cpu => Ok(cpu::assemble(data, plugins)?.1),
@@ -355,13 +376,13 @@ impl<'c> Assembler<'c> {
                 cpu::run_stage(data, plugins, Stage::PostProcess).map(|_| ())
             }
             Assembler::Gpu(asm) => {
-                asm.upload_field(data, names::DISPLACEMENT)?;
-                asm.assemble();
+                asm.assemble_state(data, plugins)?;
                 asm.run_stage(Stage::PostProcess);
                 let written = |n: &str| {
                     RESULTS.contains(&n) || n.ends_with("_state") || n.ends_with("_state_old")
                 };
-                let names = data.fields.iter().map(|(_, f)| f.spec.name.clone());
+                let on_device = data.fields.iter().filter(|(_, f)| !f.spec.host_only);
+                let names = on_device.map(|(_, f)| f.spec.name.clone());
                 for name in names.filter(|n| written(n)).collect::<Vec<_>>() {
                     asm.download_field(data, &name)?;
                 }
@@ -407,7 +428,11 @@ fn run(args: &Args) -> Result<()> {
                 "--umat is given, but {file} has no *USER MATERIAL"
             )));
         }
-        model.user_library = Some(Arc::new(UserLibrary::open(path)?));
+        let library = UserLibrary::open(path)?;
+        model.user_library = Some(Arc::new(match args.umat_parallel {
+            true => library.parallel(),
+            false => library,
+        }));
     }
     let model = model;
     let Analysis {
@@ -577,10 +602,22 @@ fn run(args: &Args) -> Result<()> {
     }
 
     if let Some(library) = &model.user_library {
+        let threads = match library.is_parallel() {
+            true => rayon::current_num_threads(),
+            false => 1,
+        };
         let path = library.path().display();
-        println!("umat    : {path}; materials with it are evaluated on the CPU");
+        println!("umat    : {path}; evaluated on the CPU, {threads} thread(s)");
     }
-    let mut gpu = match args.cpu || model.user_library.is_some() {
+    let mut kernels = data.blocks.iter().flat_map(|b| &b.kernels);
+    let host_only = kernels.any(|k| {
+        let kernel = plugins.kernel(k);
+        kernel.is_ok_and(|k| k.stage() == Stage::Assemble && !k.on_device())
+    });
+    if host_only && !args.cpu {
+        println!("warning : a UMAT in elements with incompatible modes; using the CPU");
+    }
+    let mut gpu = match args.cpu || host_only {
         true => None,
         false => GpuContext::new()
             .inspect_err(|e| println!("warning : {e}; using the CPU"))
@@ -620,10 +657,18 @@ fn run(args: &Args) -> Result<()> {
         .is_some_and(|step| step.fixed_increments);
     let plastic =
         data.fields.contains(PLASTIC_STRAIN) || unsymmetric || model.user_library.is_some();
+    let device = (asm.gpu().zip(gpu.as_ref())).filter(|_| args.gpu_solve);
+    if args.gpu_solve && (device.is_none() || unsymmetric) {
+        println!("warning : --gpu-solve needs a GPU and a symmetric K; solving on the CPU");
+    }
     let mut solver = match unsymmetric {
         true => Solver::gmres(true, prescribed.len()),
-        false => Solver::new(None, prescribed.len()),
+        false => Solver::new(
+            device.map(|(asm, ctx)| (ctx, asm.precision())),
+            prescribed.len(),
+        ),
     };
+    solver.shared = device.map(|(asm, _)| asm.stiffness_buffer());
     let method = if unsymmetric { "GMRES" } else { "CG" };
     let options = match unsymmetric {
         // there is no potential energy
@@ -925,6 +970,10 @@ fn run(args: &Args) -> Result<()> {
     }
     if let Some(series) = &vtk {
         series.print();
+    }
+    if let (Some(asm), true) = (asm.gpu(), model.user_library.is_some()) {
+        let seconds = asm.host_seconds();
+        println!("umat    : {seconds:.2} s on the CPU, with sending stress and tangent to the GPU");
     }
     solver.print_summary();
     solver.print_memory(&data, asm.gpu());

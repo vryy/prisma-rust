@@ -99,12 +99,27 @@ pub trait ConstitutiveLaw: Send + Sync {
     fn nonlocal(&self) -> bool {
         false
     }
+    /// If the law exists on the host only, how to evaluate it there for an assembly on the GPU.
+    /// [`Solid`](crate::elements::Solid) then sends stress and tangent of its points to the
+    /// device, see [`HostPoints`](crate::kernel::HostPoints), and the history stays on the host.
+    fn host(&self) -> Option<HostLaw> {
+        None
+    }
     /// WGSL source defining `fn constitutive_law(mp: ptr<function, MaterialPoint>)`.
     fn wgsl(&self) -> String;
     /// Optional host implementation, used for verification and CPU fallback.
     fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
         None
     }
+}
+
+/// A law without WGSL, see [`ConstitutiveLaw::host`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostLaw {
+    /// Whether several points may be evaluated at the same time.
+    pub parallel: bool,
+    /// Whether the tangent is always symmetric, so that half of it is enough.
+    pub symmetric: bool,
 }
 
 /// Host (f64) implementation of a constitutive law.

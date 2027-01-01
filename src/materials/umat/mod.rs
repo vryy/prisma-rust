@@ -1,7 +1,10 @@
-//! User subroutine UMAT of Abaqus/Standard, on the CPU.
+//! User subroutine UMAT of Abaqus/Standard.
 //!
 //! [`UserLibrary::open`] compiles and loads the Fortran file, and [`Umat`] is a constitutive
 //! law that calls it. In the program this is `prisma --i job.inp --umat my_umat.f`.
+//!
+//! The subroutine runs on the CPU. For an assembly on the GPU the host evaluates all points
+//! first and sends stress and tangent to the device, see [`ConstitutiveLaw::host`].
 //!
 //! # What the subroutine gets
 //!
@@ -54,7 +57,7 @@
 mod library;
 pub use library::UserLibrary;
 
-use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
+use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, HostLaw, MaterialPoint};
 use crate::data::{GlobalData, names};
 use crate::elements::Solid;
 use crate::error::Result;
@@ -101,7 +104,7 @@ struct ElementInfo {
 }
 
 /// Constitutive law that calls a UMAT, see the [module docs](self). 3-D, plane strain
-/// and axisymmetric, host only. For small strain, or with [`finite_strain`](Self::finite_strain)
+/// and axisymmetric. For small strain, or with [`finite_strain`](Self::finite_strain)
 /// for [`UpdatedLagrangian`](crate::UpdatedLagrangian).
 ///
 /// The state variables appear as element fields `SDV1`, `SDV2`, ..., averaged over the element.
@@ -221,7 +224,7 @@ impl ConstitutiveLaw for Umat {
     fn fields(&self) -> Vec<FieldSpec> {
         vec![
             FieldSpec::global("time_increment", 1),
-            FieldSpec::global(INCREMENT, 4),
+            FieldSpec::global(INCREMENT, 4).host_only(),
         ]
     }
     fn num_state(&self) -> usize {
@@ -233,7 +236,14 @@ impl ConstitutiveLaw for Umat {
             .map(|(i, n)| (n.as_str(), self.own_state() + i))
             .collect()
     }
-    /// Does not compile; the error names the reason.
+    fn host(&self) -> Option<HostLaw> {
+        Some(HostLaw {
+            parallel: self.library.is_parallel(),
+            symmetric: !self.material.unsymmetric,
+        })
+    }
+    /// Only for elements that cannot take the results from the host, see
+    /// [`host`](ConstitutiveLaw::host). Does not compile; the error names the reason.
     fn wgsl(&self) -> String {
         "fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     (*mp).stress[0] = a_umat_runs_only_on_the_cpu;
@@ -272,7 +282,8 @@ impl Increment {
         if b.iter().any(|&b| b <= -1.0) {
             return None;
         }
-        let tensor = |f: [f64; 3]| mat3(|i, j| (0..3).map(|a| f[a] * axes[a][i] * axes[a][j]).sum());
+        let tensor =
+            |f: [f64; 3]| mat3(|i, j| (0..3).map(|a| f[a] * axes[a][i] * axes[a][j]).sum());
         let inverse_stretch = tensor(b.map(|b| (1.0 + b).sqrt().recip()));
         Some(Self {
             start,

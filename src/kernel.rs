@@ -77,10 +77,32 @@ pub trait ElementKernel: Send + Sync {
     fn product_wgsl(&self) -> Option<String> {
         None
     }
+    /// Whether the kernel has WGSL. [`GpuAssembler`](crate::gpu::GpuAssembler) is an error for
+    /// one of [`Stage::Assemble`] without it, and runs others on the host.
+    fn on_device(&self) -> bool {
+        true
+    }
+    /// The part that runs on the host before every assembly on the GPU, if there is any.
+    fn host_points(&self) -> Option<&dyn HostPoints> {
+        None
+    }
     /// Optional host implementation, used for verification and CPU fallback.
     fn cpu(&self) -> Option<&dyn CpuElementKernel> {
         None
     }
+}
+
+/// Values that the host computes at the integration points for a kernel on the GPU, such as
+/// stress and tangent of a law that has no WGSL. See
+/// [`GpuAssembler::assemble_state`](crate::gpu::GpuAssembler::assemble_state).
+pub trait HostPoints: Send + Sync {
+    /// Element field with the values. It exists on the device only. Kernels on different
+    /// blocks may share one.
+    fn field(&self) -> FieldSpec;
+    /// Whether several elements may be evaluated at the same time.
+    fn parallel(&self) -> bool;
+    /// Fill the values of element `e`. Returns `(field name, values)` to store on the host.
+    fn evaluate(&self, data: &GlobalData, e: usize, values: &mut [f64]) -> Vec<(String, Vec<f64>)>;
 }
 
 /// Element-local outputs of a host kernel evaluation.

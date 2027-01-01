@@ -56,7 +56,7 @@ src/
                   modified_cam_clay  (soils: Modified Cam Clay, critical state; small strain)
                   casm          (clay and sand: CASM, critical state with a yield surface of any shape; small strain)
                   hardening_soil  (soils: stress-dependent stiffness, shear and compression hardening; small and finite strain)
-                  umat          (user subroutine UMAT of Abaqus in Fortran; small and finite strain, CPU)
+                  umat          (user subroutine UMAT of Abaqus in Fortran; small and finite strain)
                   viscosity     (Newtonian, Sutherland, Carreau-Yasuda, Herschel-Bulkley)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
@@ -75,7 +75,7 @@ cd /opt/prisma/bin
 ./prisma --i a.inp --o xxx --vtk               # writes xxx_000.vtk, ... and xxx.vtk.series
 ```
 
-`-i` takes an [Abaqus input file](#abaqus-input-files). `-o` is the name of the result, with or without `.vtk`; it may be a folder, and without it the result is named after the input file and written to the current folder. `--vtk` writes every converged increment as a VTK file; open `xxx.vtk.series` in ParaView. Without it no VTK files are written. `--cpu` assembles on the CPU, which also happens, with a warning, if no GPU is found. `prisma --help` lists everything. The exit code is 0 on success, 1 if the analysis fails and 2 for wrong arguments.
+`-i` takes an [Abaqus input file](#abaqus-input-files). `-o` is the name of the result, with or without `.vtk`; it may be a folder, and without it the result is named after the input file and written to the current folder. `--vtk` writes every converged increment as a VTK file; open `xxx.vtk.series` in ParaView. Without it no VTK files are written. `--cpu` assembles on the CPU, which also happens, with a warning, if no GPU is found. `--gpu-solve` solves the linear systems on the GPU as well. `prisma --help` lists everything. The exit code is 0 on success, 1 if the analysis fails and 2 for wrong arguments.
 
 | Installed | |
 |---|---|
@@ -401,6 +401,7 @@ plugins.add(elements::SolidPlugin::new(Shape::T10, MyLaw))?;    // "t10_mylaw", 
 
 * **Voigt order** is xx, yy, zz, xy, yz, xz with engineering shear strains.
 * **Tangent.** All 36 entries are used, so it may be anisotropic or unsymmetric. Conjugate gradients need a symmetric positive definite `K`; for others there is `solver::gmres_with`.
+* **Without WGSL.** A law that exists on the host only returns `Some(HostLaw { .. })` from `host()`. `Solid` then sends its stress and tangent to the GPU; assemble with `GpuAssembler::assemble_state` and accept the history with `GpuAssembler::commit`.
 * **History.** With `num_state() > 0`, `(*mp).state` holds the last committed history on entry and the updated history on exit. Put both `h8_mylaw` and `h8_mylaw_commit` on the block (`setup` checks this). After Newton has converged, assemble at the solution and call `asm.run_stage(COMMIT_STATE)`. Newton iterates always restart from the committed state.
 * **Host version.** Implement `CpuConstitutiveLaw` and return it from `cpu()` to use the host assembler.
 
@@ -1847,7 +1848,8 @@ prisma --i job.inp --umat my_umat.f --o result
 * **Not supported,** and an error: plane stress, shells, `*DYNAMIC`. Temperature and predefined fields are zero.
 * **`NLGEOM`.** The subroutine gets the Cauchy stress and the strain at the start turned by `DROT`, the increment of the logarithmic strain as `DSTRAN`, and `DFGRD0` and `DFGRD1`. `DDSDDE` is that of the Jaumann rate of the Kirchhoff stress over `J`, as in Abaqus. State variables that are tensors have to be turned by the subroutine, with `ROTSIG`. Use `FBAR` on `*ELEMENT` for what Abaqus does in `C3D8`, `CPE4` and `CAX4` against locking.
 * **Symmetry.** As in Abaqus, `UNSYMM` on `*USER MATERIAL` is needed for an unsymmetric tangent, such as that of nonassociated plasticity. Without it the symmetric part is used, with conjugate gradients.
-* **CPU only.** Assembly is on the CPU and calls the subroutine at one point after the other, so `COMMON` blocks and `SAVE` are safe.
+* **With a GPU** the subroutine still runs on the CPU, at all points before every assembly. Stress and tangent go to the GPU, which assembles `R` and `K`; the history stays on the host. With `--gpu-solve` the linear systems are solved there too, which is most of the work for large meshes (not with `UNSYMM`). `C3D8I`, `CPE4I` and `CAX4I` iterate with the law and need the CPU for everything. The transfer is 216 bytes per integration point in f64, 336 with `UNSYMM`, half of it in f32. The program prints the seconds that the subroutine and the transfer take.
+* **Threads.** The subroutine is called at one point after the other, so `COMMON` blocks and `SAVE` are safe. `--umat-parallel` calls it from all cores, if it has neither, for an assembly on the GPU.
 * **Utility routines:** `SINV`, `SPRINC`, `SPRIND`, `ROTSIG`, `XIT`, `STDB_ABQERR`, `GETJOBNAME`, `GETOUTDIR` and `ABA_PARAM.INC`. Others, such as `GETVRM`, and other user subroutines, such as `SDVINI`, are missing; state variables start at zero.
 * **Arguments:** see the docs of `materials::umat`. In Rust, set `Model::user_library` to a `UserLibrary` before `Model::build`.
 
@@ -2266,6 +2268,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Heat and stiffness over temperature (`tests/thermal_tests.rs`) | uniaxial tension with E(T) and yield stress at six temperatures against the closed form (1e-7); free expansion without stress; K matches finite differences of R; GPU matches CPU including history (2e-4 in f32, 1e-10 in f64); decay of a cosine; radial mode of a cylinder; two blocks, and two rings, that exchange heat through a contact; pressure of a press fit against Lamé (2e-3, axisymmetric contact); friction `μ P` times slip and plastic work turn into heat completely |
 | Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching T3, Q4, T4, modified T6 (1e-9) and T10 (1e-8) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64); a body that touches itself against the theory of beams (1.5 %), with either side as the slave; friction does not depend on a rotation of both bodies in the same increment (1e-5); smooth friction approaches Coulomb's law |
 | User subroutine (`tests/inp_umat_tests.rs`) | order of the components and all arguments; von Mises UMAT equals `*PLASTIC` within 1e-7 for `C3D8` (also `BBAR`, `C3D8R`, `C3D8I`), `CPE4`, `CPE4I`, `CAX4`, with CG and GMRES; neo-Hookean UMAT equals the built-in law in `K` and forces (also `FBAR`); any rotation in one increment exact; simple shear converges to `G sin(gamma)` of the Jaumann rate; bar pulled to 1.5 times its length against the closed form; `PNEWDT`, initial stress, utility routines, errors of the compiler |
+| User subroutine with a GPU (`tests/inp_umat_gpu_tests.rs`) | `K`, `R`, stress and history over two plastic increments equal the CPU for 12 kinds of elements in small and finite strain (2e-4 in f32, 1e-10 in f64); products without `K`; the program with half of the elements on `*PLASTIC`, `PNEWDT`, `UNSYMM`, `--gpu-solve` and `--umat-parallel` |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |

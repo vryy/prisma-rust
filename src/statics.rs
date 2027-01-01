@@ -379,10 +379,12 @@ impl NonlinearProblem for Equilibrium<'_> {
         u.copy_from_slice(x);
         let values = match self.gpu {
             Some(asm) => {
-                asm.upload_field(self.data, names::DISPLACEMENT)?;
-                asm.assemble();
+                let finite = asm.assemble_state(self.data, self.plugins)?;
                 self.k = None;
-                asm.download_residual()?
+                match finite {
+                    true => asm.download_residual()?,
+                    false => vec![f64::NAN; r.len()],
+                }
             }
             None => {
                 let (k, r) = cpu::assemble(self.data, self.plugins)?;
@@ -824,10 +826,11 @@ impl PathProblem for PathEquilibrium<'_> {
         self.apply(x, load)?;
         let values = match self.gpu {
             Some(asm) => {
-                asm.upload_field(self.data, names::DISPLACEMENT)?;
                 asm.upload_field(self.data, names::EXTERNAL_FORCE)?;
-                asm.assemble();
-                asm.download_residual()?
+                match asm.assemble_state(self.data, self.plugins)? {
+                    true => asm.download_residual()?,
+                    false => vec![f64::NAN; r.len()],
+                }
             }
             None => {
                 let data = &mut *self.data;

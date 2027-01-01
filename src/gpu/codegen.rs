@@ -22,6 +22,7 @@
 use super::split::Split;
 use crate::data::GlobalData;
 use crate::error::{Error, Result};
+use crate::field::FieldSpec;
 use std::fmt::Write;
 
 pub const WORKGROUP_SIZE: u32 = 64;
@@ -38,14 +39,18 @@ pub struct FieldSlot {
 #[derive(Clone, Debug)]
 pub struct FieldArenaLayout {
     pub slots: Vec<FieldSlot>,
+    /// How many of them the host has too. They come first.
+    pub shared: usize,
     pub total: usize,
 }
 
 impl FieldArenaLayout {
-    pub fn new(data: &GlobalData) -> Self {
+    /// The fields of `data` but those only for the host, then `device`, which are element fields
+    /// that the host does not have.
+    pub fn new(data: &GlobalData, device: &[FieldSpec]) -> Self {
         let mut slots = Vec::new();
         let mut off = 0;
-        for (_, f) in data.fields.iter() {
+        for (_, f) in data.fields.iter().filter(|(_, f)| !f.spec.host_only) {
             slots.push(FieldSlot {
                 name: f.spec.name.clone(),
                 offset: off,
@@ -54,7 +59,22 @@ impl FieldArenaLayout {
             });
             off += f.data.len();
         }
-        Self { slots, total: off }
+        let shared = slots.len();
+        for spec in device {
+            let len = spec.ncomp * data.num_elements();
+            slots.push(FieldSlot {
+                name: spec.name.clone(),
+                offset: off,
+                ncomp: spec.ncomp,
+                len,
+            });
+            off += len;
+        }
+        Self {
+            slots,
+            shared,
+            total: off,
+        }
     }
     pub fn slot(&self, name: &str) -> Result<&FieldSlot> {
         self.slots

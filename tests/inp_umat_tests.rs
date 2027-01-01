@@ -45,6 +45,7 @@ fn prisma(dir: &Path, deck: &str, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_prisma"))
         .args(["--i", "job.inp", "--o", "job"])
         .args(args)
+        .args((!args.contains(&"--cpu")).then_some("--cpu")) // the GPU: inp_umat_gpu_tests
         .current_dir(dir)
         .output()
         .unwrap()
