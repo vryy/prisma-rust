@@ -506,13 +506,6 @@ fn run(args: &Args) -> Result<()> {
         .filter(|(d, v)| *v != 0.0 && d % ndof < dim)
         .map(|p| p.0)
         .collect();
-    if !moved.is_empty() {
-        println!(
-            "          force: sum over the {} dofs with a prescribed displacement other than \
-             zero, in each direction",
-            moved.len()
-        );
-    }
 
     // forces and displacements at the start of the step
     let mut load0 = vec![0.0; load.len()];
@@ -562,6 +555,30 @@ fn run(args: &Args) -> Result<()> {
         Some(step) if fixed_increments => step.initial / period,
         _ => 1.0 / increments as f64,
     };
+    println!(
+        "\nStatic solve columns\n\
+         increment = current/total, time = end time, min_dt = smallest accepted time step\n\
+         Newton = nonlinear iterations, {method} = linear solver iterations\n\
+         LS = substeps using line search, min_alpha = smallest step fraction (- if unused)\n\
+         discard = Newton iterations discarded before retrying with line search\n\
+         cuts = time step halvings, parts = accepted substeps"
+    );
+    if !moved.is_empty() {
+        println!(
+            "force components = reactions summed by axis over {} DOFs with nonzero prescribed displacement",
+            moved.len()
+        );
+    }
+    print!(
+        "\n{:>11} {:>12} {:>11} {:>6} {method:>7} {:>5} {:>9} {:>7} {:>5} {:>5}",
+        "increment", "time", "min_dt", "Newton", "LS", "min_alpha", "discard", "cuts", "parts"
+    );
+    if !moved.is_empty() {
+        for label in ["force_x", "force_y", "force_z"].iter().take(dim) {
+            print!(" {label:>12}");
+        }
+    }
+    println!();
     let mut size = full;
     for i in 1..=increments {
         let end = match fixed_increments {
@@ -570,6 +587,7 @@ fn run(args: &Args) -> Result<()> {
         };
         let (mut newton, mut linear, mut searches, mut discarded) = (0, 0, 0, 0);
         let (mut shortest, mut parts, mut cuts) = (1.0f64, 0, 0);
+        let mut min_dt = f64::INFINITY;
         while done < end {
             // Accept the history of the last increment. Not right after it: the
             // stress is evaluated again after the last one, from the same history.
@@ -650,6 +668,7 @@ fn run(args: &Args) -> Result<()> {
             last = Some((size, du));
             done = t;
             commit = true;
+            min_dt = min_dt.min(size * period);
             parts += 1;
             cuts += tries;
             if tries == 0 && !fixed_increments {
@@ -663,21 +682,24 @@ fn run(args: &Args) -> Result<()> {
                 shortest = stats.newton.steps.iter().copied().fold(shortest, f64::min);
             }
         }
+        let increment = format!("{i}/{increments}");
+        let time = done * period;
+        let alpha = if searches > 0 {
+            format!("{shortest:.2e}")
+        } else {
+            "-".to_owned()
+        };
         print!(
-            "solve   : increment {i}/{increments}, {newton} Newton iteration(s), {linear} {method}"
+            "{increment:>11} {time:>12.4e} {min_dt:>11.3e} {newton:>6} {linear:>7} \
+             {searches:>5} {alpha:>9} {discarded:>7} {cuts:>5} {parts:>5}"
         );
-        if searches > 0 {
-            print!(" with line search (shortest step {shortest:.2}), after {discarded} without");
-        }
-        if cuts > 0 {
-            print!(", halved {cuts} time(s), {parts} parts");
-        }
         if !moved.is_empty() {
             let r = asm.residual(&mut data, &plugins)?;
             let mut force = vec![0.0; dim];
             moved.iter().for_each(|&d| force[d % ndof] += r[d]);
-            let force: Vec<String> = force.iter().map(|f| format!("{f:.4e}")).collect();
-            print!(", force {}", force.join(" "));
+            for f in force {
+                print!(" {f:>12.4e}");
+            }
         }
         println!();
     }
