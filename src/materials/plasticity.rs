@@ -48,6 +48,12 @@
 //!
 //! Commit it after every converged increment, see [`crate::constitutive`].
 //!
+//! # Heat
+//!
+//! Here the elastic constants do not depend on the temperature, and heat stays where it
+//! arises. [`ThermalPlasticity`](super::ThermalPlasticity) adds a stiffness that depends on
+//! the temperature, thermal expansion and, with [`crate::heat`], conduction.
+//!
 //! # Locking
 //!
 //! Plastic flow keeps the volume, so fully integrated linear elements lock as they
@@ -90,7 +96,7 @@ pub trait FlowStress: Send + Sync {
     fn evaluate(&self, data: &GlobalData, e: usize, p: f64, dp: f64, rise: f64) -> [f64; 2];
 }
 
-fn value(data: &GlobalData, name: &str, e: usize) -> f64 {
+pub(super) fn value(data: &GlobalData, name: &str, e: usize) -> f64 {
     data.field(name).expect("registered by the law").get(e, 0)
 }
 
@@ -415,7 +421,7 @@ const HEAT_WGSL: &str = "    let c = density_get(e, 0u) * specific_heat_get(e, 0
 const SMALL_WGSL: &str = r#"
 fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     let e = (*mp).elem;
-    let E = youngs_modulus_get(e, 0u);
+    let E = PL_YOUNG;
     let nu = poisson_ratio_get(e, 0u);
     let G = E / (2.0 * (1.0 + nu));
     let K = E / (3.0 * (1.0 - 2.0 * nu));
@@ -444,7 +450,7 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     }
     for (var i = 0u; i < 6u; i++) {
         (*mp).stress[i] = theta * s[i];
-        if (i < 3u) { (*mp).stress[i] += K * tr; }
+        if (i < 3u) { (*mp).stress[i] += K * PL_VOLUME; }
         for (var j = 0u; j < 6u; j++) {
             var c = -c_n * s[i] * s[j];
             if (i < 3u && j < 3u) { c += K - 2.0 * G * theta / 3.0; }
@@ -458,7 +464,7 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
 const FINITE_WGSL: &str = r#"
 fn constitutive_law(mp: ptr<function, MaterialPoint>) {
     let e = (*mp).elem;
-    let E = youngs_modulus_get(e, 0u);
+    let E = PL_YOUNG;
     let nu = poisson_ratio_get(e, 0u);
     let G = E / (2.0 * (1.0 + nu));
     let K = E / (3.0 * (1.0 - 2.0 * nu));
@@ -484,7 +490,7 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {
         c[l] = vec3<real>(K - 2.0 * G * theta / 3.0) - s * (c_n * s[l]);
         c[l][l] += 2.0 * G * theta;
     }
-    ls_output(mp, t, theta * s + vec3<real>(K * tr), c, vec3<real>(G * theta));
+    ls_output(mp, t, theta * s + vec3<real>(K * PL_VOLUME), c, vec3<real>(G * theta));
 }
 "#;
 
@@ -533,8 +539,18 @@ impl<F: FlowStress> MetalPlasticity<F> {
 
     /// Plastic increment for the trial stress `q`, and the slope of the flow
     /// stress there.
-    fn return_map(&self, data: &GlobalData, e: usize, q: f64, state: &[f64], g3: f64) -> [f64; 2] {
-        let rise = state.get(RISE).copied().unwrap_or(0.0);
+    fn return_map(
+        &self,
+        data: &GlobalData,
+        e: usize,
+        q: f64,
+        (state, work): (&[f64], bool),
+        g3: f64,
+    ) -> [f64; 2] {
+        let rise = match work {
+            true => 0.0,
+            false => state.get(RISE).copied().unwrap_or(0.0),
+        };
         let flow = |dp: f64| self.flow.evaluate(data, e, state[P], dp, rise);
         let f = q - flow(0.0)[0];
         if f.is_nan() || f <= 0.0 {
@@ -573,11 +589,20 @@ impl<F: FlowStress> MetalPlasticity<F> {
         [x, h]
     }
 
-    /// Advance `p` and the temperature by the increment `dp` under the stress
-    /// `sigma`.
-    fn store(&self, data: &GlobalData, e: usize, state: &mut [f64], dp: f64, sigma: f64) {
+    /// Advance `p` and the temperature, or the plastic work, by the increment `dp` under the
+    /// stress `sigma`.
+    fn store(
+        &self,
+        data: &GlobalData,
+        e: usize,
+        (state, work): (&mut [f64], bool),
+        dp: f64,
+        sigma: f64,
+    ) {
         state[P] += dp;
-        if self.flow.heats() {
+        if work {
+            state[RISE] += sigma * dp;
+        } else if self.flow.heats() {
             let c = value(data, "density", e) * value(data, "specific_heat", e);
             if c > 0.0 {
                 state[RISE] += value(data, "inelastic_heat_fraction", e) * sigma * dp / c;
@@ -585,7 +610,44 @@ impl<F: FlowStress> MetalPlasticity<F> {
         }
     }
 
-    fn small(&self, data: &GlobalData, mp: &mut MaterialPoint, g: f64, k: f64) {
+    /// Stress, tangent and history of a point with these elastic constants.
+    pub(super) fn update(&self, data: &GlobalData, mp: &mut MaterialPoint, elastic: Elastic) {
+        match self.finite {
+            false => self.small(data, mp, elastic),
+            true => self.finite(data, mp, elastic),
+        }
+    }
+
+    /// The shader, with these expressions for Young's modulus, the elastic volume strain `tr`,
+    /// the rise of the temperature, and the statement that stores the heat.
+    pub(super) fn shader(&self, young: &str, volume: &str, rise: &str, store: &str) -> String {
+        let law = if self.finite { FINITE_WGSL } else { SMALL_WGSL };
+        let heat = match self.flow.heats() {
+            true => HEAT_WGSL,
+            false => "    return 0.0;",
+        };
+        format!(
+            "const MAX_RETURN_ITER: u32 = {MAX_RETURN_ITER}u;\n{MATH_WGSL}{}{}{}{}",
+            self.flow.wgsl(),
+            HELPERS_WGSL.replace("PL_HEAT", heat),
+            if self.finite {
+                format!("{EIGEN_WGSL}{LOG_STRAIN_WGSL}")
+            } else {
+                String::new()
+            },
+            (law.replace("PL_STORE_RISE", store).replace("PL_RISE", rise))
+                .replace("PL_YOUNG", young)
+                .replace("PL_VOLUME", volume),
+        )
+    }
+
+    fn small(&self, data: &GlobalData, mp: &mut MaterialPoint, elastic: Elastic) {
+        let Elastic {
+            g,
+            k,
+            swelling,
+            work,
+        } = elastic;
         let ee: [f64; 6] = std::array::from_fn(|i| mp.strain[i] - mp.state[i]);
         let tr = ee[0] + ee[1] + ee[2];
         let s: [f64; 6] = std::array::from_fn(|i| match i {
@@ -594,17 +656,17 @@ impl<F: FlowStress> MetalPlasticity<F> {
         });
         let square = |r: Range<usize>| s[r].iter().map(|s| s * s).sum::<f64>();
         let q = (1.5 * square(0..3) + 3.0 * square(3..6)).sqrt();
-        let [dp, h] = self.return_map(data, mp.elem, q, &mp.state, 3.0 * g);
+        let [dp, h] = self.return_map(data, mp.elem, q, (&mp.state, work), 3.0 * g);
         let (theta, c_n) = scaling(q, dp, h, 3.0 * g);
         if dp > 0.0 {
             for i in 0..3 {
                 mp.state[i] += 1.5 * dp * s[i] / q;
                 mp.state[i + 3] += 3.0 * dp * s[i + 3] / q;
             }
-            self.store(data, mp.elem, &mut mp.state, dp, theta * q);
+            self.store(data, mp.elem, (&mut mp.state, work), dp, theta * q);
         }
         for i in 0..6 {
-            mp.stress[i] = theta * s[i] + if i < 3 { k * tr } else { 0.0 };
+            mp.stress[i] = theta * s[i] + if i < 3 { k * (tr - swelling) } else { 0.0 };
             for j in 0..6 {
                 let mut c = -c_n * s[i] * s[j];
                 if i < 3 && j < 3 {
@@ -618,7 +680,13 @@ impl<F: FlowStress> MetalPlasticity<F> {
         }
     }
 
-    fn finite(&self, data: &GlobalData, mp: &mut MaterialPoint, g: f64, k: f64) {
+    fn finite(&self, data: &GlobalData, mp: &mut MaterialPoint, elastic: Elastic) {
+        let Elastic {
+            g,
+            k,
+            swelling,
+            work,
+        } = elastic;
         let Some(trial) = LogStrain::trial(mp) else {
             return;
         };
@@ -627,13 +695,13 @@ impl<F: FlowStress> MetalPlasticity<F> {
         let tr: f64 = eps.iter().sum();
         let s = eps.map(|e| 2.0 * g * (e - tr / 3.0));
         let q = (1.5 * s.iter().map(|s| s * s).sum::<f64>()).sqrt();
-        let [dp, h] = self.return_map(data, mp.elem, q, &mp.state, 3.0 * g);
+        let [dp, h] = self.return_map(data, mp.elem, q, (&mp.state, work), 3.0 * g);
         let (theta, c_n) = scaling(q, dp, h, 3.0 * g);
         if dp > 0.0 {
             trial.flow(&mut mp.state, s.map(|s| 1.5 * dp * s / q));
-            self.store(data, mp.elem, &mut mp.state, dp, theta * q);
+            self.store(data, mp.elem, (&mut mp.state, work), dp, theta * q);
         }
-        let tau = s.map(|s| theta * s + k * tr);
+        let tau = s.map(|s| theta * s + k * (tr - swelling));
 
         let c = mat3(|i, l| {
             let c = k - 2.0 * g * theta / 3.0 - c_n * s[i] * s[l];
@@ -643,9 +711,31 @@ impl<F: FlowStress> MetalPlasticity<F> {
     }
 }
 
-/// History variables of all flow stresses, and the one of those that heat.
-const P: usize = 6;
-const RISE: usize = 7;
+/// History variables of all flow stresses, and the one of those that heat, or the plastic work
+/// in [`ThermalPlasticity`](super::ThermalPlasticity).
+pub(super) const P: usize = 6;
+pub(super) const RISE: usize = 7;
+
+/// Elastic constants of a point.
+pub(super) struct Elastic {
+    g: f64,
+    k: f64,
+    /// Volume strain by thermal expansion, which causes no stress.
+    pub swelling: f64,
+    /// Store the plastic work in place of the adiabatic rise of the temperature.
+    pub work: bool,
+}
+
+impl Elastic {
+    pub fn new(young: f64, poisson: f64) -> Self {
+        Self {
+            g: young / (2.0 * (1.0 + poisson)),
+            k: young / (3.0 * (1.0 - 2.0 * poisson)),
+            swelling: 0.0,
+            work: false,
+        }
+    }
+}
 
 /// Factor of the trial deviator `s` in the stress, and of `s s^T` in the tangent.
 fn scaling(q: f64, dp: f64, h: f64, g3: f64) -> (f64, f64) {
@@ -690,26 +780,14 @@ impl<F: FlowStress> ConstitutiveLaw for MetalPlasticity<F> {
         v
     }
     fn wgsl(&self) -> String {
-        let law = if self.finite { FINITE_WGSL } else { SMALL_WGSL };
-        let (rise, store, heat) = match self.flow.heats() {
+        let (rise, store) = match self.flow.heats() {
             true => (
                 "(*mp).state[7]",
                 "(*mp).state[7] += pl_heat(e, theta * q * d.x);",
-                HEAT_WGSL,
             ),
-            false => ("real(0.0)", "", "    return 0.0;"),
+            false => ("real(0.0)", ""),
         };
-        format!(
-            "const MAX_RETURN_ITER: u32 = {MAX_RETURN_ITER}u;\n{MATH_WGSL}{}{}{}{}",
-            self.flow.wgsl(),
-            HELPERS_WGSL.replace("PL_HEAT", heat),
-            if self.finite {
-                format!("{EIGEN_WGSL}{LOG_STRAIN_WGSL}")
-            } else {
-                String::new()
-            },
-            law.replace("PL_STORE_RISE", store).replace("PL_RISE", rise),
-        )
+        self.shader("youngs_modulus_get(e, 0u)", "tr", rise, store)
     }
     fn cpu(&self) -> Option<&dyn CpuConstitutiveLaw> {
         Some(self)
@@ -720,10 +798,6 @@ impl<F: FlowStress> CpuConstitutiveLaw for MetalPlasticity<F> {
     fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint) {
         let em = value(data, "youngs_modulus", mp.elem);
         let nu = value(data, "poisson_ratio", mp.elem);
-        let (g, k) = (em / (2.0 * (1.0 + nu)), em / (3.0 * (1.0 - 2.0 * nu)));
-        match self.finite {
-            false => self.small(data, mp, g, k),
-            true => self.finite(data, mp, g, k),
-        }
+        self.update(data, mp, Elastic::new(em, nu));
     }
 }

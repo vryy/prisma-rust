@@ -102,8 +102,9 @@
 //! * Elements with straight edges: `Q4` (plane strain or plane stress), `H8`, `T4`, and the
 //!   modified `T6` and `T10` ([`Solid::modified`](crate::elements::Solid::modified)), which are linear
 //!   between neighbouring nodes.
-//!   With another `thickness` than 1 the pressure is multiplied by it. Axisymmetric
-//!   elements do not work, as the integrals lack the radius.
+//!   With another `thickness` than 1 the pressure is multiplied by it.
+//! * Axisymmetric elements need [`Contact::axisymmetric`]. The force along the radius that
+//!   [`Contact::force`] then returns is a sum over the ring without direction.
 
 pub mod mortar;
 pub mod shell;
@@ -273,6 +274,10 @@ pub struct Contact<'a> {
     reach: f64,
     /// Integrate over the undeformed bodies only.
     small_sliding: bool,
+    /// x is the radius.
+    axisymmetric: bool,
+    /// Prescribed dofs given to `new`.
+    fixed: Vec<bool>,
     /// Of the bodies as they were last integrated.
     nodes: Vec<SlaveNode>,
     status: Vec<Status>,
@@ -283,6 +288,8 @@ pub struct Contact<'a> {
     creep: f64,
     /// Friction per area, of the slave on the master.
     friction: Vec<V3>,
+    /// Work of the friction at each slave node in the last increment.
+    heat: Vec<f64>,
     /// Part of the slip that does not depend on the displacement: see [`turning`](Self::turning).
     turned: Vec<V3>,
     /// Stiffness of each slave node, to compare slip with friction.
@@ -339,7 +346,8 @@ impl<'a> Contact<'a> {
         }
         let mut fixed = vec![false; data.num_dofs()];
         prescribed.iter().for_each(|&(d, _)| fixed[d] = true);
-        let nodes = mortar::interface(data.dim, &data.coords().data, slave, master, &fixed, reach)?;
+        let x = &data.coords().data;
+        let nodes = mortar::interface(data.dim, x, slave, master, &fixed, reach, false)?;
         data.register_field(FieldSpec::node(PRESSURE, 1))?;
         data.register_field(FieldSpec::node(GAP, 1))?;
         data.register_field(FieldSpec::node(FRICTION, data.dim))?;
@@ -350,6 +358,7 @@ impl<'a> Contact<'a> {
             pressure: vec![0.0; nodes.len()],
             mu: 0.0,
             friction: vec![[0.0; 3]; nodes.len()],
+            heat: vec![0.0; nodes.len()],
             turned: Vec::new(),
             creep: 0.0,
             stiffness: HashMap::new(),
@@ -357,6 +366,8 @@ impl<'a> Contact<'a> {
             master: master.clone(),
             reach,
             small_sliding: false,
+            axisymmetric: false,
+            fixed,
             nodes,
             touch: 1e-10 * size,
             gpu: None,
@@ -392,6 +403,21 @@ impl<'a> Contact<'a> {
         self
     }
 
+    /// For [axisymmetric elements](crate::elements::Solid::axisymmetric): areas and forces are
+    /// those of the whole ring. Call it before the first [`solve`](Self::solve). Fails in 3-D.
+    pub fn axisymmetric(mut self, data: &GlobalData) -> Result<Self> {
+        if data.dim != 2 {
+            return Err(Error::Mesh("axisymmetric contact needs a 2-D model".into()));
+        }
+        self.axisymmetric = true;
+        let (x, slave, master) = (&data.coords().data, &self.slave, &self.master);
+        self.nodes = mortar::interface(2, x, slave, master, &self.fixed, self.reach, true)?;
+        let n = self.nodes.len();
+        (self.status, self.pressure) = (vec![Status::Open; n], vec![0.0; n]);
+        (self.friction, self.heat) = (vec![[0.0; 3]; n], vec![0.0; n]);
+        Ok(self)
+    }
+
     /// Keep the contact integrals of the undeformed bodies, see the
     /// [module docs](self#sliding).
     pub fn small_sliding(mut self) -> Self {
@@ -416,6 +442,11 @@ impl<'a> Contact<'a> {
     /// the master.
     pub fn traction(&self) -> &[[f64; 3]] {
         &self.friction
+    }
+    /// Work of the friction at each of [`nodes`](Self::nodes) in the increment of the last
+    /// [`solve`](Self::solve), turned into heat. Adds up to [`ContactStats::dissipated`].
+    pub fn friction_heat(&self) -> &[f64] {
+        &self.heat
     }
     /// Force of the slave on the master, pressure and friction.
     pub fn force(&self) -> [f64; 3] {
@@ -446,7 +477,15 @@ impl<'a> Contact<'a> {
         let mut x = data.coords().data.clone();
         axpy(1.0, u, &mut x);
         let (slave, master) = (&self.slave, &self.master);
-        let nodes = mortar::interface(data.dim, &x, slave, master, held, self.reach)?;
+        let nodes = mortar::interface(
+            data.dim,
+            &x,
+            slave,
+            master,
+            held,
+            self.reach,
+            self.axisymmetric,
+        )?;
         let old: HashMap<u32, usize> = (self.nodes.iter().enumerate())
             .map(|(a, s)| (s.node, a))
             .collect();
@@ -903,9 +942,10 @@ impl<'a> Contact<'a> {
             // after a shortened step the constraints are met only in part
             let full = stats.steps.last().is_none_or(|s| *s == 1.0);
             if same && there && full && (exhausted || stats.residual <= opts.tol) {
-                stats.dissipated = (self.nodes.iter().zip(&self.friction).zip(&slip))
+                self.heat = (self.nodes.iter().zip(&self.friction).zip(&slip))
                     .map(|((s, t), w)| s.area * dot(*t, *w))
-                    .sum();
+                    .collect();
+                stats.dissipated = self.heat.iter().sum();
                 if self.mu > 0.0 {
                     let closed = slip.iter().zip(&self.status).filter(|(_, s)| s.closed());
                     stats.slip = closed.fold(0.0, |m, (w, _)| length(*w).max(m));

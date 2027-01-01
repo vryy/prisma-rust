@@ -30,6 +30,8 @@
 //!   snap-back.
 //! * **Contact** ([`contact`]): contact of two bodies with non-matching meshes,
 //!   with or without friction, by the mortar method.
+//! * **Heat** ([`heat`]): conduction in solids and through a contact, heated by friction and
+//!   plastic flow.
 //! * **NURBS** ([`nurbs`]): smooth surfaces for Kirchhoff-Love shells.
 //! * **Nonlocal softening** ([`elements::implicit_gradient`]): gradient-enhanced materials, such as
 //!   [`materials::Gtn::nonlocal`], whose fracture does not depend on the mesh.
@@ -72,6 +74,7 @@ pub mod error;
 pub mod field;
 pub mod flow;
 pub mod gpu;
+pub mod heat;
 pub mod ilu;
 pub mod io;
 pub mod kernel;
@@ -125,6 +128,7 @@ pub mod materials {
     pub mod pull_back;
     pub mod st_venant_kirchhoff;
     pub mod umat;
+    pub mod thermal_plasticity;
     pub mod viscosity;
     pub use casm::{Casm, CasmFlow, CasmParameters};
     pub use gurson::{Gtn, GtnParameters};
@@ -139,6 +143,7 @@ pub mod materials {
     pub use pull_back::PullBack;
     pub use st_venant_kirchhoff::StVenantKirchhoff;
     pub use umat::{Umat, UserLibrary, UserMaterial};
+    pub use thermal_plasticity::ThermalPlasticity;
     pub use viscosity::{CarreauYasuda, HerschelBulkley, Newtonian, Sutherland, ViscosityLaw};
 }
 
