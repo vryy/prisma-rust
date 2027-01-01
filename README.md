@@ -32,6 +32,7 @@ src/
                   ShellSelfContact                   – folds of a thin shell on each other, penalty method
   dynamics/       solid: Dynamics, Newmark           – explicit and implicit solid dynamics with adaptive steps
   cahn_hilliard.rs CahnHilliard                      – phase field: time steps, block preconditioner
+  heat.rs         Heat                               – heat conduction in solids and through a contact, heating by friction and plastic flow
   flow.rs         NavierStokes                       – fluid dynamics: time steps, steady flow, boundary conditions, forces
   ilu.rs          BlockIlu                           – incomplete LU with node blocks, a preconditioner for GMRES
   amg/            smoothed-aggregation AMG preconditioner (pure Rust, rayon)
@@ -48,6 +49,7 @@ src/
                   implicit_gradient  (averages one variable of a softening material by gradient theory, part of the solid)
   materials/      linear_elastic (isotropic, small strain), st_venant_kirchhoff (large rotation, small strain), neo_hookean (finite strain)
                   plasticity    (von Mises with isotropic hardening, Johnson-Cook; small and finite strain)
+                  thermal_plasticity (the same with a stiffness that depends on the temperature, and thermal expansion)
                   gurson        (metals with voids, GTN: ductile fracture; small and finite strain)
                   mohr_coulomb  (soils: friction, cohesion, dilation; associated or not; small and finite strain)
                   modified_cam_clay  (soils: Modified Cam Clay, critical state; small strain)
@@ -464,6 +466,24 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 * **Other materials:** `--mises` is the default. `--johnson-cook` takes the 4340 steel of `upsetting`, with `--rate` (default 1000 1/s) and `--isothermal`: the largest force is 133.4 kN at 2.66 mm (Considère 132.4 kN), and at 14 mm the neck is 597 K warmer. `--gtn` adds voids, see [below](#ductile-fracture-gursontvergaardneedleman).
 * **Increments and mesh:** with 1600 increments the force at 14 mm is 0.7 to 0.8 kN larger in both codes (23.3 and 23.5 kN); with four times as many elements Prisma gets 21.3 kN instead of 22.5 kN. Up to the largest force neither matters.
 * **Extrapolate the last increment** as the start of the next one, as the example does. Once the neck forms, only part of the bar goes on yielding. Without that information `K` is not positive definite, and PCG stops.
+
+### Stiffness that depends on the temperature, and heat
+
+`ThermalPlasticity` is `MetalPlasticity` with Young's modulus as a curve over the temperature, and thermal expansion:
+
+```rust
+let law = ThermalPlasticity::new(MetalPlasticity::finite_strain(JohnsonCook), 3);   // up to 3 points
+plugins.add(SolidPlugin::with_kinematics(Shape::Q4, UpdatedLagrangian, law.clone())?)?;   // "q4_ul_johnson_cook_thermal"
+law.set_stiffness(&mut data, elems, &[(20.0, 1.0), (600.0, 0.7), (1200.0, 0.4)])?;  // factors of `youngs_modulus`
+```
+
+* **Temperature:** the element field `temperature`, fixed during Newton's method, so the tangent is exact and symmetric. The yield stress depends on it with Johnson–Cook.
+* **Expansion:** `thermal_expansion`, from the temperature `stress_free_temperature` on.
+* **Heat:** `heat::Heat` solves the heat conduction after each increment. Sources are the plastic work (`plastic_work` times `inelastic_heat_fraction`) and, in a [contact](#contact), the friction. Heat passes from one body to the other with a given conductance. Every joule produced is stored.
+* **Not included:** heat capacity and conductivity that depend on the temperature, loss at free surfaces. The heat is solved on the CPU.
+* **Bodies of revolution:** `Heat::axisymmetric` and `Contact::axisymmetric`, with axisymmetric elements.
+
+The examples [`rolling_contact` and `extrusion`](#contact) use all of it.
 
 ## Ductile fracture: Gurson–Tvergaard–Needleman
 
@@ -1030,7 +1050,7 @@ plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;               
 
 `K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
 
-The examples with finite strain (`cantilever`, `necking`, `perforated_sheet`, `upsetting`, `ironing`, `self_contact`, `overload_stop`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`, `cylinder_buckling`) take `--total-lagrangian` or `--updated-lagrangian`. `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing` also take `--fbar` with them, and `--bbar` with `--small-strain`; the others have incompatible modes, quadratic elements or shells.
+The examples with finite strain (`cantilever`, `necking`, `perforated_sheet`, `upsetting`, `ironing`, `self_contact`, `overload_stop`, `rolling_contact`, `extrusion`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`, `cylinder_buckling`) take `--total-lagrangian` or `--updated-lagrangian`. `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing` also take `--fbar` with them, and `--bbar` with `--small-strain`; the others have incompatible modes, quadratic elements or shells.
 
 #### Notes
 
@@ -1305,6 +1325,35 @@ cargo run --release --example self_contact -- --turns 6
 cargo run --release --example overload_stop
 cargo run --release --example overload_stop -- --refinement 2 --friction 0.3 --swap
 ```
+
+`examples/contact/rolling_contact.rs` is hot rolling: a turning steel roll (radius 50 mm) draws a steel strip (10 mm) through the gap by friction alone and makes it 20 % thinner. Friction and plastic flow heat the strip, the cold roll cools its surface, and stiffness and strength follow the temperature. `--initial-temperature` sets that of the strip:
+
+| strip at the start | force [N/mm] | torque [N mm/mm] | hottest point of the strip | coldest point of its surface | hottest point of the roll |
+|---|---|---|---|---|---|
+| 20 °C (roll 20 °C) | 12,008 | 55,500 | 105 °C | 20 °C | 54 °C |
+| 600 °C | 7,129 | 34,100 | 645 °C | 560 °C | 184 °C |
+| 900 °C (default) | 4,622 | 22,500 | 930 °C | 811 °C | 213 °C |
+| 1200 °C | 2,155 | 10,700 | 1215 °C | 1053 °C | 254 °C |
+
+These are for one roll and 1 mm of width, means over the second half of the way, with the roll at 80 °C unless stated.
+
+* **Checks:** the heat stored is equal to that produced (1e-13). The work put in differs from plastic work and friction by 1.5 % with steps of 0.5 mm and by 0.1 % with steps of half the size. The force changes by about 3 % with half the element size.
+* **Stiffness:** a constant modulus of 210 GPa changes the force by less than 1 %, because plastic flow decides it.
+* **The constants of the steel are typical values from memory**, to be replaced with `--stiffness` and `--flow`.
+* **Plot:** `python3 scripts/plot/rolling_contact.py` runs it and plots the temperature, pressure and friction in the gap, and the force; options of the example follow after `--`.
+
+`examples/contact/extrusion.rs` pushes a round steel bar (radius 10 mm, length 40 mm) through a steel die with a conical part, which halves its cross-section. The model is axisymmetric; material, friction and heat are those of `rolling_contact`:
+
+| bar and die at the start | largest force of the ram [kN] | on the bar [MPa] | hottest point of the bar at the end | of the die |
+|---|---|---|---|---|
+| 20 °C, 20 °C | 489.8 | 1,559 | 484 °C | 488 °C |
+| 1000 °C, 300 °C (default) | 167.1 | 532 | 1047 °C | 689 °C |
+| 1200 °C, 300 °C | 101.2 | 322 | 1226 °C | 692 °C |
+
+* **Theory:** without friction and with a constant flow stress, the pressure of the ram relative to this stress is 0.75 for a cone of 20 degrees (0.76 with half the element size) and 0.91 for 40 degrees. It must lie between that of homogeneous flow, 0.70, and the upper bound of Avitzur for a sharp-edged die, 0.98 and 1.28 (formula from memory).
+* **Checks:** work of the ram against plastic work and friction 0.5 %, heat stored against heat produced 1e-13, speed of the front end against constant volume 1 %.
+* **Cold extrusion** makes the die yield slightly at its corner (plastic strain 0.1 %), with the assumed yield stress of 2000 MPa.
+* **Plot:** `python3 scripts/plot/extrusion.py`.
 
 ### Folds of a thin shell
 
@@ -1585,6 +1634,8 @@ cargo run --release --example frictional_contact   # pushed sideways, stick and 
 cargo run --release --example self_contact         # a long beam rolls up into a spiral until its turns lie on each other (--friction, --unwind, --turns, --length, --steps, --creep, --line-search, --swap, --log, --total-lagrangian, --refinement 2 for a finer mesh, --f32 or --f64, --cpu)
 cargo run --release --example overload_stop        # an arm bends until it touches the block it belongs to, compared with the theory of beams (--force, --steps, --friction, --swap, --total-lagrangian or --small-strain, --refinement 2 for a finer mesh, --f32 or --f64, --cpu)
 cargo run --release --example ironing              # 3-D, a thin die is pressed into a soft slab and slides along it, without friction (--friction 0.3 turns it on, --die, --block: linear, mises or johnson-cook, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --press, --slide, --steps 7 10, --refinement, --shape, or --shape-die and --shape-slab, --f32 or --f64, --cpu)
+cargo run --release --example rolling_contact      # hot rolling of a steel strip with friction and heat (--initial-temperature 900, --roll-temperature, --friction, --reduction, --speed, --distance, --steps 12 60, --stiffness, --flow, --conductance, --creep, --total-lagrangian, --refinement, --f32 or --f64, --cpu)
+cargo run --release --example extrusion            # a steel bar is pushed through a narrowing die, with friction and heat (--initial-temperature 1000, --die-temperature, --friction, --reduction, --angle, --speed, --distance, --steps, --stiffness, --flow, --conductance, --creep, --total-lagrangian, --refinement, --f32 or --f64, --cpu)
 cargo run --release --example shell                # Reissner-Mindlin shell: roof, 64x64 (--cells 32 for a coarser mesh, --shape t3, --problem cylinder or hemisphere, --f32 or --f64, --cpu, --jacobi, --gpu-solve)
 cargo run --release --example shell -- --problem hemisphere --total-lagrangian  # finite strain, 16x16 (--updated-lagrangian, --yield and --hardening for plasticity, --load, --step, --minres)
 cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchhoff-Love on NURBS, 32x32 of degree 3 (--degree 2 or 4, other options as above, also --total-lagrangian and --yield)
@@ -1601,7 +1652,7 @@ All arguments of the examples are named and come after `--`, which separates the
 | option | examples |
 |---|---|
 | `--cells`, number of cells, one for each direction or one in all | `cantilever`, `solver_bench`, `navier_stokes`, `cahn_hilliard`; with a single number `necking`, `upsetting`, `strip_footing`, `consolidation`, `snap_through`, `snap_back`, `cylindrical_roof`, `cylinder_buckling`, `shell` |
-| `--refinement`, factor on the number of elements in each direction | `hertz_contact`, `frictional_contact`, `ironing`, `self_contact`, `overload_stop` |
+| `--refinement`, factor on the number of elements in each direction | `hertz_contact`, `frictional_contact`, `ironing`, `self_contact`, `overload_stop`, `rolling_contact`, `extrusion` |
 | `--size`, of the elements in mm | `beam_crack`, `l_panel_crack` |
 
 A number without an option, which used to give the mesh, is an error that names the option to use.
@@ -2185,6 +2236,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Multithreaded CPU assembly (`tests/cpu_assembler_tests.rs`) | K, R, stress and von Mises stress equal the serial reference (1e-13) for a mesh of hexahedra and tetrahedra in finite strain; bit-identical on 1, 3 and 8 threads |
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4 (T3: 1.8 and 1.5 at least), above 3 for Q8, Q9, T10 and H20 (T6: 3 and 2.5 at least); cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for T6, Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
+| Heat and stiffness over temperature (`tests/thermal_tests.rs`) | uniaxial tension with E(T) and yield stress at six temperatures against the closed form (1e-7); free expansion without stress; K matches finite differences of R; GPU matches CPU including history (2e-4 in f32, 1e-10 in f64); decay of a cosine; radial mode of a cylinder; two blocks, and two rings, that exchange heat through a contact; pressure of a press fit against Lamé (2e-3, axisymmetric contact); friction `μ P` times slip and plastic work turn into heat completely |
 | Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching T3, Q4, T4, modified T6 (1e-9) and T10 (1e-8) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64); a body that touches itself against the theory of beams (1.5 %), with either side as the slave; friction does not depend on a rotation of both bodies in the same increment (1e-5); smooth friction approaches Coulomb's law |
 | User subroutine (`tests/inp_umat_tests.rs`) | order of the components and all arguments; von Mises UMAT equals `*PLASTIC` within 1e-7 for `C3D8` (also `BBAR`, `C3D8R`, `C3D8I`), `CPE4`, `CPE4I`, `CAX4`, with CG and GMRES; `PNEWDT`, initial stress, utility routines, errors of the compiler |
 | Coloring | no node shared within a color; 8 colors on structured hex |

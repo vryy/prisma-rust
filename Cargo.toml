@@ -42,6 +42,14 @@ name = "overload_stop"
 path = "examples/contact/overload_stop.rs"
 
 [[example]]
+name = "extrusion"
+path = "examples/contact/extrusion.rs"
+
+[[example]]
+name = "rolling_contact"
+path = "examples/contact/rolling_contact.rs"
+
+[[example]]
 name = "self_contact"
 path = "examples/contact/self_contact.rs"
 

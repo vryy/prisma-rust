@@ -10,6 +10,7 @@ use crate::data::GlobalData;
 use crate::error::{Error, Result};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
+use std::f64::consts::TAU;
 use std::ops::Range;
 
 pub(super) type V3 = [f64; 3];
@@ -232,6 +233,10 @@ impl Facet {
     fn shape(&self, p: P2) -> Nodal {
         shape(&self.x, p)
     }
+    /// Length of the circle through a point of a facet whose x is the radius.
+    fn ring(&self, p: P2) -> f64 {
+        TAU * (self.centre[0] + p[0] * self.axes[0][0])
+    }
 }
 
 fn mean(x: &[V3]) -> V3 {
@@ -402,6 +407,8 @@ pub(super) fn turned(v: V3, a: V3, b: V3) -> V3 {
 ///
 /// The normal is the mean over the facets at the node, weighted with their area,
 /// without the components `fixed` holds. Nodes that cannot move along it are left out.
+///
+/// With `axisymmetric` x is the radius, and areas are those of the whole ring.
 pub(super) fn interface(
     dim: usize,
     coords: &[f64],
@@ -409,6 +416,7 @@ pub(super) fn interface(
     master: &Surface,
     fixed: &[bool],
     reach: f64,
+    axisymmetric: bool,
 ) -> Result<Vec<SlaveNode>> {
     let sorted = |s: &Surface| {
         let mut n = s.facets.clone();
@@ -428,6 +436,7 @@ pub(super) fn interface(
     for f in slave.facets.chunks(slave.nodes_per_facet) {
         let facet = Facet::new(dim, coords, f);
         for (p, w) in cells(&facet.x) {
+            let w = if axisymmetric { w * facet.ring(p) } else { w };
             let n = facet.shape(p);
             (f.iter().zip(n)).for_each(|(&a, n)| *whole.entry(a).or_insert(0.0) += w * n);
         }
@@ -497,6 +506,7 @@ pub(super) fn interface(
             }
             let mut rows = vec![[0.0; 4]; x.len()];
             for (p, w) in cells(&common) {
+                let w = if axisymmetric { w * facet.ring(p) } else { w };
                 let (ns, nm) = (facet.shape(p), shape(&flat, p));
                 for a in 0..k {
                     area[a] += w * ns[a];
@@ -507,7 +517,9 @@ pub(super) fn interface(
             mixed.extend(nodes.into_iter().zip(rows));
         }
         // A facet that is hardly covered has no well-defined dual shape functions.
-        let size: f64 = cells(&facet.x).iter().map(|c| c.1).sum();
+        let size: f64 = (cells(&facet.x).iter())
+            .map(|&(p, w)| if axisymmetric { w * facet.ring(p) } else { w })
+            .sum();
         if area.iter().sum::<f64>() < 1e-3 * size {
             return ([0.0; 4], Vec::new());
         }
@@ -657,8 +669,16 @@ mod tests {
                 let free = vec![false; data.num_dofs()];
                 let d = shape.dim();
                 for (slave, master) in [(&lower, &upper), (&upper, &lower)] {
-                    let rows = interface(data.dim, &data.coords().data, slave, master, &free, 0.1)
-                        .unwrap();
+                    let rows = interface(
+                        data.dim,
+                        &data.coords().data,
+                        slave,
+                        master,
+                        &free,
+                        0.1,
+                        false,
+                    )
+                    .unwrap();
                     let area: f64 = rows.iter().map(|r| r.area).sum();
                     let exact = width.powi(d as i32 - 1);
                     // nodes with a sliver of their area are left out
@@ -724,7 +744,18 @@ mod tests {
 
         let (data, lower, _) = boxes(Shape::Q4, [2, 2], 0.5);
         let free = vec![false; data.num_dofs()];
-        assert!(interface(data.dim, &data.coords().data, &lower, &lower, &free, 0.1).is_err());
+        assert!(
+            interface(
+                data.dim,
+                &data.coords().data,
+                &lower,
+                &lower,
+                &free,
+                0.1,
+                false
+            )
+            .is_err()
+        );
         assert!(Surface::boundary(&data, 0..4, |_| false).is_err());
     }
 }
