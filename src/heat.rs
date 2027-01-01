@@ -104,7 +104,7 @@ pub struct Heat {
 
 fn shape_of(dim: usize, nodes: usize) -> Result<Shape> {
     use Shape::*;
-    [T3, Q4, Q8, Q9, T4, T10, H8, H20, H27]
+    [T3, T6, Q4, Q8, Q9, T4, T10, H8, H20, H27]
         .into_iter()
         .find(|s| s.dim() == dim && s.num_nodes() == nodes)
         .ok_or_else(|| Error::Mesh(format!("heat: no {dim}-D element with {nodes} nodes")))

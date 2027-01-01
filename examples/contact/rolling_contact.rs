@@ -23,7 +23,8 @@
 //! [--roll-temperature <C>] [--friction <mu>] [--reduction <percent>] [--speed <mm/s>]
 //! [--distance <mm>] [--steps <pressing> <rolling>] [--refinement <n>]
 //! [--stiffness <T:E,T:E,...>] [--flow <A=..,B=..,...>] [--conductance <h>] [--creep <c>]
-//! [--updated-lagrangian | --total-lagrangian] [--out <folder>] [--cpu]`
+//! [--updated-lagrangian | --total-lagrangian] [--out <folder>]
+//! [--f32 | --f64] [--cpu]`
 //!
 //! * `--initial-temperature` (default 900): of the strip, the sample. 20 is cold rolling.
 //! * `--roll-temperature` (default 80): of the roll at the start.
@@ -42,6 +43,9 @@
 //! * `--conductance` (default 20): heat through the contact, mW / (mm² K) = kW / (m² K).
 //! * `--creep` (default 0.01): slip, relative to the way of the roll in a step, below which the
 //!   friction is smaller than `mu p`, see below.
+//! * `--f32`, `--f64`: precision of assembly and linear solver on the GPU, by default f64. A GPU
+//!   without f64 is replaced by the CPU, which always computes in f64, as with `--cpu`. In f32
+//!   Newton's method stops at 1e-4 in place of 1e-6. The heat is always computed in f64.
 //!
 //! # Material
 //!
@@ -91,7 +95,7 @@
 
 use prisma::contact::{Contact, ContactOptions, Surface};
 use prisma::elements::{Shape, SolidPlugin};
-use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::gpu::GpuAssembler;
 use prisma::heat::{Heat, HeatStats, NODAL_TEMPERATURE, TEMPERATURE};
 use prisma::materials::{
     IsotropicHardening, JohnsonCook, JohnsonCookParameters, MetalPlasticity, ThermalPlasticity,
@@ -111,6 +115,8 @@ mod host;
 mod lagrangian;
 #[path = "../common/mesh_args.rs"]
 mod mesh_args;
+#[path = "../common/precision.rs"]
+mod precision;
 #[path = "../common/series.rs"]
 mod series;
 #[path = "../common/steel.rs"]
@@ -198,6 +204,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--out" => {
                 value()?; // read by `Series`
             }
+            flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--cpu" => a.cpu = true,
             _ => return Err(mesh_args::unknown(&arg, "--refinement <n>")),
         }
@@ -497,34 +504,18 @@ fn main() -> Result<()> {
         .friction(args.friction)
         .creep(creep);
 
-    let ctx = match args.cpu {
-        true => None,
-        false => match GpuContext::new() {
-            Ok(ctx) if ctx.supports_f64() => Some(ctx),
-            Ok(ctx) => {
-                println!("warning   : no f64 on {}; using the CPU", ctx.describe());
-                None
-            }
-            Err(e) => {
-                println!("warning   : {e}; using the CPU");
-                None
-            }
-        },
-    };
+    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64OrCpu)?;
     let asm = match &ctx {
         Some(ctx) => Some(GpuAssembler::with_precision(
-            ctx,
-            &data,
-            &plugins,
-            Precision::F64,
+            ctx, &data, &plugins, precision,
         )?),
         None => None,
     };
     let mut contact = contact.gpu(ctx.as_ref().zip(asm.as_ref()));
 
     match &ctx {
-        Some(ctx) => println!("device    : {}, f64", ctx.describe()),
-        None => println!("device    : CPU, f64"),
+        Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
+        None => println!("device    : CPU, F64"),
     }
     host::print(10);
     println!(
@@ -591,7 +582,7 @@ fn main() -> Result<()> {
     write(&mut data, 0.0)?;
 
     let opts = ContactOptions {
-        tol: 1e-6,
+        tol: precision::tolerance(precision, 1e-6, 1e-4),
         max_iter_line_search: 60,
         // Plastic flow in the gap makes full steps go too far, as a rule
         line_search: LineSearch::Always,

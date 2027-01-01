@@ -265,7 +265,14 @@ fn set_steel(data: &mut GlobalData, conductivity: f64) {
 /// A cosine keeps its shape in an insulated bar and decays exponentially.
 #[test]
 fn a_cosine_decays_as_in_theory() {
-    for shape in [Shape::Q4, Shape::T3, Shape::Q8, Shape::H8, Shape::T10] {
+    for shape in [
+        Shape::Q4,
+        Shape::T3,
+        Shape::T6,
+        Shape::Q8,
+        Shape::H8,
+        Shape::T10,
+    ] {
         let dim = shape.dim();
         let cells = if shape.is_quadratic() { 20 } else { 40 };
         let (coords, conn) = mesh_gen::box_mesh(shape, [cells, 1, 1], [10.0, 0.5, 0.5]);
