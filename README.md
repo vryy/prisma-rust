@@ -1050,7 +1050,7 @@ plugins.add(Hex8Plugin::with_kinematics(TotalLagrangian, law)?)?;               
 
 `K`, `R` and the history are the same to round-off; only `stress` differs. It has no advantage in accuracy or speed.
 
-The examples with finite strain (`cantilever`, `necking`, `perforated_sheet`, `upsetting`, `ironing`, `self_contact`, `overload_stop`, `rolling_contact`, `extrusion`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`, `cylinder_buckling`) take `--total-lagrangian` or `--updated-lagrangian`. `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing` also take `--fbar` with them, and `--bbar` with `--small-strain`; the others have incompatible modes, quadratic elements or shells.
+The examples with finite strain (`cantilever`, `necking`, `perforated_sheet`, `upsetting`, `hertz_contact`, `frictional_contact`, `ironing`, `self_contact`, `overload_stop`, `rolling_contact`, `extrusion`, `strip_footing`, `snap_through`, `snap_back`, `cylindrical_roof`, `cylinder_buckling`) take `--total-lagrangian` or `--updated-lagrangian`. `cantilever`, `necking`, `upsetting`, `ironing` and `strip_footing` also take `--fbar` with them, and `--bbar` with `--small-strain`; the others have incompatible modes, quadratic elements or shells.
 
 #### Notes
 
@@ -1218,6 +1218,21 @@ let stats = contact.solve(&mut data, &plugins, &bc, &ContactOptions::default())?
 * **Self-contact** works between two parts of the surface of one body that are named beforehand and share no nodes, see the examples `self_contact` and `overload_stop` below. `Contact::new_apart` is for parts that do not face each other yet. `Contact` has no search for contact of a surface with itself. Thin shells have one, see below.
 * **Not included:** quadratic and axisymmetric elements, several pairs of surfaces.
 
+All five contact examples support `--gpu-solve` and `--matrix-free`. The default assembled solver uses SA-AMG-preconditioned CG on the GPU when available, with a CPU fallback.
+
+* `--gpu-solve` requires a GPU adapter and conflicts with `--cpu`. It selects f64 when available and f32 otherwise. Use `--f64` to require double precision.
+* `--matrix-free` avoids forming the global stiffness matrix. By default the host runs Jacobi-preconditioned CG with GPU element products. With `--cpu` the host caches each element tangent for the current Newton iteration. Jacobi can require more iterations, especially for thin beams.
+* `--matrix-free --gpu-solve` runs CG, element products, contact projections and friction products on the GPU. The host updates the contact state and prepares the constraints and right-hand side for each Newton step.
+
+```sh
+cargo run --release --example hertz_contact -- --gpu-solve --updated-lagrangian
+cargo run --release --example frictional_contact -- --matrix-free --gpu-solve --shape q4i
+```
+
+All five contact examples accept `--shape q4i` in 2-D. Like `q4`, it uses four corner nodes. The extra displacement modes let each element bend more easily. The solver computes them locally, so the global system stays the same size. In the two-body examples, use `--shape-die q4i` or `--shape-slab q4i` to select it for just one body.
+
+Both `hertz_contact` and `frictional_contact` use small strain by default. Choose `--updated-lagrangian` or `--total-lagrangian` for finite strain with neo-Hookean elasticity. The analytical comparisons still assume small strain. Total Lagrangian output reports second Piola-Kirchhoff stress and omits von Mises stress.
+
 `examples/contact/hertz_contact.rs` presses a steel cylinder, or with `--dim 3` a sphere, onto an aluminium block and compares it with the solution of Hertz. It writes VTK files and the pressure distribution, and prints a summary of the solver and the memory. The load is given by the contact radius in mm that it has according to Hertz (`--radius`), or as the distance in mm by which the top is moved down (`--press`). At the end of the load, largest pressure and rms error of the pressure relative to Hertz:
 
 | | refinement | dofs | largest pressure | rms error | PCG iterations per system |
@@ -1272,6 +1287,8 @@ Default mesh, 15,375 dofs, the edges of the die pressed by 1.4 in 7 steps and mo
 | Linear systems, PCG iterations per system | 398, 132 | 319, 129 | 411, 119 |
 
 The die bends, so its lowest line sinks only about half as far as its edges in the linear slab. Without friction and plastic flow `P` is symmetric about the middle of the way and `Q` antisymmetric, to 4e-5. With friction `Q / P` reaches 0.31 in the linear slab, a little more than `μ`, because the surface is not level, and 0.60 in the plastic one, where the die pushes material ahead of it.
+
+For `self_contact` and `overload_stop`, `--shape` selects the plane strain element. Both default to `q4i` (quadrilaterals with incompatible modes) and also accept `q4`, `t3` and `t6m` (modified quadratic triangles).
 
 `examples/contact/self_contact.rs` has a beam that bends inwards and rolls up until its turns lie on each other: 100 mm long, straight at the start, and thinner towards the tip (1.05 to 0.75 mm), so that it becomes a spiral and not a circle. The tip is gripped, turned by 4.5 turns and led along the way that it takes under a pure moment. Before the turns touch, at about 3.4 turns, the grip exerts the moment of the theory of beams, to 0.6 %, and almost no force. Then the force grows:
 

@@ -506,7 +506,7 @@ fn smooth_prolongation(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#;
 
 /// The complete shader, without the definition of `real`.
-fn shader(free: bool) -> String {
+fn shader(free: bool, contact: bool) -> String {
     let spmv = |suffix: &str, value: &str| {
         let s = SPMV.replace("RowSUFFIX", &format!("Row{suffix}"));
         let s = s.replace("row_SUFFIX", &format!("block_row{suffix}"));
@@ -514,6 +514,15 @@ fn shader(free: bool) -> String {
     };
     match free {
         false => [SHADER, &spmv("", "va_real"), &spmv("_k", "kv_at")].concat(),
+        // The vector arena also holds the contact maps at the solver precision.
+        true if contact => [
+            SHADER,
+            &spmv("", "va_real"),
+            PRODUCT,
+            "fn contact_at(i: u32) -> real { return vv[i]; }\n",
+            &spmv("_k", "contact_at"),
+        ]
+        .concat(),
         true => [SHADER, &spmv("", "va_real"), PRODUCT].concat(),
     }
 }
@@ -593,10 +602,19 @@ pub struct GpuSolveStats {
     pub converged: bool,
 }
 
+/// Sparse maps of the contact tangent Tᵀ K T + (G T)ᵀ (G T) + Q.
+#[derive(Clone, Copy)]
+pub(crate) struct ContactMaps<M> {
+    pub t: M,
+    pub transpose: M,
+    pub friction: Option<(M, M)>,
+    pub removed: M,
+}
+
 /// The matrix that is solved with.
 enum System<'s> {
     Matrix(&'s CsrMatrix, Option<&'s StiffnessBuffer>),
-    Free(&'s GpuMatrixFree<'s>),
+    Free(&'s GpuMatrixFree<'s>, Option<&'s ContactMaps<CsrRef<'s>>>),
 }
 
 /// The preconditioner to upload.
@@ -682,6 +700,8 @@ fn matrix_detail(a: &CsrRef<'_>, br: usize, bc: usize) -> String {
 
 /// Host-side recorder of arenas and dispatches.
 struct Builder {
+    /// Contact maps and two work vectors for T x and K T x.
+    contact: Option<(ContactMaps<DevMat>, u32, u32)>,
     /// Dispatches of a product without `K`: shader, first element of the color list, count.
     elements: Vec<(usize, u32, u32)>,
     idx: Vec<u32>,
@@ -814,8 +834,27 @@ impl Builder {
             ..Default::default()
         };
         if a.source == Source::Elements {
-            self.push(list, Kernel::ProductBegin, p, Self::rows(a.n));
-            self.elements(list, x, y);
+            if let Some((maps, tx, ktx)) = self.contact {
+                // Krylov directions have zero prescribed components. Apply
+                // the fixed rows only after returning to the reduced basis.
+                self.spmv(list, &maps.t, x, tx, 0, 0);
+                self.push(
+                    list,
+                    Kernel::ProductBegin,
+                    Params { v1: ktx, ..p },
+                    Self::rows(a.n),
+                );
+                self.elements(list, tx, ktx);
+                self.spmv(list, &maps.transpose, ktx, y, 0, 0);
+                if let Some((g, gt)) = maps.friction {
+                    self.spmv(list, &g, x, tx, 0, 0);
+                    self.spmv(list, &gt, tx, y, 0, 1);
+                }
+                self.spmv(list, &maps.removed, x, y, 0, 1);
+            } else {
+                self.push(list, Kernel::ProductBegin, p, Self::rows(a.n));
+                self.elements(list, x, y);
+            }
             self.push(list, Kernel::ProductEnd, p, Self::rows(a.n));
             return;
         }
@@ -838,7 +877,7 @@ impl Builder {
                 first,
                 count,
                 threads_x: gx * super::WORKGROUP_SIZE,
-                only_free: 1,
+                only_free: u32::from(self.contact.is_none()),
                 x,
                 y,
                 ..Default::default()
@@ -1045,12 +1084,33 @@ impl<'c> GpuPcg<'c> {
             Err(dinv) => Pre::Jacobi(dinv),
         };
         let precision = operator.precision();
-        Self::with_method(ctx, System::Free(operator), pre, precision, Method::Cg)
+        Self::with_method(
+            ctx,
+            System::Free(operator, None),
+            pre,
+            precision,
+            Method::Cg,
+        )
     }
 
-    fn with_method(
+    pub(crate) fn contact(
         ctx: &'c GpuContext,
-        system: System<'_>,
+        operator: &GpuMatrixFree<'_>,
+        maps: ContactMaps<CsrRef<'_>>,
+        inverse: Vec<f64>,
+    ) -> Result<Self> {
+        Self::with_method(
+            ctx,
+            System::Free(operator, Some(&maps)),
+            Pre::Jacobi(inverse),
+            operator.precision(),
+            Method::Cg,
+        )
+    }
+
+    fn with_method<'s>(
+        ctx: &'c GpuContext,
+        system: System<'s>,
         pre: Pre<'_>,
         precision: Precision,
         method: Method,
@@ -1064,15 +1124,16 @@ impl<'c> GpuPcg<'c> {
         let t0 = Instant::now();
         let dev = &ctx.device;
         let limits = dev.limits();
-        let free = matches!(system, System::Free(_));
+        let free = matches!(system, System::Free(..));
         let n = match &system {
             System::Matrix(k, _) => k.nrows(),
-            System::Free(operator) => operator.num_dofs(),
+            System::Free(operator, _) => operator.num_dofs(),
         };
         let mut bld = Builder {
+            contact: None,
             elements: match &system {
                 System::Matrix(..) => Vec::new(),
-                System::Free(operator) => operator.dispatches().to_vec(),
+                System::Free(operator, _) => operator.dispatches().to_vec(),
             },
             idx: Vec::new(),
             val: Vec::new(),
@@ -1083,13 +1144,33 @@ impl<'c> GpuPcg<'c> {
             part_len: 1,
             val_items: Vec::new(),
         };
+        // The hierarchy arena uses f32 even in f64 solves. Store the maps in
+        // the vector arena so that projecting a contact direction retains f64.
+        let mut contact_values = Vec::new();
+        if let System::Free(_, Some(maps)) = &system {
+            let mut store = |a: CsrRef<'s>| {
+                let val = bld.vector(a.val.len());
+                contact_values.push((val, a.val));
+                DevMat {
+                    val,
+                    ..bld.pattern(a, 1, 1)
+                }
+            };
+            let maps = ContactMaps {
+                t: store(maps.t),
+                transpose: store(maps.transpose),
+                friction: maps.friction.map(|(g, gt)| (store(g), store(gt))),
+                removed: store(maps.removed),
+            };
+            bld.contact = Some((maps, bld.vector(n), bld.vector(n)));
+        }
         let (kmat, k_detail) = match &system {
             System::Matrix(k, _) => {
                 let k = CsrRef::from(*k);
                 let (br, bc) = block_size(&k);
                 (bld.pattern(k, br, bc), matrix_detail(&k, br, bc))
             }
-            System::Free(_) => {
+            System::Free(..) => {
                 let k = DevMat {
                     n: n as u32,
                     ptr: 0,
@@ -1357,7 +1438,7 @@ impl<'c> GpuPcg<'c> {
         let val_split = Split::new(&limits, bld.val.len(), 4);
         // K, if there is one: its values, how they are split, and the buffers if they are shared
         let matrix = match &system {
-            System::Free(_) => None,
+            System::Free(..) => None,
             System::Matrix(k, shared) => {
                 let shared = shared.and_then(|s| s.take(k.values.len()));
                 let split = match &shared {
@@ -1401,6 +1482,15 @@ impl<'c> GpuPcg<'c> {
             let table = &bld.uniforms;
             let uni_buf = ctx.buffer("the dispatch table", table.len() as u64, usage)?;
             ctx.write(&uni_buf, 0, table)?;
+            for &(offset, values) in &contact_values {
+                if !values.is_empty() {
+                    ctx.write(
+                        &vec_buf,
+                        offset as u64 * pb as u64,
+                        &precision.encode(values.iter().copied()),
+                    )?;
+                }
+            }
             if let Some((offset, inverse)) = &dense_inverse {
                 let bytes = precision.encode(inverse.iter().copied());
                 ctx.write(&vec_buf, *offset as u64 * pb as u64, &bytes)?;
@@ -1470,7 +1560,7 @@ impl<'c> GpuPcg<'c> {
         idx_buf.bind(1, FURTHER_BINDINGS, &mut entries);
         match (&k_buf, &system) {
             (Some(k), _) => k.bind(2, further_k, &mut entries),
-            (None, System::Free(operator)) => entries.push(wgpu::BindGroupEntry {
+            (None, System::Free(operator, _)) => entries.push(wgpu::BindGroupEntry {
                 binding: 2,
                 resource: operator.fixed_dofs().as_entire_binding(),
             }),
@@ -1501,7 +1591,7 @@ impl<'c> GpuPcg<'c> {
             None => "@group(0) @binding(2) var<storage, read> fixed_dofs: array<u32>;\n".into(),
         };
         let va = val_split.wgsl("va", "f32", 6, further_val, false);
-        let src = format!("{real}{ia}{kv}{va}{}", shader(free));
+        let src = format!("{real}{ia}{kv}{va}{}", shader(free, bld.contact.is_some()));
         let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("solver"),
@@ -1512,7 +1602,7 @@ impl<'c> GpuPcg<'c> {
             .map(|&(kernel, entry)| {
                 use Kernel::*;
                 let used = match kernel {
-                    SpmvRowK | SpmvVecK => !free,
+                    SpmvRowK | SpmvVecK => !free || bld.contact.is_some(),
                     ProductBegin | ProductEnd | SmoothRestriction | SmoothProlongation => free,
                     _ => true,
                 };
@@ -1572,17 +1662,26 @@ impl<'c> GpuPcg<'c> {
                 format!("f32: {detail}"),
             );
         }
+        let contact_entries: usize = contact_values.iter().map(|(_, values)| values.len()).sum();
+        if contact_entries != 0 {
+            report.add(
+                "contact maps",
+                MemSpace::Device,
+                contact_entries * pb,
+                format!("{real}: {contact_entries} entries"),
+            );
+        }
         report.add(
             "vector arena",
             MemSpace::Device,
-            vec_buf.size() as usize - inverse_bytes,
+            vec_buf.size() as usize - inverse_bytes - contact_entries * pb,
             format!(
                 "{real}: {} + V-cycle work vectors ({} entries)",
                 match method {
                     Method::Cg => "PCG x, b, r, z, p, Ap",
                     Method::Minres => "MINRES x, b, z, u, Au, v (2), w (2)",
                 },
-                bld.vec_len - inverse_bytes / pb
+                bld.vec_len - inverse_bytes / pb - contact_entries
             ),
         );
         if inverse_bytes > 0 {
@@ -1621,7 +1720,7 @@ impl<'c> GpuPcg<'c> {
 
         let (elements, element_group) = match &system {
             System::Matrix(..) => (Vec::new(), None),
-            System::Free(operator) => (
+            System::Free(operator, _) => (
                 operator.pipelines().to_vec(),
                 Some(operator.bind_group(&uni_buf, &vec_buf)),
             ),

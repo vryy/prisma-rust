@@ -1276,3 +1276,124 @@ fn smooth_friction_approaches_coulomb() {
         }
     }
 }
+
+#[test]
+fn matrix_free_contact_matches_assembled() {
+    for shape in [Shape::Q4, Shape::H8] {
+        let dim = shape.dim();
+        let solve = |free: bool| {
+            let mut m = boxes(shape, [3, 4], [1.0; 2], [100.0; 2], 0.0, true, |_| ());
+            m.fixed = grip(&m, &vec![0.0; dim]);
+            let mut c = m.contact().friction(0.3);
+            if free {
+                c = c.matrix_free();
+            }
+            for slide in [0.0, 0.04] {
+                let mut top = vec![slide; dim];
+                top[dim - 1] = -0.02;
+                let bc = grip(&m, &top);
+                m.solve(&mut c, &bc).unwrap();
+            }
+            assert_eq!(c.hierarchy().is_empty(), free);
+            (c, m.data.field(names::DISPLACEMENT).unwrap().data.clone())
+        };
+        let (reference, u) = solve(false);
+        let (free, v) = solve(true);
+        assert_eq!(free.status(), reference.status());
+        assert!(free.status().contains(&Status::Slip));
+        for (x, y) in u
+            .iter()
+            .zip(v.iter())
+            .chain(reference.pressure().iter().zip(free.pressure()))
+            .chain(
+                reference
+                    .traction()
+                    .iter()
+                    .flatten()
+                    .zip(free.traction().iter().flatten()),
+            )
+        {
+            assert!((x - y).abs() < 1e-7, "{shape:?}: {x} vs {y}");
+        }
+    }
+}
+
+#[test]
+fn matrix_free_gpu_contact_matches_cpu() {
+    let Ok(ctx) = GpuContext::new() else { return };
+    let make = || boxes(Shape::Q4, [3, 4], [1.0; 2], [100.0; 2], 0.0, true, |_| ());
+    let mut host = make();
+    let bc = host.push(-0.02);
+    let mut reference = host.contact();
+    host.solve(&mut reference, &bc).unwrap();
+    let mut m = make();
+    let contact = m.contact();
+    let asm = GpuAssembler::matrix_free(&ctx, &m.data, &m.plugins, Precision::F32).unwrap();
+    let mut c = contact.gpu(Some((&ctx, &asm)));
+    let opts = ContactOptions {
+        tol: 1e-4,
+        ..Default::default()
+    };
+    c.solve(&mut m.data, &m.plugins, &bc, &opts).unwrap();
+    assert_eq!(c.status(), reference.status());
+    assert!(c.hierarchy().is_empty());
+    for (x, y) in c.pressure().iter().zip(reference.pressure()) {
+        assert!((x - y).abs() < 2e-3, "{x} vs {y}");
+    }
+}
+
+#[test]
+fn gpu_solve_matrix_free_friction_matches_assembled() {
+    let Ok(ctx) = GpuContext::new() else { return };
+    for (shape, precision) in [
+        (Shape::Q4, Precision::F32),
+        (
+            Shape::H8,
+            if ctx.supports_f64() {
+                Precision::F64
+            } else {
+                Precision::F32
+            },
+        ),
+    ] {
+        let d = shape.dim();
+        let make = || {
+            let mut m = boxes(shape, [2, 3], [1.0; 2], [100.0; 2], 0.0, true, |_| ());
+            m.fixed = grip(&m, &vec![0.0; d]);
+            m
+        };
+        let mut host = make();
+        let mut reference = host.contact().friction(0.3);
+        let mut m = make();
+        let contact = m.contact().friction(0.3);
+        let asm = GpuAssembler::matrix_free(&ctx, &m.data, &m.plugins, precision).unwrap();
+        let mut c = contact.gpu_solve(&ctx, &asm);
+        let (tol, error) = if precision == Precision::F32 {
+            (1e-4, 2e-3)
+        } else {
+            (1e-8, 1e-6)
+        };
+        let opts = ContactOptions {
+            tol,
+            ..Default::default()
+        };
+        for slide in [0.0, 0.04] {
+            let mut top = vec![slide; d];
+            top[d - 1] = -0.02;
+            let bc = grip(&m, &top);
+            host.solve(&mut reference, &bc).unwrap();
+            let stats = c.solve(&mut m.data, &m.plugins, &bc, &opts).unwrap();
+            assert!(stats.linear_iterations > 0);
+            assert_eq!(c.status(), reference.status());
+            for (x, y) in c.pressure().iter().zip(reference.pressure()).chain(
+                c.traction()
+                    .iter()
+                    .flatten()
+                    .zip(reference.traction().iter().flatten()),
+            ) {
+                assert!((x - y).abs() < error, "{shape:?}: {x} vs {y}");
+            }
+        }
+        assert!(c.status().contains(&Status::Slip));
+    }
+}

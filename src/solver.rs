@@ -168,9 +168,11 @@ pub struct Jacobi {
 
 impl Jacobi {
     pub fn new<'a>(a: impl Into<CsrRef<'a>>) -> Self {
-        let dinv = a
-            .into()
-            .diagonal()
+        Self::from_diagonal(&a.into().diagonal())
+    }
+
+    pub(crate) fn from_diagonal(diagonal: &[f64]) -> Self {
+        let dinv = diagonal
             .iter()
             .map(|&d| if d != 0.0 { 1.0 / d } else { 1.0 })
             .collect();
@@ -222,6 +224,23 @@ pub fn pcg_with<'a>(
     let n = a.nrows;
     let mut r = vec![0.0; n];
     a.residual(b, x, &mut r);
+    pcg_operator(b, x, r, m, rtol, max_iter, |p, ap| {
+        a.spmv(p, ap);
+        Ok(())
+    })
+}
+
+/// PCG with a supplied initial residual and a fallible operator product.
+pub(crate) fn pcg_operator(
+    b: &[f64],
+    x: &mut [f64],
+    mut r: Vec<f64>,
+    m: &mut dyn Preconditioner,
+    rtol: f64,
+    max_iter: usize,
+    mut product: impl FnMut(&[f64], &mut [f64]) -> Result<()>,
+) -> Result<CgStats> {
+    let n = b.len();
     let bnorm = dot(b, b).sqrt().max(f64::MIN_POSITIVE);
     let mut z = vec![0.0; n];
     m.apply(&r, &mut z);
@@ -236,7 +255,7 @@ pub fn pcg_with<'a>(
                 rel_residual: rn,
             });
         }
-        a.spmv(&p, &mut ap);
+        product(&p, &mut ap)?;
         let pap = dot(&p, &ap);
         if pap.is_nan() || pap <= 0.0 {
             return Err(Error::Solver(format!(

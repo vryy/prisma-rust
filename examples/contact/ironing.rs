@@ -35,7 +35,11 @@
 //! [--friction <mu>]
 //! [--press <distance>] [--slide <distance>] [--steps <pressing> <sliding>]
 //! [--speed <speed>] [--shape <element>] [--shape-die <element>] [--shape-slab <element>]
-//! [--out <folder>] [--f32 | --f64] [--cpu]`
+//! [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//!
+//! `--matrix-free` applies element tangents without assembling global stiffness.
+//! With `--matrix-free`, contact transformations and Jacobi PCG run on the host
+//! unless `--gpu-solve` moves both to the GPU. `--gpu-solve` requires a GPU adapter.
 //!
 //! * `--refinement` (default 1) multiplies the number of elements in each direction.
 //! * `--friction <mu>` turns friction on. Without it, or with 0, there is none.
@@ -58,7 +62,7 @@
 //! the force `P` is about 4 % too large. In 3-D `t4` and `h8` get four layers only, as more
 //! would be expensive, and make the die too stiff; use `--shape-slab` to change the slab only.
 //!
-//! The slab is the slave surface, as the softer body. Assembly and linear solver run on the
+//! The slab is the slave surface, as the softer body. By default, assembly and the linear solver run on the
 //! GPU in f64, or with `--f32` in f32. Without a GPU that has f64, or with `--cpu`, the CPU
 //! does both.
 //!
@@ -311,6 +315,8 @@ struct Args {
     steps: [usize; 2],
     out: std::path::PathBuf,
     cpu: bool,
+    matrix_free: bool,
+    gpu_solve: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
@@ -329,6 +335,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         steps: [7, 10],
         out: "output/ironing".into(),
         cpu: false,
+        matrix_free: false,
+        gpu_solve: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -365,6 +373,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             flag if Strain::MEAN_DILATATION_FLAGS.contains(&flag) => {}
             "--speed" => a.speed = number(value()?)?,
             "--out" => a.out = value()?.into(),
+            "--gpu-solve" => a.gpu_solve = true,
+            "--matrix-free" => a.matrix_free = true,
             "--cpu" => a.cpu = true,
             flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--refinement" => a.refinement = number(value()?)?,
@@ -506,7 +516,7 @@ fn write_step(
             }
         }
         None => {
-            cpu::run_stage(data, plugins, Stage::PostProcess)?;
+            cpu::run_stage_without_matrix(data, plugins, Stage::PostProcess)?;
         }
     }
     io::write_vtk(data, dir.join(format!("ironing_{step:03}.vtk")))
@@ -618,14 +628,14 @@ fn main() -> Result<()> {
         contact = contact.friction(mu);
     }
 
-    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64OrCpu)?;
-    let asm = match &ctx {
-        Some(ctx) => Some(GpuAssembler::with_precision(
-            ctx, &data, &plugins, precision,
-        )?),
-        None => None,
-    };
-    let mut contact = contact.gpu(ctx.as_ref().zip(asm.as_ref()));
+    let (ctx, precision) = hertz::device(args.cpu, args.gpu_solve, precision::Default::F64OrCpu)?;
+    let asm = hertz::assembler(ctx.as_ref(), &data, &plugins, precision, args.matrix_free)?;
+    let (mut contact, solver) = hertz::solver(
+        contact,
+        ctx.as_ref().zip(asm.as_ref()),
+        args.matrix_free,
+        args.gpu_solve,
+    );
 
     match &ctx {
         Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
@@ -730,7 +740,8 @@ fn main() -> Result<()> {
                         match &asm {
                             Some(asm) => asm.run_stage(COMMIT_STATE),
                             None => {
-                                cpu::run_stage(&mut data, &plugins, COMMIT_STATE).map(|_| ())?
+                                cpu::run_stage_without_matrix(&mut data, &plugins, COMMIT_STATE)
+                                    .map(|_| ())?
                             }
                         }
                     }
@@ -862,9 +873,8 @@ fn main() -> Result<()> {
         sum(&|s| s.linear_iterations as f64),
     );
     println!(
-        "\nsolve     : {} PCG with SA-AMG, {solves} linear systems, {iterations} iterations \
+        "\nsolve     : {solver}, {solves} linear systems, {iterations} iterations \
          ({:.1} per system)",
-        if asm.is_some() { "GPU" } else { "CPU" },
         iterations / solves.max(1.0)
     );
     println!(
@@ -876,7 +886,9 @@ fn main() -> Result<()> {
         sum(&|s| s.solve_seconds)
     );
     println!("            {cuts} times a step was cut into halves");
-    println!("            {solves} AMG setups, one for each system; the last one:");
+    if !args.matrix_free {
+        println!("            {solves} AMG setups, one for each system; the last one:");
+    }
     for l in contact.hierarchy().lines() {
         println!("            {l}");
     }

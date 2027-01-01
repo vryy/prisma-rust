@@ -15,24 +15,32 @@
 //! ```
 //!
 //! Run: `cargo run --release --example hertz_contact -- [--refinement <n>] [--dim 3]
-//! [--shape t3|t6m|q4|h8|t4|t10m] [--shape-die <shape>] [--shape-slab <shape>] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32 | --f64] [--cpu]`
+//! [--small-strain | --updated-lagrangian | --total-lagrangian]
+//! [--shape t3|t6m|q4|q4i|h8|t4|t10m] [--shape-die <shape>] [--shape-slab <shape>] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
 //!
-//! `--shape` is `q4` (default), `t3` or `t6m` in 2-D, `h8` (default), `t4` or `t10m` in 3-D, for both
+//! `--matrix-free` applies element tangents without assembling global stiffness.
+//! With `--matrix-free`, contact transformations and Jacobi PCG run on the host
+//! unless `--gpu-solve` moves both to the GPU. `--gpu-solve` requires a GPU adapter.
+//!
+//! Small strain is the default. Both finite strain options use neo-Hookean elasticity.
+//! Total Lagrangian output gives second Piola-Kirchhoff stress and omits von Mises stress.
+//!
+//! `--shape` is `q4` (default), `q4i` (incompatible modes), `t3` or `t6m` in 2-D, `h8` (default), `t4` or `t10m` in 3-D, for both
 //! bodies, and implies `--dim`. `--shape-die` sets it for the round body alone and
 //! `--shape-slab` for the block, also as `--shape-round` and `--shape-block`. `--refinement` (default 1) multiplies the number of elements in each direction. The
 //! load is given as the contact radius (half the width in 2-D) `a` that it has
 //! according to Hertz, in mm: `--radius 1`, or 2 in 3-D. It is applied in `--steps 4` equal
 //! parts. With `--press <mm>` the top of the round body is moved down by this distance
-//! instead, and stays level; the force is then a result. The block is the slave surface; `--swap` makes it the round body. Assembly
-//! and linear solver run on the GPU, in f64 if it can (`--f32`, `--f64` choose). Without a
+//! instead, and stays level; the force is then a result. The block is the slave surface; `--swap` makes it the round body. By default, assembly
+//! and the linear solver run on the GPU, in f64 if it can (`--f32`, `--f64` choose). Without a
 //! GPU, or with `--cpu`, the CPU does both.
 //!
 //! # Method
 //!
 //! [`prisma::contact`]: dual Lagrange multipliers, which are eliminated, and an active
 //! set. The linear systems stay symmetric positive definite and are solved with
-//! SA-AMG-PCG. Newton's method has a line search (`--no-line-search` turns it off). It
-//! shortens steps only where the material is not linear, so here all are full.
+//! SA-AMG-PCG by default. Newton's method has a line search (`--no-line-search` turns it off). It
+//! shortens steps only where the material is not linear, so all are full with small strain.
 //!
 //! # Output
 //!
@@ -51,10 +59,9 @@
 //!   to the pressure according to Hertz.
 
 use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
-use prisma::elements::{Shape, SolidPlugin};
-use prisma::gpu::{GpuAssembler, Precision};
+use prisma::elements::Shape;
+use prisma::gpu::Precision;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
-use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
 use prisma::*;
 use std::io::Write;
@@ -62,6 +69,9 @@ use std::time::Instant;
 
 #[path = "../common/hertz.rs"]
 mod hertz;
+#[path = "../common/lagrangian.rs"]
+mod lagrangian;
+use lagrangian::Strain;
 #[path = "../common/host.rs"]
 mod host;
 #[path = "../common/mesh_args.rs"]
@@ -80,6 +90,7 @@ const UPPER: [f64; 2] = [210_000.0, 0.3];
 struct Args {
     refinement: f64,
     /// Of the block and of the round body.
+    strain: Strain,
     shapes: [Element; 2],
     radius: Option<f64>,
     press: Option<f64>,
@@ -88,12 +99,16 @@ struct Args {
     line_search: bool,
     out: std::path::PathBuf,
     cpu: bool,
+    matrix_free: bool,
+    gpu_solve: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         refinement: 1.0,
-        shapes: [Element(Shape::Q4); 2],
+        strain: Strain::from_args(&[Strain::Small, Strain::Updated, Strain::Total])
+            .map_err(|e| e.to_string())?,
+        shapes: [Element::Standard(Shape::Q4); 2],
         radius: None,
         press: None,
         steps: 4,
@@ -101,6 +116,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         line_search: true,
         out: "output/hertz_contact".into(),
         cpu: false,
+        matrix_free: false,
+        gpu_solve: false,
     };
     let (mut dim, mut shapes) = (None, PerBody::new());
     let mut args = std::env::args().skip(1);
@@ -124,9 +141,12 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--radius" => a.radius = Some(number(value()?)?),
             "--press" => a.press = Some(number(value()?)?),
             "--steps" => a.steps = number(value()?)?.ceil() as usize,
+            flag if Strain::FLAGS.contains(&flag) => {}
             "--swap" => a.swap = true,
             "--no-line-search" => a.line_search = false,
             "--out" => a.out = value()?.into(),
+            "--gpu-solve" => a.gpu_solve = true,
+            "--matrix-free" => a.matrix_free = true,
             "--cpu" => a.cpu = true,
             flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--refinement" => a.refinement = number(value()?)?,
@@ -164,7 +184,7 @@ fn main() -> Result<()> {
     });
     let io_error = |e: std::io::Error| Error::Input(e.to_string());
     let timer = Instant::now();
-    let ([lower_shape, upper_shape], d) = (args.shapes, args.shapes[0].0.dim());
+    let ([lower_shape, upper_shape], d) = (args.shapes, args.shapes[0].shape().dim());
 
     // Two meshes that do not match
     let cells = |n: f64| (n * args.refinement).round().max(2.0) as usize;
@@ -180,18 +200,14 @@ fn main() -> Result<()> {
 
     let mut data = GlobalData::new(d, d, coords)?;
     let mut plugins = PluginManager::new();
-    let mut add = |name: &str, element: Element, conn: &[u32]| {
-        let solid = element.solid()?;
-        let kernels = [ElementKernel::name(&solid), "von_mises"];
-        data.add_block(name, element.0.num_nodes(), conn, &kernels)
-    };
-    let block = add("block", lower_shape, &lower)?;
-    let punch = add("round", upper_shape, &upper)?;
-    plugins.add(SolidPlugin::from(lower_shape.solid()?))?;
-    if upper_shape != lower_shape {
-        plugins.add(SolidPlugin::from(upper_shape.solid()?))?;
-    }
-    plugins.add(VonMisesPlugin)?;
+    let [block, punch] = hertz::add_bodies(
+        &mut data,
+        &mut plugins,
+        args.shapes,
+        [&lower, &upper],
+        args.strain,
+    )?;
+    println!("strain    : {}", args.strain.describe());
     plugins.setup(&mut data)?;
     for (range, [young, poisson]) in [(&block, LOWER), (&punch, UPPER)] {
         for (name, v) in [("youngs_modulus", young), ("poisson_ratio", poisson)] {
@@ -223,14 +239,14 @@ fn main() -> Result<()> {
     let contact = Contact::new(&mut data, slave, master, &fixed, reach(args.press))?;
     close_gap(&mut data, &contact, first as usize)?;
 
-    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64)?;
-    let asm = match &ctx {
-        Some(ctx) => Some(GpuAssembler::with_precision(
-            ctx, &data, &plugins, precision,
-        )?),
-        None => None,
-    };
-    let mut contact = contact.gpu(ctx.as_ref().zip(asm.as_ref()));
+    let (ctx, precision) = hertz::device(args.cpu, args.gpu_solve, precision::Default::F64)?;
+    let asm = hertz::assembler(ctx.as_ref(), &data, &plugins, precision, args.matrix_free)?;
+    let (mut contact, solver) = hertz::solver(
+        contact,
+        ctx.as_ref().zip(asm.as_ref()),
+        args.matrix_free,
+        args.gpu_solve,
+    );
 
     // The model is one half of the cylinder or a quarter of the sphere.
     let part = if d == 2 { 0.5 } else { 0.25 };
@@ -311,10 +327,12 @@ fn main() -> Result<()> {
             Some(asm) => {
                 asm.run_stage(Stage::PostProcess);
                 asm.download_field(&mut data, "stress")?;
-                asm.download_field(&mut data, "von_mises")?;
+                if data.fields.contains("von_mises") {
+                    asm.download_field(&mut data, "von_mises")?;
+                }
             }
             None => {
-                cpu::run_stage(&mut data, &plugins, Stage::PostProcess)?;
+                cpu::run_stage_without_matrix(&mut data, &plugins, Stage::PostProcess)?;
             }
         }
         let [low, high] = edge(&data, &contact);
@@ -372,7 +390,6 @@ fn main() -> Result<()> {
         scale += s.area * h * h;
     }
     let force = contact.force()[d - 1].abs() / part;
-    let mises = (data.field("von_mises")?.data.iter()).fold(0.0f64, |m, v| m.max(*v));
 
     println!("\nAt the end");
     let line = |name: &str, value: String| println!("  {name:<30}{value}");
@@ -387,12 +404,14 @@ fn main() -> Result<()> {
         "pressure, rms error to Hertz",
         format!("{:10.2} %", 100.0 * f64::sqrt(error / scale)),
     );
-    line("largest von Mises stress", format!("{mises:10.1} MPa"));
+    if data.fields.contains("von_mises") {
+        let mises = (data.field("von_mises")?.data.iter()).fold(0.0f64, |m, v| m.max(*v));
+        line("largest von Mises stress", format!("{mises:10.1} MPa"));
+    }
     line("forces out of balance", format!("{:10.1e}", sum.residual));
 
-    let device = if asm.is_some() { "GPU" } else { "CPU" };
     println!(
-        "\nsolve     : {device} PCG with SA-AMG, {} linear systems, {} iterations ({:.1} per system)",
+        "\nsolve     : {solver}, {} linear systems, {} iterations ({:.1} per system)",
         sum.iterations,
         sum.linear_iterations,
         sum.linear_iterations as f64 / sum.iterations.max(1) as f64

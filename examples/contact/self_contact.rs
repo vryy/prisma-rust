@@ -71,9 +71,13 @@
 //! of each other, from the forces of the grip and from friction and slip in the contact.
 //!
 //! Run: `cargo run --release --example self_contact -- [--refinement <n>]
-//! [--updated-lagrangian | --total-lagrangian] [--friction <mu>] [--creep <mm>] [--unwind]
+//! [--shape q4i|q4|t3|t6m] [--updated-lagrangian | --total-lagrangian] [--friction <mu>] [--creep <mm>] [--unwind]
 //! [--turns <n>] [--length <mm>] [--steps <n>] [--swap]
-//! [--line-search <when>] [--log] [--out <folder>] [--f32 | --f64] [--cpu]`
+//! [--line-search <when>] [--log] [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//!
+//! `--matrix-free` applies element tangents without assembling global stiffness.
+//! With `--matrix-free`, contact transformations and Jacobi PCG run on the host
+//! unless `--gpu-solve` moves both to the GPU. `--gpu-solve` requires a GPU adapter.
 //!
 //! * `--refinement` (default 1), a whole number, multiplies the number of elements in each
 //!   direction.
@@ -99,7 +103,7 @@
 //! nodes in contact grows from the tip outwards. With friction it says how many of these nodes
 //! *stick*: they moved by less than `--creep` over the turn below in this step.
 //!
-//! Elements are Q4 with incompatible modes and neo-Hookean material. Assembly and linear
+//! The default element is Q4 with incompatible modes and neo-Hookean material. By default, assembly and the linear
 //! solver run on the GPU in f64, or with `--f32` in f32. Without a GPU that has f64, or with
 //! `--cpu`, the CPU does both.
 //!
@@ -109,8 +113,9 @@
 //!   Warp by `displacement`;
 //! * `forces.csv`: the table.
 
+use hertz::Element;
 use prisma::contact::{Contact, ContactOptions, ContactStats, Status, Surface};
-use prisma::elements::{Shape, SolidPlugin};
+use prisma::elements::SolidPlugin;
 use prisma::gpu::GpuAssembler;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
 use prisma::plugins::VonMisesPlugin;
@@ -151,6 +156,7 @@ const CELLS: [usize; 2] = [2, 2];
 
 struct Args {
     refinement: usize,
+    element: Element,
     strain: Strain,
     friction: f64,
     creep: f64,
@@ -163,11 +169,14 @@ struct Args {
     line_search: Option<LineSearch>,
     out: std::path::PathBuf,
     cpu: bool,
+    matrix_free: bool,
+    gpu_solve: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
     let mut a = Args {
         refinement: 1,
+        element: Element::Q4Incompatible,
         strain: Strain::from_args(&[Strain::Updated, Strain::Total]).map_err(|e| e.to_string())?,
         friction: 0.0,
         creep: 0.01,
@@ -180,6 +189,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         line_search: None,
         out: "target/self_contact".into(),
         cpu: false,
+        matrix_free: false,
+        gpu_solve: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -215,6 +226,7 @@ fn parse_args() -> std::result::Result<Args, String> {
                 }
             }
             "--unwind" => a.unwind = true,
+            "--shape" => a.element = Element::plane(&value()?)?,
             "--swap" => a.swap = true,
             "--log" => a.log = true,
             "--line-search" => {
@@ -227,6 +239,8 @@ fn parse_args() -> std::result::Result<Args, String> {
             }
             flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--out" => a.out = value()?.into(),
+            "--gpu-solve" => a.gpu_solve = true,
+            "--matrix-free" => a.matrix_free = true,
             "--cpu" => a.cpu = true,
             flag if precision::FLAGS.contains(&flag) => _ = precision::wanted()?,
             "--refinement" => a.refinement = mesh_args::count(&arg, &mut args)?,
@@ -487,7 +501,7 @@ fn write_step(
             }
         }
         None => {
-            cpu::run_stage(data, plugins, Stage::PostProcess)?;
+            cpu::run_stage_without_matrix(data, plugins, Stage::PostProcess)?;
         }
     }
     io::write_vtk(data, dir.join(format!("self_contact_{step:03}.vtk")))
@@ -508,12 +522,15 @@ fn main() -> Result<()> {
     };
     let across = CELLS[1] * args.refinement;
     let along = (beam.length * CELLS[0] as f64).round() as usize * args.refinement;
-    let (mut coords, conn) =
-        mesh_gen::box_mesh(Shape::Q4, [along, across, 0], [beam.length, 1.0, 0.0]);
+    let (mut coords, conn) = mesh_gen::box_mesh(
+        args.element.shape(),
+        [along, across, 0],
+        [beam.length, 1.0, 0.0],
+    );
     (coords.chunks_mut(2)).for_each(|p| p[1] = (p[1] - 0.5) * beam.thickness(p[0]));
     let mut data = GlobalData::new(2, 2, coords)?;
     let rubber = Material::linear(YOUNG);
-    let solid = rubber.element(Shape::Q4, args.strain)?.incompatible()?;
+    let solid = args.element.solid(args.strain)?;
     let name = ElementKernel::name(&solid).to_string();
     let mut plugins = PluginManager::new();
     plugins.add(SolidPlugin::from(solid))?;
@@ -523,7 +540,7 @@ fn main() -> Result<()> {
         plugins.add(VonMisesPlugin)?;
         kernels.push("von_mises");
     }
-    let body = data.add_block("beam", 4, &conn, &kernels)?;
+    let body = data.add_block("beam", args.element.shape().num_nodes(), &conn, &kernels)?;
     plugins.setup(&mut data)?;
     rubber.apply(&mut data, body.clone())?;
 
@@ -535,7 +552,7 @@ fn main() -> Result<()> {
     };
     let (inside, outside) = (side(1.0)?, side(-1.0)?);
     let sections = Sections::new(&data);
-    let (clamped, tip) = (&sections.nodes[0], &sections.nodes[along]);
+    let (clamped, tip) = (&sections.nodes[0], sections.nodes.last().unwrap());
     let mut fixed: Vec<(usize, f64)> = (clamped.iter().chain(tip))
         .flat_map(|&n| [(data.dof(n, 0), 0.0), (data.dof(n, 1), 0.0)])
         .collect();
@@ -551,14 +568,14 @@ fn main() -> Result<()> {
         contact = contact.friction(args.friction).creep(args.creep);
     }
 
-    let (ctx, precision) = precision::device(args.cpu, precision::Default::F64OrCpu)?;
-    let asm = match &ctx {
-        Some(ctx) => Some(GpuAssembler::with_precision(
-            ctx, &data, &plugins, precision,
-        )?),
-        None => None,
-    };
-    let mut contact = contact.gpu(ctx.as_ref().zip(asm.as_ref()));
+    let (ctx, precision) = hertz::device(args.cpu, args.gpu_solve, precision::Default::F64OrCpu)?;
+    let asm = hertz::assembler(ctx.as_ref(), &data, &plugins, precision, args.matrix_free)?;
+    let (mut contact, solver) = hertz::solver(
+        contact,
+        ctx.as_ref().zip(asm.as_ref()),
+        args.matrix_free,
+        args.gpu_solve,
+    );
 
     match &ctx {
         Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
@@ -566,8 +583,9 @@ fn main() -> Result<()> {
     }
     host::print(10);
     println!(
-        "mesh      : one body, {:.1} mm long, {along} x {across} {name} elements, {} dofs",
+        "mesh      : one body, {:.1} mm long, {} {name} elements, {} dofs",
         beam.length,
+        data.num_elements(),
         data.num_dofs()
     );
     println!("material  : {rubber}, neo-Hookean");
@@ -715,7 +733,7 @@ fn main() -> Result<()> {
         // what the grip exerts: the forces out of balance at the tip
         let r = match &asm {
             Some(asm) => asm.download_residual()?,
-            None => cpu::assemble(&mut data, &plugins)?.1,
+            None => cpu::run_stage_without_matrix(&mut data, &plugins, Stage::Assemble)?,
         };
         let (u, middle) = (data.field(names::DISPLACEMENT)?, beam.tip(at));
         let (mut force, mut moment) = ([0.0; 2], 0.0);
@@ -859,9 +877,8 @@ fn main() -> Result<()> {
         sum(&|s| s.linear_iterations as f64),
     );
     println!(
-        "\nsolve     : {} PCG with SA-AMG, {solves} linear systems, {iterations} iterations \
+        "\nsolve     : {solver}, {solves} linear systems, {iterations} iterations \
          ({:.1} per system)",
-        if asm.is_some() { "GPU" } else { "CPU" },
         iterations / solves.max(1.0)
     );
     println!(
@@ -884,7 +901,9 @@ fn main() -> Result<()> {
         rows.iter().map(|r| r.shortened().1).fold(1.0, f64::min),
         rows.iter().map(|r| r.stats.discarded).sum::<usize>()
     );
-    println!("            {solves} AMG setups, one for each system; the last one:");
+    if !args.matrix_free {
+        println!("            {solves} AMG setups, one for each system; the last one:");
+    }
     for l in contact.hierarchy().lines() {
         println!("            {l}");
     }
