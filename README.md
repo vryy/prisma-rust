@@ -67,10 +67,10 @@ benches/
 ```
 scripts/install.sh --prefix /opt/prisma      # Linux and macOS, default ~/.local
 cd /opt/prisma/bin
-./prisma --i a.inp --o xxx                     # writes xxx.vtk
+./prisma --i a.inp --o xxx --vtk               # writes xxx_000.vtk, ... and xxx.vtk.series
 ```
 
-`-i` takes an [Abaqus input file](#abaqus-input-files). `-o` is the name of the result, with or without `.vtk`; it may be a folder, and without it the result is named after the input file and written to the current folder. `--cpu` assembles on the CPU, which also happens, with a warning, if no GPU is found. `prisma --help` lists everything. The exit code is 0 on success, 1 if the analysis fails and 2 for wrong arguments.
+`-i` takes an [Abaqus input file](#abaqus-input-files). `-o` is the name of the result, with or without `.vtk`; it may be a folder, and without it the result is named after the input file and written to the current folder. `--vtk` writes every converged increment as a VTK file; open `xxx.vtk.series` in ParaView. Without it no VTK files are written. `--cpu` assembles on the CPU, which also happens, with a warning, if no GPU is found. `prisma --help` lists everything. The exit code is 0 on success, 1 if the analysis fails and 2 for wrong arguments.
 
 | Installed | |
 |---|---|
@@ -84,7 +84,7 @@ cd /opt/prisma/bin
 * **`libprisma.so`** has a Rust interface. Other programs can link to it only with the same compiler version; there is no C interface.
 * **Windows:** `cargo install --path . --root <folder>` installs a single `bin\prisma.exe` without separate libraries. This works on the other systems too.
 
-From the source tree, `cargo run --release -- --i a.inp --o xxx` does the same without installing.
+From the source tree, `cargo run --release -- --i a.inp --o xxx --vtk` does the same without installing.
 
 For static solves, each row summarizes one requested increment. `time` is the end time and `min_dt` is the smallest accepted substep. `cuts` counts step halvings and `parts` counts accepted substeps. `LS` counts accepted substeps that used line search. `min_alpha` gives the shortest Newton step fraction used during line search (a dash means no search). `discard` counts Newton iterations discarded when restarting those substeps with line search.
 
@@ -1567,7 +1567,7 @@ cargo run --release --example shell -- --kirchhoff-love  # the same with Kirchho
 cargo run --release --example beam_crack           # cohesive crack in a notched 3-D beam with T4, no tracking (--size, --crack plane|fixed|rotating, --shape t4|t3|q4|h8, --f32 or --f64, --cpu)
 cargo run --release --example l_panel_crack        # cohesive crack in an L-shaped concrete panel (--size 5 for a mesh of 5 mm, --shape q4, --energy, --shear, --f32 or --f64, --cpu)
 cargo run --release -- --i examples/decks/cantilever.inp  # the program: any Abaqus deck within the supported subset
-cargo run --release -- --i examples/decks/dynamics.inp --o dynamics.vtk  # the same with a dynamic step
+cargo run --release -- --i examples/decks/dynamics.inp --o dynamics --vtk  # the same with a dynamic step
 cargo run --release --example solver_bench -- --cells 160 16 16  # CPU vs GPU, Jacobi vs SA-AMG (--shape, --rtol, --reps, --skip-jacobi, --f32 or --f64)
 cargo bench                                         # run time on the CPU and the GPU, see "Performance benchmarks"
 ```
@@ -1631,18 +1631,18 @@ io::abaqus::write(&model, "copy.inp")?;              // the same model as an inp
 ```
 
 ```
-cargo run --release -- --i examples/decks/cantilever.inp --o cantilever
-cargo run --release -- --i examples/decks/strip_footing.inp --o strip_footing
-cargo run --release -- --i examples/decks/necking_gtn.inp --o necking_gtn      # also necking.inp, necking_johnson_cook.inp
-cargo run --release -- --i examples/decks/strip_footing_hardening_soil.inp --o hardening_soil
-cargo run --release -- --i examples/decks/scordelis_lo_roof.inp --o roof       # shell, S4; also hemisphere_kirchhoff_love.inp
+cargo run --release -- --i examples/decks/cantilever.inp --o cantilever --vtk
+cargo run --release -- --i examples/decks/strip_footing.inp --o strip_footing --vtk
+cargo run --release -- --i examples/decks/necking_gtn.inp --o necking_gtn --vtk      # also necking.inp, necking_johnson_cook.inp
+cargo run --release -- --i examples/decks/strip_footing_hardening_soil.inp --o hardening_soil --vtk
+cargo run --release -- --i examples/decks/scordelis_lo_roof.inp --o roof --vtk       # shell, S4; also hemisphere_kirchhoff_love.inp
 ```
 
 **Export.** `--e <file>` makes an example write its problem as an input file instead of solving it. The program then gives the same results:
 
 ```
 cargo run --release --example necking -- --e necking.inp
-cargo run --release -- --i necking.inp --o necking
+cargo run --release -- --i necking.inp --o necking --vtk
 ```
 
 * **Examples:** `cantilever` (also with `--dynamics`), `upsetting`, `perforated_sheet`, `necking`, `strip_footing` and `shell`, with the options of the example. What an input file cannot hold is an error: heating (`--isothermal` leaves it out), nonlocal GTN, pore water, `--beta` and `--gamma`, and elements that Abaqus does not have.

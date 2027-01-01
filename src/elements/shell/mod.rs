@@ -38,7 +38,9 @@ pub fn add_von_mises(data: &mut GlobalData) -> Result<()> {
         Ok(data.field(name)?.data.chunks(6).map(mises).collect())
     };
     let (top, bottom) = (face("stress_top")?, face("stress_bottom")?);
-    data.register_field(FieldSpec::element("von_mises", 1))?;
+    if !data.fields.contains("von_mises") {
+        data.register_field(FieldSpec::element("von_mises", 1))?;
+    }
     data.field_mut("von_mises")?.data = top.iter().zip(&bottom).map(|(a, b)| a.max(*b)).collect();
     Ok(())
 }

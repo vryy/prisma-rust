@@ -7,6 +7,9 @@ use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::StVenantKirchhoff;
 use prisma::statics::{self, LoadPath, PathSolver, Statics, StaticsOptions};
 use prisma::*;
+use std::sync::Mutex;
+
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct Body {
     data: GlobalData,
@@ -282,6 +285,7 @@ fn limit_loads_do_not_depend_on_steps_and_solver() {
 
 #[test]
 fn arch_on_the_gpu() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap();
     let ctx = match GpuContext::new() {
         Ok(c) => c,
         Err(e) => return eprintln!("skipping GPU test: {e}"),
@@ -342,6 +346,7 @@ fn continues_from_a_given_state() {
 /// Every part of the memory is counted, for each solver and assembler.
 #[test]
 fn memory_report_has_all_parts() {
+    let _guard = GPU_TEST_LOCK.lock().unwrap();
     use prisma::memory::MemSpace;
     let ctx = GpuContext::new().ok().filter(|c| c.supports_f64());
     let run = |gpu: Option<&GpuAssembler>, solver: &mut PathSolver| {

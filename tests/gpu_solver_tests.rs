@@ -285,13 +285,14 @@ fn gpu_single_level_and_bad_input() {
 }
 
 /// Arrays above the limit of the device for one buffer are split into several.
-/// With a limit of 64 KiB, all large ones are, and nothing else changes.
+/// With a limit of 128 KiB, all large ones are, and nothing else changes. In f32, this
+/// takes 9 buffers in one shader: the GPU of the Android emulator has no more than 10.
 #[test]
 fn split_buffers_change_nothing() {
     let Some(ctx) = gpu() else { return };
-    let small = GpuContext::with_max_binding(64 << 10).unwrap();
-    let (data, k, rhs) = system(12, 3, 3);
-    assert!(k.values.len() * 4 > 2 * (64 << 10));
+    let small = GpuContext::with_max_binding(128 << 10).unwrap();
+    let (data, k, rhs) = system(14, 3, 3);
+    assert!(k.values.len() * 4 > 128 << 10);
     let mut plugins = PluginManager::new();
     plugins.add(elements::ElasticityPlugin).unwrap();
     let mut precisions = vec![Precision::F32];
