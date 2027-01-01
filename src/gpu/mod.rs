@@ -9,11 +9,13 @@
 mod alloc;
 pub mod codegen;
 pub mod gmres;
+pub mod lu;
 pub mod matrix_free;
 pub mod solver;
 mod split;
 
 pub use gmres::{GmresStats, GpuGmres};
+pub use lu::GpuLu;
 pub use matrix_free::{FreePreconditioner, GpuMatrixFree};
 pub use solver::{GpuCgStats, GpuMinres, GpuPcg, GpuPreconditioner, GpuSolveStats};
 

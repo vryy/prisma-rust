@@ -3,7 +3,7 @@
 
 use prisma::amg::{Amg, AmgOptions};
 use prisma::gpu::{
-    FreePreconditioner, GpuAssembler, GpuContext, GpuMatrixFree, GpuPcg, GpuPreconditioner,
+    FreePreconditioner, GpuAssembler, GpuContext, GpuLu, GpuMatrixFree, GpuPcg, GpuPreconditioner,
     Precision, StiffnessBuffer,
 };
 use prisma::ilu::{BlockIlu, IluPattern};
@@ -19,6 +19,8 @@ pub struct Solver<'a> {
     /// systems on which that fails.
     ilu: Option<Ilu>,
     complete: Option<Ilu>,
+    /// The direct solver on the GPU, before all of these.
+    direct: Option<Direct<'a>>,
     /// Device for the linear solves; `None` solves on the CPU.
     gpu: Option<(&'a GpuContext, Precision)>,
     num_bc: usize,
@@ -42,6 +44,72 @@ pub struct Solver<'a> {
 const FILL: usize = 2;
 /// Largest system for the complete LU after the incomplete one has failed.
 const MAX_COMPLETE: usize = 50_000;
+
+/// [`GpuLu`], made for the first system, with what it did.
+struct Direct<'a> {
+    ctx: &'a GpuContext,
+    precision: Precision,
+    lu: Option<GpuLu<'a>>,
+    solves: usize,
+    failed: usize,
+    iterations: usize,
+    setup: f64,
+    seconds: f64,
+}
+
+impl Direct<'_> {
+    /// `None` if `k` is singular for it; `du` is then zero. What the GPU cannot do, for
+    /// example without enough memory, is an error.
+    fn solve(
+        &mut self,
+        k: &CsrMatrix,
+        block: usize,
+        rhs: &[f64],
+        du: &mut [f64],
+        rtol: f64,
+    ) -> Result<Option<usize>> {
+        // in f32 each iteration gains a few digits, fewer if k is nearly singular
+        const MAX_ITER: usize = 100;
+        let lu = match &self.lu {
+            Some(lu) => lu,
+            None => {
+                let t = Instant::now();
+                let lu = GpuLu::new(self.ctx, &k.pattern, block, self.precision)?;
+                self.setup = t.elapsed().as_secs_f64();
+                self.lu.insert(lu)
+            }
+        };
+        let t = Instant::now();
+        let result = lu.solve(k, rhs, du, rtol, MAX_ITER);
+        self.solves += 1;
+        self.seconds += t.elapsed().as_secs_f64();
+        match result {
+            Ok(stats) => {
+                self.iterations += stats.iterations;
+                Ok(Some(stats.iterations))
+            }
+            Err(Error::Solver(_)) => {
+                self.failed += 1;
+                du.fill(0.0);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn print_summary(&self) {
+        let (layers, widest) = self.lu.as_ref().map_or((0, 0), |lu| lu.layers());
+        println!(
+            "GPU LU  : {} linear solves, {} GMRES iterations ({:.0} per solve), {:.2} s, setup {:.2} s; {} failed",
+            self.solves,
+            self.iterations,
+            self.iterations as f64 / (self.solves - self.failed).max(1) as f64,
+            self.seconds,
+            self.setup,
+            self.failed
+        );
+        println!("          {layers} layers of at most {widest} unknowns");
+    }
+}
 
 struct Ilu {
     /// [`FILL`], or `usize::MAX` for the complete factors.
@@ -142,6 +210,7 @@ impl<'a> Solver<'a> {
             gmres: false,
             ilu: None,
             complete: None,
+            direct: None,
             gpu,
             num_bc,
             jacobi: false,
@@ -171,6 +240,21 @@ impl<'a> Solver<'a> {
         if let Some(ilu) = &mut self.ilu {
             ilu.fill = usize::MAX;
         }
+        self
+    }
+    /// Solve directly on the GPU, and on the CPU only what fails there.
+    #[allow(dead_code)]
+    pub fn on_gpu(mut self, ctx: &'a GpuContext, precision: Precision) -> Self {
+        self.direct = Some(Direct {
+            ctx,
+            precision,
+            lu: None,
+            solves: 0,
+            failed: 0,
+            iterations: 0,
+            setup: 0.0,
+            seconds: 0.0,
+        });
         self
     }
     fn method(&self) -> &'static str {
@@ -235,6 +319,20 @@ impl<'a> Solver<'a> {
     ) -> Result<usize> {
         let rtol = self.rtol;
         let max_iter = if self.jacobi { 20_000 } else { 2000 };
+        if let Some(direct) = &mut self.direct {
+            let its = direct.solve(k, data.ndof_per_node, rhs, du, rtol)?;
+            self.gpu_memory = direct.lu.as_ref().map(|lu| lu.memory_report().clone());
+            if let Some(its) = its {
+                if direct.solves - direct.failed == 1 {
+                    self.memory = MemoryReport::new("Global stiffness K + solver");
+                    self.memory.extend(k.memory_report(""));
+                    let bytes = (solver::GMRES_RESTART + 6) * k.nrows() * 8;
+                    let name = "R, rhs, du, GMRES vectors";
+                    self.memory.add(name, MemSpace::Host, bytes, "f64");
+                }
+                return Ok(its);
+            }
+        }
         if let Some(its) = self.solve_ilu(k, data, rhs, du, rtol) {
             return Ok(its);
         }
@@ -329,6 +427,12 @@ impl<'a> Solver<'a> {
     /// Prints iterations, times and the last AMG hierarchy.
     pub fn print_summary(&self) {
         let n = &self.totals;
+        if let Some(direct) = &self.direct {
+            direct.print_summary();
+            if direct.failed == 0 {
+                return;
+            }
+        }
         for ilu in self.ilu.iter().chain(&self.complete) {
             ilu.print_summary();
         }

@@ -167,6 +167,7 @@
 //! | `--shape <name>` | shape functions, see below | `q8r` |
 //! | `--rough` | glue the soil to the footing | slides without friction |
 //! | `--amg` | SA-AMG instead of an incomplete LU | |
+//! | `--gpu-solve` | solve the linear systems on the GPU, directly ([`GpuLu`](prisma::gpu::GpuLu)), and on the CPU only those that fail there | on the CPU |
 //! | `--e <file>` | only write the model as an input file, not with `--unload`. Mohr-Coulomb: for Abaqus, CalculiX or the program `prisma`; `--bbar`, `--fbar`: for `prisma` only; hardening soil: for `prisma` only, 2-D shapes | |
 //! | `--out <folder>` | for all results | `output/strip_footing` |
 //! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
@@ -417,6 +418,12 @@ impl Soil {
 /// that do not exist or belong to the other material.
 fn arguments() -> Result<(bool, Option<usize>)> {
     let bad = |m: String| Err(Error::Input(m));
+    if let Some(other) = ["--amg", "--cpu"]
+        .into_iter()
+        .find(|o| flag("--gpu-solve") && flag(o))
+    {
+        return bad(format!("choose one of --gpu-solve and {other}"));
+    }
     let hardening = flag("--hardening-soil");
     if hardening && flag("--mohr-coulomb") {
         return bad("choose one of --mohr-coulomb and --hardening-soil".into());
@@ -457,6 +464,7 @@ fn arguments() -> Result<(bool, Option<usize>)> {
         "--unload",
         "--rough",
         "--amg",
+        "--gpu-solve",
         "--cpu",
     ];
     let mut cells = None;
@@ -880,6 +888,10 @@ fn main() -> Result<()> {
 
     // device
     let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
+    let gpu_solve = flag("--gpu-solve");
+    if gpu_solve && ctx.is_none() {
+        return Err(Error::Input("--gpu-solve: no GPU".into()));
+    }
     let asm = (ctx.as_ref())
         .map(|c| GpuAssembler::with_precision(c, &data, &plugins, precision))
         .transpose()?;
@@ -932,13 +944,15 @@ fn main() -> Result<()> {
         if flag("--rough") { "rough" } else { "smooth" }
     );
     println!(
-        "solver    : Newton, with line search if needed; GMRES with {} on the CPU",
-        if flag("--amg") {
-            "SA-AMG"
+        "solver    : Newton, with line search if needed; GMRES with {}",
+        if gpu_solve {
+            "a complete LU on the GPU (if that fails, on the CPU)"
+        } else if flag("--amg") {
+            "SA-AMG on the CPU"
         } else if wet {
-            "a complete LU"
+            "a complete LU on the CPU"
         } else {
-            "an incomplete LU (if that fails, a complete one in 2-D, SA-AMG in 3-D)"
+            "an incomplete LU on the CPU (if that fails, a complete one in 2-D, SA-AMG in 3-D)"
         }
     );
     let [plastic_strain, symbol, description] = soil.plastic_strain();
@@ -970,6 +984,9 @@ step  settlement mm  pressure kPa  q/Prandtl{water_head}  stiffness MPa/m  {symb
     if wet {
         // undrained soil at failure is too close to singular for an incomplete one
         solver = solver.complete();
+    }
+    if let (true, Some(ctx)) = (gpu_solve, &ctx) {
+        solver = solver.on_gpu(ctx, precision);
     }
     let mut csv = format!("settlement_mm,pressure_kpa\n0,{surcharge}\n");
     let mut series = Series::from_args("strip_footing")?;

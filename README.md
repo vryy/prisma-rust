@@ -19,6 +19,7 @@ src/
   gpu/            GpuContext, GpuAssembler, codegen  – device buffers, WGSL generation, dispatch
                   GpuPcg, GpuMinres (gpu/solver.rs)  – PCG and MINRES + AMG V-cycle on the device
                   GpuGmres (gpu/gmres.rs)            – GMRES + multigrid for unsymmetric systems, setup and solution on the device
+                  GpuLu (gpu/lu.rs)                  – direct solver for unsymmetric systems of 2-D meshes
   cpu.rs          host assembly: serial reference and CpuAssembler (multithreaded)
   solver.rs       Dirichlet elimination, PCG, MINRES and GMRES with pluggable preconditioner (f64)
   ldl.rs          SparseLdl                          – direct solver for symmetric indefinite systems
@@ -1558,7 +1559,8 @@ cargo run --release --example necking -- --johnson-cook  # the same with Johnson
 cargo run --release --example necking -- --gtn     # the same with voids until the bar breaks, GTN (--f0, --fN, --length for the nonlocal version, --no-coalescence, --no-voids, --amg)
 cargo run --release --example perforated_sheet     # a sheet with a hole tears, GTN in plane stress (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --shape, --elongation, --steps, --f0, --fN, --no-coalescence, --no-voids, --amg, --e, --f32 or --f64, --cpu)
 cargo run --release --example upsetting            # steel cylinder between plates, Johnson-Cook (--cells, --updated-lagrangian, --total-lagrangian or --small-strain, --fbar or --bbar, --shape, --rate, --reduction, --slide, --isothermal, --mises, --e, --no-line-search, --f32 or --f64, --cpu, --matrix-free)
-cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --e, --out, --f32 or --f64, --cpu)
+cargo run --release --example strip_footing        # bearing capacity of soil against Prandtl, Mohr-Coulomb, also as --mohr-coulomb (--cells, --friction, --dilatancy, --cohesion, --poisson, --young, --shape, --settlement, --steps, --unload, --small-strain, --updated-lagrangian or --total-lagrangian, --bbar or --fbar, --rough, --amg, --gpu-solve, --e, --out, --f32 or --f64, --cpu)
+cargo run --release --example strip_footing -- --gpu-solve  # the linear systems on the GPU, too
 cargo run --release --example strip_footing -- --dilatancy 0 --permeability 1e-15  # saturated soil loaded too fast for the water to leave; also with --hardening-soil (--permeability, --duration, --bulk-modulus, --porosity)
 cargo run --release --example consolidation        # clay layer whose water is squeezed out, against Terzaghi (--cells, --height, --load, --young, --poisson, --permeability, --bulk-modulus, --porosity, --time-factor, --steps, --shape, --out, --f32 or --f64, --cpu)
 cargo run --release --example triaxial            # triaxial test, undrained or --drained, and oedometer test, against the exact solutions, on Modified Cam Clay (--cells, --triaxial, --oedometer, --undrained, --drained, --path, --permeability, --duration, --stage-duration, --bulk-modulus, --m, --lambda, --kappa, --ocr, --void-ratio, --poisson, --cell-pressure, --strain, --steps, --rough, --pressures, --stage-steps, --shape, --out, --f32 or --f64, --cpu)
@@ -1964,6 +1966,22 @@ A steel beam of 10 × 1 × 1 m (E = 210 GPa, ν = 0.3), clamped at x = 0, with i
 | 160×40×40 | 256,000 | 811,923 | 484 MiB | `--large` |
 
 `--large` can be combined with `--quick`.
+
+### Direct solution on the GPU
+
+`gpu::GpuLu` solves 2-D problems with an unsymmetric `K` directly, also nearly singular ones such as soil at failure. There iterative methods get stuck: the multigrid method of `GpuGmres` stalls as soon as plastic zones spread.
+
+```rust
+let lu = gpu::GpuLu::new(&ctx, &k.pattern, 2, Precision::F64)?;   // once for a mesh
+let stats = lu.solve(&k, &rhs, &mut du, 1e-8, 100)?;              // eliminates, then GMRES around it
+```
+
+* **Method.** The nodes are ordered breadth first from one end of the mesh, in layers that couple only to their neighbours. The device eliminates layer by layer and keeps the dense inverses of the layers, with pivoting within blocks of 16 unknowns. `K`, the inverses and the vectors stay in GPU memory.
+* **Precision.** GMRES on the host takes the residual in f64. In f64 one iteration is enough, in f32 about 4 for soil, more if `K` is ill-conditioned.
+* **Cost.** The memory is about `n` times the width of a layer, the work `n` times its square: 2.7 MiB in f64 for 2,720 unknowns in layers of up to 206. For slices one cell thick it works, too, but solid 3-D meshes have far too wide layers.
+* **Example:** `strip_footing --gpu-solve`, with any of its materials, shapes and strains and with pore water. The path is the same as with the CPU. What fails on the GPU is solved on the CPU, and counted in the summary; without enough GPU memory the run stops with an error.
+
+Not timed on a real GPU yet.
 
 ### A mesh for a given GPU memory
 
