@@ -324,7 +324,7 @@ fn element() {
 
     for ty in [
         "C3D8H", "C3D8RH", "C3D6", "C3D10R", "C3D9", "CPE6H", "CPE4R", "CPS4R", "CAX4R", "CAX8H",
-        "CPE9I", "SC8R", "S3",
+        "CPE9I", "CPS15R", "CPS15M", "C3D15", "SC8R", "S3",
     ] {
         cube_fails(&format!("*ELEMENT, TYPE={ty}\n"), &["<input>:12:", ty]);
     }
@@ -361,6 +361,7 @@ fn other_element_types() {
     for (ty, shape) in [
         ("CPE3", Shape::T3),
         ("CPE6", Shape::T6),
+        ("CPE15", Shape::T15),
         ("CPE4", Shape::Q4),
         ("CPE8", Shape::Q8),
         ("C3D4", Shape::T4),
@@ -390,7 +391,7 @@ fn other_element_types() {
 #[test]
 fn two_dimensional_and_incompatible_element_types() {
     use Integration::*;
-    let nodes: String = (1..=9).map(|i| format!("{i}, {i}.\n")).collect();
+    let nodes: String = (1..=15).map(|i| format!("{i}, {i}.\n")).collect();
     let check = |ty: &str, expected: ElementType, warnings: usize| {
         let list: Vec<String> = (1..=expected.num_nodes()).map(|i| i.to_string()).collect();
         let list = list.join(", ");
@@ -417,6 +418,7 @@ fn two_dimensional_and_incompatible_element_types() {
             ("8R", Shape::Q8, Reduced),
             ("9", Shape::Q9, Full),
             ("9R", Shape::Q9, Reduced),
+            ("15", Shape::T15, Full),
         ] {
             let ty = ElementType::solid(shape)
                 .with_integration(integration)

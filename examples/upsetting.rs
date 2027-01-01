@@ -7,7 +7,7 @@
 //! The latter has the closed form printed as `uniform`, the force
 //! `sigma_y(p) A h0 / h` at the strain `p = ln(h0 / h)`.
 //!
-//! `--shape` is `q8r` (default), `t3`, `t6`, `t6m`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
+//! `--shape` is `q8r` (default), `t3`, `t6`, `t6m`, `t15`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
 //! or in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`,
 //! `h27r`, `t4`, `t10`, `t10r`, `t10m`. `r` is reduced integration, `i` incompatible modes and
 //! `m` modified for contact (`Solid::modified`).

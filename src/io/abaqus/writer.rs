@@ -213,6 +213,9 @@ impl Writer<'_> {
             if block[0] == ElementType::Shell {
                 self.line("** Reissner-Mindlin shell");
             }
+            if block[0].num_nodes() == 15 {
+                self.line("** an extension of Prisma: quartic triangles");
+            }
             self.line(keyword);
             for e in elems {
                 let mut nodes = m.elements[e as usize].clone();

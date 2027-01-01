@@ -162,7 +162,7 @@ The version in `examples/cantilever.rs` (used with `--load weight`) works for ev
 | `Hex8` | 8 | 2×2×2, or 1 with [hourglass control](#reduced-integration) | trilinear hexahedron | `C3D8`, `C3D8R` | `h8_elastic`, `h8r_elastic` |
 | `Shape::T3` | 3 | 1 | linear triangle | `CPE3` | `t3_elastic` |
 | `Shape::T6` | 6 | 3, also [modified](#modified-triangle-and-tetrahedron) | quadratic triangle | `CPE6`, `CPE6M` | `t6_elastic`, `t6m_elastic` |
-| `Shape::T15` | 15 | 12 | quartic triangle | – | `t15_elastic` |
+| `Shape::T15` | 15 | 12 | quartic triangle | – (`CPE15` in input files) | `t15_elastic` |
 | `Shape::Q4` | 4 | 2×2, also with [incompatible modes](#incompatible-modes) or [B-bar/F-bar](#b-bar-and-f-bar) | bilinear quadrilateral | `CPE4`, `CPE4I` | `q4_elastic`, `q4i_elastic`, `q4b_elastic` |
 | `Shape::Q8` | 8 | 3×3 | serendipity quadrilateral | `CPE8`, `CPE8R` | `q8_elastic` |
 | `Shape::Q9` | 9 | 3×3 | biquadratic quadrilateral | – (`CPE9`, `CPE9R` in input files) | `q9_elastic` |
@@ -187,7 +187,7 @@ plugins.add(SolidPlugin::with_kinematics(Shape::T10, UpdatedLagrangian, NeoHooke
 * **T4** is very stiff in bending (0.50 × beam theory with two cells through the thickness, against 0.99 for T10) and locks near incompressibility. Prefer T10.
 * **T3** is the same in 2-D: 0.95 × beam theory with six cells through the thickness, against 0.99 for Q4. The generated meshes have two triangles in each cell, with diagonals that alternate, so that a symmetric problem stays symmetric. Prefer T6.
 * **T6** gives the same deflection as Q8 in `cantilever`, 1.005 × beam theory, and does not lock in plastic flow: the largest force of `necking` is that of `q8r`. There is no reduced integration, as its three points are few already. Shells and embedded cracks do not take it, and contact only when it is [modified](#modified-triangle-and-tetrahedron).
-* **T15** converges with order 5 in the displacement and 4 in the stress if the solution is smooth, the same for ν = 0.499999. On the same nodes as T6 its errors are then hundreds of times smaller, and at the collapse of a circular footing on clay, which is not smooth, a third smaller for twice the time (`tests/t15_tests.rs`). SA-AMG-PCG takes 94 iterations on a cantilever where T6 takes 37. There is no reduced integration, no input file, and no T15 for `PoreWater`, `CahnHilliard`, contact, shells and cracks.
+* **T15** converges with order 5 in the displacement and 4 in the stress if the solution is smooth, the same for ν = 0.499999. On the same nodes as T6 its errors are then hundreds of times smaller, and at the collapse of a circular footing on clay, which is not smooth, a third smaller for twice the time (`tests/t15_tests.rs`). SA-AMG-PCG takes 94 iterations on a cantilever where T6 takes 37 with the same cells, so a quarter of the nodes. `--shape t15` is in `strip_footing`, `necking`, `upsetting` and `perforated_sheet`. There is no reduced integration, and no T15 for `PoreWater`, `CahnHilliard`, contact, shells and cracks.
 * **T10** integrates elements with curved edges only approximately with its four points; straight-sided ones are exact.
 * **`stress`** is the volume average over the element.
 * **New shapes** need only an entry in `Shape`: nodes, shape functions and quadrature. The shader reads them from tables in global fields (`h20_dshape`, `h20_weight`) that `ElementKernel::init_fields` fills.
@@ -456,7 +456,7 @@ asm.run_stage(COMMIT_STATE);                     // or cpu::run_stage(&mut data,
 | 11.2 mm | 49.89 kN | 50.14 kN | 0.6076 | 0.6084 |
 | 14.0 mm | 22.50 kN | 22.80 kN | 0.3490 | 0.3508 |
 
-* **Shapes:** `--shape` takes `t3`, `t6`, `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. `t6m` and `t10m` are the [modified](#modified-triangle-and-tetrahedron) ones. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `t3`, `q4`, `h8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
+* **Shapes:** `--shape` takes `t3`, `t6`, `t15`, `q4`, `q4i`, `q8`, `q8r` (default), `q9`, `q9r`, axisymmetric, and in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`, `h27r`, `t4`, `t10`, `t10r`; also in `upsetting`. `t6m` and `t10m` are the [modified](#modified-triangle-and-tetrahedron) ones. All quadratic elements but `t10r` give the same largest force to within 0.01 kN and the same neck there. `t3`, `q4`, `h8`, `t4` and `t10r` are too stiff, and `q4i` and `h8i` stop at an elongation of about 8 mm.
 * **Finite strain** is the default, as `--updated-lagrangian`; `--total-lagrangian` gives the same results. Also in `upsetting`.
 * **Small strain:** `--small-strain`, also in `upsetting`. The bar then does not neck, because the equilibrium ignores that it becomes thinner. The force agrees with a 1-D bar to 0.03 %.
 * **Largest force:** Considère's criterion for a uniform bar gives 76.9 kN.
@@ -1659,6 +1659,7 @@ cargo run --release -- --i examples/decks/necking_gtn.inp --o necking_gtn --vtk 
 cargo run --release -- --i examples/decks/strip_footing_hardening_soil.inp --o hardening_soil --vtk
 cargo run --release -- --i examples/decks/umat_mises.inp --umat examples/umat/mises.f --o umat --vtk   # user subroutine
 cargo run --release -- --i examples/decks/scordelis_lo_roof.inp --o roof --vtk       # shell, S4; also hemisphere_kirchhoff_love.inp
+cargo run --release -- --i examples/decks/bending_t15_plane_stress.inp --o bending --vtk  # CPS15; also pressure_t15_axisymmetric.inp, CAX15
 ```
 
 **Export.** `--e <file>` makes an example write its problem as an input file instead of solving it. The program then gives the same results:
@@ -1682,7 +1683,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | Keyword | Supported | Becomes |
 |---|---|---|
 | `*NODE` | also with the normal for shells | `coords` |
-| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D10M`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE6`, `CPE6M`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`; plane stress and axisymmetric the same with `CPS` and `CAX`; shells `S4`, `S4R`, and [`*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE`](#shells-in-input-files) | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I`; [B-bar and F-bar](#b-bar-and-f-bar) for `C3D8`, `CPE4`, `CAX4` with the parameter `BBAR` (small strain) or `FBAR` (`NLGEOM`), an extension |
+| `*ELEMENT` | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D10M`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R`; plane strain `CPE3`, `CPE4`, `CPE4I`, `CPE6`, `CPE6M`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`, `CPE15`; plane stress and axisymmetric the same with `CPS` and `CAX`; shells `S4`, `S4R`, and [`*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE`](#shells-in-input-files) | connectivity, kernel as listed under [Elements](#elements), [reduced](#quadratic-elements) for `R`, [incompatible modes](#incompatible-modes) for `I`; [B-bar and F-bar](#b-bar-and-f-bar) for `C3D8`, `CPE4`, `CAX4` with the parameter `BBAR` (small strain) or `FBAR` (`NLGEOM`), an extension |
 | `*NSET`, `*ELSET` | labels, earlier sets, `GENERATE`; `*NSET, ELSET=` | `Model::node_sets`, `elem_sets` |
 | `*SOLID SECTION` | `ELSET`, `MATERIAL`, thickness (plane strain and plane stress) | one element block per section and element type |
 | `*SHELL SECTION` | `ELSET`, `MATERIAL`, `SECTION INTEGRATION`; thickness, number of points | field `thickness`; see [below](#shells-in-input-files) |
@@ -1742,6 +1743,7 @@ python3 scripts/plot/cantilever.py --no-run      # plot the last run again
 * **After `*GEOSTATIC`** loads and constraints stay in the static step. There, a `*CLOAD` on the same degree of freedom and `GRAV` on the same element replace them, `OP=NEW` removes all loads, and the change is linear in time.
 * **2-D decks** must lie in the plane z = 0 and cannot be mixed with 3-D elements.
 * **`CPE9`, `CPS9`, `CAX9`** and their `R` versions are an extension, as Abaqus has no 2-D solid elements with 9 nodes: the nodes of `CPE8`, then the centre. With `R` they have 2×2 points and [hourglass control](#quadratic-elements).
+* **`CPE15`, `CPS15`, `CAX15`** are an extension as well, quartic triangles: nodes 1–3 are the corners, counter-clockwise, 4–6, 7–9 and 10–12 follow the edges 1-2, 2-3 and 3-1, and 13–15 are inside, next to the corners 1, 2 and 3. All are evenly spaced. A uniform pressure on an edge is 7, 32, 12, 32 and 7 ninetieths of the total in `*CLOAD`; in axisymmetry only if the edge is parallel to the axis.
 * **Axisymmetric decks:** `*CLOAD` is the total force on the ring. `GRAV` must act along the axis. A node on the axis that is free to move radially gives a warning.
 * **Not covered:** other elements (among them wedges), pressure, amplitudes, several steps, constraints such as `*TIE`, contact, and in dynamics shells, damping and mass scaling.
 

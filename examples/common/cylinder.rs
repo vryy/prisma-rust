@@ -33,10 +33,11 @@ pub struct Element {
 }
 
 impl Element {
-    const ALL: [(&'static str, Shape, Rule); 20] = [
+    const ALL: [(&'static str, Shape, Rule); 21] = [
         ("t3", Shape::T3, Rule::Full),
         ("t6", Shape::T6, Rule::Full),
         ("t6m", Shape::T6, Rule::Modified),
+        ("t15", Shape::T15, Rule::Full),
         ("q4", Shape::Q4, Rule::Full),
         ("q4i", Shape::Q4, Rule::Incompatible),
         ("q8", Shape::Q8, Rule::Full),
@@ -127,10 +128,14 @@ impl Element {
         if self.dim() == 2 { 1.0 } else { 4.0 }
     }
     /// Default for the cells along the radius. Linear elements get twice as many,
-    /// so that the nodes are as dense.
+    /// and quartic ones half as many, so that the nodes are about as dense.
     pub fn default_cells(self) -> usize {
-        let n = if self.dim() == 2 { 5 } else { 3 };
-        if self.shape.is_quadratic() { n } else { 2 * n }
+        let n: usize = if self.dim() == 2 { 5 } else { 3 };
+        match self.shape {
+            Shape::T15 => n.div_ceil(2),
+            s if s.is_quadratic() => n,
+            _ => 2 * n,
+        }
     }
 
     /// The element with metal plasticity.
@@ -186,8 +191,14 @@ impl Element {
         };
         let up = self.dim() - 1;
         for x in coords.chunks_mut(self.dim()) {
-            // midside nodes stay in the middle
-            let z = 0.5 * (height(x[up].floor()) + height(x[up].ceil()));
+            // nodes between corners keep their place in the row
+            let row = (x[up] + 1e-9).floor();
+            let (z, part) = (height(row), (x[up] - row).max(0.0));
+            let z = if part > 0.0 {
+                z + part * (height(row + 1.0) - z)
+            } else {
+                z
+            };
             x[..up].iter_mut().for_each(|x| *x *= radius(z));
             x[up] = z;
         }

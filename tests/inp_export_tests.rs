@@ -273,6 +273,9 @@ fn necking_mises() {
     same_force(&runs, "necking.csv", 1, 1e-3);
     let options = "--cpu --shape h20r --cells 2 --elongation 1 --steps 5";
     same("necking", options, "necking.vtk", &PLASTIC, TOL);
+    let options = "--cpu --shape t15 --cells 1 --elongation 1 --steps 5";
+    let runs = same("necking", options, "necking.vtk", &PLASTIC, TOL);
+    same_force(&runs, "necking.csv", 1, 1e-3);
     let options = "--cpu --fbar --cells 4 --elongation 2 --steps 10";
     same("necking", options, "necking.vtk", &PLASTIC, TOL);
     let options = "--cpu --small-strain --cells 3 --elongation 4 --steps 10";
@@ -317,6 +320,9 @@ fn perforated_sheet() {
     let options = "--cpu --cells 3 --elongation 2 --steps 20";
     let runs = same("perforated_sheet", options, "", &POROUS, TOL);
     same_force(&runs, "perforated_sheet.csv", 1, 2e-3);
+    let options = "--cpu --cells 1 --shape t15 --elongation 0.5 --steps 5";
+    let runs = same("perforated_sheet", options, "", &POROUS, TOL);
+    same_force(&runs, "perforated_sheet.csv", 1, 2e-3);
     let options = "--cpu --cells 2 --shape h20r --elongation 0.5 --steps 5";
     same("perforated_sheet", options, "", &POROUS, TOL);
 }
@@ -328,6 +334,8 @@ fn strip_footing() {
     let options = "--cpu --cells 2 --settlement 20 --steps 10";
     same("strip_footing", options, "", &fields, TOL);
     let options = "--cpu --shape t6m --cells 2 --settlement 20 --steps 10";
+    same("strip_footing", options, "", &fields, TOL);
+    let options = "--cpu --shape t15 --cells 1 --settlement 20 --steps 10";
     same("strip_footing", options, "", &fields, TOL);
     let options = "--cpu --hardening-soil --weight 18 --cells 2 --settlement 20 --steps 10";
     same("strip_footing", options, "", &fields, TOL);

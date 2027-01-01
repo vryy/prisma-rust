@@ -30,7 +30,7 @@
 //!   `materials::gurson`; the fracture then does not depend on the mesh. Without it the model
 //!   is local.
 //!
-//! `--shape` is `q8r` (default), `t3`, `t6`, `t6m`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
+//! `--shape` is `q8r` (default), `t3`, `t6`, `t6m`, `t15`, `q4`, `q4i`, `q8`, `q9`, `q9r`, which are axisymmetric,
 //! or in 3-D, for a quarter of the bar, `h8`, `h8r`, `h8i`, `h20`, `h20r`, `h27`,
 //! `h27r`, `t4`, `t10`, `t10r`, `t10m`. `r` is reduced integration, `i` incompatible modes and
 //! `m` modified for contact (`Solid::modified`).

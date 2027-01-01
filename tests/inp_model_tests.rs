@@ -924,7 +924,7 @@ fn plane_stress_axisymmetric_and_incompatible_elements_match_references() {
 /// Elements that CalculiX does not have, against the converged deflection (32x4
 /// Q8 and Q9 agree to 5e-4): nearer than their relatives on the same mesh.
 #[test]
-fn nine_node_and_incompatible_2d_elements_are_accurate() {
+fn nine_and_15_node_and_incompatible_2d_elements_are_accurate() {
     let error = |ty: &str, shape, kernel: &str, converged: f64| {
         let m = abaqus::parse(&shape_deck(ty, shape, true)).unwrap();
         let mut a = m.build().unwrap();
@@ -946,6 +946,8 @@ fn nine_node_and_incompatible_2d_elements_are_accurate() {
         };
         let (q8, q9) = (e("8", Shape::Q8, ""), e("9", Shape::Q9, ""));
         assert!(q9 < 0.025 && q9 < q8, "{state}9: {q9}, {state}8: {q8}");
+        let t15 = e("15", Shape::T15, "");
+        assert!(t15 < 7e-3 && t15 < 0.2 * q8, "{state}15: {t15}");
         let (q8r, q9r) = (e("8R", Shape::Q8, "r"), e("9R", Shape::Q9, "r"));
         assert!(
             q9r < 0.025 && q9r < q8r,
@@ -957,6 +959,46 @@ fn nine_node_and_incompatible_2d_elements_are_accurate() {
             "{state}4I: {q4i}, {state}4: {q4}"
         );
     }
+}
+
+/// The decks with 15-node triangles against closed forms, for which there is no other program.
+/// A wrong order of the nodes, or the wrong plane state, fails.
+#[test]
+fn decks_with_15_node_triangles_match_closed_forms() {
+    let (young, nu) = (200_000.0, 0.3);
+    let solved = |file: &str| {
+        let m = abaqus::read(format!("{}/{file}", DECK.rsplit_once('/').unwrap().0)).unwrap();
+        assert!(m.elem_types.iter().all(|t| t.num_nodes() == 15));
+        // written and read again, it is the same mesh
+        let again = abaqus::parse(&abaqus::to_text(&m).unwrap()).unwrap();
+        assert_eq!(again.elements, m.elements);
+        assert_eq!(again.elem_types, m.elem_types);
+        let mut a = m.build().unwrap();
+        solve(&mut a, 1);
+        a
+    };
+    let compare = |a: &Analysis, exact: &dyn Fn(f64, f64) -> [f64; 2], tol: f64| {
+        let x = a.data.coords().data.chunks(2);
+        let expected: Vec<f64> = x.flat_map(|x| exact(x[0], x[1])).collect();
+        let u = &a.data.field(names::DISPLACEMENT).unwrap().data;
+        close(u, &expected, tol);
+    };
+
+    // pure bending to the curvature 1e-4, which T15 represents exactly
+    let a = solved("bending_t15_plane_stress.inp");
+    assert_eq!(a.data.blocks[0].kernels[0], "t15_ps_elastic");
+    let k = 1e-4;
+    let bending = |x: f64, y: f64| [k * x * y, -0.5 * k * (x * x + nu * y * y)];
+    compare(&a, &bending, 1e-9);
+    let szz = |a: &Analysis| a.data.field("stress").unwrap().entity(0)[2];
+    assert!(szz(&a).abs() < 1e-9);
+
+    // Lame: pressure 60 in a cylinder with the radii 1 and 2, held at the ends
+    let a = solved("pressure_t15_axisymmetric.inp");
+    assert_eq!(a.data.blocks[0].kernels[0], "t15_ax_elastic");
+    let c = 60.0 / 3.0; // p a^2 / (b^2 - a^2)
+    let u = |r: f64| (1.0 + nu) / young * c * ((1.0 - 2.0 * nu) * r + 4.0 / r);
+    compare(&a, &|r, _| [u(r), 0.0], 2e-4);
 }
 
 /// C3D27 in Abaqus' node order, for which there is no CalculiX element.
@@ -1121,6 +1163,7 @@ fn vtk_cell_types() {
     let types = [
         (Shape::T3, 5),
         (Shape::T6, 22),
+        (Shape::T15, 69),
         (Shape::Q4, 9),
         (Shape::Q8, 23),
         (Shape::Q9, 28),

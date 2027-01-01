@@ -59,16 +59,33 @@
 //! | | |
 //! |---|---|
 //! | 3-D | `C3D4`, `C3D8`, `C3D8I`, `C3D8R`, `C3D10`, `C3D10M`, `C3D20`, `C3D20R`, `C3D27`, `C3D27R` |
-//! | plane strain | `CPE3`, `CPE4`, `CPE4I`, `CPE6`, `CPE6M`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R` |
-//! | plane stress | `CPS3`, `CPS4`, `CPS4I`, `CPS6`, `CPS6M`, `CPS8`, `CPS8R`, `CPS9`, `CPS9R` |
+//! | plane strain | `CPE3`, `CPE4`, `CPE4I`, `CPE6`, `CPE6M`, `CPE8`, `CPE8R`, `CPE9`, `CPE9R`, `CPE15` |
+//! | plane stress | `CPS3`, `CPS4`, `CPS4I`, `CPS6`, `CPS6M`, `CPS8`, `CPS8R`, `CPS9`, `CPS9R`, `CPS15` |
 //! | Reissner-Mindlin shells | `S4`, `S4R`, see [`shell`] |
 //! | Kirchhoff-Love shells | `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE` in place of `*ELEMENT`, see [`shell`] |
-//! | axisymmetric | `CAX3`, `CAX4`, `CAX4I`, `CAX6`, `CAX6M`, `CAX8`, `CAX8R`, `CAX9`, `CAX9R` |
+//! | axisymmetric | `CAX3`, `CAX4`, `CAX4I`, `CAX6`, `CAX6M`, `CAX8`, `CAX8R`, `CAX9`, `CAX9R`, `CAX15` |
 //!
 //! Abaqus has no 2-D solid elements with 9 nodes. `CPE9`, `CPS9`, `CAX9` and
 //! their `R` versions are an extension: the nodes of `CPE8`, then the centre;
 //! 3x3 points, or 2x2 with hourglass control
 //! ([`Solid::reduced`](crate::elements::Solid::reduced)).
+//!
+//! `CPE15`, `CPS15` and `CAX15` are an extension, too: the quartic triangle
+//! [`Shape::T15`] with 12 points. The label of the element and its nodes just fit on one line.
+//! Nodes 1-3 are the corners, counter-clockwise, 4-6, 7-9 and 10-12 follow the edges 1-2, 2-3
+//! and 3-1, and 13-15 are inside, next to the corners 1, 2 and 3. They are evenly spaced:
+//!
+//! ```text
+//! 3
+//! 10 9
+//! 11 15 8
+//! 12 13 14 7
+//! 1  4  5  6  2
+//! ```
+//!
+//! A uniform pressure on an edge is 7/90, 32/90, 12/90, 32/90 and 7/90 of the total in `*CLOAD`
+//! on its five nodes, in axisymmetry only if the edge is parallel to the axis. Two complete files: `examples/decks/bending_t15_plane_stress.inp` and
+//! `examples/decks/pressure_t15_axisymmetric.inp`.
 //!
 //! As in Abaqus, axisymmetric elements have the radius as first and the axis
 //! of revolution as second coordinate, `*CLOAD` is the total force on the
@@ -216,11 +233,11 @@ const OUTPUT: &[&str] = &[
 ];
 
 /// The names that [`element_type`] knows.
-const TYPES: [&str; 39] = [
+const TYPES: [&str; 42] = [
     "C3D4", "C3D8", "C3D8I", "C3D8R", "C3D10", "C3D20", "C3D20R", "C3D27", "C3D27R", "CPE4",
     "CPE4I", "CPE8", "CPE8R", "CPE9", "CPE9R", "CPS4", "CPS4I", "CPS8", "CPS8R", "CPS9", "CPS9R",
     "CAX4", "CAX4I", "CAX8", "CAX8R", "CAX9", "CAX9R", "CPE3", "CPS3", "CAX3", "CPE6", "CPS6",
-    "CAX6", "C3D10M", "CPE6M", "CPS6M", "CAX6M", "S4", "S4R",
+    "CAX6", "C3D10M", "CPE6M", "CPS6M", "CAX6M", "CPE15", "CPS15", "CAX15", "S4", "S4R",
 ];
 
 /// The element for an Abaqus type, and how it differs from Abaqus' if it does.
@@ -282,6 +299,7 @@ fn element_type(ty: &str) -> Option<(ElementType, Option<&'static str>)> {
         (_, "8R") => (Shape::Q8, Reduced, None),
         (_, "9") => (Shape::Q9, Full, None),
         (_, "9R") => (Shape::Q9, Reduced, None),
+        (_, "15") => (Shape::T15, Full, None),
         _ => return None,
     };
     let element = ElementType::solid(shape)
@@ -588,8 +606,8 @@ impl Parser {
             return b.err(format!(
                 "element type {ty} is not supported, only C3D4, C3D8, C3D8I, C3D8R, C3D10, C3D10M, \
                  C3D20, C3D20R, C3D27, C3D27R and, in plane strain (CPE), plane stress (CPS) and \
-                 axisymmetry (CAX), 3, 4, 4I, 6, 6M, 8, 8R, 9 and 9R, e.g. CPS8R, and the shells S4 and \
-                 S4R. Kirchhoff-Love shells are given by *NURBS SURFACE, TYPE=KIRCHHOFF-LOVE"
+                 axisymmetry (CAX), 3, 4, 4I, 6, 6M, 8, 8R, 9, 9R and 15, e.g. CPS8R, and the shells S4 \
+                 and S4R. Kirchhoff-Love shells are given by *NURBS SURFACE, TYPE=KIRCHHOFF-LOVE"
             ));
         };
         let given: Vec<_> = ["BBAR", "FBAR"].into_iter().filter(|p| b.has(p)).collect();
