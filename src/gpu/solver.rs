@@ -13,32 +13,43 @@
 //!
 //! ```text
 //! @binding(0) uniform  Params        offsets/sizes of one dispatch
-//! @binding(1) storage  index arena   u32: row pointers + column indices of every matrix
-//! @binding(2) storage  value arena   real: matrix values, D⁻¹ per level, smoother
-//!                                    coefficients, dense coarse inverse
-//! @binding(3) storage  vector arena  real: PCG or MINRES vectors and V-cycle work vectors
+//! @binding(1) storage  index arena   u32: pointers + column indices of the blocks of every matrix
+//! @binding(2) storage  K             real: its values; may be the buffer of the assembler
+//! @binding(3) storage  vector arena  real: PCG or MINRES vectors, V-cycle work vectors,
+//!                                    dense coarse inverse
 //! @binding(4) storage  scalars       real: dot products, coefficients, tolerance, status
 //! @binding(5) storage  partial sums  real: per-workgroup dot-product partials
-//! @binding(6..)         further buffers of the index arena, then of the value arena,
-//!                       if they exceed the device's limit for one
+//! @binding(6) storage  value arena   f32: the preconditioner: matrix values and D⁻¹ per
+//!                                    level, smoother coefficients
+//! @binding(7..)         further buffers of the index arena, of K and of the value arena, if
+//!                       they exceed the device's limit for one
 //! ```
 //!
 //! Dot products use a fixed reduction tree (1024 entries per workgroup, then one
 //! workgroup over the partials), so results do not depend on scheduling.
 //!
-//! **Precision.** With [`Precision::F64`] the device solve reaches any tolerance
+//! **Blocks.** The dofs of a node have the same columns, so matrices are stored with
+//! one column index per block, e.g. 3×3 for `K` in 3-D and 3×6 for the first
+//! prolongator. The values stay in the order of CSR.
+//!
+//! **Precision.** The preconditioner is only an approximation, so its values are always
+//! f32. It stays symmetric and positive definite, because `R` is still the transpose of
+//! `P`, and the smoother a positive polynomial. The exception is the inverse of the
+//! coarsest matrix, which rounding could make indefinite. It has the precision asked for,
+//! like the vectors and `K`, and with them the solution. With [`Precision::F64`] the device solve reaches any tolerance
 //! directly. With [`Precision::F32`], [`GpuPcg::solve`] wraps the device solve
 //! in f64 iterative refinement on the host (`r = b − K x` in f64, correction
 //! solved on the GPU to ~1e-5), so f64 accuracy is still reached on devices
 //! without `SHADER_F64` (Metal, WebGPU, most mobile GPUs).
 
 use super::split::{Split, SplitBuffer, Uploader, check_buffer_count};
-use super::{GpuContext, Precision, alloc::explain};
+use super::{GpuContext, MatrixUser, Precision, StiffnessBuffer, alloc::explain};
 use crate::amg::smoother::chebyshev_coefficients;
 use crate::amg::{Amg, COARSE_RELAX, CoarseSolve, CsrRef, Smoother};
 use crate::error::{Error, Result};
 use crate::memory::{MemSpace, MemoryReport};
 use crate::sparsity::CsrMatrix;
+use rayon::prelude::*;
 use std::time::Instant;
 
 const WG: u32 = 256;
@@ -50,8 +61,8 @@ const DOT_CHUNK: u32 = 1024;
 const VEC_SPMV_MIN_NNZ_PER_ROW: f64 = 12.0;
 /// Largest coarse level applied as a dense inverse on the device.
 const MAX_DENSE_COARSE: usize = 2048;
-/// Bindings from here on are for arenas split into several buffers.
-const FURTHER_BINDINGS: u32 = 6;
+/// Bindings from here on are for arrays split into several buffers.
+const FURTHER_BINDINGS: u32 = 7;
 /// Default relative tolerance of each device solve inside f32 iterative refinement.
 /// With `K` rounded to f32 one device solve improves the true f64 residual by
 /// only ~30× on stiff elasticity, whatever its own tolerance, so solving each
@@ -91,7 +102,10 @@ struct Params {
     c_off: u32,
     mode: u32,
     s0: u32,
-    _pad: [u32; 3],
+    /// Rows and columns of a block of the matrix.
+    br: u32,
+    bc: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,9 +130,11 @@ enum Kernel {
     MrLanczos,
     MrRotate,
     MrUpdate,
+    SpmvRowK,
+    SpmvVecK,
 }
 
-const KERNELS: [(Kernel, &str); 20] = [
+const KERNELS: [(Kernel, &str); 22] = [
     (Kernel::SpmvRow, "spmv_row"),
     (Kernel::SpmvVec, "spmv_vec"),
     (Kernel::DenseMv, "dense_mv"),
@@ -139,18 +155,21 @@ const KERNELS: [(Kernel, &str); 20] = [
     (Kernel::MrLanczos, "mr_lanczos"),
     (Kernel::MrRotate, "mr_rotate"),
     (Kernel::MrUpdate, "mr_update"),
+    (Kernel::SpmvRowK, "spmv_row_k"),
+    (Kernel::SpmvVecK, "spmv_vec_k"),
 ];
 
 const SHADER: &str = r#"
 struct Params {
     n: u32, threads_x: u32, a_ptr: u32, a_idx: u32, a_val: u32,
     v0: u32, v1: u32, v2: u32, v3: u32, dinv: u32, c_off: u32, mode: u32, s0: u32,
-    pad0: u32, pad1: u32, pad2: u32,
+    br: u32, bc: u32, pad: u32,
 };
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(3) var<storage, read_write> vv: array<real>;
 @group(0) @binding(4) var<storage, read_write> sc: array<real>;
 @group(0) @binding(5) var<storage, read_write> part: array<real>;
+fn va_real(i: u32) -> real { return real(va_at(i)); }
 
 var<workgroup> sh: array<real, 256>;
 
@@ -168,50 +187,14 @@ fn write_y(i: u32, acc: real) {
     }
 }
 
-@compute @workgroup_size(256)
-fn spmv_row(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = tid(gid);
-    if (i >= p.n) { return; }
-    let s = ia_at(p.a_ptr + i);
-    let e = ia_at(p.a_ptr + i + 1u);
-    var acc = real(0.0);
-    for (var k = s; k < e; k = k + 1u) {
-        acc = acc + va_at(p.a_val + k) * vv[p.v0 + ia_at(p.a_idx + k)];
-    }
-    write_y(i, acc);
-}
-
-// 8 threads per row, fixed-order reduction in workgroup memory.
-@compute @workgroup_size(256)
-fn spmv_vec(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
-            @builtin(local_invocation_index) l: u32) {
-    let i = group_index(wg, nw) * 32u + l / 8u;
-    let lane = l % 8u;
-    var acc = real(0.0);
-    if (i < p.n) {
-        let s = ia_at(p.a_ptr + i);
-        let e = ia_at(p.a_ptr + i + 1u);
-        for (var k = s + lane; k < e; k = k + 8u) {
-            acc = acc + va_at(p.a_val + k) * vv[p.v0 + ia_at(p.a_idx + k)];
-        }
-    }
-    sh[l] = acc;
-    workgroupBarrier();
-    if (lane < 4u) { sh[l] = sh[l] + sh[l + 4u]; }
-    workgroupBarrier();
-    if (lane < 2u) { sh[l] = sh[l] + sh[l + 2u]; }
-    workgroupBarrier();
-    if (lane == 0u && i < p.n) { write_y(i, sh[l] + sh[l + 1u]); }
-}
-
-// y = M x, M dense column-major n×n at va[a_val] (coalesced reads)   (x = v0, y = v1)
+// y = M x, M dense column-major n×n at vv[a_val] (coalesced reads)   (x = v0, y = v1)
 @compute @workgroup_size(256)
 fn dense_mv(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = tid(gid);
     if (i >= p.n) { return; }
     var acc = real(0.0);
     for (var j = 0u; j < p.n; j = j + 1u) {
-        acc = acc + va_at(p.a_val + j * p.n + i) * vv[p.v0 + j];
+        acc = acc + vv[p.a_val + j * p.n + i] * vv[p.v0 + j];
     }
     vv[p.v1 + i] = acc;
 }
@@ -221,7 +204,7 @@ fn dense_mv(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn smooth_first(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = tid(gid);
     if (i >= p.n) { return; }
-    let d = va_at(p.c_off) * va_at(p.dinv + i) * vv[p.v0 + i];
+    let d = va_real(p.c_off) * va_real(p.dinv + i) * vv[p.v0 + i];
     vv[p.v1 + i] = d;
     if (p.mode == 0u) {
         vv[p.v2 + i] = d;
@@ -235,7 +218,7 @@ fn smooth_first(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn smooth_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = tid(gid);
     if (i >= p.n) { return; }
-    let d = va_at(p.c_off) * vv[p.v1 + i] + va_at(p.c_off + 1u) * va_at(p.dinv + i) * vv[p.v0 + i];
+    let d = va_real(p.c_off) * vv[p.v1 + i] + va_real(p.c_off + 1u) * va_real(p.dinv + i) * vv[p.v0 + i];
     vv[p.v1 + i] = d;
     vv[p.v2 + i] = vv[p.v2 + i] + d;
 }
@@ -245,7 +228,7 @@ fn smooth_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn scale(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = tid(gid);
     if (i >= p.n) { return; }
-    vv[p.v1 + i] = va_at(p.dinv + i) * vv[p.v0 + i];
+    vv[p.v1 + i] = va_real(p.dinv + i) * vv[p.v0 + i];
 }
 
 @compute @workgroup_size(256)
@@ -416,6 +399,94 @@ fn mr_update(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Products with a matrix whose values are read with `VALUE`: `K`, or one of the
+/// hierarchy. All rows of a block row have the same blocks, and their values follow
+/// each other as in CSR.
+const SPMV: &str = r#"
+struct RowSUFFIX { s: u32, e: u32, val: u32 };
+// first and last block of row i, and the position of its first value
+fn row_SUFFIX(i: u32) -> RowSUFFIX {
+    let node = i / p.br;
+    let s = ia_at(p.a_ptr + node);
+    let e = ia_at(p.a_ptr + node + 1u);
+    return RowSUFFIX(s, e, p.a_val + (s * p.br + i % p.br * (e - s)) * p.bc);
+}
+
+@compute @workgroup_size(256)
+fn spmv_rowSUFFIX(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = tid(gid);
+    if (i >= p.n) { return; }
+    let row = row_SUFFIX(i);
+    var acc = real(0.0);
+    for (var k = row.s; k < row.e; k = k + 1u) {
+        let col = p.v0 + ia_at(p.a_idx + k) * p.bc;
+        let val = row.val + (k - row.s) * p.bc;
+        for (var j = 0u; j < p.bc; j = j + 1u) { acc = acc + VALUE(val + j) * vv[col + j]; }
+    }
+    write_y(i, acc);
+}
+
+// 8 threads per row, each with every 8th block; fixed-order reduction in workgroup memory.
+@compute @workgroup_size(256)
+fn spmv_vecSUFFIX(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>,
+            @builtin(local_invocation_index) l: u32) {
+    let i = group_index(wg, nw) * 32u + l / 8u;
+    let lane = l % 8u;
+    var acc = real(0.0);
+    if (i < p.n) {
+        let row = row_SUFFIX(i);
+        for (var k = row.s + lane; k < row.e; k = k + 8u) {
+            let col = p.v0 + ia_at(p.a_idx + k) * p.bc;
+            let val = row.val + (k - row.s) * p.bc;
+            for (var j = 0u; j < p.bc; j = j + 1u) { acc = acc + VALUE(val + j) * vv[col + j]; }
+        }
+    }
+    sh[l] = acc;
+    workgroupBarrier();
+    if (lane < 4u) { sh[l] = sh[l] + sh[l + 4u]; }
+    workgroupBarrier();
+    if (lane < 2u) { sh[l] = sh[l] + sh[l + 2u]; }
+    workgroupBarrier();
+    if (lane == 0u && i < p.n) { write_y(i, sh[l] + sh[l + 1u]); }
+}
+"#;
+
+/// The complete shader, without the definition of `real`.
+fn shader() -> String {
+    let spmv = |suffix: &str, value: &str| {
+        let s = SPMV.replace("RowSUFFIX", &format!("Row{suffix}"));
+        let s = s.replace("row_SUFFIX", &format!("block_row{suffix}"));
+        s.replace("SUFFIX", suffix).replace("VALUE", value)
+    };
+    [SHADER, &spmv("", "va_real"), &spmv("_k", "kv_at")].concat()
+}
+
+/// Rows and columns of the largest blocks for which all rows of a block row have the same
+/// columns, and these come in aligned groups. `(1, 1)` is plain CSR.
+fn block_size(a: &CsrRef<'_>) -> (usize, usize) {
+    const SIZES: [usize; 5] = [6, 4, 3, 2, 1];
+    let row = |i: usize| &a.idx[a.ptr[i] as usize..a.ptr[i + 1] as usize];
+    let rows = |br: usize| {
+        a.nrows.is_multiple_of(br)
+            && (0..a.nrows / br)
+                .into_par_iter()
+                .all(|n| (1..br).all(|c| row(br * n) == row(br * n + c)))
+    };
+    let columns = |bc: usize| {
+        let aligned = |g: &[u32]| {
+            g.len() == bc
+                && g[0].is_multiple_of(bc as u32)
+                && g.iter().zip(g[0]..).all(|(&j, k)| j == k)
+        };
+        a.ncols.is_multiple_of(bc)
+            && (0..a.nrows)
+                .into_par_iter()
+                .all(|i| row(i).chunks(bc).all(aligned))
+    };
+    let largest = |fits: &dyn Fn(usize) -> bool| SIZES.into_iter().find(|&b| fits(b)).unwrap_or(1);
+    (largest(&rows), largest(&columns))
+}
+
 /// The iteration recorded for the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Method {
@@ -478,7 +549,11 @@ struct DevMat {
     ptr: u32,
     idx: u32,
     val: u32,
+    br: u32,
+    bc: u32,
     vectorised: bool,
+    /// `K`, whose values have their own buffer.
+    fine: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -499,10 +574,15 @@ struct DevLevel {
     d: u32,
 }
 
+fn matrix_detail(a: &CsrRef<'_>, br: usize, bc: usize) -> String {
+    let (m, n, nnz) = (a.nrows, a.ncols, a.nnz());
+    format!("{m}×{n}, nnz {nnz} in blocks of {br}×{bc}")
+}
+
 /// Host-side recorder of arenas and dispatches.
 struct Builder {
     idx: Vec<u32>,
-    val: Vec<f64>,
+    val: Vec<f32>,
     vec_len: usize,
     uniforms: Vec<u8>,
     align: usize,
@@ -512,28 +592,43 @@ struct Builder {
 }
 
 impl Builder {
+    /// A matrix of the hierarchy.
     fn matrix(&mut self, a: CsrRef<'_>, name: &str) -> DevMat {
+        let (br, bc) = block_size(&a);
+        let val = self.values(a.val, name, matrix_detail(&a, br, bc));
+        DevMat {
+            val,
+            fine: false,
+            ..self.pattern(a, br, bc)
+        }
+    }
+
+    /// Everything but the values, as for `K`.
+    fn pattern(&mut self, a: CsrRef<'_>, br: usize, bc: usize) -> DevMat {
         let ptr = self.idx.len() as u32;
-        self.idx.extend_from_slice(a.ptr);
+        let size = (br * bc) as u32;
+        (self.idx).extend(a.ptr.iter().step_by(br).map(|&p| p / size));
         let idx = self.idx.len() as u32;
-        self.idx.extend_from_slice(a.idx);
-        let val = self.values(
-            a.val,
-            name,
-            format!("{}×{}, nnz {}", a.nrows, a.ncols, a.nnz()),
-        );
+        for i in (0..a.nrows).step_by(br) {
+            let (columns, _) = a.row(i);
+            let blocks = columns.iter().step_by(bc).map(|&j| j / bc as u32);
+            self.idx.extend(blocks);
+        }
         DevMat {
             n: a.nrows as u32,
             ptr,
             idx,
-            val,
+            val: 0,
+            br: br as u32,
+            bc: bc as u32,
             vectorised: a.nnz() as f64 >= VEC_SPMV_MIN_NNZ_PER_ROW * a.nrows.max(1) as f64,
+            fine: true,
         }
     }
 
     fn values(&mut self, v: &[f64], name: &str, detail: String) -> u32 {
         let off = self.val.len();
-        self.val.extend_from_slice(v);
+        self.val.extend(v.iter().map(|&v| v as f32));
         self.val_items.push((name.to_string(), v.len(), detail));
         off as u32
     }
@@ -611,13 +706,17 @@ impl Builder {
             v1: y,
             v2: b,
             mode,
+            br: a.br,
+            bc: a.bc,
             ..Default::default()
         };
-        if a.vectorised {
-            self.push(list, Kernel::SpmvVec, p, (a.n * LANES).div_ceil(WG));
-        } else {
-            self.push(list, Kernel::SpmvRow, p, Self::rows(a.n));
-        }
+        let (kernel, groups) = match (a.vectorised, a.fine) {
+            (true, true) => (Kernel::SpmvVecK, (a.n * LANES).div_ceil(WG)),
+            (true, false) => (Kernel::SpmvVec, (a.n * LANES).div_ceil(WG)),
+            (false, true) => (Kernel::SpmvRowK, Self::rows(a.n)),
+            (false, false) => (Kernel::SpmvRow, Self::rows(a.n)),
+        };
+        self.push(list, kernel, p, groups);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -743,6 +842,8 @@ pub struct GpuPcg<'c> {
     n: usize,
     vec_buf: wgpu::Buffer,
     scal_buf: wgpu::Buffer,
+    /// If `K` is in the buffers of an assembler, which then keeps them.
+    _k_user: Option<MatrixUser>,
     bind_group: wgpu::BindGroup,
     pipelines: Vec<wgpu::ComputePipeline>,
     init: Vec<Cmd>,
@@ -768,7 +869,25 @@ impl<'c> GpuPcg<'c> {
         pre: GpuPreconditioner<'_>,
         precision: Precision,
     ) -> Result<Self> {
-        Self::with_method(ctx, k, pre, precision, Method::Cg)
+        Self::with_method(ctx, k, pre, precision, Method::Cg, None)
+    }
+
+    /// As [`new`](Self::new), but the values of `k` go into the buffer that the
+    /// assembler has for `K`, which saves the memory of a second one. The precision is
+    /// that of the assembler.
+    ///
+    /// [`GpuAssembler::assemble`](super::GpuAssembler::assemble) overwrites `K`, so
+    /// build a new solver after it. Until then
+    /// [`download_stiffness`](super::GpuAssembler::download_stiffness) returns `k`,
+    /// e.g. with the boundary conditions. For a `k` with more
+    /// entries than the mesh gives, or if `K` was freed, the solver uses its own.
+    pub fn sharing(
+        ctx: &'c GpuContext,
+        buffer: &StiffnessBuffer,
+        k: &CsrMatrix,
+        pre: GpuPreconditioner<'_>,
+    ) -> Result<Self> {
+        Self::with_method(ctx, k, pre, buffer.precision, Method::Cg, Some(buffer))
     }
 
     fn with_method(
@@ -777,6 +896,7 @@ impl<'c> GpuPcg<'c> {
         pre: GpuPreconditioner<'_>,
         precision: Precision,
         method: Method,
+        shared: Option<&StiffnessBuffer>,
     ) -> Result<Self> {
         if precision == Precision::F64 && !ctx.supports_f64() {
             return Err(Error::Gpu(format!(
@@ -798,11 +918,13 @@ impl<'c> GpuPcg<'c> {
             part_len: 1,
             val_items: Vec::new(),
         };
-        let kmat = bld.matrix(CsrRef::from(k), "K");
+        let (br, bc) = block_size(&CsrRef::from(k));
+        let kmat = bld.pattern(CsrRef::from(k), br, bc);
         let [x, b, r, z, pv, ap] = std::array::from_fn(|_| bld.vector(n));
         let nu = n as u32;
 
         // ---- preconditioner data ----
+        let mut dense_inverse: Option<(u32, Vec<f64>)> = None;
         let (prec, description) = match pre {
             GpuPreconditioner::Jacobi => {
                 let d: Vec<f64> = CsrRef::from(k)
@@ -876,7 +998,10 @@ impl<'c> GpuPcg<'c> {
                         ptr: 0,
                         idx: 0,
                         val: 0,
+                        br: 1,
+                        bc: 1,
                         vectorised: false,
+                        fine: false,
                     }
                 } else {
                     bld.matrix(h.coarse, &format!("A{nl}"))
@@ -903,11 +1028,8 @@ impl<'c> GpuPcg<'c> {
                                 col_major[j * nc + i] = inv[i * nc + j];
                             }
                         }
-                        let off = bld.values(
-                            &col_major,
-                            &format!("A{nl}⁻¹ (dense)"),
-                            format!("{nc}×{nc}"),
-                        );
+                        let off = bld.vector(nc * nc);
+                        dense_inverse = Some((off, col_major));
                         DevCoarse::Dense { inv: off }
                     }
                     other => {
@@ -1021,17 +1143,29 @@ impl<'c> GpuPcg<'c> {
             ));
         }
         let idx_split = Split::new(&limits, bld.idx.len(), 4);
-        let val_split = Split::new(&limits, bld.val.len(), pb);
-        let further_val = FURTHER_BINDINGS + idx_split.parts() as u32 - 1;
-        let buffers = 3 + idx_split.parts() + val_split.parts();
+        let val_split = Split::new(&limits, bld.val.len(), 4);
+        let shared = shared.and_then(|s| s.take(k.values.len()));
+        let k_split = match &shared {
+            Some((k, _)) => k.split,
+            None => Split::new(&limits, k.values.len(), pb),
+        };
+        let further_k = FURTHER_BINDINGS + idx_split.parts() as u32 - 1;
+        let further_val = further_k + k_split.parts() as u32 - 1;
+        let buffers = 3 + idx_split.parts() + k_split.parts() + val_split.parts();
         check_buffer_count(&limits, "the GPU solver", buffers)?;
         let need = [
-            ("matrix values", val_split.bytes()),
+            ("K", k_split.bytes()),
+            ("matrix values of the preconditioner", val_split.bytes()),
             ("matrix indices", idx_split.bytes()),
             ("vectors", (bld.vec_len * pb) as u64),
         ];
+        let inverse_bytes = dense_inverse.as_ref().map_or(0, |d| d.1.len() * pb);
         let buffers = || -> Result<_> {
             // the large ones first, to find out early if they do not fit
+            let (k_buf, user) = match shared {
+                Some((k, user)) => (k, Some(user)),
+                None => (SplitBuffer::new(ctx, "K of the solver", k_split)?, None),
+            };
             let idx_buf = SplitBuffer::new(ctx, "the matrix indices of the solver", idx_split)?;
             let val_buf = SplitBuffer::new(ctx, "the matrix values of the solver", val_split)?;
             let bytes = |len: usize| (len.max(1) * pb) as u64;
@@ -1042,12 +1176,19 @@ impl<'c> GpuPcg<'c> {
             let table = &bld.uniforms;
             let uni_buf = ctx.buffer("the dispatch table", table.len() as u64, usage)?;
             ctx.write(&uni_buf, 0, table)?;
+            if let Some((offset, inverse)) = &dense_inverse {
+                let bytes = precision.encode(inverse.iter().copied());
+                ctx.write(&vec_buf, *offset as u64 * pb as u64, &bytes)?;
+            }
             let mut up = Uploader::new(ctx);
+            k_buf.upload(&mut up, |r| precision.encode(k.values[r].iter().copied()))?;
             idx_buf.upload(&mut up, |r| bytemuck::cast_slice(&bld.idx[r]).to_vec())?;
-            val_buf.upload(&mut up, |r| precision.encode(bld.val[r].iter().copied()))?;
-            Ok((idx_buf, val_buf, vec_buf, scal_buf, part_buf, uni_buf))
+            val_buf.upload(&mut up, |r| bytemuck::cast_slice(&bld.val[r]).to_vec())?;
+            Ok((
+                k_buf, user, idx_buf, val_buf, vec_buf, scal_buf, part_buf, uni_buf,
+            ))
         };
-        let (idx_buf, val_buf, vec_buf, scal_buf, part_buf, uni_buf) =
+        let (k_buf, k_user, idx_buf, val_buf, vec_buf, scal_buf, part_buf, uni_buf) =
             explain(buffers(), "The linear solver", &need)?;
         // several GB on large meshes
         bld.idx = Vec::new();
@@ -1093,9 +1234,11 @@ impl<'c> GpuPcg<'c> {
             },
         ];
         idx_split.layout(1, FURTHER_BINDINGS, false, &mut layout_entries);
-        val_split.layout(2, further_val, false, &mut layout_entries);
+        k_split.layout(2, further_k, false, &mut layout_entries);
+        val_split.layout(6, further_val, false, &mut layout_entries);
         idx_buf.bind(1, FURTHER_BINDINGS, &mut entries);
-        val_buf.bind(2, further_val, &mut entries);
+        k_buf.bind(2, further_k, &mut entries);
+        val_buf.bind(6, further_val, &mut entries);
         let bgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("solver"),
             entries: &layout_entries,
@@ -1115,8 +1258,9 @@ impl<'c> GpuPcg<'c> {
             Precision::F64 => "enable wgpu_f64;\nalias real = f64;\n",
         };
         let ia = idx_split.wgsl("ia", "u32", 1, FURTHER_BINDINGS, false);
-        let va = val_split.wgsl("va", "real", 2, further_val, false);
-        let src = format!("{real}{ia}{va}{SHADER}");
+        let kv = k_split.wgsl("kv", "real", 2, further_k, false);
+        let va = val_split.wgsl("va", "f32", 6, further_val, false);
+        let src = format!("{real}{ia}{kv}{va}{}", shader());
         let scope = dev.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("solver"),
@@ -1158,29 +1302,45 @@ impl<'c> GpuPcg<'c> {
             "index arena",
             MemSpace::Device,
             idx_buf.size() as usize,
-            "u32: row pointers + column indices of every matrix",
+            "u32: pointers + column indices of the blocks of every matrix",
         );
+        let own = if k_user.is_some() { 0 } else { k_buf.size() };
+        let detail = match &k_user {
+            Some(_) => "in the buffer of the assembler".into(),
+            None => format!("{real}: {}", matrix_detail(&CsrRef::from(k), br, bc)),
+        };
+        report.add("values K", MemSpace::Device, own as usize, detail);
         for (name, len, detail) in &bld.val_items {
             report.add(
                 format!("values {name}"),
                 MemSpace::Device,
-                len * pb,
-                format!("{real}: {detail}"),
+                len * 4,
+                format!("f32: {detail}"),
             );
         }
         report.add(
             "vector arena",
             MemSpace::Device,
-            vec_buf.size() as usize,
+            vec_buf.size() as usize - inverse_bytes,
             format!(
                 "{real}: {} + V-cycle work vectors ({} entries)",
                 match method {
                     Method::Cg => "PCG x, b, r, z, p, Ap",
                     Method::Minres => "MINRES x, b, z, u, Au, v (2), w (2)",
                 },
-                bld.vec_len
+                bld.vec_len - inverse_bytes / pb
             ),
         );
+        if inverse_bytes > 0 {
+            let entries = inverse_bytes / pb;
+            let detail = format!("{real}: dense, {entries} entries");
+            report.add(
+                "inverse of the coarsest level",
+                MemSpace::Device,
+                inverse_bytes,
+                detail,
+            );
+        }
         report.add(
             "scalars, partial sums",
             MemSpace::Device,
@@ -1198,6 +1358,7 @@ impl<'c> GpuPcg<'c> {
             ),
         );
         let device_bytes = (idx_buf.size()
+            + own
             + val_buf.size()
             + vec_buf.size()
             + scal_buf.size()
@@ -1206,6 +1367,7 @@ impl<'c> GpuPcg<'c> {
 
         Ok(Self {
             ctx,
+            _k_user: k_user,
             method,
             zeroed,
             precision,
@@ -1486,7 +1648,7 @@ impl<'c> GpuMinres<'c> {
         pre: GpuPreconditioner<'_>,
         precision: Precision,
     ) -> Result<Self> {
-        GpuPcg::with_method(ctx, k, pre, precision, Method::Minres).map(Self)
+        GpuPcg::with_method(ctx, k, pre, precision, Method::Minres, None).map(Self)
     }
 
     /// Solve `k x = b` to `‖b − k x‖ ≤ rtol‖b‖`, measured in f64 on the host, with

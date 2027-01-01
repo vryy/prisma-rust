@@ -69,11 +69,17 @@ impl CsrPattern {
             .map(|k| s + k)
     }
 
-    /// For every element, the CSR value index of each entry of its dense
-    /// `nd x nd` element matrix (row-major, `nd = nen * ndof_per_node`, local dof
-    /// numbering `a * ndof_per_node + c`).
+    /// Where element matrices go in the value array, with one entry per pair of
+    /// nodes instead of one per pair of dofs.
     ///
-    /// Returns `(map_ptr, map)`; element `e` owns `map[map_ptr[e]..map_ptr[e+1]]`.
+    /// The dofs of a node have the same columns, and the columns of a node follow
+    /// each other, so the block of the nodes `a` and `b` of an element is given by
+    /// the position of its first entry and the length of the rows of `a`:
+    /// entry `(ci, cj)` is at `slot(a, b) + ci * len(a) + cj`.
+    ///
+    /// Returns `(map_ptr, map)`; element `e` with `nen` nodes owns
+    /// `map[map_ptr[e]..map_ptr[e + 1]]`: first `len(a)` for each node, then
+    /// `slot(a, b)`, row by row.
     pub fn scatter_map(&self, data: &GlobalData) -> (Vec<u32>, Vec<u32>) {
         self.scatter_map_of(&data.elem_ptr, &data.connectivity, data.ndof_per_node)
     }
@@ -85,20 +91,21 @@ impl CsrPattern {
         ndpn: usize,
     ) -> (Vec<u32>, Vec<u32>) {
         let ne = elem_ptr.len() - 1;
+        let nodes = |e: usize| &connectivity[elem_ptr[e] as usize..elem_ptr[e + 1] as usize];
+        let size = |e| nodes(e).len() * (nodes(e).len() + 1);
         let mut map_ptr = Vec::with_capacity(ne + 1);
         map_ptr.push(0u32);
-        let mut map = Vec::new();
-        let mut dofs = Vec::new();
+        let mut map = Vec::with_capacity((0..ne).map(size).sum());
         for e in 0..ne {
-            dofs.clear();
-            for &n in &connectivity[elem_ptr[e] as usize..elem_ptr[e + 1] as usize] {
-                for c in 0..ndpn {
-                    dofs.push(n as usize * ndpn + c);
-                }
+            let nodes = nodes(e);
+            for &a in nodes {
+                let row = a as usize * ndpn;
+                map.push(self.row_ptr[row + 1] - self.row_ptr[row]);
             }
-            for &i in &dofs {
-                for &j in &dofs {
-                    map.push(self.find(i, j).expect("pattern built from same mesh") as u32);
+            for &a in nodes {
+                for &b in nodes {
+                    let slot = self.find(a as usize * ndpn, b as usize * ndpn);
+                    map.push(slot.expect("pattern built from same mesh") as u32);
                 }
             }
             map_ptr.push(map.len() as u32);

@@ -17,7 +17,12 @@ pub(crate) struct Matrix {
     /// Holds the scatter map as well.
     pub bind_group: wgpu::BindGroup,
     pub bytes: u64,
+    /// Cloned by a solver that uses the buffers of `K`.
+    pub user: MatrixUser,
 }
+
+/// Counts who uses the buffers of a `K`.
+pub(crate) type MatrixUser = Arc<()>;
 
 #[derive(Default)]
 pub(crate) struct MatrixState {
@@ -60,7 +65,9 @@ impl Matrices {
                 continue;
             }
             if let Some(matrix) = state.matrix.take() {
-                state.freed = matrix.bytes;
+                // buffers that a solver uses as well stay until it is dropped
+                let shared = Arc::strong_count(&matrix.user) > 1;
+                state.freed = matrix.bytes - if shared { matrix.k.size() } else { 0 };
                 state.lost = true;
                 any = true;
             }

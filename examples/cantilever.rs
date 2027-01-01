@@ -1464,7 +1464,8 @@ fn main() -> Result<()> {
             match (args.gpu_solve, args.jacobi) {
                 (true, false) => "GPU (AMG setup on the CPU)",
                 (true, true) => "GPU",
-                _ => "CPU",
+                _ if args.dynamics.is_some() => "CPU",
+                _ => "CPU, --gpu-solve for the GPU",
             }
         );
     }
@@ -1484,6 +1485,7 @@ fn main() -> Result<()> {
     let device = args.gpu_solve.then_some((&ctx, precision));
     let mut solver = Solver::new(device, beam.bc.capacity());
     solver.jacobi = args.jacobi;
+    solver.shared = Some(asm.stiffness_buffer());
     let tol = match precision {
         Precision::F32 => 1e-4,
         Precision::F64 => 1e-8,

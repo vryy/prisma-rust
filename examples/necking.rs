@@ -707,6 +707,7 @@ fn main() -> Result<()> {
         true => Solver::gmres(!flag("--amg"), num_bc),
         false => Solver::new(ctx.as_ref().map(|c| (c, precision)), num_bc),
     };
+    solver.shared = asm.as_ref().map(|a| a.stiffness_buffer());
 
     let device = (ctx.as_ref()).map_or("CPU".to_string(), |c| c.describe());
     println!("device    : {device} [{precision:?}]");

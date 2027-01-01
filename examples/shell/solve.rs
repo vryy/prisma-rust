@@ -502,7 +502,11 @@ pub fn run(opts: &Options, model: Model) -> Result<GlobalData> {
             Some(m) => GpuPreconditioner::Amg(m),
             None => GpuPreconditioner::Jacobi,
         };
-        let pcg = GpuPcg::new(ctx, &k, pre, precision)?;
+        // in the memory of the assembler's K, which `stresses` assembles again
+        let pcg = match &asm {
+            Assembler::Gpu(asm) => GpuPcg::sharing(ctx, &asm.stiffness_buffer(), &k, pre)?,
+            Assembler::Cpu(_) => GpuPcg::new(ctx, &k, pre, precision)?,
+        };
         let stats = pcg.solve(&k, &rhs, &mut u, RTOL, 100_000)?;
         gpu_solver = Some(pcg.memory_report());
         (stats.iterations, !stats.converged)

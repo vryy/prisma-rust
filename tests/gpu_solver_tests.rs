@@ -285,13 +285,13 @@ fn gpu_single_level_and_bad_input() {
 }
 
 /// Arrays above the limit of the device for one buffer are split into several.
-/// With a limit of 128 KiB, all large ones are, and nothing else changes. In f32, this
-/// takes 9 buffers in one shader: the GPU of the Android emulator has no more than 10.
+/// With a limit of 128 KiB, `K` is, and nothing else changes. In f32, this takes less than
+/// 10 buffers in one shader: the GPU of the Android emulator has no more.
 #[test]
 fn split_buffers_change_nothing() {
     let Some(ctx) = gpu() else { return };
     let small = GpuContext::with_max_binding(128 << 10).unwrap();
-    let (data, k, rhs) = system(14, 3, 3);
+    let (data, k, rhs) = system(12, 3, 3);
     assert!(k.values.len() * 4 > 128 << 10);
     let mut plugins = PluginManager::new();
     plugins.add(elements::ElasticityPlugin).unwrap();
@@ -320,6 +320,14 @@ fn split_buffers_change_nothing() {
             (u, stats.iterations)
         };
         assert!(solve(&ctx) == solve(&small), "solution in {p:?}");
+
+        // in the buffers of the assembler
+        let asm = GpuAssembler::with_precision(&small, &data, &plugins, p).unwrap();
+        let (buffer, pre) = (asm.stiffness_buffer(), GpuPreconditioner::Amg(&amg));
+        let pcg = GpuPcg::sharing(&small, &buffer, &k, pre).unwrap();
+        let mut u = vec![0.0; rhs.len()];
+        pcg.solve(&k, &rhs, &mut u, 1e-8, 1000).unwrap();
+        assert!(u == solve(&ctx).0, "solution with shared K in {p:?}");
     }
 }
 
@@ -383,4 +391,122 @@ fn assembler_makes_room_for_the_solver() {
     let ctx = limited(a / 2);
     let result = GpuAssembler::new(&ctx, &data, &plugins).map(|_| ());
     assert!(matches!(result, Err(Error::GpuMemory(_))));
+}
+
+/// With blocks (every dof of a node has the same columns) and, after one entry that breaks
+/// them, without: the same solution as on the host.
+#[test]
+fn matrices_with_and_without_blocks() {
+    let Some(ctx) = gpu() else { return };
+    let (data, k, rhs) = system(12, 3, 3);
+    let mut irregular = k.clone();
+    let n = k.nrows() as u32;
+    irregular.add_entries(&[(4, n - 1, 0.0), (n - 1, 4, 0.0)]);
+    let mut index = Vec::new();
+    for k in [&k, &irregular] {
+        let mut amg = Amg::for_model(k, &data, &AmgOptions::default()).unwrap();
+        let mut u_cpu = vec![0.0; k.nrows()];
+        solver::pcg_with(k, &rhs, &mut u_cpu, &mut amg, 1e-10, 500).unwrap();
+        for prec in precisions(&ctx) {
+            for pre in [GpuPreconditioner::Amg(&amg), GpuPreconditioner::Jacobi] {
+                let g = GpuPcg::new(&ctx, k, pre, prec).unwrap();
+                let mut u = vec![0.0; k.nrows()];
+                g.solve(k, &rhs, &mut u, 1e-9, 20_000).unwrap();
+                assert!(rel_diff(&u, &u_cpu) < 1e-7);
+                index.push(g.memory_report().items[0].bytes);
+            }
+        }
+    }
+    // Jacobi is the last of each half: one column index per 3x3 block of K or per entry
+    let (blocks, entries) = (index[index.len() / 2 - 1], index[index.len() - 1]);
+    let nnz = k.pattern.nnz();
+    assert_eq!(blocks, 4 * (nnz / 9 + k.nrows() / 3 + 1));
+    assert_eq!(entries, 4 * (nnz + 2 + k.nrows() + 1));
+}
+
+/// A solver in the memory of the assembler's `K`: same result, less memory, and the next
+/// assembly is not affected.
+#[test]
+fn solver_shares_the_stiffness_of_the_assembler() {
+    let Some(ctx) = gpu() else { return };
+    let (data, k, rhs) = system(12, 3, 3);
+    let mut plugins = PluginManager::new();
+    plugins.add(elements::ElasticityPlugin).unwrap();
+    let amg = Amg::for_model(&k, &data, &AmgOptions::default()).unwrap();
+    for prec in precisions(&ctx) {
+        let asm = gpu::GpuAssembler::with_precision(&ctx, &data, &plugins, prec).unwrap();
+        asm.assemble();
+        let before = asm.download_stiffness().unwrap();
+        let buffer = asm.stiffness_buffer();
+        let own = GpuPcg::new(&ctx, &k, GpuPreconditioner::Amg(&amg), prec).unwrap();
+        let shared = GpuPcg::sharing(&ctx, &buffer, &k, GpuPreconditioner::Amg(&amg)).unwrap();
+        let (mut u, mut v) = (vec![0.0; k.nrows()], vec![0.0; k.nrows()]);
+        own.solve(&k, &rhs, &mut u, 1e-9, 1000).unwrap();
+        shared.solve(&k, &rhs, &mut v, 1e-9, 1000).unwrap();
+        assert_eq!(u, v);
+        let bytes = if prec == Precision::F64 { 8 } else { 4 };
+        assert_eq!(
+            own.device_bytes() - shared.device_bytes(),
+            bytes * k.pattern.nnz()
+        );
+        asm.assemble();
+        assert_eq!(asm.download_stiffness().unwrap().values, before.values);
+
+        // more entries than the assembler has room for: a buffer of its own
+        let mut larger = k.clone();
+        let n = k.nrows() as u32;
+        larger.add_entries(&[(4, n - 1, 0.0), (n - 1, 4, 0.0)]);
+        let g = GpuPcg::sharing(&ctx, &buffer, &larger, GpuPreconditioner::Jacobi).unwrap();
+        assert!(g.device_bytes() > bytes * larger.pattern.nnz());
+        let mut v = vec![0.0; k.nrows()];
+        g.solve(&larger, &rhs, &mut v, 1e-9, 20_000).unwrap();
+        assert!(rel_diff(&v, &u) < 1e-6);
+    }
+}
+
+/// The solver uses the assembler's `K` while the memory is full: only the scatter map is
+/// freed, and the next assembly has both again.
+#[test]
+fn shared_stiffness_stays_if_the_memory_is_full() {
+    let Some(ctx) = gpu() else { return };
+    let (data, k, rhs) = system(16, 8, 8);
+    let mut plugins = PluginManager::new();
+    plugins.add(elements::ElasticityPlugin).unwrap();
+    let amg = Amg::for_model(&k, &data, &AmgOptions::default()).unwrap();
+    let run = |ctx: &GpuContext| -> Result<_> {
+        let asm = GpuAssembler::new(ctx, &data, &plugins)?;
+        let mut results = Vec::new();
+        let mut solver_bytes = 0;
+        for _ in 0..2 {
+            asm.assemble();
+            let k_device = asm.download_stiffness()?.values;
+            // takes the rest of the memory
+            let pre = || GpuPreconditioner::Amg(&amg);
+            let other = GpuPcg::new(ctx, &k, pre(), Precision::F32)?;
+            let pcg = GpuPcg::sharing(ctx, &asm.stiffness_buffer(), &k, pre())?;
+            let mut u = vec![0.0; rhs.len()];
+            assert!(pcg.solve(&k, &rhs, &mut u, 1e-8, 1000)?.converged);
+            solver_bytes = pcg.device_bytes() + other.device_bytes();
+            results.push((k_device, u));
+        }
+        let bytes = asm.device_bytes() + solver_bytes;
+        Ok((results, asm.freed_bytes(), bytes))
+    };
+    let (expected, freed, both) = run(&ctx).unwrap();
+    assert_eq!(freed, 0);
+    let map = 4 * data.num_elements() * (8 + 8 * 8);
+    // the smallest memory that is enough, in steps smaller than the scatter map
+    let (results, freed, _) = (0..64)
+        .map(|i| (both + i * map / 4) as u64)
+        .find_map(|limit| run(&GpuContext::with_memory_limit(limit).unwrap()).ok())
+        .unwrap();
+    assert!(results == expected);
+    if freed > 0 {
+        assert!(
+            (map..map + 64).contains(&freed),
+            "{freed} bytes, the map has {map}"
+        );
+    } else {
+        eprintln!("the backend does not tell how much memory is in use");
+    }
 }

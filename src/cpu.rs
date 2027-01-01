@@ -198,8 +198,18 @@ impl CpuAssembler {
         }
         if !out.ke.is_empty() {
             let map = &self.scatter[self.map_ptr[e] as usize..self.map_ptr[e + 1] as usize];
-            for (&slot, &v) in map.iter().zip(&out.ke) {
-                add(&self.k[slot as usize], v);
+            let nen = data.element_nodes(e).len();
+            let (lengths, slots) = map.split_at(nen);
+            // one row of the element matrix after the other
+            for (i, row) in out.ke.chunks(nen * ndpn).enumerate() {
+                let (a, ci) = (i / ndpn, i % ndpn);
+                let shift = ci * lengths[a] as usize;
+                for (&slot, block) in slots[a * nen..].iter().zip(row.chunks(ndpn)) {
+                    let first = slot as usize + shift;
+                    for (k, &v) in self.k[first..first + ndpn].iter().zip(block) {
+                        add(k, v);
+                    }
+                }
             }
         }
     }
@@ -237,7 +247,7 @@ impl CpuAssembler {
         add(
             "scatter map",
             vec_bytes(&self.map_ptr) + vec_bytes(&self.scatter),
-            format!("u32: {} entries", self.scatter.len()),
+            format!("u32: {}, one per node pair", self.scatter.len()),
         );
         let elems = &self.colors.elems;
         add(
