@@ -55,7 +55,7 @@ src/
                   modified_cam_clay  (soils: Modified Cam Clay, critical state; small strain)
                   casm          (clay and sand: CASM, critical state with a yield surface of any shape; small strain)
                   hardening_soil  (soils: stress-dependent stiffness, shear and compression hardening; small and finite strain)
-                  umat          (user subroutine UMAT of Abaqus in Fortran; small strain, CPU)
+                  umat          (user subroutine UMAT of Abaqus in Fortran; small and finite strain, CPU)
                   viscosity     (Newtonian, Sutherland, Carreau-Yasuda, Herschel-Bulkley)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
@@ -1711,6 +1711,7 @@ cargo run --release -- --i examples/decks/strip_footing.inp --o strip_footing --
 cargo run --release -- --i examples/decks/necking_gtn.inp --o necking_gtn --vtk      # also necking.inp, necking_johnson_cook.inp
 cargo run --release -- --i examples/decks/strip_footing_hardening_soil.inp --o hardening_soil --vtk
 cargo run --release -- --i examples/decks/umat_mises.inp --umat examples/umat/mises.f --o umat --vtk   # user subroutine
+cargo run --release -- --i examples/decks/umat_neo_hooke.inp --umat examples/umat/neo_hooke.f --o twist --vtk   # NLGEOM: a beam twisted by six turns
 cargo run --release -- --i examples/decks/scordelis_lo_roof.inp --o roof --vtk       # shell, S4; also hemisphere_kirchhoff_love.inp
 cargo run --release -- --i examples/decks/bending_t15_plane_stress.inp --o bending --vtk  # CPS15; also pressure_t15_axisymmetric.inp, CAX15
 ```
@@ -1752,12 +1753,13 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*MOHR COULOMB` | friction and dilation angle | [`MohrCoulomb`](#soils-mohrcoulomb) on top of `*ELASTIC`, or [`FiniteMohrCoulomb`](#mohrcoulomb-in-finite-strain) with `NLGEOM` |
 | `*MOHR COULOMB HARDENING` | one line: the cohesion | |
 | `*HARDENING SOIL` | an extension, see [below](#hardening-soil-in-input-files) | [`HardeningSoil`](#soils-hardening-soil), in place of `*ELASTIC`, or [`FiniteHardeningSoil`](#hardening-soil-in-finite-strain) with `NLGEOM` |
-| `*USER MATERIAL` | `CONSTANTS`, `UNSYMM`, `TYPE=MECHANICAL`; small strain, static | [`Umat`](#user-subroutine-umat), the subroutine given with `--umat` |
+| `*USER MATERIAL` | `CONSTANTS`, `UNSYMM`, `TYPE=MECHANICAL`; static | [`Umat`](#user-subroutine-umat), the subroutine given with `--umat` |
 | `*DEPVAR` | number of state variables | fields `SDV1`, `SDV2`, ..., written with `--vtk` |
 | `*DENSITY` | | field `density` |
 | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; hardening soil and user materials only | history of the elements |
 | `*GEOSTATIC` | the procedure of a first step before that with `*STATIC` | `Analysis::geostatic`: loads and constraints that act in full from the start |
-| `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
+| `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP`, `AMPLITUDE` | `Analysis::prescribed` |
+| `*AMPLITUDE` | `DEFINITION=TABULAR` or `PERIODIC` in step time, for `*BOUNDARY` in a `*STATIC` step; not with `*EQUATION`. Two periodic ones turn a node about an axis, see `examples/decks/umat_neo_hooke.inp` | `Analysis::amplitudes` |
 | `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides; `DIRECT` keeps the increment size fixed | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
 | `*NODE PRINT` | `NSET`, `TOTALS=YES`, data line `RF` | summed reaction force components in `<output>.csv`, once per accepted static increment |
 | `*STEP`, `*DYNAMIC` | `AMPLITUDE=STEP` (the loads act at once) or `AMPLITUDE=RAMP` (they grow over the step, the default with a warning). One implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time as second and the largest increment as fourth value, as in Abaqus: `, 0.1, , 1e-5` | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density; not after `*GEOSTATIC` |
@@ -1798,7 +1800,7 @@ python3 scripts/plot/cantilever.py --no-run      # plot the last run again
 * **`CPE9`, `CPS9`, `CAX9`** and their `R` versions are an extension, as Abaqus has no 2-D solid elements with 9 nodes: the nodes of `CPE8`, then the centre. With `R` they have 2×2 points and [hourglass control](#quadratic-elements).
 * **`CPE15`, `CPS15`, `CAX15`** are an extension as well, quartic triangles: nodes 1–3 are the corners, counter-clockwise, 4–6, 7–9 and 10–12 follow the edges 1-2, 2-3 and 3-1, and 13–15 are inside, next to the corners 1, 2 and 3. All are evenly spaced. A uniform pressure on an edge is 7, 32, 12, 32 and 7 ninetieths of the total in `*CLOAD`; in axisymmetry only if the edge is parallel to the axis.
 * **Axisymmetric decks:** `*CLOAD` is the total force on the ring. `GRAV` must act along the axis. A node on the axis that is free to move radially gives a warning.
-* **Not covered:** other elements (among them wedges), pressure, amplitudes, several steps, constraints such as `*TIE`, contact, and in dynamics shells, damping and mass scaling.
+* **Not covered:** other elements (among them wedges), pressure, amplitudes of loads, several steps, constraints such as `*TIE`, contact, and in dynamics shells, damping and mass scaling.
 
 ### User subroutine UMAT
 
@@ -1817,14 +1819,15 @@ prisma --i job.inp --umat my_umat.f --o result
 ```
 
 * **Compiler.** A Fortran file is compiled with `gfortran`, or the compiler in the environment variable `FC` if it takes the same options. `.f` and `.for` are in fixed form with up to 132 columns, `.f90` in free form. A compiled library (`.so`, `.dylib`, `.dll`) is loaded as it is, for example one made with `ifx`. The subroutine runs inside the program, so use only files that you trust.
-* **Supported:** static steps in small strain with 3-D, plane strain and axisymmetric solids, every integration, several materials (`CMNAME`), `PNEWDT < 1` (the increment is halved), and an initial stress with `*GEOSTATIC`.
-* **Not supported,** and an error: `NLGEOM`, plane stress, shells, `*DYNAMIC`. Temperature and predefined fields are zero.
+* **Supported:** static steps in small strain, or with `NLGEOM`, with 3-D, plane strain and axisymmetric solids, every integration, several materials (`CMNAME`), `PNEWDT < 1` (the increment is halved), and an initial stress with `*GEOSTATIC`.
+* **Not supported,** and an error: plane stress, shells, `*DYNAMIC`. Temperature and predefined fields are zero.
+* **`NLGEOM`.** The subroutine gets the Cauchy stress and the strain at the start turned by `DROT`, the increment of the logarithmic strain as `DSTRAN`, and `DFGRD0` and `DFGRD1`. `DDSDDE` is that of the Jaumann rate of the Kirchhoff stress over `J`, as in Abaqus. State variables that are tensors have to be turned by the subroutine, with `ROTSIG`. Use `FBAR` on `*ELEMENT` for what Abaqus does in `C3D8`, `CPE4` and `CAX4` against locking.
 * **Symmetry.** As in Abaqus, `UNSYMM` on `*USER MATERIAL` is needed for an unsymmetric tangent, such as that of nonassociated plasticity. Without it the symmetric part is used, with conjugate gradients.
 * **CPU only.** Assembly is on the CPU and calls the subroutine at one point after the other, so `COMMON` blocks and `SAVE` are safe.
 * **Utility routines:** `SINV`, `SPRINC`, `SPRIND`, `ROTSIG`, `XIT`, `STDB_ABQERR`, `GETJOBNAME`, `GETOUTDIR` and `ABA_PARAM.INC`. Others, such as `GETVRM`, and other user subroutines, such as `SDVINI`, are missing; state variables start at zero.
 * **Arguments:** see the docs of `materials::umat`. In Rust, set `Model::user_library` to a `UserLibrary` before `Model::build`.
 
-`examples/umat` has `elastic.f` and `mises.f`. The latter gives the forces of `*PLASTIC` to round-off, and CalculiX 2.21 with the same file compiled in gives them within 3e-6. Not compared with Abaqus.
+`examples/umat` has `elastic.f`, `mises.f` and, for `NLGEOM` only, `neo_hooke.f`. The decks for the last two are `umat_mises.inp` and `umat_neo_hooke.inp` in `examples/decks`; the second twists a soft beam by six full turns, prescribed with `*AMPLITUDE`, and pulls it to 1.5 times its length. Without the pull the beam buckles sideways after about 1.4 turns, and CG stops. In small strain `mises.f` gives the forces of `*PLASTIC` to round-off, and CalculiX 2.21 with the same file compiled in gives them within 3e-6. With `NLGEOM`, in large bending with plastic flow, CalculiX gives forces within 3e-4 of these; it turns the stress with the rotation of the whole deformation instead of the Jaumann rate. Not compared with Abaqus.
 
 ### Shells in input files
 
@@ -2238,7 +2241,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4 (T3: 1.8 and 1.5 at least), above 3 for Q8, Q9, T10 and H20 (T6: 3 and 2.5 at least); cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for T6, Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
 | Heat and stiffness over temperature (`tests/thermal_tests.rs`) | uniaxial tension with E(T) and yield stress at six temperatures against the closed form (1e-7); free expansion without stress; K matches finite differences of R; GPU matches CPU including history (2e-4 in f32, 1e-10 in f64); decay of a cosine; radial mode of a cylinder; two blocks, and two rings, that exchange heat through a contact; pressure of a press fit against Lamé (2e-3, axisymmetric contact); friction `μ P` times slip and plastic work turn into heat completely |
 | Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching T3, Q4, T4, modified T6 (1e-9) and T10 (1e-8) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64); a body that touches itself against the theory of beams (1.5 %), with either side as the slave; friction does not depend on a rotation of both bodies in the same increment (1e-5); smooth friction approaches Coulomb's law |
-| User subroutine (`tests/inp_umat_tests.rs`) | order of the components and all arguments; von Mises UMAT equals `*PLASTIC` within 1e-7 for `C3D8` (also `BBAR`, `C3D8R`, `C3D8I`), `CPE4`, `CPE4I`, `CAX4`, with CG and GMRES; `PNEWDT`, initial stress, utility routines, errors of the compiler |
+| User subroutine (`tests/inp_umat_tests.rs`) | order of the components and all arguments; von Mises UMAT equals `*PLASTIC` within 1e-7 for `C3D8` (also `BBAR`, `C3D8R`, `C3D8I`), `CPE4`, `CPE4I`, `CAX4`, with CG and GMRES; neo-Hookean UMAT equals the built-in law in `K` and forces (also `FBAR`); any rotation in one increment exact; simple shear converges to `G sin(gamma)` of the Jaumann rate; bar pulled to 1.5 times its length against the closed form; `PNEWDT`, initial stress, utility routines, errors of the compiler |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -2279,4 +2282,4 @@ Every major container reports its own allocation as a `MemoryReport`, which prin
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * Positions in `K` are `u32`, which allows about 17 M Hex8 elements per assembler. The quadratic hexahedra need much more memory than Hex8: `K` has about 9 KiB per H20 and 19 KiB per H27 in f32. Above the buffer limit of the device it is split.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, [user subroutines](#user-subroutine-umat) (small strain), St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) take these materials, in plane stress, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration, incompatible modes, B-bar and F-bar, and kinematic hardening.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, [user subroutines](#user-subroutine-umat), St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) take these materials, in plane stress, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration, incompatible modes, B-bar and F-bar, and kinematic hardening.

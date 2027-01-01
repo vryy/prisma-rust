@@ -1,4 +1,4 @@
-//! User subroutine UMAT of Abaqus/Standard, in small strain, on the CPU.
+//! User subroutine UMAT of Abaqus/Standard, on the CPU.
 //!
 //! [`UserLibrary::open`] compiles and loads the Fortran file, and [`Umat`] is a constitutive
 //! law that calls it. In the program this is `prisma --i job.inp --umat my_umat.f`.
@@ -8,17 +8,17 @@
 //! | Argument | |
 //! |---|---|
 //! | `STRESS`, `STATEV`, `SSE`, `SPD`, `SCD` | at the start of the increment, to be updated |
-//! | `STRAN`, `DSTRAN` | strain at the start and its increment, shear as engineering strain |
+//! | `STRAN`, `DSTRAN` | strain at the start and its increment, shear as engineering strain; with `NLGEOM` the logarithmic strain, see [below](#finite-strain) |
 //! | `DDSDDE` | zero on entry; the tangent on exit |
 //! | `NDI`, `NSHR`, `NTENS` | 3, 3, 6 in 3-D; 3, 1, 4 in plane strain and for axisymmetric elements |
 //! | `TIME`, `DTIME`, `KINC` | step and total time at the start of the increment; its length and number |
-//! | `JSTEP` | number of the step, which is 2 after one with `*GEOSTATIC`; static procedure; small strain |
+//! | `JSTEP` | number of the step, which is 2 after one with `*GEOSTATIC`; static procedure; 1 with `NLGEOM`, else 0 |
 //! | `CMNAME` | name of the material, upper case, padded with blanks to 80 characters |
 //! | `PROPS`, `NPROPS`, `NSTATV` | from `*USER MATERIAL` and `*DEPVAR` |
-//! | `COORDS`, `CELENT` | position of the point; cube root of the volume or square root of the area of the element, half of it in quadratic elements |
+//! | `COORDS`, `CELENT` | position of the point, with `NLGEOM` at the end of the increment; cube root of the volume or square root of the area of the undeformed element, half of it in quadratic elements |
 //! | `NOEL`, `NPT` | label of the element in the input file; number of the point, which follows the order of this program |
 //! | `PNEWDT` | 1; a smaller value on exit discards the increment, which is then halved |
-//! | `DROT`, `DFGRD0`, `DFGRD1` | the unit matrix, as strains are small |
+//! | `DROT`, `DFGRD0`, `DFGRD1` | with `NLGEOM` the rotation of the increment, and the deformation gradient at its start and end; otherwise the unit matrix |
 //! | `TEMP`, `DTEMP`, `PREDEF`, `DPRED` | zero: there is no temperature and no predefined field |
 //! | `LAYER`, `KSPT` | 1 |
 //!
@@ -27,6 +27,23 @@
 //!
 //! The subroutine must give the same result whenever it is called with the same arguments.
 //! It is called several times for each increment, also once after it has converged.
+//!
+//! # Finite strain
+//!
+//! With `NLGEOM`, [`Umat::finite_strain`], the subroutine works with the Cauchy stress in fixed
+//! axes. The deformation of an increment is split as `F1 F0^-1 = V R`. Before the call, `STRESS`
+//! and `STRAN` are turned by `R`, which is also `DROT`, and `DSTRAN` is `ln V`. State variables
+//! that are tensors have to be turned by the subroutine itself, with `ROTSIG`.
+//!
+//! So `STRAN` is the logarithmic strain if the principal axes stay the same, and any rotation in
+//! a single increment is exact. Abaqus finds `R` by the method of Hughes and Winget, as far as
+//! known; the two agree for small increments.
+//!
+//! `DDSDDE` is that of the Jaumann rate of the Kirchhoff stress, divided by `J`, as in Abaqus:
+//! for a law that gives the stress from `DSTRAN`, the derivative of one by the other. The
+//! geometric terms are added here. The tangent is exact for a law that gives the stress from
+//! `DFGRD1`; for the others the error goes to zero with the increment, and affects only how
+//! fast Newton's method converges.
 //!
 //! # Routines that it can call
 //!
@@ -38,11 +55,13 @@ mod library;
 pub use library::UserLibrary;
 
 use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, MaterialPoint};
-use crate::data::GlobalData;
+use crate::data::{GlobalData, names};
 use crate::elements::Solid;
 use crate::error::Result;
 use crate::field::FieldSpec;
 use crate::kernel::ElementKernel;
+use crate::kinematics::{IDENTITY, StrainMeasure};
+use crate::tensor::{Mat3, cofactor, det, eigen_symmetric, mat3, mul, transpose, voigt_strain};
 use library::Call;
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
@@ -55,6 +74,10 @@ pub const INCREMENT: &str = "umat_increment";
 const ORDER: [usize; 6] = [0, 1, 2, 3, 5, 4];
 /// History in front of `STATEV`: stress, strain and three energies.
 const OWN_STATE: usize = 15;
+/// In finite strain `F - I` comes behind them, row by row.
+const FINITE_STATE: usize = OWN_STATE + 9;
+/// Matrix indices of the components xx, yy, zz, xy, yz, xz.
+const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (0, 2)];
 
 /// A material with a user subroutine: `*USER MATERIAL` and `*DEPVAR`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -73,10 +96,13 @@ struct ElementInfo {
     label: u32,
     length: f64,
     points: Vec<[f64; 3]>,
+    /// Shape functions at the points, the same for all elements of a kind.
+    shape: Arc<Vec<Vec<f64>>>,
 }
 
-/// Constitutive law that calls a UMAT, see the [module docs](self). Small strain, 3-D, plane
-/// strain and axisymmetric, host only.
+/// Constitutive law that calls a UMAT, see the [module docs](self). 3-D, plane strain
+/// and axisymmetric, host only. For small strain, or with [`finite_strain`](Self::finite_strain)
+/// for [`UpdatedLagrangian`](crate::UpdatedLagrangian).
 ///
 /// The state variables appear as element fields `SDV1`, `SDV2`, ..., averaged over the element.
 #[derive(Clone)]
@@ -86,6 +112,7 @@ pub struct Umat {
     library: Arc<UserLibrary>,
     material: UserMaterial,
     outputs: Vec<String>,
+    finite: bool,
     /// By element; shared, because elements are described after they have got their law.
     elements: Arc<RwLock<Vec<ElementInfo>>>,
 }
@@ -106,8 +133,18 @@ impl Umat {
                 .map(|i| format!("SDV{i}"))
                 .collect(),
             material,
+            finite: false,
             elements: Arc::default(),
         }
+    }
+    /// For large strain and rotation, as with `NLGEOM` in Abaqus.
+    pub fn finite_strain(mut self) -> Self {
+        self.finite = true;
+        self
+    }
+    /// Number of history variables in front of `STATEV`.
+    fn own_state(&self) -> usize {
+        if self.finite { FINITE_STATE } else { OWN_STATE }
     }
     /// The same with a number behind the name, if two names differ only in special characters.
     pub(crate) fn with_suffix(mut self, i: usize) -> Self {
@@ -126,6 +163,7 @@ impl Umat {
     ) {
         let shape = element.shape();
         let quadratic = !matches!(shape.num_nodes(), 3 | 4) && shape.name() != "h8";
+        let values = Arc::new(element.shape_values());
         let mut info = self.elements.write().unwrap_or_else(|e| e.into_inner());
         let len = info.len().max(elems.end);
         info.resize(len, ElementInfo::default());
@@ -142,6 +180,7 @@ impl Umat {
                 label: label(e),
                 length: if quadratic { 0.5 * length } else { length },
                 points: element.integration_points(data, e),
+                shape: values.clone(),
             };
         }
     }
@@ -172,6 +211,13 @@ impl ConstitutiveLaw for Umat {
     fn name(&self) -> &str {
         &self.name
     }
+    fn accepts(&self, measure: StrainMeasure) -> bool {
+        measure
+            == match self.finite {
+                true => StrainMeasure::Almansi,
+                false => StrainMeasure::Small,
+            }
+    }
     fn fields(&self) -> Vec<FieldSpec> {
         vec![
             FieldSpec::global("time_increment", 1),
@@ -179,11 +225,13 @@ impl ConstitutiveLaw for Umat {
         ]
     }
     fn num_state(&self) -> usize {
-        OWN_STATE + self.material.num_state
+        self.own_state() + self.material.num_state
     }
     fn averages(&self) -> Vec<(&str, usize)> {
         let names = self.outputs.iter().enumerate();
-        names.map(|(i, n)| (n.as_str(), OWN_STATE + i)).collect()
+        names
+            .map(|(i, n)| (n.as_str(), self.own_state() + i))
+            .collect()
     }
     /// Does not compile; the error names the reason.
     fn wgsl(&self) -> String {
@@ -197,6 +245,78 @@ impl ConstitutiveLaw for Umat {
     }
 }
 
+/// Deformation of an increment, `F1 F0^-1 = V R`.
+struct Increment {
+    start: Mat3,
+    end: Mat3,
+    rotation: Mat3,
+    /// `ln V`, engineering shear.
+    strain: [f64; 6],
+}
+
+impl Increment {
+    /// From the committed `F0 - I`. `None` if the point is inverted.
+    fn new(old: &[f64], end: &Mat3) -> Option<Self> {
+        let start = mat3(|i, j| old[3 * i + j] + IDENTITY[i][j]);
+        let j0 = det(&start);
+        let inverse = transpose(&cofactor(&start)).map(|r| r.map(|v| v / j0));
+        // g = F1 F0^-1 - I, and V^2 - I = g + g^T + g g^T without cancellation
+        let g = mul(&mat3(|i, j| end[i][j] - start[i][j]), &inverse);
+        let ggt = mul(&g, &transpose(&g));
+        let b = mat3(|i, j| g[i][j] + g[j][i] + ggt[i][j]);
+        let valid = j0 > 0.0 && det(end) > 0.0 && b.as_flattened().iter().all(|b| b.is_finite());
+        if !valid {
+            return None;
+        }
+        let (b, axes) = eigen_symmetric(&b);
+        if b.iter().any(|&b| b <= -1.0) {
+            return None;
+        }
+        let tensor = |f: [f64; 3]| mat3(|i, j| (0..3).map(|a| f[a] * axes[a][i] * axes[a][j]).sum());
+        let inverse_stretch = tensor(b.map(|b| (1.0 + b).sqrt().recip()));
+        Some(Self {
+            start,
+            end: *end,
+            rotation: mul(&inverse_stretch, &mat3(|i, j| g[i][j] + IDENTITY[i][j])),
+            strain: voigt_strain(&tensor(b.map(|b| 0.5 * b.ln_1p()))),
+        })
+    }
+    /// `R a R^T`; `shear` is 1 for a stress and 2 for a strain with engineering shear.
+    fn rotate(&self, a: &[f64], shear: f64) -> [f64; 6] {
+        let t = mat3(|i, j| {
+            let c = PAIRS.iter().position(|&p| p == (i.min(j), i.max(j)));
+            let c = c.expect("every pair is listed");
+            a[c] / if c < 3 { 1.0 } else { shear }
+        });
+        let t = mul(&mul(&self.rotation, &t), &transpose(&self.rotation));
+        let mut a = PAIRS.map(|(i, j)| t[i][j]);
+        a[3..].iter_mut().for_each(|a| *a *= shear);
+        a
+    }
+}
+
+/// From the moduli of the Jaumann rate to those of the Truesdell rate, which the element
+/// needs: `c : d = C : d - d s - s d`.
+fn truesdell(tangent: &mut [[f64; 6]; 6], stress: &[f64; 6]) {
+    let s = [
+        [stress[0], stress[3], stress[5]],
+        [stress[3], stress[1], stress[4]],
+        [stress[5], stress[4], stress[2]],
+    ];
+    for (n, &(k, l)) in PAIRS.iter().enumerate() {
+        // unit strain of this component
+        let d = mat3(|i, j| match (i, j) {
+            (i, j) if (i, j) == (k, l) && k == l => 1.0,
+            (i, j) if (i, j) == (k, l) || (j, i) == (k, l) => 0.5,
+            _ => 0.0,
+        });
+        let ds = mul(&d, &s);
+        for (row, &(i, j)) in tangent.iter_mut().zip(&PAIRS) {
+            row[n] -= ds[i][j] + ds[j][i];
+        }
+    }
+}
+
 impl CpuConstitutiveLaw for Umat {
     fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint) {
         let global = |name: &str, c: usize| data.field(name).map_or(0.0, |f| f.get(0, c));
@@ -205,26 +325,51 @@ impl CpuConstitutiveLaw for Umat {
         let to_abaqus = |v: &[f64]| -> [f64; 6] {
             std::array::from_fn(|i| if i < ntens { v[ORDER[i]] } else { 0.0 })
         };
-        let old = mp.state.clone();
-        let (own, _) = old.split_at(OWN_STATE);
-        let (stress, strain) = (&own[..6], &own[6..12]);
-        let dstrain: [f64; 6] = std::array::from_fn(|i| mp.strain[i] - strain[i]);
+        let own_state = self.own_state();
+        let own = mp.state[..own_state].to_vec();
+        let mut stress: [f64; 6] = own[..6].try_into().expect("six components");
+        let mut strain: [f64; 6] = own[6..12].try_into().expect("six components");
+        let mut dstrain: [f64; 6] = std::array::from_fn(|i| mp.strain[i] - strain[i]);
+        let mut deformation = [IDENTITY; 3];
+        if self.finite {
+            let Some(inc) = Increment::new(&own[OWN_STATE..], &mp.def_grad) else {
+                mp.stress = [f64::NEG_INFINITY; 6];
+                return;
+            };
+            stress = inc.rotate(&stress, 1.0);
+            strain = inc.rotate(&strain, 2.0);
+            dstrain = inc.strain;
+            deformation = [inc.rotation, inc.start, inc.end];
+        }
+        let new_strain: [f64; 6] = std::array::from_fn(|i| strain[i] + dstrain[i]);
 
         let elements = self.elements.read().unwrap_or_else(|e| e.into_inner());
         let info = elements.get(mp.elem).filter(|i| !i.points.is_empty());
+        let mut coords = info.map_or([0.0; 3], |i| i.points[mp.qp]);
+        if let (true, Some(info)) = (self.finite, info) {
+            let u = data.field(names::DISPLACEMENT).expect("always there");
+            for (&n, shape) in data.element_nodes(mp.elem).iter().zip(&info.shape[mp.qp]) {
+                for (x, c) in coords.iter_mut().zip(0..data.dim) {
+                    *x += shape * u.get(n as usize, c);
+                }
+            }
+        }
         let mut call = Call {
-            stress: to_abaqus(stress),
-            statev: &mut mp.state[OWN_STATE..],
+            stress: to_abaqus(&stress),
+            statev: &mut mp.state[own_state..],
             ddsdde: [0.0; 36],
             energies: [own[12], own[13], own[14]],
-            strain: to_abaqus(strain),
+            strain: to_abaqus(&strain),
             dstrain: to_abaqus(&dstrain),
             time: [global(INCREMENT, 0), global(INCREMENT, 1)],
             dtime: global("time_increment", 0),
             name: &self.material_name,
             nshr,
             props: &self.material.constants,
-            coords: info.map_or([0.0; 3], |i| i.points[mp.qp]),
+            coords,
+            finite: self.finite,
+            // Fortran stores columns
+            deformation: deformation.map(|f| transpose(&f)),
             length: info.map_or(1.0, |i| i.length),
             element: info.map_or(mp.elem + 1, |i| i.label as usize),
             point: mp.qp + 1,
@@ -245,8 +390,14 @@ impl CpuConstitutiveLaw for Umat {
             }
         }
         mp.state[..6].copy_from_slice(&mp.stress);
-        mp.state[6..12].copy_from_slice(&mp.strain);
+        mp.state[6..12].copy_from_slice(&new_strain);
         mp.state[12..OWN_STATE].copy_from_slice(&energies);
+        if self.finite {
+            truesdell(&mut mp.tangent, &mp.stress);
+            for (i, state) in mp.state[OWN_STATE..FINITE_STATE].iter_mut().enumerate() {
+                *state = mp.def_grad[i / 3][i % 3] - IDENTITY[i / 3][i % 3];
+            }
+        }
         if !accepted {
             mp.stress = [f64::NAN; 6]; // Newton's method fails
         }

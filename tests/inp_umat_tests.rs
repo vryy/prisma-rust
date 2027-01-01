@@ -403,21 +403,24 @@ fn initial_stress() {
          *STEP\n*STATIC\n*END STEP\n";
     let dir = folder("initial_stress");
     let source = file("examples/umat/elastic.f");
-    let o = prisma(&dir, text, &["--umat", source.to_str().unwrap(), "--vtk"]);
-    let out = String::from_utf8_lossy(&o.stdout);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    let u = out.split("max |u_i| = ").nth(1).unwrap();
-    assert!(
-        u.split(',').next().unwrap().parse::<f64>().unwrap() < 1e-15,
-        "{out}"
-    );
-    let vtk = latest_vtk(&dir);
-    let stress = vtk.split("\nstress 6 1 double\n").nth(1).unwrap();
-    let s: Vec<f64> = (stress.split_whitespace().take(3))
-        .map(|v| v.parse().unwrap())
-        .collect();
-    for (s, e) in s.iter().zip([-5.0, -10.0, -5.0]) {
-        assert!((s - e).abs() < 1e-9, "{s} {e}");
+    for step in ["*STEP\n", "*STEP, NLGEOM=YES\n"] {
+        let deck = text.replace("*STEP\n", step);
+        let o = prisma(&dir, &deck, &["--umat", source.to_str().unwrap(), "--vtk"]);
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let u = out.split("max |u_i| = ").nth(1).unwrap();
+        assert!(
+            u.split(',').next().unwrap().parse::<f64>().unwrap() < 1e-15,
+            "{out}"
+        );
+        let vtk = latest_vtk(&dir);
+        let stress = vtk.split("\nstress 6 1 double\n").nth(1).unwrap();
+        let s: Vec<f64> = (stress.split_whitespace().take(3))
+            .map(|v| v.parse().unwrap())
+            .collect();
+        for (s, e) in s.iter().zip([-5.0, -10.0, -5.0]) {
+            assert!((s - e).abs() < 1e-9, "{s} {e}");
+        }
     }
 }
 
@@ -501,8 +504,6 @@ fn errors() {
     }
     let source = file("examples/umat/mises.f");
     let args = ["--umat", source.to_str().unwrap()];
-    let nlgeom = deck.replace("*STEP\n", "*STEP, NLGEOM=YES\n");
-    fails(&dir, &nlgeom, &args, "small strain");
     fails(&dir, &plane_deck("CPS4", USER), &args, "plane stress");
     let both = plane_deck("CPE4", &format!("*ELASTIC\n1., 0.\n{USER}"));
     fails(&dir, &both, &args, "cannot be combined");
@@ -552,4 +553,301 @@ fn compiled_library_and_threads() {
         let d: Vec<f64> = a.iter().zip(&b).map(|(a, b)| a - b).collect();
         assert!(size(&d) < 1e-12 * size(&b));
     }
+}
+
+// ------------------------------------------------------------ finite strain ---
+
+type Mat = [[f64; 3]; 3];
+
+fn mul(a: &Mat, b: &Mat) -> Mat {
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
+}
+fn transpose(a: &Mat) -> Mat {
+    std::array::from_fn(|i| std::array::from_fn(|j| a[j][i]))
+}
+/// Rotation by `w` about its axis, as a product of turns about z, x and y.
+fn turn(w: [f64; 3]) -> Mat {
+    let about = |axis: usize, w: f64| -> Mat {
+        let (s, c) = w.sin_cos();
+        let (i, j) = ((axis + 1) % 3, (axis + 2) % 3);
+        let mut r = [[0.0; 3]; 3];
+        r[axis][axis] = 1.0;
+        (r[i][i], r[j][j], r[i][j], r[j][i]) = (c, c, -s, s);
+        r
+    };
+    mul(&about(1, w[1]), &mul(&about(0, w[0]), &about(2, w[2])))
+}
+fn tensor(s: &[f64]) -> Mat {
+    [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]]
+}
+
+/// One point of a law in finite strain, whose increments are given by the deformation gradient.
+struct History {
+    data: GlobalData,
+    law: Umat,
+    mp: MaterialPoint,
+}
+impl History {
+    fn new(file: &str, constants: &[f64], num_state: usize) -> Self {
+        let (data, mut mp, _) = point(3, false);
+        let material = UserMaterial {
+            constants: constants.to_vec(),
+            num_state,
+            unsymmetric: false,
+        };
+        let law = Umat::new(library(file), "A", material).finite_strain();
+        mp.state = vec![0.0; law.num_state()];
+        mp.strain = [f64::NAN; 6]; // the law must not use the total Almansi strain
+        Self { data, law, mp }
+    }
+    /// Stress after a further increment to `f`.
+    fn to(&mut self, f: Mat) -> Mat {
+        self.mp.def_grad = f;
+        self.law.cpu().unwrap().evaluate(&self.data, &mut self.mp);
+        tensor(&self.mp.stress)
+    }
+}
+#[track_caller]
+fn same(a: &Mat, b: &Mat, tol: f64) {
+    for (a, b) in a.as_flattened().iter().zip(b.as_flattened()) {
+        assert!((a - b).abs() <= tol, "{a:?} {b:?}");
+    }
+}
+
+#[test]
+fn rotation_turns_the_stress() {
+    if !fortran() {
+        return;
+    }
+    let mut p = History::new("examples/umat/elastic.f", &[1000.0, 0.3], 0);
+    let f = [[1.3, 0.2, 0.0], [0.0, 0.9, 0.1], [-0.1, 0.0, 1.1]];
+    let s = p.to(f);
+    // 90 degrees and more at once
+    for w in [[0.0, 0.0, std::f64::consts::FRAC_PI_2], [0.4, -0.7, 2.0]] {
+        let q = turn(w);
+        let turned = p.to(mul(&q, &f));
+        let expected = mul(&mul(&q, &s), &transpose(&q));
+        same(&turned, &expected, 1e-10);
+        // and back
+        same(&p.to(f), &s, 1e-10);
+    }
+    // stretch and rotation in the same increment: that of the stretch, turned
+    let q = turn([0.3, 1.0, -0.5]);
+    let mut both = History::new("examples/umat/elastic.f", &[1000.0, 0.3], 0);
+    let expected = mul(&mul(&q, &s), &transpose(&q));
+    same(&both.to(mul(&q, &f)), &expected, 1e-10);
+}
+
+/// An elastic law in rate form gives `G sin(gamma)` in simple shear with the Jaumann rate.
+#[test]
+fn jaumann_rate_in_simple_shear() {
+    if !fortran() {
+        return;
+    }
+    let (e, nu, gamma) = (1000.0, 0.25, 2.0f64);
+    let g = e / (2.0 * (1.0 + nu));
+    let error = |n: usize| {
+        let mut p = History::new("examples/umat/elastic.f", &[e, nu], 0);
+        let mut s = [[0.0; 3]; 3];
+        for i in 1..=n {
+            let c = gamma * i as f64 / n as f64;
+            s = p.to([[1.0, c, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        }
+        let normal = g * (1.0 - gamma.cos());
+        let exact = [
+            (s[0][1], g * gamma.sin()),
+            (s[0][0], normal),
+            (s[1][1], -normal),
+        ];
+        exact
+            .iter()
+            .fold(0.0, |m: f64, (a, b)| m.max((a - b).abs() / g))
+    };
+    let (coarse, fine) = (error(50), error(100));
+    assert!(fine < 1e-3 && coarse / fine > 3.5, "{coarse:e} {fine:e}");
+}
+
+#[test]
+fn motion_in_the_arguments() {
+    if !fortran() {
+        return;
+    }
+    let mut p = History::new("tests/umat/kinematics.f", &[], 43);
+    let stretch: [f64; 3] = [1.2, 0.9, 1.05];
+    let u: Mat =
+        std::array::from_fn(|i| std::array::from_fn(|j| if i == j { stretch[i] } else { 0.0 }));
+    p.to(u);
+    let q = turn([0.2, 0.5, -0.9]);
+    let f = mul(&q, &u);
+    p.to(f);
+    let v = &p.mp.state[24..];
+    let column =
+        |v: &[f64]| -> Mat { std::array::from_fn(|i| std::array::from_fn(|j| v[i + 3 * j])) };
+    same(&column(&v[..9]), &q, 1e-14);
+    same(&column(&v[9..18]), &u, 1e-14);
+    same(&column(&v[18..27]), &f, 1e-14);
+    assert_eq!(v[30], 1.0);
+    // STRAN: logarithmic strain, turned. Order 11, 22, 33, 12, 13, 23, engineering shear
+    let log: Mat = std::array::from_fn(|i| {
+        std::array::from_fn(|j| if i == j { stretch[i].ln() } else { 0.0 })
+    });
+    let e = mul(&mul(&q, &log), &transpose(&q));
+    let expected = [
+        e[0][0],
+        e[1][1],
+        e[2][2],
+        2.0 * e[0][1],
+        2.0 * e[0][2],
+        2.0 * e[1][2],
+    ];
+    for i in 0..6 {
+        assert!((v[31 + i] - expected[i]).abs() < 1e-14, "{i}");
+        assert!(v[37 + i].abs() < 1e-14, "{i}");
+    }
+    // an inverted point is not passed on
+    let s = p.to([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    assert!(!s[0][0].is_finite());
+}
+
+/// Bar pulled to 1.5 times its length: closed form for the Cauchy stress.
+#[test]
+fn large_tension() {
+    if !fortran() {
+        return;
+    }
+    let dir = folder("tension");
+    let text = "*NODE, NSET=ALL\n1, 0., 0., 0.\n2, 1., 0., 0.\n3, 1., 1., 0.\n4, 0., 1., 0.\n\
+         5, 0., 0., 1.\n6, 1., 0., 1.\n7, 1., 1., 1.\n8, 0., 1., 1.\n\
+         *ELEMENT, TYPE=C3D8, ELSET=E\n1, 1, 2, 3, 4, 5, 6, 7, 8\n*NSET, NSET=END\n2, 3, 6, 7\n\
+         *SOLID SECTION, ELSET=E, MATERIAL=STEEL\n*MATERIAL, NAME=STEEL\n\
+         *USER MATERIAL, CONSTANTS=4\n210000., 0.3, 250., 2000.\n*DEPVAR\n1\n\
+         *BOUNDARY\n1, 1, 3\n4, 1\n4, 3\n5, 1, 2\n8, 1\n2, 2, 3\n\
+         *STEP, NLGEOM=YES, INC=100\n*STATIC\n0.05, 1.\n*BOUNDARY\nEND, 1, 1, 0.5\n\
+         *NODE PRINT, NSET=END, TOTALS=YES\nRF\n*END STEP\n";
+    let source = file("examples/umat/mises.f");
+    let (_, rows) = reactions(&dir, text, &["--umat", source.to_str().unwrap()]);
+    let (e, nu, y, h) = (210000.0, 0.3, 250.0, 2000.0);
+    for row in rows {
+        let stretch: f64 = 1.0 + 0.5 * row[0];
+        // sigma = y + h (ln(stretch) - sigma / e), area = volume / length
+        let sigma = (y + h * stretch.ln()) / (1.0 + h / e);
+        let force = sigma * ((1.0 - 2.0 * nu) * sigma / e).exp() / stretch;
+        assert!((row[1] / force - 1.0).abs() < 1e-7, "{row:?} {force}");
+    }
+}
+
+/// A hyperelastic UMAT gives the forces and the stiffness of the same law of this crate.
+#[test]
+fn neo_hooke_as_built_in() {
+    if !fortran() {
+        return;
+    }
+    let dir = folder("neo_hooke");
+    let source = file("examples/umat/neo_hooke.f");
+    let args = ["--umat", source.to_str().unwrap()];
+    let (e, nu) = (1000.0, 0.3);
+    let (c10, d1) = (e / (4.0 * (1.0 + nu)), 6.0 * (1.0 - 2.0 * nu) / e);
+    let user = format!("*USER MATERIAL, CONSTANTS=2\n{e:?}, {nu:?}\n");
+    let built_in = format!("*HYPERELASTIC, NEO HOOKE\n{c10:?}, {d1:?}\n");
+
+    let steel = std::fs::read_to_string(file("examples/decks/umat_mises.inp")).unwrap();
+    let (head, tail) = steel.split_once("** E, nu").unwrap();
+    let tail = tail.split_once("*DEPVAR\n1\n").unwrap().1;
+    let block = |ty: &str, material: &str| {
+        let d = format!("{head}{material}{tail}").replace("TYPE=C3D8", &format!("TYPE={ty}"));
+        // the end goes down by half the length
+        (d.replace("2, 2, 0.3", "2, 2, 10.")
+            .replace("3, 3, -0.2", "3, 3, -4."))
+        .replace("*STEP, INC=100", "*STEP, INC=100, NLGEOM=YES")
+    };
+    let plane = |ty: &str, material: &str| {
+        (plane_deck(ty, material).replace("*STEP\n", "*STEP, NLGEOM=YES\n"))
+            .replace("1, 1, 0.01", "1, 1, 0.8")
+            .replace("2, 2, 0.02", "2, 2, 0.5")
+    };
+    let mut decks = Vec::new();
+    for ty in ["C3D8", "C3D8, FBAR", "C3D8R", "C3D8I"] {
+        decks.push((block(ty, &user), block(ty, &built_in)));
+    }
+    for ty in ["CPE4", "CPE4, FBAR", "CAX4"] {
+        decks.push((plane(ty, &user), plane(ty, &built_in)));
+    }
+    // the example up to 1.2 of its six turns
+    let example = std::fs::read_to_string(file("examples/decks/umat_neo_hooke.inp")).unwrap();
+    let (own, time) = ("*USER MATERIAL, CONSTANTS=2\n1000., 0.3\n", "556, 1., 1e-5");
+    assert!(example.contains(own) && example.contains(time));
+    let example = example.replace(time, "556, 0.2, 1e-5");
+    decks.push((example.clone(), example.replace(own, &built_in)));
+    for (user, built_in) in &decks {
+        let (_, a) = reactions(&dir, user, &args);
+        let (_, b) = reactions(&dir, built_in, &["--cpu"]);
+        close(&a, &b, 1e-7);
+    }
+
+    // K and R of any deformation
+    let assemble = |deck: &str, library: Option<Arc<UserLibrary>>| {
+        let mut model = abaqus::parse(deck).unwrap();
+        model.user_library = library;
+        let mut a = model.build().unwrap();
+        for (i, u) in (a.data.field_mut("displacement").unwrap().data.iter_mut()).enumerate() {
+            *u = 0.3 * (i as f64).sin();
+        }
+        let (k, r) = cpu::assemble(&mut a.data, &a.plugins).unwrap();
+        [k.values, r]
+    };
+    let a = assemble(&decks[0].0, Some(library("examples/umat/neo_hooke.f")));
+    let b = assemble(&decks[0].1, None);
+    for (a, b) in a.iter().zip(&b) {
+        let size = b.iter().fold(0.0, |m: f64, v| m.max(v.abs()));
+        assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-11 * size));
+    }
+}
+
+/// `COORDS` is the deformed position.
+#[test]
+fn deformed_coordinates() {
+    if !fortran() {
+        return;
+    }
+    let material = "*USER MATERIAL, CONSTANTS=2\n500., 7.\n*DEPVAR\n21\n";
+    let coords = |nlgeom: &str| {
+        let deck = plane_deck("CPE4", material).replace("*STEP\n", &format!("*STEP{nlgeom}\n"));
+        let mut model = abaqus::parse(&deck).unwrap();
+        model.user_library = Some(library("tests/umat/arguments.f"));
+        let mut a = model.build().unwrap();
+        let x = a.data.coords().data.clone();
+        for (u, x) in (a.data.field_mut("displacement").unwrap().data.iter_mut()).zip(&x) {
+            *u = 0.5 * x;
+        }
+        cpu::assemble(&mut a.data, &a.plugins).unwrap();
+        [10, 11].map(|i| a.data.field(&format!("SDV{i}")).unwrap().data.clone())
+    };
+    let (start, now) = (coords(""), coords(", NLGEOM=YES"));
+    for (now, start) in now.iter().flatten().zip(start.iter().flatten()) {
+        assert!((now - 1.5 * start).abs() < 1e-12 && *now != 0.0);
+    }
+}
+
+/// The ends of the example follow circles: the twist is the prescribed one at every increment.
+#[test]
+fn twisted_beam() {
+    let model = abaqus::read(file("examples/decks/umat_neo_hooke.inp")).unwrap();
+    let end = &model.node_sets["END"];
+    for t in [0.0, 0.1, 0.37, 1.0] {
+        let (sin, cos) = (12.0 * std::f64::consts::PI * t).sin_cos();
+        for &n in end {
+            let [_, y, z] = model.coords[n as usize];
+            let moved = |c: usize| match model.constraint_amplitudes.get(&(n, c)) {
+                Some(a) => model.amplitudes[a].at(t),
+                None => 0.0, // on the axis
+            };
+            assert!((moved(1) - (y * cos - z * sin - y)).abs() < 1e-10);
+            assert!((moved(2) - (z * cos + y * sin - z)).abs() < 1e-10);
+        }
+    }
+    // AMPLITUDE needs a static step, and no *EQUATION
+    let mut dynamic = model.clone();
+    dynamic.step.as_mut().unwrap().procedure = model::StepProcedure::DynamicImplicit;
+    let e = dynamic.build().err().unwrap().to_string();
+    assert!(e.contains("*STATIC"), "{e}");
 }

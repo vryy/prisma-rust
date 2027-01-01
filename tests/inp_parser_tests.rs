@@ -1136,3 +1136,73 @@ fn geostatic_step() {
     let m = parse(&format!("*STEP, NLGEOM\n*GEOSTATIC\n*END STEP\n{STATIC}")).unwrap();
     assert!(m.step.unwrap().nlgeom);
 }
+
+const AMPLITUDES: &str = "*AMPLITUDE, NAME=UP\n0., 0., 0.25, 1., 0.5, 0., 1., -1.\n2., 3.\n\
+     *AMPLITUDE, NAME=TURN, DEFINITION=PERIODIC, TIME=STEP TIME\n2, 3., 0.1, 0.5\n1., 2., -3., 4.\n";
+
+#[test]
+fn amplitudes() {
+    let deck = format!(
+        "*NODE\n1, 0., 0., 0.\n2, 1., 0., 0.\n{AMPLITUDES}*BOUNDARY\n1, 1, 3\n*STEP\n*STATIC\n0.1, 1.\n\
+         *BOUNDARY, AMPLITUDE=UP\n2, 1, 1, 0.5\n2, 2, 2, 0.\n*BOUNDARY\n2, 3, 3, 2.\n\
+         *BOUNDARY, AMPLITUDE=TURN\n1, 2, 2, 4.\n*END STEP\n"
+    );
+    let m = parse(&deck).unwrap();
+    let up = &m.amplitudes["UP"];
+    for (t, a) in [
+        (-1.0, 0.0),
+        (0.0, 0.0),
+        (0.125, 0.5),
+        (0.25, 1.0),
+        (0.75, -0.5),
+        (1.5, 1.0),
+        (9.0, 3.0),
+    ] {
+        assert!((up.at(t) - a).abs() < 1e-15, "{t}");
+    }
+    let turn = &m.amplitudes["TURN"];
+    assert_eq!(turn.at(0.0), 0.5); // before its start
+    let w = 3.0 * (0.7 - 0.1f64);
+    let a = 0.5 + w.cos() + 2.0 * w.sin() - 3.0 * (2.0 * w).cos() + 4.0 * (2.0 * w).sin();
+    assert!((turn.at(0.7) - a).abs() < 1e-14);
+    // zero stays zero, so it needs no amplitude
+    let of: Vec<_> = m
+        .constraint_amplitudes
+        .iter()
+        .map(|(k, a)| (*k, a.as_str()))
+        .collect();
+    assert_eq!(of, [((0, 1), "TURN"), ((1, 0), "UP")]);
+    // the writer gives the same back
+    let again = parse(&prisma::io::abaqus::to_text(&m).unwrap()).unwrap();
+    assert_eq!(again.amplitudes, m.amplitudes);
+    assert_eq!(again.constraint_amplitudes, m.constraint_amplitudes);
+    assert_eq!(again.constraints, m.constraints);
+
+    for (from, to, part) in [
+        ("0.25, 1., 0.5", "0.25, 1., 0.25", "increasing times"),
+        ("2., 3.\n*AMP", "2.\n*AMP", "pairs of numbers"),
+        ("2, 3., 0.1", "3, 3., 0.1", "3 terms are announced"),
+        ("=PERIODIC", "=MODULATED", "DEFINITION=MODULATED"),
+        ("=STEP TIME", "=TOTAL TIME", "TIME=TOTAL TIME"),
+        ("NAME=TURN", "NAME=UP", "defined twice"),
+        (
+            "2, 1, 1, 0.5\n",
+            "2, 1, 1, 0.5\n2, 1, 1, 0.6\n",
+            "prescribed twice",
+        ),
+        (
+            "*BOUNDARY\n2, 3",
+            "*BOUNDARY\n2, 1, 1, 0.5\n2, 3",
+            "prescribed twice",
+        ),
+        (
+            "*BOUNDARY, AMPLITUDE=UP",
+            "*BOUNDARY, AMPLITUDE=X",
+            "AMPLITUDE=X is not defined",
+        ),
+    ] {
+        assert!(deck.contains(from), "{from}");
+        let e = parse(&deck.replacen(from, to, 1)).unwrap_err().to_string();
+        assert!(e.contains(part), "{part}: {e}");
+    }
+}

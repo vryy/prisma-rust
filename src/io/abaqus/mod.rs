@@ -36,10 +36,11 @@
 //! | `*VOID NUCLEATION` | mean strain, standard deviation and volume fraction, after `*POROUS METAL PLASTICITY` |
 //! | `*POROUS FAILURE CRITERIA` | porosity at failure, critical porosity, after `*POROUS METAL PLASTICITY` |
 //! | `*HARDENING SOIL` | an extension, see [below](#hardening-soil) |
-//! | `*USER MATERIAL` | `CONSTANTS`, `UNSYMM`, `TYPE=MECHANICAL`; a UMAT in small strain, see [below](#user-material) |
+//! | `*USER MATERIAL` | `CONSTANTS`, `UNSYMM`, `TYPE=MECHANICAL`; a UMAT, see [below](#user-material) |
 //! | `*DEPVAR` | number of state variables; further lines, with names, are ignored |
 //! | `*DENSITY` | one temperature |
-//! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
+//! | `*AMPLITUDE` | `NAME`, `DEFINITION=TABULAR` (default) or `PERIODIC`, `TIME=STEP TIME`, `VALUE=RELATIVE`; for `*BOUNDARY` in a static step |
+//! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP`, `AMPLITUDE` |
 //! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil and user materials |
 //! | `*GEOSTATIC` | the procedure of a first step, before that with `*STATIC`: its loads act in full from the start and hold the initial stress |
 //! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*STATIC, DIRECT` keeps the increment size fixed; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts `, period, , max increment` |
@@ -197,8 +198,8 @@ use crate::materials::{
     UserMaterial,
 };
 use crate::model::{
-    ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Material, Model, Plasticity,
-    Section, Step, StepProcedure, StressField,
+    Amplitude, ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Material, Model,
+    Plasticity, Section, Step, StepProcedure, StressField,
 };
 use reader::{Block, Line, Loc, Reader, name};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -329,6 +330,7 @@ struct Constraint {
     /// Name of a type such as `XSYMM`.
     named: Option<String>,
     value: f64,
+    amplitude: Option<String>,
     /// 0 for the initial conditions, then the number of the step.
     step: usize,
     loc: Loc,
@@ -468,6 +470,7 @@ impl Parser {
             | "NURBS SURFACE"
             | "NURBS WEIGHT"
             | "EQUATION"
+            | "AMPLITUDE"
             | "MATERIAL"
             | "ELASTIC"
             | "HYPERELASTIC"
@@ -516,6 +519,7 @@ impl Parser {
             "NURBS SURFACE" => self.nurbs_surface(b),
             "NURBS WEIGHT" => self.nurbs_weight(b),
             "EQUATION" => self.equation(b),
+            "AMPLITUDE" => self.amplitude(b),
             "MATERIAL" => self.new_material(b),
             "ELASTIC" => self.elastic(b),
             "HYPERELASTIC" => self.hyperelastic(b),
@@ -1216,8 +1220,68 @@ impl Parser {
 
     // ------------------------------------------- constraints, step, loads ---
 
+    fn amplitude(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NAME", "DEFINITION", "TIME", "VALUE"])?;
+        for (key, only) in [("TIME", "STEP TIME"), ("VALUE", "RELATIVE")] {
+            if let Some(v) = b.get(key)?
+                && v != only
+            {
+                return b.err(format!("{key}={v} is not supported, only {only}"));
+            }
+        }
+        // pairs of numbers, up to four on each line
+        let pairs = |lines: &[Line]| -> Result<Vec<(f64, f64)>> {
+            let mut pairs = Vec::new();
+            for l in lines {
+                let f = l.fields(8)?;
+                if f.len() % 2 == 1 {
+                    return l.loc.err("expected pairs of numbers");
+                }
+                for i in (0..f.len()).step_by(2) {
+                    pairs.push((l.real(&f, i, 0.0)?, l.real(&f, i + 1, 0.0)?));
+                }
+            }
+            Ok(pairs)
+        };
+        let amplitude = match b.get("DEFINITION")?.as_deref() {
+            None | Some("TABULAR") => {
+                let points = pairs(&b.data)?;
+                if points.is_empty() || points.windows(2).any(|p| p[1].0 <= p[0].0) {
+                    return b.err("needs pairs of time and factor with increasing times");
+                }
+                Amplitude::Tabular(points)
+            }
+            Some("PERIODIC") => {
+                let Some((l, terms)) = b.data.split_first() else {
+                    return b.err("data line is missing");
+                };
+                let f = l.fields(4)?;
+                let terms = pairs(terms)?;
+                let n = l.real(&f, 0, 0.0)?;
+                if terms.is_empty() || n != terms.len() as f64 {
+                    return l.loc.err(format!(
+                        "{n} terms are announced, but {} pairs of coefficients follow",
+                        terms.len()
+                    ));
+                }
+                Amplitude::Periodic {
+                    frequency: l.real(&f, 1, 0.0)?,
+                    start: l.real(&f, 2, 0.0)?,
+                    constant: l.real(&f, 3, 0.0)?,
+                    terms,
+                }
+            }
+            Some(v) => return b.err(format!("DEFINITION={v} is not supported")),
+        };
+        let name = b.require("NAME")?;
+        if (self.model.amplitudes.insert(name.clone(), amplitude)).is_some() {
+            return b.err(format!("'{name}' is defined twice"));
+        }
+        Ok(())
+    }
+
     fn boundary(&mut self, b: &Block) -> Result<()> {
-        b.allow(&["OP", "TYPE"])?;
+        b.allow(&["OP", "TYPE", "AMPLITUDE"])?;
         if let Some(t) = b.get("TYPE")?
             && t != "DISPLACEMENT"
         {
@@ -1225,6 +1289,14 @@ impl Parser {
         }
         let in_step = self.open_step.is_some();
         let step = if in_step { 1 + self.step_index() } else { 0 };
+        let amplitude = b.get("AMPLITUDE")?;
+        match &amplitude {
+            Some(_) if !in_step => return b.err("AMPLITUDE is only allowed inside a *STEP"),
+            Some(a) if !self.model.amplitudes.contains_key(a) => {
+                return b.err(format!("AMPLITUDE={a} is not defined"));
+            }
+            _ => {}
+        }
         if op_is_new(b)? {
             if step == 2 {
                 return b.err("OP=NEW is not supported after a step with *GEOSTATIC");
@@ -1281,6 +1353,8 @@ impl Parser {
                 comps,
                 named: named.map(|_| name(kind)),
                 value,
+                // zero stays zero
+                amplitude: amplitude.clone().filter(|_| value != 0.0),
                 step,
                 loc: l.loc.clone(),
             });
@@ -1725,6 +1799,7 @@ impl Parser {
         // a step overrides the initial conditions; otherwise values must agree
         let mut fixed: BTreeMap<(u32, usize), (f64, usize)> = BTreeMap::new();
         self.constraints.sort_by_key(|c| c.step);
+        let mut amplitudes = BTreeMap::new();
         let mut held = Vec::new(); // while the initial stress acts alone
         for c in &self.constraints {
             if self.geostatic.is_some() && c.step == 1 && c.value != 0.0 {
@@ -1734,10 +1809,15 @@ impl Parser {
             for n in nodes(&c.target, &c.loc)? {
                 for &comp in &c.comps {
                     let old = fixed.insert((n, comp), (c.value, c.step));
+                    let old_amplitude = match &c.amplitude {
+                        Some(a) => amplitudes.insert((n, comp), a.clone()),
+                        None => amplitudes.remove(&(n, comp)),
+                    };
+                    let same = |v| v == c.value && old_amplitude == c.amplitude;
                     if c.step < 2 {
                         held.push((n, comp));
                     }
-                    if old.is_some_and(|(v, s)| s == c.step && v != c.value) {
+                    if old.is_some_and(|(v, s)| s == c.step && !same(v)) {
                         return c.loc.err(format!(
                             "node {}, degree of freedom {} is prescribed twice with different values",
                             self.model.node_labels[n as usize],
@@ -1747,6 +1827,7 @@ impl Parser {
                 }
             }
         }
+        self.model.constraint_amplitudes = amplitudes;
         self.model.constraints = fixed.iter().map(|(&(n, c), &(v, _))| (n, c, v)).collect();
 
         // The loads of an earlier step stay, unless they are replaced
