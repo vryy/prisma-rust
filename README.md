@@ -1655,6 +1655,7 @@ cargo run --release -- --i examples/decks/strip_footing.inp --o strip_footing --
 cargo run --release -- --i examples/decks/necking_gtn.inp --o necking_gtn --vtk      # also necking.inp, necking_johnson_cook.inp
 cargo run --release -- --i examples/decks/strip_footing_hardening_soil.inp --o hardening_soil --vtk
 cargo run --release -- --i examples/decks/umat_mises.inp --umat examples/umat/mises.f --o umat --vtk   # user subroutine
+cargo run --release -- --i examples/decks/umat_neo_hooke.inp --umat examples/umat/neo_hooke.f --o umat --vtk   # the same with NLGEOM
 cargo run --release -- --i examples/decks/scordelis_lo_roof.inp --o roof --vtk       # shell, S4; also hemisphere_kirchhoff_love.inp
 ```
 
@@ -1767,7 +1768,7 @@ prisma --i job.inp --umat my_umat.f --o result
 * **Utility routines:** `SINV`, `SPRINC`, `SPRIND`, `ROTSIG`, `XIT`, `STDB_ABQERR`, `GETJOBNAME`, `GETOUTDIR` and `ABA_PARAM.INC`. Others, such as `GETVRM`, and other user subroutines, such as `SDVINI`, are missing; state variables start at zero.
 * **Arguments:** see the docs of `materials::umat`. In Rust, set `Model::user_library` to a `UserLibrary` before `Model::build`.
 
-`examples/umat` has `elastic.f`, `mises.f` and, for `NLGEOM` only, `neo_hooke.f`. In small strain `mises.f` gives the forces of `*PLASTIC` to round-off, and CalculiX 2.21 with the same file compiled in gives them within 3e-6. With `NLGEOM`, in large bending with plastic flow, CalculiX gives forces within 3e-4 of these; it turns the stress with the rotation of the whole deformation instead of the Jaumann rate. Not compared with Abaqus.
+`examples/umat` has `elastic.f`, `mises.f` and, for `NLGEOM` only, `neo_hooke.f`. The decks for the last two are `umat_mises.inp` and `umat_neo_hooke.inp` in `examples/decks`; the second bends a beam by half its length. In small strain `mises.f` gives the forces of `*PLASTIC` to round-off, and CalculiX 2.21 with the same file compiled in gives them within 3e-6. With `NLGEOM`, in large bending with plastic flow, CalculiX gives forces within 3e-4 of these; it turns the stress with the rotation of the whole deformation instead of the Jaumann rate. Not compared with Abaqus.
 
 ### Shells in input files
 

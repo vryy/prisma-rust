@@ -772,6 +772,10 @@ fn neo_hooke_as_built_in() {
     for ty in ["CPE4", "CPE4, FBAR", "CAX4"] {
         decks.push((plane(ty, &user), plane(ty, &built_in)));
     }
+    let example = std::fs::read_to_string(file("examples/decks/umat_neo_hooke.inp")).unwrap();
+    let own = "*USER MATERIAL, CONSTANTS=2\n1000., 0.3\n";
+    assert!(example.contains(own));
+    decks.push((example.clone(), example.replace(own, &built_in)));
     for (user, built_in) in &decks {
         let (_, a) = reactions(&dir, user, &args);
         let (_, b) = reactions(&dir, built_in, &["--cpu"]);
