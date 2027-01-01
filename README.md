@@ -52,6 +52,7 @@ src/
                   modified_cam_clay  (soils: Modified Cam Clay, critical state; small strain)
                   casm          (clay and sand: CASM, critical state with a yield surface of any shape; small strain)
                   hardening_soil  (soils: stress-dependent stiffness, shear and compression hardening; small and finite strain)
+                  umat          (user subroutine UMAT of Abaqus in Fortran; small strain, CPU)
                   viscosity     (Newtonian, Sutherland, Carreau-Yasuda, Herschel-Bulkley)
   plugins/        von_mises     (post-processing kernel)
   model.rs        Model, Analysis                    – format-neutral model → global data, plugins, constraints
@@ -1653,6 +1654,7 @@ cargo run --release -- --i examples/decks/cantilever.inp --o cantilever --vtk
 cargo run --release -- --i examples/decks/strip_footing.inp --o strip_footing --vtk
 cargo run --release -- --i examples/decks/necking_gtn.inp --o necking_gtn --vtk      # also necking.inp, necking_johnson_cook.inp
 cargo run --release -- --i examples/decks/strip_footing_hardening_soil.inp --o hardening_soil --vtk
+cargo run --release -- --i examples/decks/umat_mises.inp --umat examples/umat/mises.f --o umat --vtk   # user subroutine
 cargo run --release -- --i examples/decks/scordelis_lo_roof.inp --o roof --vtk       # shell, S4; also hemisphere_kirchhoff_love.inp
 ```
 
@@ -1670,7 +1672,7 @@ cargo run --release -- --i necking.inp --o necking --vtk
 * **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --e`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
 * **Increments** have the initial size given on `*STATIC`. Without `DIRECT`, one that does not converge is halved, up to eight times in a row and down to the minimum size given there. With `DIRECT`, the increment size remains fixed and a failed increment is an error.
 * **Forces.** With prescribed displacements other than zero, every increment prints the sum of the reaction forces there. The result has them as the field `reaction_force`. `*NODE PRINT, NSET=SUPPORT, TOTALS=YES` followed by `RF` writes the summed reaction components at every static increment to a sibling `.csv` file, using the `--o` output name.
-* **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB`, `*HARDENING SOIL` and `*POROUS METAL PLASTICITY`, whose stiffness is unsymmetric. Its summary and the memory footprint are printed at the end.
+* **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB`, `*HARDENING SOIL` and `*POROUS METAL PLASTICITY`, whose stiffness is unsymmetric, and for `*USER MATERIAL` with `UNSYMM`. Its summary and the memory footprint are printed at the end.
 
 A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comments, continuation lines and defaults. Anything else that could change the solution is an error naming the file and line; other output requests are ignored.
 
@@ -1693,8 +1695,10 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*MOHR COULOMB` | friction and dilation angle | [`MohrCoulomb`](#soils-mohrcoulomb) on top of `*ELASTIC`, or [`FiniteMohrCoulomb`](#mohrcoulomb-in-finite-strain) with `NLGEOM` |
 | `*MOHR COULOMB HARDENING` | one line: the cohesion | |
 | `*HARDENING SOIL` | an extension, see [below](#hardening-soil-in-input-files) | [`HardeningSoil`](#soils-hardening-soil), in place of `*ELASTIC`, or [`FiniteHardeningSoil`](#hardening-soil-in-finite-strain) with `NLGEOM` |
+| `*USER MATERIAL` | `CONSTANTS`, `UNSYMM`, `TYPE=MECHANICAL`; small strain, static | [`Umat`](#user-subroutine-umat), the subroutine given with `--umat` |
+| `*DEPVAR` | number of state variables | fields `SDV1`, `SDV2`, ..., written with `--vtk` |
 | `*DENSITY` | | field `density` |
-| `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; hardening soil only | history of the elements |
+| `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; hardening soil and user materials only | history of the elements |
 | `*GEOSTATIC` | the procedure of a first step before that with `*STATIC` | `Analysis::geostatic`: loads and constraints that act in full from the start |
 | `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP` | `Analysis::prescribed` |
 | `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides; `DIRECT` keeps the increment size fixed | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
@@ -1737,6 +1741,32 @@ python3 scripts/plot/cantilever.py --no-run      # plot the last run again
 * **`CPE9`, `CPS9`, `CAX9`** and their `R` versions are an extension, as Abaqus has no 2-D solid elements with 9 nodes: the nodes of `CPE8`, then the centre. With `R` they have 2×2 points and [hourglass control](#quadratic-elements).
 * **Axisymmetric decks:** `*CLOAD` is the total force on the ring. `GRAV` must act along the axis. A node on the axis that is free to move radially gives a warning.
 * **Not covered:** other elements (among them wedges), pressure, amplitudes, several steps, constraints such as `*TIE`, contact, and in dynamics shells, damping and mass scaling.
+
+### User subroutine UMAT
+
+`--umat` takes a material written as a UMAT for Abaqus/Standard, like `user=` of Abaqus:
+
+```
+prisma --i job.inp --umat my_umat.f --o result
+```
+
+```
+*MATERIAL, NAME=STEEL
+*USER MATERIAL, CONSTANTS=4
+210000., 0.3, 250., 2000.
+*DEPVAR
+1
+```
+
+* **Compiler.** A Fortran file is compiled with `gfortran`, or the compiler in the environment variable `FC` if it takes the same options. `.f` and `.for` are in fixed form with up to 132 columns, `.f90` in free form. A compiled library (`.so`, `.dylib`, `.dll`) is loaded as it is, for example one made with `ifx`. The subroutine runs inside the program, so use only files that you trust.
+* **Supported:** static steps in small strain with 3-D, plane strain and axisymmetric solids, every integration, several materials (`CMNAME`), `PNEWDT < 1` (the increment is halved), and an initial stress with `*GEOSTATIC`.
+* **Not supported,** and an error: `NLGEOM`, plane stress, shells, `*DYNAMIC`. Temperature and predefined fields are zero.
+* **Symmetry.** As in Abaqus, `UNSYMM` on `*USER MATERIAL` is needed for an unsymmetric tangent, such as that of nonassociated plasticity. Without it the symmetric part is used, with conjugate gradients.
+* **CPU only.** Assembly is on the CPU and calls the subroutine at one point after the other, so `COMMON` blocks and `SAVE` are safe.
+* **Utility routines:** `SINV`, `SPRINC`, `SPRIND`, `ROTSIG`, `XIT`, `STDB_ABQERR`, `GETJOBNAME`, `GETOUTDIR` and `ABA_PARAM.INC`. Others, such as `GETVRM`, and other user subroutines, such as `SDVINI`, are missing; state variables start at zero.
+* **Arguments:** see the docs of `materials::umat`. In Rust, set `Model::user_library` to a `UserLibrary` before `Model::build`.
+
+`examples/umat` has `elastic.f` and `mises.f`. The latter gives the forces of `*PLASTIC` to round-off, and CalculiX 2.21 with the same file compiled in gives them within 3e-6. Not compared with Abaqus.
 
 ### Shells in input files
 
@@ -2105,6 +2135,7 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | K in f32 (`tests/cpu_assembler_tests.rs`) | rounding K changes the deflection of a slender beam by more than 1 %, with `restore_translations` by less than 1e-4; no force under translation; K in f64 is unchanged (1e-12) |
 | Navier–Stokes (`tests/flow_tests.rs`) | K matches finite differences of R for all shapes and four viscosity laws, gas and liquid; GPU matches CPU (1e-4 in f32, 1e-12 in f64), also over several time steps; uniform flow is preserved on distorted meshes; Kovasznay flow: order 2 in velocity and pressure for Q4 (T3: 1.8 and 1.5 at least), above 3 for Q8, Q9, T10 and H20 (T6: 3 and 2.5 at least); cylinder in a channel (Schäfer and Turek 2D-1): drag within 0.04 of 5.5795 for Q4, 0.03 for T6, Q8 and Q9; BDF2 of order 2; lid-driven cavity against Ghia et al. at Re 100 and 1000; the gas tends to the liquid like M², 1e-6 at Mach 10⁻³; channel flow of power law and Bingham fluids within 0.5 % of the exact profiles; compressible Couette flow with viscous heating: velocity, temperature, friction and heat flow within 1e-4; Sod's shock tube, mass conserved to 1e-8; oblique shock at Mach 2.5: angle within 0.3°, pressure within 0.1 %; H8 reproduces Q4; GPU multigrid reaches the residual asked for, measured in f64, with iterations that hardly grow from 16² to 64² and 4³ to 8³ cells, and gives the same flow as the ILU. Not a test: drag of the sphere at Re 100 1.084 (82,270 dofs), 1.092 after Schiller and Naumann |
 | Contact (`tests/contact_tests.rs`, `src/contact/mortar.rs`) | mortar operator exact for linear functions, also on partly covered facets; patch test through non-matching T3, Q4, T4, modified T6 (1e-9) and T10 (1e-8) and distorted H8 (1e-5) with either body as the slave; a gap closes and opens; forces balance; pressure of a cylinder within 2 % and of a sphere within 6 % of Hertz on coarse meshes; friction: sticking bodies equal one body (1e-9), sliding there and back with `μP` in the direction of the motion, stick and slip zones of Cattaneo; a body slid over many elements without friction gives the same pressure as one put there directly (1e-6), and forces and moments balance in the deformed state, also with friction; line search: converges on a block that yields, with and without friction, where full steps fail, and keeps full steps for linear materials; GPU matches CPU (2e-3 in f32, 1e-6 in f64); a body that touches itself against the theory of beams (1.5 %), with either side as the slave; friction does not depend on a rotation of both bodies in the same increment (1e-5); smooth friction approaches Coulomb's law |
+| User subroutine (`tests/inp_umat_tests.rs`) | order of the components and all arguments; von Mises UMAT equals `*PLASTIC` within 1e-7 for `C3D8` (also `BBAR`, `C3D8R`, `C3D8I`), `CPE4`, `CPE4I`, `CAX4`, with CG and GMRES; `PNEWDT`, initial stress, utility routines, errors of the compiler |
 | Coloring | no node shared within a color; 8 colors on structured hex |
 | Multi-block vs single-block mesh | identical K |
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
@@ -2144,4 +2175,4 @@ Every major container reports its own allocation as a `MemoryReport`, which prin
 * For the arc-length method, MINRES runs on the CPU or the GPU, the direct solver only on the CPU.
 * AMG setup is dominated by the Galerkin product `A·P` (≈ 45 %).
 * Positions in `K` are `u32`, which allows about 17 M Hex8 elements per assembler. The quadratic hexahedra need much more memory than Hex8: `K` has about 9 KiB per H20 and 19 KiB per H27 in f32. Above the buffer limit of the device it is split.
-* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) take these materials, in plane stress, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration, incompatible modes, B-bar and F-bar, and kinematic hardening.
+* Included are the [elements](#elements) above, three kinematics (small strain, total and updated Lagrangian) and the materials isotropic linear elasticity, [user subroutines](#user-subroutine-umat) (small strain), St. Venant-Kirchhoff, neo-Hookean, [metal plasticity](#metal-plasticity), [metals with voids](#ductile-fracture-gursontvergaardneedleman), [Mohr–Coulomb](#soils-mohrcoulomb) and [hardening soil](#soils-hardening-soil), the last two also with [pore water](#soils-pore-water-pressure). The [shells](#shells) take these materials, in plane stress, and the Cahn–Hilliard and Navier–Stokes elements are not coupled to solids. Missing are quadratic triangles, wedges, reduced integration of Q4, and remedies for volumetric locking other than reduced integration, incompatible modes, B-bar and F-bar, and kinematic hardening.

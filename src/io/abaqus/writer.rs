@@ -301,6 +301,18 @@ impl Writer<'_> {
         if let Some(v) = &m.voids {
             self.voids(v)?;
         }
+        if let Some(u) = &m.user {
+            let unsymm = if u.unsymmetric { ", UNSYMM" } else { "" };
+            let count = u.constants.len();
+            self.line(format!("*USER MATERIAL, CONSTANTS={count}{unsymm}"));
+            for c in u.constants.chunks(8) {
+                let c: Vec<String> = c.iter().map(|&c| number(c)).collect();
+                self.line(c.join(", "));
+            }
+            if u.num_state > 0 {
+                self.line(format!("*DEPVAR\n{}", u.num_state));
+            }
+        }
         if let Some(rho) = m.density {
             self.line(format!("*DENSITY\n{},", number(rho)));
         }

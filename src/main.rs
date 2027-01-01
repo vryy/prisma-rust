@@ -18,6 +18,7 @@ mod amg_pcg;
 
 use amg_pcg::Solver;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::materials::{UserLibrary, umat};
 use prisma::newton::Criterion;
 use prisma::nurbs::NurbsPart;
 use prisma::statics::{Statics, StaticsOptions};
@@ -27,14 +28,18 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 const USAGE: &str = "\
-Usage: prisma --i <file.inp> [--o <name>] [--vtk] [--cpu]
+Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk] [--cpu]
 
   --i, --input <file>  Abaqus input file to run
   --o, --output <name> VTK series base name (`<name>_000.vtk` and
                        `<name>.vtk.series`); `.vtk` is added if missing; a
                        folder is possible too [default: input file name]
+      --umat <file>    user subroutine UMAT for *USER MATERIAL: a Fortran file
+                       (.f, .for, .f90), compiled with gfortran or the
+                       compiler in FC, or a library (.so, .dylib, .dll)
       --cpu            assemble on the CPU even if there is a GPU
       --vtk            write every converged increment as a VTK series, like
                        Abaqus field output with FREQUENCY=1
@@ -50,19 +55,22 @@ WGPU_ADAPTER_NAME select another one.";
 struct Args {
     input: PathBuf,
     output: PathBuf,
+    umat: Option<PathBuf>,
     cpu: bool,
     vtk: bool,
 }
 
 /// `Ok(None)`: help or version was printed.
 fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Option<Args>, String> {
-    let (mut input, mut output, mut cpu, mut vtk) = (None, None, false, false);
+    let (mut input, mut output, mut umat) = (None, None, None);
+    let (mut cpu, mut vtk) = (false, false);
     let mut args = args;
     while let Some(a) = args.next() {
         let a = a.to_string_lossy().into_owned();
         let slot = match a.as_str() {
             "--i" | "-i" | "--input" => &mut input,
             "--o" | "-o" | "--output" => &mut output,
+            "--umat" => &mut umat,
             "--cpu" => {
                 cpu = true;
                 continue;
@@ -95,6 +103,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
     Ok(Some(Args {
         input,
         output,
+        umat,
         cpu,
         vtk,
     }))
@@ -390,7 +399,17 @@ fn max_abs(v: &[f64]) -> f64 {
 }
 
 fn run(args: &Args) -> Result<()> {
-    let model = io::abaqus::read(&args.input)?;
+    let mut model = io::abaqus::read(&args.input)?;
+    if let Some(path) = &args.umat {
+        if model.materials.values().all(|m| m.user.is_none()) {
+            let file = args.input.display();
+            return Err(Error::Input(format!(
+                "--umat is given, but {file} has no *USER MATERIAL"
+            )));
+        }
+        model.user_library = Some(Arc::new(UserLibrary::open(path)?));
+    }
+    let model = model;
     let Analysis {
         mut data,
         plugins,
@@ -556,7 +575,11 @@ fn run(args: &Args) -> Result<()> {
         return Ok(());
     }
 
-    let mut gpu = match args.cpu {
+    if let Some(library) = &model.user_library {
+        let path = library.path().display();
+        println!("umat    : {path}; materials with it are evaluated on the CPU");
+    }
+    let mut gpu = match args.cpu || model.user_library.is_some() {
         true => None,
         false => GpuContext::new()
             .inspect_err(|e| println!("warning : {e}; using the CPU"))
@@ -594,7 +617,8 @@ fn run(args: &Args) -> Result<()> {
         .step
         .as_ref()
         .is_some_and(|step| step.fixed_increments);
-    let plastic = data.fields.contains(PLASTIC_STRAIN) || unsymmetric;
+    let plastic =
+        data.fields.contains(PLASTIC_STRAIN) || unsymmetric || model.user_library.is_some();
     let mut solver = match unsymmetric {
         true => Solver::gmres(true, prescribed.len()),
         false => Solver::new(None, prescribed.len()),
@@ -684,6 +708,8 @@ fn run(args: &Args) -> Result<()> {
     let u0 = data.field(names::DISPLACEMENT)?.data.clone();
 
     let mut done = 0.0; // fraction of the load
+    let mut accepted = 0; // increments, also parts of halved ones
+    let number = if model.geostatic.is_some() { 2.0 } else { 1.0 }; // of the step
     let mut last: Option<(f64, Vec<f64>)> = None; // increment and its displacement
     let full = match step {
         Some(step) if fixed_increments => step.initial / period,
@@ -753,6 +779,10 @@ fn run(args: &Args) -> Result<()> {
                         asm.upload_field(&data, "time_increment")?;
                     }
                 }
+                if let Ok(f) = data.field_mut(umat::INCREMENT) {
+                    let time = done * period;
+                    f.data = vec![time, time, accepted as f64 + 1.0, number];
+                }
                 let bc: Vec<_> = (prescribed.iter())
                     .map(|&(d, v)| (d, u0[d] + t * (v - u0[d])))
                     .collect();
@@ -803,6 +833,7 @@ fn run(args: &Args) -> Result<()> {
             done = t;
             commit = true;
             min_dt = min_dt.min(size * period);
+            accepted += 1;
             parts += 1;
             cuts += tries;
             if tries == 0 && !fixed_increments {
@@ -850,6 +881,9 @@ fn run(args: &Args) -> Result<()> {
         println!();
     }
 
+    if let Some(n) = (model.user_library.as_ref().map(|l| l.refused())).filter(|n| *n > 0) {
+        println!("umat    : asked for a smaller increment (PNEWDT < 1) in {n} call(s)");
+    }
     asm.post_process(&mut data, &plugins)?;
     if shells {
         elements::shell::add_von_mises(&mut data)?;

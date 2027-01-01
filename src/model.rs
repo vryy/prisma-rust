@@ -20,13 +20,15 @@ use crate::kinematics::UpdatedLagrangian;
 use crate::materials::{
     FiniteHardeningSoil, FiniteMohrCoulomb, FlowStress, Gtn, GtnParameters, HardeningSoil,
     HardeningSoilParameters, IsotropicHardening, JohnsonCook, JohnsonCookParameters, LinearElastic,
-    MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean, StVenantKirchhoff,
+    MetalPlasticity, MohrCoulomb, MohrCoulombParameters, NeoHookean, StVenantKirchhoff, Umat,
+    UserLibrary, UserMaterial,
 };
 use crate::nurbs::{NurbsMesh, NurbsPart};
 use crate::plugin::{Plugin, PluginManager};
 use crate::plugins::VonMisesPlugin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// Element formulation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +191,8 @@ pub struct Material {
     pub plasticity: Option<Plasticity>,
     /// Voids in the material: [`Gtn`] with the curve of [`Plasticity::Mises`], which it needs.
     pub voids: Option<GtnParameters>,
+    /// A user subroutine in place of `law`: [`Umat`], with [`Model::user_library`].
+    pub user: Option<UserMaterial>,
     pub density: Option<f64>,
 }
 
@@ -324,7 +328,8 @@ impl StressField {
     }
 }
 
-/// Stress of some elements at the start. Only [`Law::HardeningSoil`] supports it.
+/// Stress of some elements at the start. Only [`Law::HardeningSoil`] and user materials
+/// support it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InitialStress {
     pub elements: Vec<u32>,
@@ -350,6 +355,8 @@ pub struct Model {
     /// Sorted element indices.
     pub elem_sets: BTreeMap<String, Vec<u32>>,
     pub materials: BTreeMap<String, Material>,
+    /// The subroutine of all materials with [`Material::user`]. It is not part of an input file.
+    pub user_library: Option<Arc<UserLibrary>>,
     pub sections: Vec<Section>,
     /// Gauss points through the thickness of all shells, see [`Shell::thickness_points`];
     /// `None` for the default of the element.
@@ -576,6 +583,7 @@ impl Model {
             .filter_map(|s| self.materials.get(&s.material))
             .any(|m| {
                 m.voids.is_some()
+                    || m.user.as_ref().is_some_and(|u| u.unsymmetric)
                     || matches!(m.law, Some(Law::HardeningSoil { .. }))
                     || matches!(m.plasticity, Some(Plasticity::MohrCoulomb(_)))
             })
@@ -720,6 +728,8 @@ impl Model {
         let mut plastic = Vec::new(); // elements and their plasticity
         let mut porous = Vec::new(); // elements and their voids
         let mut soils = Vec::new(); // elements, their formulation and parameters
+        let users = self.user_materials(nlgeom, shells)?;
+        let mut user_blocks = Vec::new(); // elements, their formulation and law
         let mut nurbs = Vec::new(); // elements with their Kirchhoff-Love formulation
         let points = (self.sections.iter())
             .filter_map(|s| match &self.materials.get(&s.material)?.plasticity {
@@ -734,8 +744,15 @@ impl Model {
             let Some(mat) = self.materials.get(name) else {
                 return err(format!("material '{name}' is not defined"));
             };
-            let Some(law) = mat.law else {
-                return err(format!("material '{name}' has no elastic behaviour"));
+            let umat = users.get(name);
+            let law = match (mat.law, umat) {
+                (Some(law), None) => law,
+                // not used: the element has the user's law
+                (None, Some(_)) => Law::Elastic {
+                    young: 0.0,
+                    poisson: 0.0,
+                },
+                _ => return err(format!("material '{name}' has no elastic behaviour")),
             };
             let (young, poisson) = match law {
                 Law::Elastic { young, poisson } | Law::NeoHooke { young, poisson } => {
@@ -789,6 +806,18 @@ impl Model {
                 ));
             }
             for ty in types {
+                if let (
+                    Some(_),
+                    ElementType::Solid {
+                        state: StressState::PlaneStress,
+                        ..
+                    },
+                ) = (umat, ty)
+                {
+                    return err(format!(
+                        "material '{name}': a UMAT is not supported in plane stress"
+                    ));
+                }
                 if shells && matches!(plasticity, Some(Plasticity::MohrCoulomb(_))) {
                     warnings.push(format!(
                         "material '{name}': Mohr-Coulomb plasticity in shells fails where the \
@@ -868,7 +897,10 @@ impl Model {
                 let mut solid = None;
                 let kernels = match (ty, ty.shape()) {
                     (_, Some(shape)) => {
-                        let e = element(shape, law, plasticity, voids, nlgeom, points)?;
+                        let e = match umat {
+                            Some(umat) => shape.small(umat.clone())?,
+                            None => element(shape, law, plasticity, voids, nlgeom, points)?,
+                        };
                         let e = finish_element(e, ty)?;
                         solid = Some(e.clone());
                         let mut kernels = add_element(&mut plugins, SolidPlugin::from(e))?;
@@ -890,6 +922,10 @@ impl Model {
                 };
                 let kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
                 let elems = data.add_block(&s.elem_set, ty.num_nodes(), &conn, &kernels)?;
+                if let Some(umat) = umat {
+                    let solid = solid.clone().expect("not supported for shells");
+                    user_blocks.push((elems.clone(), solid, umat));
+                }
                 porous.extend(mat.voids.map(|v| (elems.clone(), v)));
                 if let Law::HardeningSoil { soil, ocr } = law {
                     let solid = solid.expect("not supported for shells");
@@ -960,10 +996,12 @@ impl Model {
                 }
             }
         }
+        self.set_up_umats(&mut data, &user_blocks, &elem_map, &mut initial)?;
         if let Some((&e, _)) = initial.first_key_value() {
             let label = elem_map.iter().position(|&m| m as usize == e);
             return err(format!(
-                "element {} has an initial stress, which only hardening soil supports",
+                "element {} has an initial stress, which only hardening soil and user materials \
+                 support",
                 self.elem_labels[label.expect("every element is mapped")]
             ));
         }
@@ -1126,6 +1164,77 @@ impl Model {
             mass,
             warnings,
         })
+    }
+
+    /// The law of each material with a user subroutine.
+    fn user_materials(&self, nlgeom: bool, shells: bool) -> Result<BTreeMap<&String, Umat>> {
+        let mut laws: BTreeMap<&String, Umat> = BTreeMap::new();
+        for s in &self.sections {
+            let Some((name, mat)) = self.materials.get_key_value(&s.material) else {
+                continue; // reported later
+            };
+            let Some(user) = &mat.user else {
+                continue;
+            };
+            let fail = |m: &str| err(format!("material '{name}': {m}"));
+            if mat.law.is_some() || mat.plasticity.is_some() || mat.voids.is_some() {
+                return fail("a user material cannot be combined with another material behaviour");
+            }
+            if nlgeom {
+                return fail("a UMAT is only supported in small strain, without NLGEOM");
+            }
+            if shells {
+                return fail("a UMAT is not supported for shells");
+            }
+            if (self.step.as_ref()).is_some_and(|s| s.procedure != StepProcedure::Static) {
+                return fail("a UMAT is only supported in static steps");
+            }
+            let Some(library) = &self.user_library else {
+                return fail(
+                    "*USER MATERIAL needs a user subroutine; give its Fortran file with --umat",
+                );
+            };
+            if laws.contains_key(name) {
+                continue;
+            }
+            // kernels are named after the law
+            let mut law = Umat::new(library.clone(), name, user.clone());
+            if laws.values().any(|l| l.name() == law.name()) {
+                law = law.with_suffix(laws.len());
+            }
+            laws.insert(name, law);
+        }
+        Ok(laws)
+    }
+
+    /// Time, initial stress, and what the subroutine is told about its elements.
+    fn set_up_umats(
+        &self,
+        data: &mut GlobalData,
+        blocks: &[(Range<usize>, Solid, &Umat)],
+        elem_map: &[u32],
+        initial: &mut BTreeMap<usize, StressField>,
+    ) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let increments = self.step.as_ref().map(|s| s.increments);
+        let dt = increments.map_or(1.0, |i| i.period / i.count() as f64);
+        data.field_mut("time_increment")?.fill(dt);
+        let dim = data.dim;
+        let mut labels = vec![0; elem_map.len()];
+        for (&e, &label) in elem_map.iter().zip(&self.elem_labels) {
+            labels[e as usize] = label;
+        }
+        for (elems, solid, umat) in blocks {
+            umat.describe_elements(data, solid, elems.clone(), |e| labels[e]);
+            for e in elems.clone() {
+                if let Some(s) = initial.remove(&e) {
+                    umat.set_initial_stress(data, solid, e, |x| s.at(x, dim))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Normals of Reissner-Mindlin shells, and shape functions of Kirchhoff-Love shells.
