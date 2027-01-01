@@ -169,9 +169,9 @@
 //! | `--out <folder>` | for all results | `output/strip_footing` |
 //! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
 //!
-//! `--shape` is `t3`, `t6`, `t6m`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`, `t10m`: a slice of
+//! `--shape` is `t3`, `t6`, `t6m`, `t15`, `q4`, `q8`, `q9`, or in 3-D `h8`, `h20`, `h27`, `t4`, `t10`, `t10m`: a slice of
 //! one cell without strain across it, which is the same problem. Append `r` for reduced
-//! integration (not `t3`, `t6`, `q4`, `t4`); `m` is for the modified elements, without `--permeability`. `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
+//! integration (not `t3`, `t6`, `t15`, `q4`, `t4`); `m` is for the modified elements, without `--permeability`. `q8r`, `q9r`, `h20r`, `h27r` and `t10` are the best here;
 //! linear elements are too stiff by far, with `--bbar` or `--fbar` less so. Incompatible modes
 //! do not work with these laws.
 //!
@@ -508,6 +508,7 @@ fn element(soil: &Soil, strain: Strain) -> Result<(Solid, Shape)> {
     let shape = match base {
         "t3" => Shape::T3,
         "t6" => Shape::T6,
+        "t15" => Shape::T15,
         "q4" => Shape::Q4,
         "q8" => Shape::Q8,
         "q9" => Shape::Q9,
@@ -774,11 +775,11 @@ fn main() -> Result<()> {
     let (nx, ny) = (xs.len() - 1, ys.len() - 1);
     let (mut coords, conn) = mesh_gen::box_mesh(shape, [nx, ny, 1], [nx as f64, ny as f64, 1.0]);
     for x in coords.chunks_mut(dim) {
-        // midside nodes stay in the middle
+        // nodes between the corners keep their place in the cell
         for (x, at) in x.iter_mut().zip([&xs, &ys, &zs]) {
             let i = (*x + 1e-6).floor() as usize;
             let j = (*x - 1e-6).ceil() as usize;
-            *x = 0.5 * (at[i] + at[j]);
+            *x = at[i] + (*x - i as f64) * (at[j] - at[i]);
         }
     }
 

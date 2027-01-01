@@ -129,6 +129,11 @@ impl CahnHilliard {
     /// quadrature has too few points for a mass matrix.
     pub fn new(shape: Shape) -> Result<Self> {
         let name = format!("{}_cahn_hilliard", shape.name());
+        if shape == Shape::T15 {
+            return Err(Error::Mesh(format!(
+                "{name}: not available, use t6, q8 or q9"
+            )));
+        }
         if shape.is_tetrahedron() {
             return Err(Error::Mesh(format!(
                 "{name}: the quadrature of tetrahedra cannot integrate a mass matrix"

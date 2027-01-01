@@ -54,17 +54,24 @@ pub fn box_mesh(shape: Shape, n: [usize; 3], l: [f64; 3]) -> (Vec<f64>, Vec<u32>
         let (coords, quads) = box_mesh(Shape::Q4, n, l);
         return (coords, triangles(&quads));
     }
-    if shape == Shape::T6 {
-        // the nodes of Q9: the middle of a diagonal is the centre of the cell
-        let coords = box_mesh(Shape::Q9, n, l).0;
-        let (row, fine) = (n[0] as u32 + 1, 2 * n[0] as u32 + 1);
+    if matches!(shape, Shape::T6 | Shape::T15) {
+        // the nodes of Q9, of half the size for T15: all lie on a regular lattice, those of a
+        // diagonal too
+        let order = if shape == Shape::T6 { 2 } else { 4 };
+        let coords = box_mesh(Shape::Q9, n.map(|n| n * order / 2), l).0;
+        let (row, fine) = (n[0] as u32 + 1, (order * n[0]) as u32 + 1);
+        let places = (shape.node_coords())
+            .into_iter()
+            .map(|[r, s, _]| [1.0 - r - s, r, s].map(|l| (l * order as f64).round() as u32))
+            .collect::<Vec<_>>();
         let conn = (box_mesh(Shape::T3, n, l).1.chunks(3))
             .flat_map(|t| {
-                let [a, b, c] = [t[0], t[1], t[2]].map(|p| [2 * (p % row), 2 * (p / row)]);
-                let mid = |a: [u32; 2], b: [u32; 2]| [0, 1].map(|i| (a[i] + b[i]) / 2);
-                [a, b, c, mid(a, b), mid(b, c), mid(c, a)]
+                let corners = [t[0], t[1], t[2]].map(|p| [p % row, p / row]);
+                let at = |w: &[u32; 3], i: usize| (0..3).map(|a| w[a] * corners[a][i]).sum::<u32>();
+                (places.iter())
+                    .map(|w| at(w, 0) + fine * at(w, 1))
+                    .collect::<Vec<_>>()
             })
-            .map(|[i, j]| i + fine * j)
             .collect();
         return (coords, conn);
     }
@@ -415,12 +422,26 @@ pub fn extrude_q4(coords: &[f64], conn: &[u32], n: usize, depth: f64) -> (Vec<f6
 ///
 /// `place` gives the position of an additional node from those of the corners that it
 /// lies between; [`midpoint`] is their mean, and [`on_circles`] suits meshes of rings
-/// and shells. For tetrahedra the numbers of the nodes must ascend in the same order on
-/// the lower and upper faces of all H8, as they do in layered meshes.
+/// and shells. For T15 it is called again for the nodes between those of a T6.
+///
+/// For tetrahedra the numbers of the nodes must ascend in the same order on the lower and
+/// upper faces of all H8, as they do in layered meshes.
 pub fn convert(
     shape: Shape,
-    (mut coords, conn): (Vec<f64>, Vec<u32>),
+    mesh: (Vec<f64>, Vec<u32>),
     place: impl Fn(&[&[f64]]) -> Vec<f64>,
+) -> (Vec<f64>, Vec<u32>) {
+    match shape {
+        Shape::T15 => quartic(add_nodes(Shape::T6, mesh, &place), &place),
+        _ => add_nodes(shape, mesh, &place),
+    }
+}
+
+/// [`convert`] for shapes with at most one node between two corners.
+fn add_nodes(
+    shape: Shape,
+    (mut coords, conn): (Vec<f64>, Vec<u32>),
+    place: &dyn Fn(&[&[f64]]) -> Vec<f64>,
 ) -> (Vec<f64>, Vec<u32>) {
     let dim = shape.dim();
     let (corners, conn) = match shape {
@@ -455,6 +476,32 @@ pub fn convert(
             }
             out.push(id);
         }
+    }
+    (coords, out)
+}
+
+/// T15 from a mesh of T6: each additional node is halfway between two nodes of the T6.
+fn quartic(
+    (mut coords, conn): (Vec<f64>, Vec<u32>),
+    place: &dyn Fn(&[&[f64]]) -> Vec<f64>,
+) -> (Vec<f64>, Vec<u32>) {
+    let mut ids = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(conn.len() / 6 * 15);
+    for e in conn.chunks(6) {
+        let mut between = |a: usize, b: usize| {
+            let key = [e[a].min(e[b]), e[a].max(e[b])];
+            *ids.entry(key).or_insert_with(|| {
+                let [a, b] = key.map(|n| &coords[2 * n as usize..2 * n as usize + 2]);
+                let x = place(&[a, b]);
+                coords.extend(x);
+                (coords.len() / 2 - 1) as u32
+            })
+        };
+        let edges = [[0, 3, 1], [1, 4, 2], [2, 5, 0]];
+        let edges = edges.map(|[a, mid, b]| [between(a, mid), e[mid], between(mid, b)]);
+        let inside = [between(3, 5), between(3, 4), between(4, 5)];
+        out.extend_from_slice(&e[..3]);
+        out.extend(edges.into_iter().flatten().chain(inside));
     }
     (coords, out)
 }
@@ -601,7 +648,7 @@ mod tests {
     /// Faces that belong to one element only must be on the boundary.
     fn is_conforming(shape: Shape, (x, conn): &(Vec<f64>, Vec<u32>), on: &dyn Fn(&[f64]) -> bool) {
         let faces: &[&[usize]] = match shape {
-            Shape::T3 | Shape::T6 => &[&[0, 1], &[1, 2], &[2, 0]],
+            Shape::T3 | Shape::T6 | Shape::T15 => &[&[0, 1], &[1, 2], &[2, 0]],
             Shape::Q4 | Shape::Q8 | Shape::Q9 => &[&[0, 1], &[1, 2], &[2, 3], &[3, 0]],
             Shape::T4 | Shape::T10 => &[&[0, 1, 2], &[0, 1, 3], &[1, 2, 3], &[0, 2, 3]],
             _ => &[
