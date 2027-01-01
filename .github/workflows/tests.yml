@@ -33,12 +33,13 @@ jobs:
     timeout-minutes: 99
     env:
       WGPU_BACKEND: vulkan
+      PRISMA_REQUIRE_FORTRAN: 1 # test user subroutines, do not skip them
     steps:
       - uses: actions/checkout@v6
-      - name: Install lavapipe
+      - name: Install lavapipe and a Fortran compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers
+          sudo apt-get install -y mesa-vulkan-drivers gfortran
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
       - name: Test

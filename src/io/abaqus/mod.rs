@@ -36,9 +36,11 @@
 //! | `*VOID NUCLEATION` | mean strain, standard deviation and volume fraction, after `*POROUS METAL PLASTICITY` |
 //! | `*POROUS FAILURE CRITERIA` | porosity at failure, critical porosity, after `*POROUS METAL PLASTICITY` |
 //! | `*HARDENING SOIL` | an extension, see [below](#hardening-soil) |
+//! | `*USER MATERIAL` | `CONSTANTS`, `UNSYMM`, `TYPE=MECHANICAL`; a UMAT in small strain, see [below](#user-material) |
+//! | `*DEPVAR` | number of state variables; further lines, with names, are ignored |
 //! | `*DENSITY` | one temperature |
 //! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP` |
-//! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil only |
+//! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil and user materials |
 //! | `*GEOSTATIC` | the procedure of a first step, before that with `*STATIC`: its loads act in full from the start and hold the initial stress |
 //! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*STATIC, DIRECT` keeps the increment size fixed; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts `, period, , max increment` |
 //! | `*CLOAD` | forces, and moments on shells, `OP` |
@@ -139,6 +141,21 @@
 //! degree of freedom and `GRAV` on the same element replace them, `OP=NEW` removes all, and
 //! the change is linear in time.
 //!
+//! # User material
+//!
+//! ```text
+//! *MATERIAL, NAME=STEEL
+//! *USER MATERIAL, CONSTANTS=4
+//! 210000., 0.3, 250., 1000.
+//! *DEPVAR
+//! 7
+//! ```
+//!
+//! The constants are on lines of eight. The subroutine is not in the file: the program takes
+//! it from `--umat`, and [`Model::user_library`] holds it. See [`crate::materials::umat`] for
+//! what it gets. As in Abaqus, `UNSYMM` says that its tangent is unsymmetric; without it the
+//! symmetric part is used.
+//!
 //! # Conventions
 //!
 //! * Keywords, parameters and names are case-insensitive; names are stored in
@@ -160,6 +177,7 @@ use crate::elements::{Integration, Shape, StressState};
 use crate::error::{Error, Result};
 use crate::materials::{
     GtnParameters, HardeningSoilParameters, JohnsonCookParameters, MohrCoulombParameters,
+    UserMaterial,
 };
 use crate::model::{
     ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Material, Model, Plasticity,
@@ -336,6 +354,8 @@ struct Parser {
     /// Material that `*ELASTIC` etc. belong to.
     material: Option<String>,
     has_void_nucleation: bool,
+    /// State variables of user materials.
+    depvar: BTreeMap<String, (usize, Loc)>,
     constraints: Vec<Constraint>,
     /// Of the steps, the first of which may be geostatic.
     loads: [Loads; 2],
@@ -414,6 +434,8 @@ impl Parser {
                 | "VOID NUCLEATION"
                 | "POROUS FAILURE CRITERIA"
                 | "HARDENING SOIL"
+                | "USER MATERIAL"
+                | "DEPVAR"
                 | "DENSITY"
         ) {
             self.material = None;
@@ -439,6 +461,8 @@ impl Parser {
             | "VOID NUCLEATION"
             | "POROUS FAILURE CRITERIA"
             | "HARDENING SOIL"
+            | "USER MATERIAL"
+            | "DEPVAR"
             | "INITIAL CONDITIONS"
             | "DENSITY" => Some(false),
             "STATIC" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "NODE PRINT" | "END STEP" => {
@@ -485,6 +509,8 @@ impl Parser {
             "VOID NUCLEATION" => self.void_nucleation(b),
             "POROUS FAILURE CRITERIA" => self.porous_failure(b),
             "HARDENING SOIL" => self.hardening_soil(b),
+            "USER MATERIAL" => self.user_material(b),
+            "DEPVAR" => self.depvar(b),
             "DENSITY" => self.density(b),
             "INITIAL CONDITIONS" => self.initial_conditions(b),
             "BOUNDARY" => self.boundary(b),
@@ -1052,6 +1078,74 @@ impl Parser {
         self.set_law(b, Law::HardeningSoil { soil, ocr })
     }
 
+    fn user_material(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["CONSTANTS", "UNSYMM", "TYPE"])?;
+        if let Some(t) = b.get("TYPE")?
+            && t != "MECHANICAL"
+        {
+            return b.err(format!("TYPE={t} is not supported, only MECHANICAL"));
+        }
+        let count = match b.raw("CONSTANTS")? {
+            None => return b.err("parameter CONSTANTS is required"),
+            Some(s) => match s.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => return b.err(format!("CONSTANTS={s} must be a whole number")),
+            },
+        };
+        let mut constants = Vec::new();
+        for l in &b.data {
+            let f = l.fields(8)?;
+            for i in 0..8.min(count.saturating_sub(constants.len())) {
+                constants.push(l.real(&f, i, 0.0)?);
+            }
+        }
+        if constants.len() < count || b.data.len() > count.div_ceil(8) {
+            return b.err(format!(
+                "CONSTANTS={count} needs {} data line(s), with eight values on each but the last",
+                count.div_ceil(8)
+            ));
+        }
+        if let Some(l) = b.data.last()
+            && let f = l.fields(8)?
+            && f.iter()
+                .skip(count - 8 * (b.data.len() - 1))
+                .any(|s| !s.is_empty())
+        {
+            return l
+                .loc
+                .err(format!("there are more values than CONSTANTS={count}"));
+        }
+        let unsymmetric = b.has("UNSYMM");
+        let m = self.current_material(b)?;
+        if m.user.is_some() {
+            return b.err("the material already has a user subroutine");
+        }
+        m.user = Some(UserMaterial {
+            constants,
+            num_state: 0, // *DEPVAR may come before or after
+            unsymmetric,
+        });
+        Ok(())
+    }
+
+    fn depvar(&mut self, b: &Block) -> Result<()> {
+        b.allow(&[])?;
+        let Some(l) = b.data.first() else {
+            return b.err("data line is missing");
+        };
+        // the other lines name the variables for output
+        let n = match l.fields(1)?[0].parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => return l.loc.err("needs the number of state variables, at least 1"),
+        };
+        self.current_material(b)?;
+        let name = self.material.clone().expect("checked above");
+        if self.depvar.insert(name, (n, b.loc.clone())).is_some() {
+            return b.err("the material already has state variables");
+        }
+        Ok(())
+    }
+
     fn initial_conditions(&mut self, b: &Block) -> Result<()> {
         b.allow(&["TYPE", "GEOSTATIC"])?;
         let ty = b.require("TYPE")?;
@@ -1478,6 +1572,17 @@ impl Parser {
             return Err(Error::Input(
                 "a step with *STATIC must follow the one with *GEOSTATIC".into(),
             ));
+        }
+        for (name, (n, loc)) in &self.depvar {
+            match self
+                .model
+                .materials
+                .get_mut(name)
+                .and_then(|m| m.user.as_mut())
+            {
+                Some(u) => u.num_state = *n,
+                None => return loc.err("*DEPVAR is only supported with *USER MATERIAL"),
+            }
         }
         for (nodes, loc) in self.elem_nodes.iter().zip(&self.elem_locs) {
             let mut idx = Vec::with_capacity(nodes.len());
