@@ -304,12 +304,14 @@ impl<'a> Solver<'a> {
                 MemSpace::Host,
                 solver.total(MemSpace::Host),
             ),
-            ("persistent GPU buffers", MemSpace::Device, persistent),
+            ("GPU assembler buffers", MemSpace::Device, persistent),
             ("GPU solver buffers", MemSpace::Device, solver_dev),
             ("transient staging (peak)", MemSpace::Device, staging),
         ] {
             if bytes > 0 {
                 all.add(name, space, bytes, "");
+            } else if name == "GPU solver buffers" && asm.is_some() {
+                all.add(name, space, 0, "none, the linear solver runs on the CPU");
             }
         }
         print!("{all}");
