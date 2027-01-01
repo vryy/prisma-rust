@@ -483,7 +483,7 @@ fn main() -> Result<()> {
         "solver    : Newton, line search if needed, {}",
         match flag("--amg") {
             true => "SA-AMG-GMRES on the CPU",
-            false => "GMRES with an incomplete LU on the CPU (SA-AMG if that fails)",
+            false => "GMRES with an incomplete LU on the CPU (if that fails, a complete one in 2-D, SA-AMG in 3-D)",
         }
     );
     println!(

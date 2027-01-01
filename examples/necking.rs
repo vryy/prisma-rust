@@ -772,7 +772,7 @@ fn main() -> Result<()> {
         },
         match &ctx {
             _ if gtn && flag("--amg") => "SA-AMG-GMRES on the CPU",
-            _ if gtn => "GMRES with an incomplete LU on the CPU (SA-AMG if that fails)",
+            _ if gtn => "GMRES with an incomplete LU on the CPU (if that fails, a complete one in 2-D, SA-AMG in 3-D)",
             Some(_) if matrix_free => "SA-AMG-PCG on the GPU, matrix-free (AMG setup on the CPU)",
             Some(_) => "SA-AMG-PCG on the GPU (AMG setup on the CPU)",
             None => "SA-AMG-PCG on the CPU",

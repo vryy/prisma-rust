@@ -139,6 +139,8 @@
 //!   Newton's method has trouble at failure, the more so the finer the mesh. With 20 degrees
 //!   of friction and less than 10 of dilation, expect many halved increments and long runs,
 //!   and with more friction or almost no dilation also errors; other `--steps` can help.
+//!   With the default of 10 degrees that begins with twice the default number of cells: 12 for
+//!   `q8r` or `t6`, 6 for `t15`, which then needs hundreds of increments.
 //!   This is a property of nonassociated plasticity without regularisation, not of the
 //!   element. Associated flow has no such problem.
 //! * **Increments:** `Eur` and the dilatancy of hardening soil are those of the start of an
@@ -157,7 +159,7 @@
 //!
 //! | option | | default |
 //! |---|---|---|
-//! | `--cells <n>` | below half the footing | 6 |
+//! | `--cells <n>` | below half the footing | 6, `t15` 3 |
 //! | `--settlement <mm>`, `--steps <n>` | of the footing, and in how many increments | 60, 60; with pore water 40, 80; hardening soil 200, 100 |
 //! | `--unload` | unload to a fifth of the pressure at half the settlement, then go on | |
 //! | `--small-strain`, `--updated-lagrangian`, `--total-lagrangian` | the last two are for large deformation, `NLGEOM` in Abaqus, and give the same pressure; `stress` is the Cauchy or the second Piola-Kirchhoff stress | small strain |
@@ -411,9 +413,9 @@ impl Soil {
     }
 }
 
-/// Whether the material is hardening soil, and the number of cells. Fails for options that
-/// do not exist or belong to the other material.
-fn arguments() -> Result<(bool, usize)> {
+/// Whether the material is hardening soil, and the number of cells, if given. Fails for options
+/// that do not exist or belong to the other material.
+fn arguments() -> Result<(bool, Option<usize>)> {
     let bad = |m: String| Err(Error::Input(m));
     let hardening = flag("--hardening-soil");
     if hardening && flag("--mohr-coulomb") {
@@ -483,7 +485,7 @@ fn arguments() -> Result<(bool, usize)> {
         }
     }
     precision::wanted().map_err(Error::Input)?;
-    Ok((hardening, cells.unwrap_or(6)))
+    Ok((hardening, cells))
 }
 fn flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
@@ -717,7 +719,7 @@ enum Phase {
 
 fn main() -> Result<()> {
     let strain = Strain::from_args(&[Strain::Small, Strain::Updated, Strain::Total])?;
-    let (hardening, n) = arguments()?;
+    let (hardening, cells) = arguments()?;
     let soil = Soil::from_args(hardening)?;
     let wet = flag("--permeability");
     let (settlement, steps, surcharge) = match (hardening, wet) {
@@ -764,6 +766,8 @@ fn main() -> Result<()> {
 
     // mesh: box with unit cells, then moved to the graded positions
     let (element, shape) = element(&soil, strain)?;
+    // T15 has twice as many nodes along an edge as the quadratic elements
+    let n = cells.unwrap_or(if shape == Shape::T15 { 3 } else { 6 });
     let dim = shape.dim();
     let size = 0.5 * WIDTH / n as f64;
     let mut xs: Vec<f64> = (0..n).map(|i| i as f64 * size).collect();
@@ -934,7 +938,7 @@ fn main() -> Result<()> {
         } else if wet {
             "a complete LU"
         } else {
-            "an incomplete LU (SA-AMG if that fails)"
+            "an incomplete LU (if that fails, a complete one in 2-D, SA-AMG in 3-D)"
         }
     );
     let [plastic_strain, symbol, description] = soil.plastic_strain();
