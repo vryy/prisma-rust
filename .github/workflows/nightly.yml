@@ -61,9 +61,10 @@ jobs:
           mv "$RUNNER_TEMP/prisma" "$RUNNER_TEMP/moved" # must be relocatable
           rm -rf target/shared # and not use the build folder
           cd "$RUNNER_TEMP"
-          moved/bin/prisma --i "$GITHUB_WORKSPACE/examples/decks/cantilever.inp" --o xxx | tee log
+          moved/bin/prisma --i "$GITHUB_WORKSPACE/examples/decks/cantilever.inp" --o xxx --vtk | tee log
           grep -Eq '^device.*Vulkan' log
-          test -s xxx.vtk
+          test -s xxx_000.vtk
+          test -s xxx.vtk.series
 
   metal:
     name: Metal (Apple silicon)
@@ -83,9 +84,10 @@ jobs:
           mv "$RUNNER_TEMP/prisma" "$RUNNER_TEMP/moved" # must be relocatable
           rm -rf target/shared # and not use the build folder
           cd "$RUNNER_TEMP"
-          moved/bin/prisma --i "$GITHUB_WORKSPACE/examples/decks/cantilever.inp" --o xxx | tee log
+          moved/bin/prisma --i "$GITHUB_WORKSPACE/examples/decks/cantilever.inp" --o xxx --vtk | tee log
           grep -Eq '^device.*Metal' log
-          test -s xxx.vtk
+          test -s xxx_000.vtk
+          test -s xxx.vtk.series
 
   android-emulator:
     name: Android emulator (software Vulkan)
