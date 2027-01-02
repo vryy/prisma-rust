@@ -599,7 +599,18 @@ fn energies(data: &GlobalData, path: &Path, energy: f64) -> Result<(f64, f64)> {
     Ok((elastic, crack))
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Fracture of an L-shaped concrete panel with an embedded crack (SKON).",
+        "[--size <mm>] [--shape t3|q4] [--end <u>] [--step <du>] [--shear <b>]
+         [--energy <G_f>] [--out <folder>] [--f32 | --f64] [--cpu] [--no-line-search]
+         [--verbose]",
+    ) {
+        return Ok(());
+    }
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

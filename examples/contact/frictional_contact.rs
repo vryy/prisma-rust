@@ -316,7 +316,21 @@ fn write_step(
         .map_err(|e| Error::Input(e.to_string()))
 }
 
+#[path = "../common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Press a steel cylinder or sphere onto a steel block and apply a lateral force.",
+        "[--refinement <n>] [--dim 3]
+         [--small-strain | --updated-lagrangian | --total-lagrangian]
+         [--shape t3|t6m|q4|q4i|h8|t4|t10m] [--shape-die <shape>] [--shape-slab <shape>]
+         [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
+         [--steps <pressing> <sliding>] [--cycle] [--swap] [--no-line-search]
+         [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]",
+    ) {
+        return Ok(());
+    }
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

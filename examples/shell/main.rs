@@ -131,7 +131,19 @@ fn write_deck(
     Ok(())
 }
 
+#[path = "../common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Compare shell theories on the three benchmark problems of Belytschko et al. (1985).",
+        "[--cells <n>] [--reissner-mindlin | --kirchhoff-love | --discrete-kirchhoff]
+         [--shape <q4 | t3>] [--degree <p>] [--problem <name>]
+         [--total-lagrangian | --updated-lagrangian] [--yield <stress>] [--f32 | --f64]
+         [--cpu] [--jacobi] [--gpu-solve] [--out <folder>] [--e <file>]",
+    ) {
+        return Ok(());
+    }
     let opts = Options::from_args()?;
     let path = output::folder("shell")?.join(opts.theory.file());
     let solve = |model| match opts.nonlinear() {

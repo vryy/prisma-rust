@@ -177,7 +177,20 @@ fn edge(data: &GlobalData, contact: &Contact) -> [f64; 2] {
     [last.map_or(0.0, |i| line[i].0), line[next].0]
 }
 
+#[path = "../common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Hertz contact with the mortar method: a cylinder (2-D) or a sphere (3-D) of steel is pressed onto a block of aluminium.",
+        "[--refinement <n>] [--dim 3]
+         [--small-strain | --updated-lagrangian | --total-lagrangian]
+         [--shape t3|t6m|q4|q4i|h8|t4|t10m] [--shape-die <shape>] [--shape-slab <shape>]
+         [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search]
+         [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]",
+    ) {
+        return Ok(());
+    }
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

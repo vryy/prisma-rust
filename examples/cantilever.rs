@@ -1394,7 +1394,22 @@ fn model(args: &Args, data: &GlobalData) -> Result<Model> {
 }
 
 // ------------------------------------------------------------------- main ---
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "A clamped beam that bends under its own weight or under a load at its tip, in small or finite strain, assembled on the GPU.",
+        "[--cells <nx> <ny> <nz>] [--load <weight | tip>]
+         [--small-strain | --updated-lagrangian | --total-lagrangian] [--bbar | --fbar]
+         [--shape <name>] [--f32 | --f64] [--jacobi]
+         [--cpu-solve | --gpu-solve | --matrix-free] [--no-line-search] [--one-step]
+         [--out <folder>] [--e <file>] --dynamics [--newmark [--beta <b>]
+         [--gamma <g>] | --explicit] [--load-history <step | ramp>] [--t <s>] [--dt <s>]
+         [--vtk | --vtk-every <n>]",
+    ) {
+        return Ok(());
+    }
     let args = Args::parse()?;
     let export = export::file()?;
     let (load, strain, element, precision) = (args.load, args.strain, args.element, args.precision);

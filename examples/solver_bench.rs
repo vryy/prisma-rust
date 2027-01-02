@@ -75,7 +75,17 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Linear-solver benchmark on a steel cantilever (Hex8 by default, clamped at x = 0, uniform nodal load): Jacobi-PCG and SA-AMG-PCG on the CPU and on the GPU.",
+        "[--cells <nx> <ny> <nz>] [--rtol 1e-8] [--reps 3] [--skip-jacobi]
+         [--matrix-free] [--f32 | --f64] [--shape h8] [--out <folder>]",
+    ) {
+        return Ok(());
+    }
     let (mut rtol, mut reps, mut skip_jacobi, mut matrix_free) = (1e-8, 3, false, false);
     let mut only = None; // --f32 or --f64
     let (mut name, mut sizes) = ("h8".to_string(), Vec::new());

@@ -215,7 +215,18 @@ fn print_newton(s: &NewtonStats) {
     }
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Spinodal decomposition in the unit square or cube: a mixture with small random fluctuations separates into two phases, whose domains then coarsen.",
+        "[--cells <nx> <ny> [<nz>]] [--dim <2|3>] [--shape <name>] [--mean <c>]
+         [--interface <width>] [--end <t>] [--dt <first step>] [--f32 | --f64] [--cpu]
+         [--no-line-search] [--verbose] [--out <folder>] [--vtk]",
+    ) {
+        return Ok(());
+    }
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

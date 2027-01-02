@@ -566,7 +566,20 @@ fn cannot_write(path: &Path, e: std::io::Error) -> Error {
     Error::Input(format!("cannot write {}: {e}", path.display()))
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Simulate axial buckling of a thin cylinder with NURBS Kirchhoff-Love shells.",
+        "[--cells <n>] [--degree <p>] [--radius <mm>] [--length <mm>] [--thickness <mm>]
+         [--imperfection <part of the thickness>] [--bias <part>] [--yield <MPa>]
+         [--hardening <MPa>] [--elastic] [--press <mm>] [--no-contact] [--step <part>]
+         [--max-steps <n>] [--updated-lagrangian | --total-lagrangian] [--f32 | --f64]
+         [--cpu] [--minres] [--vtk] [--out <folder>]",
+    ) {
+        return Ok(());
+    }
     let opts = Options::from_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

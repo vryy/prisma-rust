@@ -69,7 +69,18 @@ const BEAM: [(f64, [(f64, f64); 2]); 2] = [
     (0.5, [(54.33, 0.232), (30.69, 0.567)]),
 ];
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Snap-through: Williams' toggle frame, followed with the arc-length method.",
+        "[--cells <n>] [--rise <in>] [--shape <name>] [--rows <n>] [--step <first load>]
+         [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres]
+         [--vtk] [--out <folder>]",
+    ) {
+        return Ok(());
+    }
     let (mut rise, mut first, mut rows) = (0.5, None, None);
     let args = Args::parse(&SHAPES, |name, v| {
         match name {
