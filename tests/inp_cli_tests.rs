@@ -683,3 +683,160 @@ fn shells() {
         assert!(vtk.contains(part), "{part}");
     }
 }
+
+#[test]
+fn point_stress_is_unaveraged_and_filtered() {
+    let dir = folder("point_stress");
+    let deck = std::fs::read_to_string(DECK)
+        .unwrap()
+        .replace("*STEP,", "*ELSET, ELSET=PROBE\n1\n*STEP,")
+        .replace(
+            "*END STEP",
+            "*EL PRINT, ELSET=PROBE, POSITION=INTEGRATION POINTS\nS11, MISES\n*END STEP",
+        );
+    std::fs::write(dir.join("probe.inp"), deck).unwrap();
+    succeeds(&dir, &["--cpu", "--i", "probe.inp", "--o", "out"]);
+    let csv = std::fs::read_to_string(dir.join("out.ip.csv")).unwrap();
+    let rows: Vec<_> = csv.lines().skip(1).collect();
+    assert_eq!(rows.len(), 16);
+    let mut values = Vec::new();
+    for (q, pair) in rows.chunks_exact(2).enumerate() {
+        for (row, var) in pair.iter().zip(["S11", "MISES"]) {
+            let value = row
+                .strip_prefix(&format!("1,PROBE,1,{},{var},", q + 1))
+                .unwrap()
+                .split(',')
+                .next()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap();
+            assert!(value.is_finite());
+            if var == "S11" {
+                values.push(value);
+            }
+        }
+    }
+    assert!(values.iter().any(|v| (v - values[0]).abs() > 1.0));
+}
+
+#[test]
+fn all_point_terms_and_coordinates() {
+    let dir = folder("all_points");
+    let deck = "*NODE
+1,2,4,6
+2,4,4,6
+3,4,8,6
+4,2,8,6
+5,2,4,12
+6,4,4,12
+7,4,8,12
+8,2,8,12
+*ELEMENT, TYPE=C3D8, ELSET=BAR
+91,1,2,3,4,5,6,7,8
+*MATERIAL, NAME=M
+*ELASTIC
+200000., 0.3
+*PLASTIC
+250., 0.
+350., 0.1
+*SOLID SECTION, ELSET=BAR, MATERIAL=M
+*BOUNDARY
+1,1,3
+2,2,3
+3,3
+4,1
+4,3
+5,1,2
+6,2
+8,1
+*STEP
+*STATIC
+1.,1.
+*BOUNDARY
+2,1,1,0.04
+3,1,1,0.04
+6,1,1,0.04
+7,1,1,0.04
+*EL PRINT, ELSET=BAR
+ALL
+*END STEP
+";
+    std::fs::write(dir.join("bar.inp"), deck).unwrap();
+    succeeds(&dir, &["--cpu", "--i", "bar.inp"]);
+    let csv = std::fs::read_to_string(dir.join("bar.ip.csv")).unwrap();
+    let mut lines = csv.lines();
+    assert_eq!(
+        lines.next(),
+        Some("time,elset,element,ip,variable,value,x,y,z,xi,eta,zeta")
+    );
+    let mut points = std::collections::BTreeMap::new();
+    for row in lines {
+        let c: Vec<_> = row.split(',').collect();
+        assert_eq!(&c[..3], &["1", "BAR", "91"]);
+        let number = |i: usize| c[i].parse::<f64>().unwrap();
+        for i in 0..3 {
+            let local = number(9 + i);
+            assert!((local.abs() - 1. / 3f64.sqrt()).abs() < 1e-12);
+            assert!((number(6 + i) - (i + 1) as f64 * (3. + local)).abs() < 1e-12);
+        }
+        let terms = points
+            .entry(c[3])
+            .or_insert_with(std::collections::BTreeMap::new);
+        assert!(terms.insert(c[4], number(5)).is_none());
+    }
+    assert_eq!(points.len(), 8);
+    for terms in points.values() {
+        assert_eq!(terms.len(), 20);
+        assert!((terms["E11"] - 0.02).abs() < 1e-10);
+        assert!((terms["MISES"] - terms["S11"]).abs() < 1e-5);
+        assert!((terms["EQUIVALENT_PLASTIC_STRAIN"] - (4000. - 250.) / 201000.).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn el_print_option_matches_and_extends_deck_requests() {
+    let dir = folder("el_print_option");
+    let deck = std::fs::read_to_string(DECK).unwrap();
+    let print = |vars: &str| {
+        deck.replace(
+            "*END STEP",
+            &format!("*EL PRINT, ELSET=BEAM\n{vars}\n*END STEP"),
+        )
+    };
+    std::fs::write(dir.join("all.inp"), print("ALL")).unwrap();
+    std::fs::write(dir.join("some.inp"), print("S11")).unwrap();
+    succeeds(&dir, &["--cpu", "--i", "all.inp"]);
+    succeeds(
+        &dir,
+        &["--cpu", "--i", DECK, "--el-print", "beam", "--o", "cli"],
+    );
+    let csv = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+    assert_eq!(csv("all.ip.csv"), csv("cli.ip.csv"));
+    succeeds(
+        &dir,
+        &[
+            "--cpu",
+            "--i",
+            "some.inp",
+            "--el-print",
+            "BEAM:s11,e11",
+            "--el-print",
+            "beam:mises",
+        ],
+    );
+    let selected = csv("some.ip.csv");
+    let expected: Vec<_> = csv("cli.ip.csv")
+        .lines()
+        .filter(|row| {
+            matches!(
+                row.split(',').nth(4),
+                Some("variable" | "S11" | "E11" | "MISES")
+            )
+        })
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(selected.lines().collect::<Vec<_>>(), expected);
+    fails(&dir, &["--i", DECK, "--el-print"], 2, "needs a value");
+    fails(&dir, &["--i", DECK, "--el-print", "UNKNOWN"], 1, "UNKNOWN");
+    fails(&dir, &["--i", DECK, "--el-print", "BEAM:BAD"], 1, "BAD");
+}

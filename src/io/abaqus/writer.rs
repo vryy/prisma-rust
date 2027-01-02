@@ -563,6 +563,13 @@ impl Writer<'_> {
         if !same {
             self.loads(&s.point_loads, &s.gravity, op)?;
         }
+        for (set, vars) in &model.point_output {
+            self.line(format!(
+                "*EL PRINT, ELSET={}, POSITION=INTEGRATION POINTS\n{}",
+                name(set)?,
+                vars.join(", ")
+            ));
+        }
         let mut reaction_sets: BTreeSet<String> =
             self.model.reaction_force_sets.iter().cloned().collect();
         reaction_sets.extend(moved);

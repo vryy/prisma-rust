@@ -32,6 +32,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "\
 Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
+              [--el-print <set>[:<vars>]]
               [--cpu] [--gpu-solve] [--umat-parallel] [--umat-cpu]
               [--umat-verbose]
 
@@ -52,6 +53,10 @@ Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
       --cpu            assemble on the CPU even if there is a GPU
       --gpu-solve      solve the linear systems on the GPU too, not for an
                        unsymmetric stiffness
+      --el-print <set>[:<vars>]
+                       write static solid integration points to <name>.ip.csv
+                       (default ALL, e.g. BEAM:S11,E11,MISES). Repeat to add
+                       sets or variables to the deck requests.
       --vtk            write every converged increment as a VTK series, like
                        Abaqus field output with FREQUENCY=1
   -h, --help           show this help
@@ -73,6 +78,7 @@ struct Args {
     gpu_solve: bool,
     cpu: bool,
     vtk: bool,
+    el_print: Vec<String>,
 }
 
 /// `Ok(None)`: help or version was printed.
@@ -81,6 +87,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
     let (mut cpu, mut vtk) = (false, false);
     let (mut umat_parallel, mut umat_cpu, mut gpu_solve) = (false, false, false);
     let mut umat_verbose = false;
+    let mut el_print = Vec::new();
     let mut args = args;
     while let Some(a) = args.next() {
         let a = a.to_string_lossy().into_owned();
@@ -88,6 +95,20 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             "--i" | "-i" | "--input" => &mut input,
             "--o" | "-o" | "--output" => &mut output,
             "--umat" => &mut umat,
+            "--el-print" => {
+                let value = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.starts_with('-') && !v.trim().is_empty())
+                    .ok_or("--el-print needs a value")?;
+                if let Some((set, vars)) = value.split_once(':')
+                    && (set.trim().is_empty() || vars.trim().is_empty())
+                {
+                    return Err("--el-print expects SET or SET:S11,E11,MISES".into());
+                }
+                el_print.push(value);
+                continue;
+            }
             "--cpu" => {
                 cpu = true;
                 continue;
@@ -152,6 +173,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
         gpu_solve,
         cpu,
         vtk,
+        el_print,
     }))
 }
 
@@ -258,6 +280,88 @@ impl ReactionCsv {
             .flush()
             .map_err(|e| Error::Input(format!("cannot write {}: {e}", self.path.display())))
     }
+}
+
+fn write_points(
+    writer: &mut BufWriter<File>,
+    model: &Model,
+    elem_map: &[u32],
+    solids: &std::collections::BTreeMap<String, elements::Solid>,
+    data: &GlobalData,
+    time: f64,
+    path: &Path,
+) -> Result<()> {
+    const STRAINS: [&str; 6] = ["E11", "E22", "E33", "E12", "E23", "E13"];
+    const COMPONENTS: [&str; 6] = ["S11", "S22", "S33", "S12", "S23", "S13"];
+    let error = |e| Error::Input(format!("cannot write {}: {e}", path.display()));
+    for (set, vars) in &model.point_output {
+        let escaped = csv_field(set);
+        let requested = |name: &str| vars.iter().any(|v| v == "ALL" || v == name);
+        let strains = vars.iter().any(|v| v == "ALL" || v.starts_with('E'));
+        for &input in &model.elem_sets[set] {
+            let label = model.elem_labels[input as usize];
+            let e = elem_map[input as usize] as usize;
+            let block = data
+                .blocks
+                .iter()
+                .find(|b| b.elems.contains(&e))
+                .ok_or_else(|| Error::Input(format!("missing element block for {label}")))?;
+            let kernel = &block.kernels[0];
+            let solid = &solids[kernel];
+            let global = solid.integration_points(data, e);
+            let stress = data.field(&format!("{kernel}_ip_stress"))?.entity(e);
+            let strain = if strains {
+                Some(data.field(&format!("{kernel}_ip_strain"))?.entity(e))
+            } else {
+                None
+            };
+            let names = solid.history_names();
+            let history = if requested("SDV") && !names.is_empty() {
+                Some(data.field(&format!("{kernel}_state"))?.entity(e))
+            } else {
+                None
+            };
+            for (q, ([x, y, z], [xi, eta, zeta])) in global
+                .into_iter()
+                .zip(solid.local_integration_points())
+                .enumerate()
+            {
+                let s = &stress[6 * q..6 * q + 6];
+                let mut output = |name: &str, value: f64| {
+                    writeln!(
+                        writer,
+                        "{time},{escaped},{label},{},{name},{value},{x},{y},{z},{xi},{eta},{zeta}",
+                        q + 1
+                    )
+                    .map_err(error)
+                };
+                for (i, name) in COMPONENTS.iter().enumerate() {
+                    if requested("S") || requested(name) {
+                        output(name, s[i])?;
+                    }
+                }
+                if let Some(strain) = strain {
+                    for (i, name) in STRAINS.iter().enumerate() {
+                        if requested("E") || requested(name) {
+                            output(name, strain[6 * q + i])?;
+                        }
+                    }
+                }
+                if let Some(history) = history {
+                    for (i, name) in names.iter().enumerate() {
+                        output(name, history[q * names.len() + i])?;
+                    }
+                }
+                if requested("MISES") {
+                    let normal =
+                        (s[0] - s[1]).powi(2) + (s[1] - s[2]).powi(2) + (s[2] - s[0]).powi(2);
+                    let shear = s[3..].iter().map(|v| v * v).sum::<f64>();
+                    output("MISES", (0.5 * normal + 3.0 * shear).sqrt())?;
+                }
+            }
+        }
+    }
+    writer.flush().map_err(error)
 }
 
 fn csv_field(value: &str) -> String {
@@ -446,6 +550,10 @@ fn max_abs(v: &[f64]) -> f64 {
 
 fn run(args: &Args) -> Result<()> {
     let mut model = io::abaqus::read(&args.input)?;
+    for request in &args.el_print {
+        let (set, vars) = request.split_once(':').unwrap_or((request, "ALL"));
+        io::abaqus::request_element_output(&mut model, set, vars)?;
+    }
     if let Some(path) = &args.umat {
         if model.materials.values().all(|m| m.user.is_none()) {
             let file = args.input.display();
@@ -468,6 +576,8 @@ fn run(args: &Args) -> Result<()> {
         ties,
         surfaces,
         geostatic,
+        elem_map,
+        point_solids,
         node_map,
         mass,
         warnings,
@@ -516,6 +626,21 @@ fn run(args: &Args) -> Result<()> {
         let csv = ReactionCsv::new(path.clone(), &reaction_force_sets, data.ndof_per_node)?;
         println!("reaction CSV: {}", path.display());
         Some(csv)
+    };
+    let point_path = args.output.with_extension("ip.csv");
+    let mut point_csv = if model.point_output.is_empty() {
+        None
+    } else {
+        check_writable(&point_path).map_err(|e| cannot_write(&point_path, e))?;
+        let mut writer =
+            BufWriter::new(File::create(&point_path).map_err(|e| cannot_write(&point_path, e))?);
+        writeln!(
+            writer,
+            "time,elset,element,ip,variable,value,x,y,z,xi,eta,zeta"
+        )
+        .map_err(|e| cannot_write(&point_path, e))?;
+        println!("integration point CSV: {}", point_path.display());
+        Some(writer)
     };
     let mut vtk = if args.vtk {
         let series = VtkSeries::new(&args.output);
@@ -940,6 +1065,45 @@ fn run(args: &Args) -> Result<()> {
                     &surfaces,
                     series,
                     done * period,
+                )?;
+            }
+            if let Some(writer) = &mut point_csv {
+                // Assemble at the accepted displacement before committing history.
+                if vtk.is_none() {
+                    match &asm {
+                        Assembler::Cpu => {
+                            cpu::assemble(&mut data, &plugins)?;
+                        }
+                        Assembler::Gpu(gpu) => {
+                            gpu.assemble_state(&mut data, &plugins)?;
+                        }
+                    }
+                }
+                if let Some(gpu) = asm.gpu() {
+                    let fields: Vec<_> = data
+                        .fields
+                        .iter()
+                        .filter(|(_, f)| !f.spec.host_only)
+                        .map(|(_, f)| &f.spec.name)
+                        .filter(|n| {
+                            n.ends_with("_ip_stress")
+                                || n.ends_with("_ip_strain")
+                                || n.ends_with("_state")
+                        })
+                        .cloned()
+                        .collect();
+                    for field in fields {
+                        gpu.download_field(&mut data, &field)?;
+                    }
+                }
+                write_points(
+                    writer,
+                    &model,
+                    &elem_map,
+                    &point_solids,
+                    &data,
+                    done * period,
+                    &point_path,
                 )?;
             }
             newton += stats.newton.iterations;

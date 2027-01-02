@@ -400,6 +400,8 @@ pub struct Model {
     pub node_sets: BTreeMap<String, Vec<u32>>,
     /// Node sets whose total reaction force is requested by `*NODE PRINT, TOTALS=YES`.
     pub reaction_force_sets: Vec<String>,
+    /// Solid integration-point output, keyed by element set.
+    pub point_output: BTreeMap<String, Vec<String>>,
     /// Sorted element indices.
     pub elem_sets: BTreeMap<String, Vec<u32>>,
     pub materials: BTreeMap<String, Material>,
@@ -436,6 +438,8 @@ pub struct Model {
 
 /// A [`Model`] ready to assemble.
 pub struct Analysis {
+    /// Solid formulations used to locate and interpret requested point results by kernel.
+    pub point_solids: BTreeMap<String, Solid>,
     /// One block per section and element type, material fields set, and the full load of the
     /// step in `external_force`.
     pub data: GlobalData,
@@ -792,6 +796,7 @@ impl Model {
         let mut porous = Vec::new(); // elements and their voids
         let mut soils = Vec::new(); // elements, their formulation and parameters
         let users = self.user_materials(nlgeom, shells)?;
+        let mut point_solids = BTreeMap::new();
         let mut user_blocks = Vec::new(); // elements, their formulation and law
         let mut nurbs = Vec::new(); // elements with their Kirchhoff-Love formulation
         let points = (self.sections.iter())
@@ -965,7 +970,13 @@ impl Model {
                             Some(umat) => shape.small(umat.clone())?,
                             None => element(shape, law, plasticity, voids, nlgeom, points)?,
                         };
-                        let e = finish_element(e, ty)?;
+                        let mut e = finish_element(e, ty)?;
+                        e.output_stress = !self.point_output.is_empty();
+                        e.output_strain = self
+                            .point_output
+                            .values()
+                            .flatten()
+                            .any(|v| v == "ALL" || v.starts_with('E'));
                         solid = Some(e.clone());
                         let mut kernels = add_element(&mut plugins, SolidPlugin::from(e))?;
                         kernels.push("von_mises".into());
@@ -984,6 +995,13 @@ impl Model {
                         add_element(&mut plugins, ShellPlugin::from(e))?
                     }
                 };
+                if let Some(e) = &solid
+                    && e.output_stress
+                {
+                    point_solids
+                        .entry(kernels[0].clone())
+                        .or_insert_with(|| e.clone());
+                }
                 let kernels: Vec<&str> = kernels.iter().map(String::as_str).collect();
                 let elems = data.add_block(&s.elem_set, ty.num_nodes(), &conn, &kernels)?;
                 if let Some(umat) = umat {
@@ -1232,6 +1250,7 @@ impl Model {
             }
         }
         Ok(Analysis {
+            point_solids,
             data,
             plugins,
             prescribed,

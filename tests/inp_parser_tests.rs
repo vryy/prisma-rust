@@ -1209,3 +1209,15 @@ fn amplitudes() {
         assert!(e.contains(part), "{part}: {e}");
     }
 }
+
+#[test]
+fn element_print_validates_set_position_and_variables() {
+    let m = parse(&step("*el print, elset=all\ns11, mises\nS11")).unwrap();
+    assert_eq!(m.point_output["ALL"], ["S11", "MISES"]);
+    fails(&step("*EL PRINT, ELSET=UNKNOWN\nS"), &["UNKNOWN"]);
+    fails(&step("*EL PRINT, ELSET=ALL\nBAD"), &["BAD"]);
+    fails(
+        &step("*EL PRINT, ELSET=ALL, POSITION=CENTROIDAL\nS"),
+        &["integration point"],
+    );
+}

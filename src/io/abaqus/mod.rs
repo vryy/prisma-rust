@@ -47,7 +47,7 @@
 //! | `*CLOAD` | forces, and moments on shells, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
-//! Output requests do not affect the solution and are ignored, except
+//! Output requests are ignored except for *EL PRINT (solid point results) and
 //! `*NODE PRINT, NSET=..., TOTALS=YES` with `RF`, which writes summed reactions
 //! to the CLI's CSV output. The deck must be flat: `*PART`, `*INSTANCE` and
 //! `*ASSEMBLY` are not supported.
@@ -215,6 +215,54 @@ pub fn parse(text: &str) -> Result<Model> {
     Parser::default().run(Reader::from_text(text))
 }
 
+/// Merge a comma-separated list of *EL PRINT variables into a parsed model.
+pub fn request_element_output(model: &mut Model, set: &str, variables: &str) -> Result<()> {
+    let set = name(set.trim());
+    validate_point_set(model, &set)?;
+    let mut vars = model.point_output.get(&set).cloned().unwrap_or_default();
+    for field in variables.split(',') {
+        add_point_variable(&mut vars, field.trim()).map_err(Error::Input)?;
+    }
+    model.point_output.insert(set, vars);
+    Ok(())
+}
+
+fn add_point_variable(vars: &mut Vec<String>, field: &str) -> std::result::Result<(), String> {
+    let var = name(field);
+    const VARIABLES: &[&str] = &[
+        "ALL", "SDV", "MISES", "S", "S11", "S22", "S33", "S12", "S23", "S13", "E", "E11", "E22",
+        "E33", "E12", "E23", "E13",
+    ];
+    if !VARIABLES.contains(&var.as_str()) {
+        return Err(format!("unsupported *EL PRINT variable '{var}'"));
+    }
+    if !vars.contains(&var) {
+        vars.push(var);
+    }
+    Ok(())
+}
+
+fn validate_point_set(model: &Model, set: &str) -> Result<()> {
+    let Some(elements) = model.elem_sets.get(set) else {
+        return Err(Error::Input(format!(
+            "*EL PRINT element set '{set}' is not defined"
+        )));
+    };
+    if elements
+        .iter()
+        .any(|&e| model.elem_types[e as usize].is_shell())
+        || model
+            .step
+            .as_ref()
+            .is_some_and(|s| s.procedure != StepProcedure::Static)
+    {
+        return Err(Error::Input(
+            "*EL PRINT requires solid elements and *STATIC".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Output requests: accepted and ignored.
 const OUTPUT: &[&str] = &[
     "PREPRINT",
@@ -223,7 +271,6 @@ const OUTPUT: &[&str] = &[
     "NODE OUTPUT",
     "ELEMENT OUTPUT",
     "ENERGY OUTPUT",
-    "EL PRINT",
     "ENERGY PRINT",
     "NODE FILE",
     "EL FILE",
@@ -490,9 +537,8 @@ impl Parser {
             | "DEPVAR"
             | "INITIAL CONDITIONS"
             | "DENSITY" => Some(false),
-            "STATIC" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "NODE PRINT" | "END STEP" => {
-                Some(true)
-            }
+            "STATIC" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "EL PRINT" | "NODE PRINT"
+            | "END STEP" => Some(true),
             _ => None,
         };
         match (step_option, self.open_step.is_some()) {
@@ -546,6 +592,28 @@ impl Parser {
             "DYNAMIC" => self.dynamic(b),
             "CLOAD" => self.cload(b),
             "DLOAD" => self.dload(b),
+            "EL PRINT" => {
+                b.allow(&["ELSET", "POSITION"])?;
+                if self.in_geostatic
+                    || b.get("POSITION")?
+                        .is_some_and(|p| p != "INTEGRATION POINTS")
+                {
+                    return b.err("*EL PRINT requires static integration point output");
+                }
+                let set = b.require("ELSET")?;
+                let vars = self.model.point_output.entry(set).or_default();
+                if b.data.is_empty() {
+                    return b.err("*EL PRINT needs a variable");
+                }
+                for line in &b.data {
+                    for field in line.fields(usize::MAX)? {
+                        if let Err(message) = add_point_variable(vars, field) {
+                            return line.loc.err(message);
+                        }
+                    }
+                }
+                Ok(())
+            }
             "NODE PRINT" => self.node_print(b),
             "END STEP" => {
                 b.allow(&[])?;
@@ -1900,6 +1968,9 @@ impl Parser {
             .map(|(set, _)| set)
             .collect();
         self.model.elem_sets = elem_sets;
+        for set in self.model.point_output.keys() {
+            validate_point_set(&self.model, set)?;
+        }
         Ok(self.model)
     }
 }
