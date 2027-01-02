@@ -5,6 +5,9 @@
 //! so nothing here runs on an NVIDIA GPU. Needs gfortran, like `inp_umat_tests`, and Linux.
 #![cfg(target_os = "linux")]
 
+mod common;
+
+use common::TestFolder;
 use prisma::gpu::GpuContext;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,6 +32,17 @@ fn available() -> bool {
     (GpuContext::new().inspect_err(|e| eprintln!("skipping GPU test: {e}"))).is_ok()
 }
 
+/// Whether the driver of NVIDIA is loaded, or the tests must not be skipped, as on the CI.
+fn nvidia() -> bool {
+    let there = Path::new("/proc/driver/nvidia/version").exists()
+        || Path::new("/dev/dxg").exists() && Path::new("/usr/lib/wsl/lib/nvidia-smi").exists();
+    if !there && std::env::var_os("PRISMA_REQUIRE_FORTRAN").is_none() {
+        println!("no NVIDIA GPU, not tested");
+        return false;
+    }
+    true
+}
+
 /// Run the program in a folder of its own with these environment variables. The output and the
 /// last line of the reactions, or the error.
 fn run(
@@ -38,11 +52,7 @@ fn run(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Result<(String, Vec<f64>), String> {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("umat_nvidia")
-        .join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestFolder::new(&format!("umat_nvidia/{name}"));
     std::fs::write(dir.join("job.inp"), deck).unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_prisma"))
         .args(["--i", "job.inp", "--o", "job", "--umat"])
@@ -77,10 +87,8 @@ const USER: &str = "*USER MATERIAL, CONSTANTS=4\n210000., 0.3, 250., 2000.\n";
 fn mises() -> String {
     read("examples/decks/umat_mises.inp")
 }
-/// A file in the folder of the tests.
-fn source(name: &str, text: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("umat_nvidia_sources");
-    std::fs::create_dir_all(&dir).unwrap();
+/// A source file in the folder of a test.
+fn source(dir: &Path, name: &str, text: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, text).unwrap();
     path
@@ -88,7 +96,7 @@ fn source(name: &str, text: &str) -> PathBuf {
 
 #[test]
 fn same_results_as_the_cpu() {
-    if !available() {
+    if !nvidia() || !available() {
         return;
     }
     let block = mises();
@@ -152,8 +160,8 @@ fn reasons_to_stay_on_the_cpu() {
     let declared = "      DIMENSION FLOW(6)\n";
     assert!(text.contains(declared));
     let with = |line: &str| text.replace(declared, &format!("{declared}{line}"));
-    std::fs::create_dir_all(Path::new(env!("CARGO_TARGET_TMPDIR")).join("umat_nvidia_sources"))
-        .unwrap();
+    let sources = TestFolder::new("umat_nvidia/reasons_sources");
+    let source = |name: &str, text: &str| source(&sources, name, text);
     source("state.inc", "      COMMON /KEPT/ LAST\n");
     let deck = mises();
     let (_, cpu) = run("reasons", &deck, &umat, &["--umat-cpu"], &[]).unwrap();
@@ -240,7 +248,8 @@ fn wrong_results_are_noticed() {
     assert!(text.contains(plastic));
     // only after the first plastic flow, so the first calls are right
     let wrong = format!("{plastic}#ifdef _OPENACC\n      DEQPL = DEQPL*1.001D0\n#endif\n");
-    let umat = source("wrong.f", &text.replace(plastic, &wrong));
+    let sources = TestFolder::new("umat_nvidia/wrong_sources");
+    let umat = source(&sources, "wrong.f", &text.replace(plastic, &wrong));
     let (out, forces) = run("wrong", &deck, &umat, &[], &[]).unwrap();
     assert!(
         out.contains(ON_GPU) && out.contains("calls on the NVIDIA GPU"),
@@ -261,7 +270,8 @@ fn xit_ends_the_program() {
     assert!(text.contains(flow));
     // not at a point that is compared with the CPU
     let stop = format!("{flow}      IF (NOEL.EQ.1.AND.NPT.EQ.2) CALL XIT\n");
-    let umat = source("xit.f", &text.replace(flow, &stop));
+    let sources = TestFolder::new("umat_nvidia/xit_sources");
+    let umat = source(&sources, "xit.f", &text.replace(flow, &stop));
     let e = run("xit", &mises(), &umat, &[], &[]).unwrap_err();
     assert!(e.contains("(XIT)"), "{e}");
 }
@@ -318,7 +328,8 @@ real*8 function lame(e, v)
   lame = e * v / ((1 + v) * (1 - 2 * v))
 end function lame
 ";
-    let umat = source("free.f90", text);
+    let sources = TestFolder::new("umat_nvidia/free_sources");
+    let umat = source(&sources, "free.f90", text);
     let deck = (mises()).replace(USER, "*USER MATERIAL, CONSTANTS=2\n210000., 0.3\n");
     let deck = deck.replace("*DEPVAR\n1\n", "*DEPVAR\n4\n");
     let (_, cpu) = run("free", &deck, &umat, &["--umat-cpu"], &[]).unwrap();
