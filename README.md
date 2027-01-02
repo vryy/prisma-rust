@@ -80,14 +80,17 @@ cd /opt/prisma/bin
 | Installed | |
 |---|---|
 | `bin/prisma` | the program |
+| `bin/examples/<name>` | one executable per Cargo example, including `l_panel_crack` and `shell` |
 | `lib/prisma/libprisma.so` | this library, including its Rust dependencies |
 | `lib/prisma/libstd-*.so` | the Rust standard library |
 | `lib/prisma/libvulkan.so.1` | Vulkan loader, Linux only |
 
-* **Relocatable.** The program finds its libraries relative to itself, so the folder can be moved or copied to another machine with the same system and processor type. Rust is only needed for building.
+* **Relocatable.** Each executable finds its libraries relative to its own location, so the folder can be moved or copied to another machine with the same system and processor type. The installer uses Rust to build the binaries and Python 3 to read Cargo’s list of example executables. Neither is needed to run them.
 * **Taken from the machine:** the C runtime (glibc, `libgcc_s`) and the GPU driver. A driver has to match the hardware, and drivers need the machine's own C runtime. glibc must not be older than on the build machine, so build on the oldest system you want to support.
 * **`libprisma.so`** has a Rust interface. Other programs can link to it only with the same compiler version; there is no C interface.
 * **Windows:** `cargo install --path . --root <folder>` installs a single `bin\prisma.exe` without separate libraries. This works on the other systems too.
+
+Run an installed example with `--help` or `-h` to see its options, for example `/opt/prisma/bin/examples/l_panel_crack --help`.
 
 From the source tree, `cargo run --release -- --i a.inp --o xxx --vtk` does the same without installing.
 

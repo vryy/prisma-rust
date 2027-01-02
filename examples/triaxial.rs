@@ -2277,7 +2277,26 @@ step      s kPa  settlement mm        e    exact       K0    exact     u kPa  Ne
     )
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Compare triaxial and oedometer tests on soil with their exact solutions.",
+        "[--mcc | --casm | --mohr-coulomb | --hardening-soil] [--triaxial] [--oedometer]
+         [--cells <n>] [--poisson <nu>] [--void-ratio <e0>] [--shape <name>]
+         [--out <folder>] [--f32] [--f64] [--cpu] [--permeability <m/s>]
+         [--duration <days>] [--stage-duration <days>] [--bulk-modulus <kPa>]
+         [--m <M>] [--lambda <value>] [--kappa <value>] [--ocr <OCR>] [--n <n>] [--r <r>]
+         [--k0 <K0>] [--rowe] [--state-parameter <xi>] [--friction <deg>]
+         [--dilatancy <deg>] [--cohesion <kPa>] [--young <kPa>] [--e50 <kPa>]
+         [--eoed <kPa>] [--eur <kPa>] [--power <m>] [--pref <kPa>]
+         [--failure-ratio <Rf>] [--undrained] [--drained] [--path <file>]
+         [--cell-pressure <kPa>] [--strain <%>] [--steps <n>] [--rough]
+         [--pressures <a,b,...>] [--stage-steps <n>]",
+    ) {
+        return Ok(());
+    }
     let kind = Kind::from_args()?;
     if flag("--drained") && flag("--undrained") {
         return Err(Error::Input(

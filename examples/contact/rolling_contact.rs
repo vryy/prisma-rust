@@ -391,7 +391,21 @@ impl Row {
     }
 }
 
+#[path = "../common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Hot rolling of a steel strip: a turning steel roll draws the strip through the gap by friction and makes it thinner.",
+        "[--initial-temperature <C>] [--roll-temperature <C>] [--friction <mu>]
+         [--reduction <percent>] [--speed <mm/s>] [--distance <mm>]
+         [--steps <pressing> <rolling>] [--refinement <n>] [--stiffness <T:E,T:E,...>]
+         [--flow <A=..,B=..,...>] [--conductance <h>] [--creep <c>]
+         [--updated-lagrangian | --total-lagrangian] [--out <folder>] [--f32 | --f64]
+         [--cpu]",
+    ) {
+        return Ok(());
+    }
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

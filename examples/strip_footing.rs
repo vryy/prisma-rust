@@ -730,7 +730,24 @@ enum Phase {
     Reload,
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Bearing capacity of a strip footing on soil, with Mohr-Coulomb plasticity or hardening soil.",
+        "[--mohr-coulomb | --hardening-soil] [--cohesion <kPa>] [--friction <deg>]
+         [--dilatancy <deg>] [--young <kPa>] [--poisson <nu>] [--e50 <kPa>]
+         [--eoed <kPa>] [--eur <kPa>] [--power <m>] [--pref <kPa>] [--k0 <ratio>]
+         [--failure-ratio <Rf>] [--surcharge <kPa>] [--weight <value>] [--ocr <OCR>]
+         [--permeability <m/s>] [--duration <days>] [--bulk-modulus <kPa>]
+         [--porosity <n>] [--cells <n>] [--settlement <mm>] [--steps <n>] [--unload]
+         [--small-strain] [--updated-lagrangian] [--total-lagrangian] [--bbar] [--fbar]
+         [--shape <name>] [--rough] [--amg] [--gpu-solve] [--e <file>] [--out <folder>]
+         [--f32] [--f64] [--cpu]",
+    ) {
+        return Ok(());
+    }
     let strain = Strain::from_args(&[Strain::Small, Strain::Updated, Strain::Total])?;
     let (hardening, cells) = arguments()?;
     let soil = Soil::from_args(hardening)?;

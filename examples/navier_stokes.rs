@@ -951,7 +951,19 @@ fn print_memory(ns: &NavierStokes) {
     }
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Fluid dynamics with the Navier-Stokes equations: liquids and gases, Newtonian or not, at low and high Mach numbers, all with the same element and solver.",
+        "[--case <name>] [--domain box] [--dim 3] [--shape <name>] [--mach <M>]
+         [--re <Re>] [--fluid <name>] [--index <n>] [--bingham <Bn>] [--time <lambda>]
+         [--cells <nx> <ny> [<nz>]] [--end <t>] [--dt <step>] [--f32 | --f64] [--cpu]
+         [--verbose] [--out <folder>]",
+    ) {
+        return Ok(());
+    }
     let a = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

@@ -559,7 +559,22 @@ fn model(
     })
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Simulate necking of a round steel bar in tension.",
+        "[--cells <n>] [--mises | --johnson-cook | --gtn]
+         [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar]
+         [--shape <name>] [--elongation <mm>] [--steps <n>] [--no-line-search]
+         [--f32 | --f64] [--cpu | --matrix-free] [--out <folder>] [--amg] [--e <file>]
+         [--length <mm>] [--rate <1/s>] [--isothermal] [--f0 <fraction>]
+         [--fN <fraction>] [--no-coalescence] [--no-voids] [--q1 <value>] [--q2 <value>]
+         [--q3 <value>] [--eN <value>] [--sN <value>]",
+    ) {
+        return Ok(());
+    }
     let shape = Element::from_args()?;
     let (material, cells) = arguments()?;
     let n = cells.unwrap_or(shape.default_cells());

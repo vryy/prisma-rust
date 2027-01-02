@@ -204,7 +204,19 @@ fn growth(first: f64, total: f64, n: i32) -> f64 {
     0.5 * (lo + hi)
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Consolidation of a layer of saturated clay, compared with Terzaghi's solution.",
+        "[--cells <n>] [--height <m>] [--load <kPa>] [--young <kPa>] [--poisson <nu>]
+         [--permeability <m/s>] [--bulk-modulus <kPa>] [--porosity <n>]
+         [--time-factor <T>] [--steps <n>] [--shape <name>] [--out <folder>] [--f32]
+         [--f64] [--cpu]",
+    ) {
+        return Ok(());
+    }
     let n = cells()?;
     let (height, load) = (option("--height", 5.0)?, option("--load", 100.0)?);
     let (young, poisson) = (option("--young", 5000.0)?, option("--poisson", 0.3)?);

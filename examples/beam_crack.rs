@@ -461,7 +461,19 @@ fn rotate(data: &mut GlobalData, sides: &Sides, limit: f64) -> Result<()> {
     Ok(())
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Fracture of a notched concrete beam in three-point bending with T4 (SKON), without crack tracking.",
+        "[--size <mm>] [--crack rotating|fixed|plane] [--shape t4|t3|q4|h8]
+         [--limit <l>] [--distort <d>] [--width <w>] [--end <u>] [--step <du>]
+         [--shear <b>] [--out <folder>] [--f32 | --f64] [--cpu] [--no-line-search]
+         [--verbose]",
+    ) {
+        return Ok(());
+    }
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

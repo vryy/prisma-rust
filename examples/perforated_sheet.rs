@@ -340,7 +340,19 @@ fn largest(data: &GlobalData, field: &str) -> Result<f64> {
     Ok(values.iter().copied().fold(0.0, f64::max))
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Ductile tearing of a thin steel sheet with a circular hole in tension: plane stress with the material of Gurson, Tvergaard and Needleman (GTN), at large strain.",
+        "[--cells <n>] [--updated-lagrangian | --total-lagrangian | --small-strain]
+         [--shape <name>] [--elongation <mm>] [--steps <n>] [--f0 <porosity>]
+         [--fN <porosity>] [--no-coalescence] [--no-voids] [--amg] [--f32 | --f64]
+         [--cpu] [--out <folder>] [--e <file>]",
+    ) {
+        return Ok(());
+    }
     let cells = cells()?;
     let strain = Strain::from_args(&[Strain::Updated, Strain::Total, Strain::Small])?;
     let (shape, reduced) = shape()?;

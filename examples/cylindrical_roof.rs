@@ -65,7 +65,18 @@ const HALF_LENGTH: f64 = 254.0;
 /// The path ends at this load, in N on the whole roof.
 const LOAD: f64 = 3000.0;
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Snap-through and snap-back in 3-D: a shallow cylindrical roof under a point load at its centre, followed with the arc-length method.",
+        "[--cells <n>] [--shape <name>] [--thickness <mm>] [--step <first load>]
+         [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres]
+         [--vtk] [--out <folder>]",
+    ) {
+        return Ok(());
+    }
     let (mut thickness, mut first) = (12.7, 100.0);
     let args = Args::parse(&SHAPES, |name, v| {
         match name {

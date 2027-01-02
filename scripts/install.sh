@@ -6,6 +6,7 @@
 #
 # Installs
 #   <folder>/bin/prisma      the program
+#   <folder>/bin/examples/   example programs
 #   <folder>/lib/prisma/     libprisma, the Rust standard library and the
 #                            Vulkan loader
 #
@@ -48,11 +49,23 @@ awk '{ print } /^\[lib\]/ { print "crate-type = [\"dylib\"]"; n++ } END { exit n
   Cargo.toml > "$package/Cargo.toml" || fail "Cargo.toml must have one [lib] section"
 printf '\n[workspace]\n' >> "$package/Cargo.toml"
 [ ! -f Cargo.lock ] || cp Cargo.lock "$package/"
-ln -s "$PWD/src" "$PWD/benches" "$package/" # Cargo.toml names a benchmark
+ln -s "$PWD/src" "$PWD/examples" "$PWD/benches" "$package/" # Cargo.toml names a benchmark
+# Examples are one directory deeper than bin/prisma.
+cat > "$package/build.rs" <<EOF
+fn main() {
+    println!("cargo:rustc-link-arg-examples=-Wl,-rpath,$origin/../../lib/prisma");
+}
+EOF
 unset CARGO_BUILD_TARGET CARGO_ENCODED_RUSTFLAGS
 # search paths: between the libraries, and from the program to them
 RUSTFLAGS="-C prefer-dynamic -C link-arg=-Wl,-rpath,$origin -C link-arg=-Wl,-rpath,$origin/../lib/prisma" \
-  cargo build --release --bin prisma --manifest-path "$package/Cargo.toml" --target-dir "$build"
+  cargo build --release --bin prisma --examples --message-format=json-render-diagnostics \
+    --manifest-path "$package/Cargo.toml" --target-dir "$build" | python3 -c '
+import json, sys
+for artifact in map(json.loads, sys.stdin):
+    if artifact.get("executable") and "example" in artifact["target"]["kind"]:
+        print(artifact["executable"])
+' > "$build/examples.list"
 
 # The loader is opened at run time, so the linker does not know about it. It
 # finds the GPU drivers of the machine. macOS uses Metal instead.
@@ -64,9 +77,14 @@ if [ "$ext" = so ]; then
 fi
 
 lib="$prefix/lib/prisma"
-mkdir -p "$prefix/bin" "$lib"
+mkdir -p "$prefix/bin/examples" "$lib"
 rm -f "$lib"/libstd-* # of an earlier compiler
 install -m 755 "$build/release/prisma" "$prefix/bin/prisma"
+programs=("$prefix/bin/prisma")
+while IFS= read -r example; do
+  install -m 755 "$example" "$prefix/bin/examples/"
+  programs+=("$prefix/bin/examples/${example##*/}")
+done < "$build/examples.list"
 install -m 644 "$build/release/libprisma.$ext" "$lib/"
 install -m 644 "$(rustc --print target-libdir)"/libstd-*."$ext" "$lib/"
 if [ -n "$vulkan" ]; then
@@ -80,11 +98,13 @@ if [ "$ext" = dylib ]; then
   # macOS records the path of the build folder; make it relative and sign again
   id="$(otool -D "$lib/libprisma.dylib" | tail -n 1)"
   install_name_tool -id @rpath/libprisma.dylib "$lib/libprisma.dylib"
-  install_name_tool -change "$id" @rpath/libprisma.dylib "$prefix/bin/prisma"
-  codesign --force --sign - "$lib/libprisma.dylib" "$prefix/bin/prisma"
+  for program in "${programs[@]}"; do
+    install_name_tool -change "$id" @rpath/libprisma.dylib "$program"
+  done
+  codesign --force --sign - "$lib/libprisma.dylib" "${programs[@]}"
 fi
 
 "$prefix/bin/prisma" --version >/dev/null || fail "the installed program does not start"
 echo "installed:"
-(cd "$prefix" && ls -1 bin/prisma lib/prisma/*)
+(cd "$prefix" && ls -1 bin/prisma bin/examples/* lib/prisma/*)
 echo "run: $prefix/bin/prisma --i job.inp --o result"

@@ -508,7 +508,20 @@ fn write_step(
         .map_err(|e| Error::Input(e.to_string()))
 }
 
+#[path = "../common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Self-contact: a long, tapered beam bends inwards and rolls up into a spiral, until its turns lie on each other.",
+        "[--refinement <n>] [--shape q4i|q4|t3|t6m]
+         [--updated-lagrangian | --total-lagrangian] [--friction <mu>] [--creep <mm>]
+         [--unwind] [--turns <n>] [--length <mm>] [--steps <n>] [--swap]
+         [--line-search <when>] [--log] [--out <folder>] [--f32 | --f64]
+         [--cpu | --gpu-solve] [--matrix-free]",
+    ) {
+        return Ok(());
+    }
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

@@ -240,7 +240,20 @@ fn model(
     })
 }
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Upsetting of a steel cylinder between two rigid plates: large plastic strain with the Johnson-Cook model, its dependence on speed, and the heat of the plastic work.",
+        "[--cells <n>] [--shape <name>]
+         [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar]
+         [--rate <1/s>] [--reduction <fraction>] [--steps <n>] [--slide] [--isothermal]
+         [--mises] [--no-line-search] [--f32 | --f64] [--cpu | --matrix-free]
+         [--out <folder>] [--e <file>]",
+    ) {
+        return Ok(());
+    }
     let shape = Element::from_args()?;
     let n = cells()?.unwrap_or(match (shape.dim(), shape.default_cells()) {
         (2, 5) => 8,

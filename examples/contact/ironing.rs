@@ -523,7 +523,21 @@ fn write_step(
         .map_err(|e| Error::Input(e.to_string()))
 }
 
+#[path = "../common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Ironing: a thin cylindrical die is pressed into a much softer elastic slab and then slides along it, both with large strain.",
+        "[--refinement <n>] [--die <material>] [--block <material>]
+         [--updated-lagrangian | --total-lagrangian | --small-strain] [--fbar | --bbar]
+         [--friction <mu>] [--press <distance>] [--slide <distance>]
+         [--steps <pressing> <sliding>] [--speed <speed>] [--shape <element>]
+         [--shape-die <element>] [--shape-slab <element>] [--out <folder>]
+         [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]",
+    ) {
+        return Ok(());
+    }
     let parsed = parse_args().and_then(|a| Element::choose(&a).map(|e| (a, e)));
     let (args, [slab_element, die_element]) = parsed.unwrap_or_else(|e| {
         eprintln!("error: {e}");

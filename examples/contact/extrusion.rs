@@ -360,7 +360,21 @@ impl Row {
     }
 }
 
+#[path = "../common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Extrusion of a round steel bar: a ram pushes the bar through a channel that becomes narrower, a steel die with a conical part.",
+        "[--initial-temperature <C>] [--die-temperature <C>] [--friction <mu>]
+         [--reduction <percent>] [--angle <degrees>] [--speed <mm/s>] [--distance <mm>]
+         [--steps <n>] [--refinement <n>] [--stiffness <T:E,T:E,...>]
+         [--flow <A=..,B=..,...>] [--conductance <h>] [--creep <c>]
+         [--updated-lagrangian | --total-lagrangian] [--out <folder>] [--f32 | --f64]
+         [--cpu]",
+    ) {
+        return Ok(());
+    }
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

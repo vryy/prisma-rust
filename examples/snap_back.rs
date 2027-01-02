@@ -68,7 +68,18 @@ const LOAD: f64 = 2.0;
 const BEAM_LOAD: [(f64, f64); 2] = [(1.8557, 48.73), (-0.9414, 58.22)];
 const BEAM_DISPLACEMENT: [(f64, f64); 2] = [(1.1944, 61.00), (-0.4380, 50.75)];
 
+#[path = "common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Snap-back: Lee's frame, followed with the arc-length method.",
+        "[--cells <n>] [--shape <name>] [--rows <n>] [--step <first load>]
+         [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres]
+         [--vtk] [--out <folder>]",
+    ) {
+        return Ok(());
+    }
     let (mut first, mut rows) = (0.1, None);
     let args = Args::parse(&SHAPES, |name, v| {
         match name {

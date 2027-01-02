@@ -336,7 +336,19 @@ fn write_step(
         .map_err(|e| Error::Input(e.to_string()))
 }
 
+#[path = "../common/help.rs"]
+mod help;
+
 fn main() -> Result<()> {
+    if help::requested(
+        "Self-contact: a slot in a block of steel leaves an arm that bends until it touches the block it belongs to, an overload stop as in flexures and springs.",
+        "[--refinement <n>] [--shape q4i|q4|t3|t6m]
+         [--updated-lagrangian | --total-lagrangian | --small-strain] [--friction <mu>]
+         [--force <N/mm>] [--steps <n>] [--swap] [--out <folder>] [--f32 | --f64]
+         [--cpu | --gpu-solve] [--matrix-free]",
+    ) {
+        return Ok(());
+    }
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);
