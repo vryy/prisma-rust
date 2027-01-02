@@ -228,13 +228,15 @@ use crate::constitutive::{
 use crate::data::{GlobalData, names};
 use crate::error::{Error, Result};
 use crate::field::FieldSpec;
-use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput, HostPoints, Stage};
+use crate::kernel::{CpuElementKernel, ElementKernel, ElementOutput, HostPoints, HostWrites, Stage};
 use crate::kinematics::{IDENTITY, KinematicPoint, Kinematics, SmallStrain, kinematic_point_wgsl};
 use crate::materials::LinearElastic;
 use crate::plugin::Plugin;
 use crate::tensor::{cofactor, mat3, mul, transpose, voigt_strain};
+use rayon::prelude::*;
 use std::borrow::Cow;
 use std::f64::consts::TAU;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Equation of the nonlocal variable and its coupling, at the integration point `q`; WGSL twin
@@ -1355,6 +1357,10 @@ fn constitutive_law(mp: ptr<function, MaterialPoint>) {{
     }
 }
 
+fn mean_shear_modulus(mp: &MaterialPoint) -> f64 {
+    (3..6).map(|i| mp.tangent[i][i]).sum::<f64>() / 3.0
+}
+
 /// Kinematics and law of an element, known to be compatible.
 #[derive(Clone)]
 pub(super) struct Formulation {
@@ -1638,7 +1644,14 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
 
     /// The law's shear modulus at zero strain.
     pub fn shear_modulus(&self, data: &GlobalData, e: usize) -> f64 {
-        let mut mp = MaterialPoint {
+        let mut mp = self.undeformed_point(e);
+        let law = self.law.cpu().expect("checked in ElementKernel::cpu");
+        law.evaluate(data, &mut mp);
+        mean_shear_modulus(&mp)
+    }
+    /// A point without strain and history.
+    fn undeformed_point(&self, e: usize) -> MaterialPoint {
+        MaterialPoint {
             elem: e,
             qp: 0,
             strain: [0.0; 6],
@@ -1646,10 +1659,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
             stress: [0.0; 6],
             tangent: [[0.0; 6]; 6],
             state: vec![0.0; self.law.num_state()],
-        };
-        let law = self.law.cpu().expect("checked in ElementKernel::cpu");
-        law.evaluate(data, &mut mp);
-        (3..6).map(|i| mp.tangent[i][i]).sum::<f64>() / 3.0
+        }
     }
 
     /// Kinematics and law for the displacement gradient `h` at integration
@@ -2712,9 +2722,48 @@ impl HostPoints for Solid {
     fn parallel(&self) -> bool {
         self.form.law.host().is_some_and(|l| l.parallel)
     }
-    fn evaluate(&self, data: &GlobalData, e: usize, values: &mut [f64]) -> Vec<(String, Vec<f64>)> {
-        let layout = self.host_values().expect("a law on the host");
-        let ns = self.form.num_state();
+    fn evaluate(&self, data: &GlobalData, e: usize, values: &mut [f64]) -> HostWrites {
+        let (mut points, volumes) = self.material_points(data, e);
+        let law = self.form.law.cpu().expect("a law on the host");
+        points.iter_mut().for_each(|mp| law.evaluate(data, mp));
+        self.store_points(points, &volumes, values)
+    }
+    fn evaluate_all(
+        &self,
+        data: &GlobalData,
+        elems: Range<usize>,
+        values: &mut [f64],
+    ) -> Vec<HostWrites> {
+        let law = self.form.law.cpu().expect("a law on the host");
+        let ncomp = self.field().ncomp;
+        if !law.batches() {
+            let run = |(i, v): (usize, &mut [f64])| self.evaluate(data, elems.start + i, v);
+            return match self.parallel() {
+                true => values.par_chunks_mut(ncomp).enumerate().map(run).collect(),
+                false => values.chunks_mut(ncomp).enumerate().map(run).collect(),
+            };
+        }
+        // all but the law on all cores
+        let elements: Vec<_> = (elems.into_par_iter())
+            .map(|e| self.material_points(data, e))
+            .collect();
+        let (points, volumes): (Vec<_>, Vec<_>) = elements.into_iter().unzip();
+        let count = points.first().map_or(1, Vec::len);
+        let mut points: Vec<MaterialPoint> = points.into_iter().flatten().collect();
+        law.evaluate_batch(data, &mut points);
+        (points.par_chunks(count))
+            .zip(&volumes)
+            .zip(values.par_chunks_mut(ncomp))
+            .map(|((points, volumes), v)| self.store_points(points.to_vec(), volumes, v))
+            .collect()
+    }
+}
+
+impl Solid {
+    /// The points of an element before the law is called, and their volumes. Hourglass control
+    /// has one more, for the shear modulus.
+    fn material_points(&self, data: &GlobalData, e: usize) -> (Vec<MaterialPoint>, Vec<f64>) {
+        let ns = self.form.num_state(); // that of the law alone, see `host_values`
         let old = match ns {
             0 => &[][..],
             _ => {
@@ -2722,16 +2771,47 @@ impl HostPoints for Solid {
                 data.field(&name).unwrap().entity(e)
             }
         };
+        let kin = self.form.kin.cpu().expect("checked in ElementKernel::cpu");
+        let (mut points, mut volumes) = (Vec::new(), Vec::new());
+        for (q, (h, volume)) in (self.displacement_gradients(data, e).into_iter()).enumerate() {
+            let mut kp = KinematicPoint::new(e, q, h, Vec::new());
+            kin.evaluate(data, &mut kp);
+            points.push(MaterialPoint {
+                elem: e,
+                qp: q,
+                strain: kp.strain,
+                def_grad: kp.def_grad,
+                stress: [0.0; 6],
+                tangent: [[0.0; 6]; 6],
+                state: old[q * ns..(q + 1) * ns].to_vec(),
+            });
+            volumes.push(volume);
+        }
+        if self.hourglass.is_some() {
+            points.push(self.form.undeformed_point(e));
+        }
+        (points, volumes)
+    }
+
+    /// The values for the device and those to store, from the results of the law.
+    fn store_points(
+        &self,
+        mut points: Vec<MaterialPoint>,
+        volumes: &[f64],
+        values: &mut [f64],
+    ) -> HostWrites {
+        let layout = self.host_values().expect("a law on the host");
+        let last = values.last_mut().expect("never empty");
+        *last = match self.hourglass {
+            Some(_) => mean_shear_modulus(&points.pop().expect("one more")),
+            None => 0.0,
+        };
         let averages = self.form.law.averages();
         let (mut avg, mut volume) = (vec![0.0; averages.len()], 0.0);
-        let mut state = Vec::with_capacity(old.len());
-        let points = self.displacement_gradients(data, e);
-        for (q, ((h, vol), out)) in (points.into_iter())
+        let mut state = Vec::new();
+        for ((mp, vol), out) in (points.into_iter().zip(volumes))
             .zip(values.chunks_mut(layout.stride()))
-            .enumerate()
         {
-            let old = &old[q * ns..(q + 1) * ns];
-            let (_, mp) = self.form.evaluate(&self.name, data, (e, q), h, old);
             layout.write(&mp, out);
             for (a, (_, var)) in avg.iter_mut().zip(&averages) {
                 *a += vol * mp.state[*var];
@@ -2739,15 +2819,10 @@ impl HostPoints for Solid {
             volume += vol;
             state.extend(mp.state);
         }
-        let last = values.last_mut().expect("never empty");
-        *last = match self.hourglass {
-            Some(_) => self.form.shear_modulus(data, e),
-            None => 0.0,
-        };
-        let mut writes: Vec<_> = (averages.iter().zip(avg))
+        let mut writes: HostWrites = (averages.iter().zip(avg))
             .map(|((name, _), a)| (name.to_string(), vec![a / volume]))
             .collect();
-        if ns > 0 {
+        if self.form.num_state() > 0 {
             writes.push((format!("{}_state", self.name), state));
         }
         writes

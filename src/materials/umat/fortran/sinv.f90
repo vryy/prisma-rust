@@ -4,9 +4,19 @@ subroutine sinv(stress, sinv1, sinv2, ndi, nshr)
   integer, intent(in) :: ndi, nshr
   real(8), intent(in) :: stress(ndi + nshr)
   real(8), intent(out) :: sinv1, sinv2
-  real(8) :: d(3)
-  d = 0
-  d(1:ndi) = stress(1:ndi)
-  sinv1 = sum(d) / 3
-  sinv2 = sqrt(1.5d0 * (sum((d - sinv1)**2) + 2 * sum(stress(ndi + 1:ndi + nshr)**2)))
+  integer :: i
+  sinv1 = 0
+  do i = 1, ndi
+    sinv1 = sinv1 + stress(i)
+  end do
+  sinv1 = sinv1 / 3
+  ! a normal stress that is not there is zero
+  sinv2 = (3 - ndi) * sinv1**2
+  do i = 1, ndi
+    sinv2 = sinv2 + (stress(i) - sinv1)**2
+  end do
+  do i = ndi + 1, ndi + nshr
+    sinv2 = sinv2 + 2 * stress(i)**2
+  end do
+  sinv2 = sqrt(1.5d0 * sinv2)
 end subroutine sinv

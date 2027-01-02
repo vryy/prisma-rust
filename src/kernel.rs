@@ -26,6 +26,8 @@
 use crate::data::GlobalData;
 use crate::error::Result;
 use crate::field::FieldSpec;
+use rayon::prelude::*;
+use std::ops::Range;
 
 /// When a kernel runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -102,8 +104,25 @@ pub trait HostPoints: Send + Sync {
     /// Whether several elements may be evaluated at the same time.
     fn parallel(&self) -> bool;
     /// Fill the values of element `e`. Returns `(field name, values)` to store on the host.
-    fn evaluate(&self, data: &GlobalData, e: usize, values: &mut [f64]) -> Vec<(String, Vec<f64>)>;
+    fn evaluate(&self, data: &GlobalData, e: usize, values: &mut [f64]) -> HostWrites;
+    /// The same for several elements, `values` one after the other.
+    fn evaluate_all(
+        &self,
+        data: &GlobalData,
+        elems: Range<usize>,
+        values: &mut [f64],
+    ) -> Vec<HostWrites> {
+        let ncomp = self.field().ncomp;
+        let run = |(i, v): (usize, &mut [f64])| self.evaluate(data, elems.start + i, v);
+        match self.parallel() {
+            true => values.par_chunks_mut(ncomp).enumerate().map(run).collect(),
+            false => values.chunks_mut(ncomp).enumerate().map(run).collect(),
+        }
+    }
 }
+
+/// `(field name, values)` of an element to store on the host.
+pub type HostWrites = Vec<(String, Vec<f64>)>;
 
 /// Element-local outputs of a host kernel evaluation.
 #[derive(Clone, Debug, Default)]

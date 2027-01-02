@@ -4,7 +4,8 @@
 //! law that calls it. In the program this is `prisma --i job.inp --umat my_umat.f`.
 //!
 //! The subroutine runs on the CPU. For an assembly on the GPU the host evaluates all points
-//! first and sends stress and tangent to the device, see [`ConstitutiveLaw::host`].
+//! first and sends stress and tangent to the device, see [`ConstitutiveLaw::host`]. With
+//! `nvfortran` and an NVIDIA GPU it can do this on the GPU, see [`UserLibrary::use_nvidia`].
 //!
 //! # What the subroutine gets
 //!
@@ -55,6 +56,7 @@
 //! such as `SDVINI`, are not there. State variables are zero at the start.
 
 mod library;
+mod nvidia;
 pub use library::UserLibrary;
 
 use crate::constitutive::{ConstitutiveLaw, CpuConstitutiveLaw, HostLaw, MaterialPoint};
@@ -66,6 +68,7 @@ use crate::kernel::ElementKernel;
 use crate::kinematics::{IDENTITY, StrainMeasure};
 use crate::tensor::{Mat3, cofactor, det, eigen_symmetric, mat3, mul, transpose, voigt_strain};
 use library::Call;
+use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::{Arc, RwLock};
 
@@ -328,8 +331,10 @@ fn truesdell(tangent: &mut [[f64; 6]; 6], stress: &[f64; 6]) {
     }
 }
 
-impl CpuConstitutiveLaw for Umat {
-    fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint) {
+impl Umat {
+    /// The arguments for a point, and the strain at the end of the increment. `None` if the
+    /// point is inverted.
+    fn prepare(&self, data: &GlobalData, mp: &MaterialPoint) -> Option<(Call<'_>, [f64; 6])> {
         let global = |name: &str, c: usize| data.field(name).map_or(0.0, |f| f.get(0, c));
         let nshr = if data.dim == 2 { 1 } else { 3 };
         let ntens = 3 + nshr;
@@ -343,10 +348,7 @@ impl CpuConstitutiveLaw for Umat {
         let mut dstrain: [f64; 6] = std::array::from_fn(|i| mp.strain[i] - strain[i]);
         let mut deformation = [IDENTITY; 3];
         if self.finite {
-            let Some(inc) = Increment::new(&own[OWN_STATE..], &mp.def_grad) else {
-                mp.stress = [f64::NEG_INFINITY; 6];
-                return;
-            };
+            let inc = Increment::new(&own[OWN_STATE..], &mp.def_grad)?;
             stress = inc.rotate(&stress, 1.0);
             strain = inc.rotate(&strain, 2.0);
             dstrain = inc.strain;
@@ -365,9 +367,9 @@ impl CpuConstitutiveLaw for Umat {
                 }
             }
         }
-        let mut call = Call {
+        let call = Call {
             stress: to_abaqus(&stress),
-            statev: &mut mp.state[own_state..],
+            statev: mp.state[own_state..].to_vec(),
             ddsdde: [0.0; 36],
             energies: [own[12], own[13], own[14]],
             strain: to_abaqus(&strain),
@@ -387,8 +389,14 @@ impl CpuConstitutiveLaw for Umat {
             step: (global(INCREMENT, 3) as usize).max(1),
             increment: (global(INCREMENT, 2) as usize).max(1),
         };
-        let accepted = self.library.call(&mut call);
+        Some((call, new_strain))
+    }
+
+    /// Results of a call; `accepted` is what it returned.
+    fn finish(&self, mp: &mut MaterialPoint, call: &Call, new_strain: [f64; 6], accepted: bool) {
         let (new, d, energies) = (call.stress, call.ddsdde, call.energies);
+        let ntens = 3 + call.nshr;
+        mp.state[self.own_state()..].copy_from_slice(&call.statev);
 
         for i in 0..ntens {
             mp.stress[ORDER[i]] = new[i];
@@ -411,6 +419,36 @@ impl CpuConstitutiveLaw for Umat {
         }
         if !accepted {
             mp.stress = [f64::NAN; 6]; // Newton's method fails
+        }
+    }
+}
+
+impl CpuConstitutiveLaw for Umat {
+    fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint) {
+        match self.prepare(data, mp) {
+            Some((mut call, strain)) => {
+                let accepted = self.library.call(&mut call);
+                self.finish(mp, &call, strain, accepted);
+            }
+            None => mp.stress = [f64::NEG_INFINITY; 6],
+        }
+    }
+    fn batches(&self) -> bool {
+        self.library.is_on_nvidia()
+    }
+    fn evaluate_batch(&self, data: &GlobalData, points: &mut [MaterialPoint]) {
+        let prepare = |mp: &MaterialPoint| self.prepare(data, mp);
+        let mut calls: Vec<_> = points.par_iter().map(prepare).collect();
+        let mut valid: Vec<&mut Call> = calls.iter_mut().flatten().map(|c| &mut c.0).collect();
+        let mut accepted = self.library.call_all(&mut valid).into_iter();
+        for (mp, call) in points.iter_mut().zip(&calls) {
+            match call {
+                Some((call, strain)) => {
+                    let accepted = accepted.next().expect("one for each call");
+                    self.finish(mp, call, *strain, accepted);
+                }
+                None => mp.stress = [f64::NEG_INFINITY; 6],
+            }
         }
     }
 }
