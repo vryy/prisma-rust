@@ -3,6 +3,9 @@
 //!
 //! Needs a Fortran compiler, like `inp_umat_tests`.
 
+mod common;
+
+use common::TestFolder;
 use prisma::elements::{Shape, Solid, SolidPlugin};
 use prisma::gpu::{FreePreconditioner, GpuAssembler, GpuContext, GpuMatrixFree, Precision};
 use prisma::kinematics::StrainMeasure;
@@ -234,11 +237,7 @@ fn incompatible_modes_are_an_error() {
 
 /// The last line of the reactions, and the output.
 fn run(name: &str, deck: &str, args: &[&str]) -> (String, Vec<f64>) {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("umat_gpu")
-        .join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TestFolder::new(&format!("umat_gpu/{name}"));
     std::fs::write(dir.join("job.inp"), deck).unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_prisma"))
         .args(["--i", "job.inp", "--o", "job"])

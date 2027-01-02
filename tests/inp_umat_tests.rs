@@ -3,6 +3,9 @@
 //! Needs a Fortran compiler. Without one the tests pass and say so, unless the environment
 //! variable `PRISMA_REQUIRE_FORTRAN` is set.
 
+mod common;
+
+use common::TestFolder;
 use prisma::io::abaqus;
 use prisma::materials::{Umat, UserLibrary, UserMaterial, umat};
 use prisma::*;
@@ -32,13 +35,8 @@ fn library(name: &str) -> Arc<UserLibrary> {
 }
 
 /// Empty folder for one test.
-fn folder(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("umat")
-        .join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn folder(name: &str) -> TestFolder {
+    TestFolder::new(&format!("umat/{name}"))
 }
 fn prisma(dir: &Path, deck: &str, args: &[&str]) -> Output {
     std::fs::write(dir.join("job.inp"), deck).unwrap();
@@ -530,7 +528,7 @@ fn compiled_library_and_threads() {
     let fc = std::env::var("FC").unwrap_or("gfortran".into());
     let status = Command::new(fc)
         .args(["-shared", "-fPIC", "-I"])
-        .arg(&dir)
+        .arg(&*dir)
         .arg("-o")
         .arg(&lib)
         .arg(file("examples/umat/elastic.f"))
