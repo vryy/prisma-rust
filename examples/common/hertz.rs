@@ -2,11 +2,15 @@
 
 #![allow(dead_code)] // each example uses a part
 
+#[path = "export.rs"]
+pub mod export;
+
 use crate::lagrangian::Strain;
 use prisma::contact::{Contact, ContactStats, Iteration, SlaveNode};
 use prisma::elements::SolidPlugin;
-use prisma::elements::{Shape, Solid};
+use prisma::elements::{Integration, Shape, Solid};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
+use prisma::model::ElementType;
 use prisma::plugins::VonMisesPlugin;
 use prisma::*;
 use std::f64::consts::PI;
@@ -90,6 +94,14 @@ impl Element {
             Ok(solid)
         }
     }
+    pub fn element_type(self) -> ElementType {
+        let integration = match self {
+            Self::Q4Incompatible => Integration::Incompatible,
+            _ if self.shape().is_quadratic() => Integration::Modified,
+            _ => Integration::Full,
+        };
+        export::solid_type(self.shape(), integration)
+    }
     /// Cells for as many nodes as `n` cells of a linear element have.
     fn cells(self, n: usize) -> usize {
         if self.shape().is_quadratic() {
@@ -97,6 +109,17 @@ impl Element {
         } else {
             n
         }
+    }
+}
+
+/// The law of `elastic_element`, for an input file.
+pub fn elastic(strain: Strain, [young, poisson]: [f64; 2]) -> prisma::model::Material {
+    prisma::model::Material {
+        law: Some(match strain.is_small() {
+            true => prisma::model::Law::Elastic { young, poisson },
+            false => prisma::model::Law::NeoHooke { young, poisson },
+        }),
+        ..Default::default()
     }
 }
 
@@ -398,6 +421,25 @@ pub fn add_bodies(
         plugins.add(VonMisesPlugin)?;
     }
     Ok([block, punch])
+}
+
+/// The model of the block and the round body, whose elements begin with `first`, for an input
+/// file.
+pub fn two_bodies(
+    data: &GlobalData,
+    [lower, upper]: [Element; 2],
+    first: usize,
+    strain: Strain,
+    [block, round]: [[f64; 2]; 2],
+) -> Model {
+    let body = |name, elems, element: Element, constants| export::Body {
+        name,
+        elems,
+        element: element.element_type(),
+        material: elastic(strain, constants),
+    };
+    let round = body("ROUND", first..data.num_elements(), upper, round);
+    export::bodies(data, vec![body("BLOCK", 0..first, lower, block), round])
 }
 
 pub fn assembler<'a>(

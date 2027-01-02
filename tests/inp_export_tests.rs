@@ -25,18 +25,7 @@ fn examples() -> PathBuf {
         if folder.file_name().unwrap() == "release" {
             cargo.arg("--release");
         }
-        for name in [
-            "cantilever",
-            "cylinder_buckling",
-            "necking",
-            "perforated_sheet",
-            "shell",
-            "strip_footing",
-            "triaxial",
-            "upsetting",
-        ] {
-            cargo.args(["--example", name]);
-        }
+        cargo.arg("--examples");
         assert!(cargo.status().unwrap().success(), "cannot build examples");
     });
     folder.join("examples")
@@ -569,6 +558,271 @@ fn cylinder_buckling() {
     assert!(runs.log.contains("stopped after 12 steps"), "{}", runs.log);
 }
 
+/// The arc-length method with a load: over the limit points, where it falls.
+#[test]
+fn snap_through_and_back() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let u = ["displacement"];
+    let all = ["displacement", "stress", "von_mises"];
+    // the examples have no von Mises stress of solids
+    let solid = &all[..2];
+    for (example, options) in [
+        ("snap_through", "--updated-lagrangian --cells 10"),
+        ("snap_back", "--updated-lagrangian --cells 10"),
+        ("snap_back", "--updated-lagrangian --cells 10 --shape t6"),
+        ("cylindrical_roof", "--updated-lagrangian --cells 3"),
+    ] {
+        let options = format!("--cpu {options}");
+        same(example, &options, "path.vtk", solid, TOL);
+    }
+    // another stress
+    same("snap_through", "--cpu --cells 10", "path.vtk", &u, TOL);
+    let shell = "--cpu --updated-lagrangian --shape q4 --cells 4 --thickness 6.35";
+    same("cylindrical_roof", shell, "path.vtk", &u, TOL);
+}
+
+#[test]
+fn consolidation() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for options in [
+        "--steps 12",
+        "--steps 8 --shape t6 --bulk-modulus 1e4",
+        "--steps 8 --shape h20 --time-factor 0.2",
+    ] {
+        let options = format!("--cpu --cells 5 {options}");
+        same("consolidation", &options, "", &SOIL, TOL);
+    }
+}
+
+/// The benchmark writes no displacements, so the force at the support is compared with the load.
+#[test]
+fn solver_bench() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/bench");
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    for shape in ["h8", "t10", "w6", "q8"] {
+        let args = ["--shape", shape, "--cells", "6", "2", "2", "--e", "a.inp"];
+        run(&examples().join("solver_bench"), &folder, &args);
+        let prisma = Path::new(env!("CARGO_BIN_EXE_prisma"));
+        let args = ["--i", "a.inp", "--o", "a", "--cpu", "--vtk"];
+        run(prisma, &folder, &args);
+        let up = if shape == "q8" { 1 } else { 2 };
+        let forces = field(&folder.join("a_000.vtk"), "reaction_force");
+        let force: f64 = forces.iter().skip(up).step_by(3).sum();
+        let load = 7850.0 * 9.81 * 10.0;
+        assert!((force / load - 1.0).abs() < 1e-7, "{shape}: {force} {load}");
+    }
+}
+
+const CONTACT: [&str; 3] = ["displacement", "stress", "contact_pressure"];
+
+#[test]
+fn hertz_contact() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for options in [
+        "--refinement 0.3",
+        "--refinement 0.3 --press 0.05 --shape-die t3 --swap",
+        "--refinement 0.3 --press 0.05 --shape t6m --updated-lagrangian",
+        "--refinement 0.3 --dim 3 --steps 2",
+        "--refinement 0.3 --press 0.05 --steps 2 --shape t10m --shape-slab h8",
+    ] {
+        let options = format!("--cpu {options}");
+        same("hertz_contact", &options, "", &CONTACT, TOL);
+    }
+}
+#[test]
+fn frictional_contact() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let fields = [&CONTACT[..], &["contact_friction", "contact_status"]].concat();
+    for options in [
+        "--refinement 0.3",
+        "--refinement 0.3 --cycle --steps 2 3",
+        "--refinement 0.3 --slide 0.02 --cycle --shape q4i --updated-lagrangian",
+        "--refinement 0.3 --slide 0.02 --dim 3 --steps 1 2",
+    ] {
+        let options = format!("--cpu {options}");
+        same("frictional_contact", &options, "", &fields, 1e-5);
+    }
+}
+#[test]
+fn ironing() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for options in [
+        "--shape q4",
+        "--shape q4i --friction 0.2",
+        "--die linear --block mises:yield=0.2,H=0.05 --shape q4 --fbar",
+        "--block johnson-cook:A=0.1,C=0.05,rate0=0.1 --speed 2 --shape t6m",
+    ] {
+        let options = format!("--cpu --refinement 0.5 --press 0.5 --slide 1 --steps 4 4 {options}");
+        // the example stops at 1e-6
+        same("ironing", &options, "", &CONTACT, 1e-4);
+    }
+}
+#[test]
+fn overload_stop() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for options in ["", " --friction 0.2 --swap", " --small-strain --shape t3"] {
+        let options = format!("--cpu --steps 6{options}");
+        same("overload_stop", &options, "", &CONTACT, 1e-4);
+    }
+}
+/// Large rotation, up to where the turns lie on each other. With friction the result depends on
+/// the increments, so this is a case in which none has to be halved.
+#[test]
+fn self_contact() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    for options in ["--turns 3.2", "--turns 2.95 --friction 0.1 --creep 0.1"] {
+        let options = format!("--cpu --length 60 --steps 110 {options}");
+        same("self_contact", &options, "", &CONTACT, 1e-4);
+    }
+}
+
+/// The program with assembly on the GPU gives the same as on the CPU: contact, the arc-length
+/// method and pore water.
+#[test]
+fn exported_files_on_the_gpu() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    if !GpuContext::new().is_ok_and(|c| c.supports_f64()) {
+        return eprintln!("skipping GPU test: no GPU with f64");
+    }
+    for (example, options, fields) in [
+        (
+            "hertz_contact",
+            "--refinement 0.3 --press 0.05",
+            &CONTACT[..],
+        ),
+        (
+            "frictional_contact",
+            "--refinement 0.3 --slide 0.02",
+            &CONTACT[..],
+        ),
+        ("snap_through", "--cells 10", &CONTACT[..2]),
+        ("consolidation", "--cells 5 --steps 6", &SOIL[..]),
+    ] {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/gpu");
+        let folder = folder.join(example);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let args = options.split(' ').chain(["--cpu", "--e", "a.inp"]);
+        let args: Vec<&str> = args.collect();
+        run(&examples().join(example), &folder, &args);
+        let prisma = Path::new(env!("CARGO_BIN_EXE_prisma"));
+        run(
+            prisma,
+            &folder,
+            &["--i", "a.inp", "--o", "cpu", "--vtk", "--cpu"],
+        );
+        run(prisma, &folder, &["--i", "a.inp", "--o", "gpu", "--vtk"]);
+        let last = |name: &str| {
+            let files = std::fs::read_dir(&folder)
+                .unwrap()
+                .map(|f| f.unwrap().path());
+            let ours = files.filter(|f| {
+                let file = f.file_name().unwrap().to_string_lossy();
+                file.starts_with(name) && file.ends_with(".vtk")
+            });
+            ours.max().unwrap()
+        };
+        for field in fields {
+            let d = difference(&last("cpu_"), &last("gpu_"), field);
+            println!("{example} on the GPU: {field} {d:.1e}");
+            assert!(d < 1e-5, "{example}: {field} differs by {d:.1e}");
+        }
+    }
+}
+
+/// The examples whose problem input files cannot hold, and a part of the reason that they give.
+/// A new example should export its problem and be compared above. Only if that is impossible it
+/// belongs here, with `export::unsupported`.
+const NOT_EXPORTED: [(&str, &str); 6] = [
+    ("beam_crack", "embedded cracks"),
+    ("cahn_hilliard", "Cahn-Hilliard"),
+    ("extrusion", "temperatures"),
+    ("l_panel_crack", "embedded cracks"),
+    ("navier_stokes", "flow of a fluid"),
+    ("rolling_contact", "temperatures"),
+];
+
+/// The names of all examples: the files in `examples` and `examples/contact`, and the folders
+/// with a `main.rs`.
+fn names() -> Vec<String> {
+    let all = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
+    let mut names = Vec::new();
+    for folder in [all.clone(), all.join("contact")] {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") || path.join("main.rs").exists() {
+                names.push(path.file_stem().unwrap().to_str().unwrap().to_string());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Every example takes `--e`, also new ones: it writes files that the program can read, or says
+/// why it cannot.
+#[test]
+fn every_example_exports_its_problem() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let names = names();
+    assert!(names.len() > 20, "{names:?}");
+    for (name, _) in NOT_EXPORTED {
+        assert!(names.iter().any(|n| n == name), "no example {name}");
+    }
+    for name in names {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/all");
+        let folder = folder.join(&name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let export = |args: &[&str]| {
+            let program = examples().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            let mut command = Command::new(program);
+            let output = command.args(args).current_dir(&folder).output().unwrap();
+            let error = String::from_utf8_lossy(&output.stderr).into_owned();
+            (output.status.success(), error)
+        };
+        let (ok, error) = export(&["--e"]);
+        assert!(
+            !ok && error.contains("--e needs a file name"),
+            "{name}: {error}"
+        );
+
+        // one heats by default, two solve a part of the problem first
+        let more = match name.as_str() {
+            "upsetting" => "--isothermal",
+            "cylinder_buckling" => "--cpu --cells 8",
+            "frictional_contact" => "--cpu --refinement 0.3",
+            _ => "",
+        };
+        let args = [
+            &more.split_whitespace().collect::<Vec<_>>()[..],
+            &["--e", "job.inp"],
+        ];
+        let (ok, error) = export(&args.concat());
+        let files: Vec<PathBuf> = (std::fs::read_dir(&folder).unwrap())
+            .map(|f| f.unwrap().path())
+            .collect();
+        match NOT_EXPORTED.iter().find(|n| n.0 == name) {
+            Some((_, why)) => {
+                assert!(!ok && error.contains(why), "{name}: {error}");
+                assert!(files.is_empty(), "{name}: {files:?}");
+            }
+            None => {
+                assert!(ok && !files.is_empty(), "{name}: {error}");
+                for file in files {
+                    assert_eq!(file.extension().unwrap(), "inp", "{name} wrote {file:?}");
+                    let model = prisma::io::abaqus::read(&file).and_then(|m| m.build());
+                    if let Err(e) = model {
+                        panic!("{name}: {e}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What input files cannot hold is an error, and nothing is written.
 #[test]
 fn what_cannot_be_exported_is_an_error() {
@@ -592,6 +846,13 @@ fn what_cannot_be_exported_is_an_error() {
             "driven by the strain",
         ),
         ("necking", "--inp a.inp", "--inp"), // the former name
+        ("cylindrical_roof", "--shape t3 --e a.inp", "three nodes"),
+        ("solver_bench", "--shape p13 --e a.inp", "Abaqus has no"),
+        (
+            "ironing",
+            "--block johnson-cook:Tmelt=10 --e a.inp",
+            "no temperature",
+        ),
     ] {
         let o = Command::new(examples().join(example))
             .args(options.split(' '))

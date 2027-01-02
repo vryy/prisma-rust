@@ -76,6 +76,8 @@
 //! `--vtk` requests VTK output files (`output/cahn_hilliard/ch_*.vtk`) and removal of any
 //! from earlier runs. Without it, no VTK files are written; `history.csv` is still produced.
 
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/mesh_args.rs"]
@@ -216,6 +218,7 @@ fn print_newton(s: &NewtonStats) {
 }
 
 fn main() -> Result<()> {
+    export::unsupported("the Cahn-Hilliard equation, which is not one of mechanics")?;
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

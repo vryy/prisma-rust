@@ -41,6 +41,9 @@
 //! | `*MODIFIED CAM CLAY`, `*CASM` | an extension, see [below](#clay-and-sand) |
 //! | `*PERMEABILITY` | `SPECIFIC`; one value, isotropic, for elements with pore pressure, see [below](#water-in-the-pores) |
 //! | `*POROUS BULK MODULI` | of the water, after `*PERMEABILITY`; the grains are rigid (blank) |
+//! | `*SURFACE` | `NAME`, `TYPE=ELEMENT`: elements or sets and a face `S1`, `S2`, ... |
+//! | `*SURFACE INTERACTION`, `*FRICTION`, `*SURFACE BEHAVIOR` | `NAME`; the coefficient of friction and `ELASTIC SLIP`; hard contact |
+//! | `*CONTACT PAIR` | one, `INTERACTION`, `TYPE=SURFACE TO SURFACE`, `SMALL SLIDING`, `REACH`: slave, master, see [below](#contact-of-two-surfaces) |
 //! | `*SHELL SELF CONTACT` | an extension, see [below](#arc-length-method-and-contact-of-shells) |
 //! | `*TIME POINTS` | `NAME`, times in the step, see `*OUTPUT` |
 //! | `*DENSITY` | one temperature |
@@ -213,6 +216,32 @@
 //! * `*PERMEABILITY, SPECIFIC=` is the unit weight of the water. It is required, also for
 //!   `*STATIC`, where it has no effect.
 //!
+//! # Contact of two surfaces
+//!
+//! ```text
+//! *SURFACE, NAME=LOWER, TYPE=ELEMENT
+//! TOP_ROW, S3
+//! *SURFACE, NAME=UPPER, TYPE=ELEMENT
+//! 101, S1
+//! 102, S1
+//! *SURFACE INTERACTION, NAME=DRY
+//! *FRICTION
+//! 0.3
+//! *CONTACT PAIR, INTERACTION=DRY, TYPE=SURFACE TO SURFACE
+//! LOWER, UPPER
+//! ```
+//!
+//! One pair, slave and master, in a `*STATIC` step, by the mortar method
+//! ([`contact`](crate::contact)) instead of Abaqus' formulation. Both surfaces may belong to the
+//! same body if they share no nodes. The elements are `CPE3`, `CPE4`, `CPE6M`, the same with
+//! `CPS` and `CAX`, `C3D4`, `C3D8` and `C3D10M`, also with `I`, `R`, `BBAR` and `FBAR`.
+//!
+//! * `ELASTIC SLIP` on `*FRICTION` is a length over which the friction builds up
+//!   ([`Contact::creep`](crate::contact::Contact::creep)); without it nodes stick completely.
+//! * `REACH` on `*CONTACT PAIR` is an extension: parts of the surfaces further apart never touch.
+//!   The default is the largest prescribed displacement and a twentieth of the size of the model.
+//!   Two sides of a thin body need less than its thickness.
+//!
 //! # Arc-length method and contact of shells
 //!
 //! ```text
@@ -259,8 +288,9 @@ use crate::materials::{
     ModifiedCamClayParameters, MohrCoulombParameters, UserMaterial,
 };
 use crate::model::{
-    Amplitude, ElementType, Geostatic, Gravity, Increments, InitialStress, Law, LoadCurve,
-    Material, Model, Plasticity, Section, ShellContact, Step, StepProcedure, StressField, Water,
+    Amplitude, ContactPair, ElementType, Geostatic, Gravity, Increments, InitialStress, Law,
+    LoadCurve, Material, Model, Plasticity, Section, ShellContact, Step, StepProcedure,
+    StressField, Water,
 };
 use reader::{Block, Line, Loc, Reader, name};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -477,6 +507,13 @@ struct Parser {
     time_points: BTreeMap<String, Vec<f64>>,
     /// Plates with their node, for [`Model::contact`].
     plates: Vec<(Target, usize, bool, Loc)>,
+    surfaces: BTreeMap<String, Vec<(Target, usize, Loc)>>,
+    /// `*SURFACE INTERACTION`, with the coefficient of friction and the elastic slip.
+    interactions: BTreeMap<String, (f64, f64)>,
+    /// That which `*FRICTION` belongs to.
+    interaction: Option<String>,
+    /// Names of the slave and the master, for [`Model::contact_pair`].
+    pair: Option<([String; 2], Loc)>,
     /// `INC` of the step.
     max_increments: Option<usize>,
     /// `*STEP` that has not ended yet.
@@ -593,6 +630,11 @@ impl Parser {
             | "CASM"
             | "PERMEABILITY"
             | "POROUS BULK MODULI"
+            | "SURFACE"
+            | "SURFACE INTERACTION"
+            | "SURFACE BEHAVIOR"
+            | "FRICTION"
+            | "CONTACT PAIR"
             | "SHELL SELF CONTACT"
             | "TIME POINTS"
             | "INITIAL CONDITIONS"
@@ -647,6 +689,16 @@ impl Parser {
             "CASM" => self.casm(b),
             "PERMEABILITY" => self.permeability(b),
             "POROUS BULK MODULI" => self.bulk_moduli(b),
+            "SURFACE" => self.surface(b),
+            "SURFACE INTERACTION" => self.surface_interaction(b),
+            "SURFACE BEHAVIOR" => match b.get("PRESSURE-OVERCLOSURE")?.as_deref() {
+                None | Some("HARD") => b.no_data(),
+                Some(v) => b.err(format!(
+                    "PRESSURE-OVERCLOSURE={v} is not supported, only HARD"
+                )),
+            },
+            "FRICTION" => self.friction(b),
+            "CONTACT PAIR" => self.contact_pair(b),
             "SHELL SELF CONTACT" => self.shell_contact(b),
             "TIME POINTS" => self.new_time_points(b),
             "DENSITY" => self.density(b),
@@ -1450,6 +1502,110 @@ impl Parser {
         Ok(())
     }
 
+    fn surface(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NAME", "TYPE"])?;
+        if let Some(ty) = b.get("TYPE")?
+            && ty != "ELEMENT"
+        {
+            return b.err(format!("TYPE={ty} is not supported, only ELEMENT"));
+        }
+        let mut faces = Vec::new();
+        for l in &b.data {
+            let f = l.fields(2)?;
+            let face = name(f.get(1).unwrap_or(&""));
+            let number = face.strip_prefix('S').and_then(|n| n.parse().ok());
+            let Some(number) = number.filter(|n| (1..=6).contains(n)) else {
+                return l
+                    .loc
+                    .err("needs an element or a set, and a face such as S1");
+            };
+            faces.push((target(l, f[0])?, number, l.loc.clone()));
+        }
+        let n = b.require("NAME")?;
+        match self.surfaces.insert(n.clone(), faces) {
+            None => Ok(()),
+            Some(_) => b.err(format!("surface '{n}' is defined twice")),
+        }
+    }
+
+    fn surface_interaction(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NAME"])?;
+        // a second value is the thickness out of plane, which is that of the elements here
+        if let [l, ..] = &b.data[..] {
+            b.one_line()?;
+            l.fields(1)?;
+        }
+        let n = b.require("NAME")?;
+        self.interaction = Some(n.clone());
+        match self.interactions.insert(n.clone(), (0.0, 0.0)) {
+            None => Ok(()),
+            Some(_) => b.err(format!("interaction '{n}' is defined twice")),
+        }
+    }
+
+    fn friction(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["ELASTIC SLIP"])?;
+        let l = b.one_line()?;
+        let mu = l.real(&l.fields(1)?, 0, 0.0)?;
+        let slip = match b.raw("ELASTIC SLIP")?.map(str::parse::<f64>) {
+            None => 0.0,
+            Some(Ok(v)) if v > 0.0 && v.is_finite() => v,
+            Some(_) => return b.err("ELASTIC SLIP must be a positive length"),
+        };
+        if mu < 0.0 {
+            return l
+                .loc
+                .err("the coefficient of friction must not be negative");
+        }
+        let Some(n) = &self.interaction else {
+            return b.err("must follow *SURFACE INTERACTION");
+        };
+        self.interactions.insert(n.clone(), (mu, slip));
+        Ok(())
+    }
+
+    fn contact_pair(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["INTERACTION", "TYPE", "SMALL SLIDING", "REACH"])?;
+        if let Some(ty) = b.get("TYPE")?
+            && ty != "SURFACE TO SURFACE"
+        {
+            return b.err(format!(
+                "TYPE={ty} is not supported, only SURFACE TO SURFACE"
+            ));
+        }
+        let reach = match b.raw("REACH")?.map(str::parse::<f64>) {
+            None => None,
+            Some(Ok(v)) if v > 0.0 && v.is_finite() => Some(v),
+            Some(_) => return b.err("REACH must be a positive length"),
+        };
+        let l = b.one_line()?;
+        let f = l.fields(2)?;
+        let surfaces = [name(f[0]), name(f.get(1).unwrap_or(&""))];
+        if let Some(n) = surfaces.iter().find(|n| !self.surfaces.contains_key(*n)) {
+            return l.loc.err(format!("surface '{n}' is not defined"));
+        }
+        let n = b.require("INTERACTION")?;
+        let Some(&(friction, creep)) = self.interactions.get(&n) else {
+            return b.err(format!("interaction '{n}' is not defined"));
+        };
+        let pair = ContactPair {
+            friction,
+            creep,
+            reach,
+            small_sliding: b.has("SMALL SLIDING"),
+            ..Default::default()
+        };
+        if self.model.contact_pair.replace(pair).is_some() {
+            return b.err("only one pair of surfaces is supported");
+        }
+        self.pair = Some((surfaces, l.loc.clone()));
+        self.warn(
+            "*CONTACT PAIR: Prisma uses the mortar method. Pressure and friction at single nodes \
+             differ from those of Abaqus",
+        );
+        Ok(())
+    }
+
     fn shell_contact(&mut self, b: &Block) -> Result<()> {
         b.allow(&["STIFFNESS", "MIRROR"])?;
         let stiffness = match b.require("STIFFNESS")?.parse::<f64>() {
@@ -2217,6 +2373,19 @@ impl Parser {
                 };
                 contact.plates.push(((node, *axis), *positive));
             }
+        }
+        if let (Some(pair), Some((names, loc))) = (&mut self.model.contact_pair, &self.pair) {
+            let mut faces = [Vec::new(), Vec::new()];
+            for (name, faces) in names.iter().zip(&mut faces) {
+                for (t, face, loc) in &self.surfaces[name] {
+                    let elems = resolve("element", t, &self.elem_index, &elem_sets, loc)?;
+                    faces.extend(elems.into_iter().map(|e| (e, *face)));
+                }
+                if faces.is_empty() {
+                    return loc.err(format!("surface '{name}' has no elements"));
+                }
+            }
+            [pair.slave, pair.master] = faces;
         }
         for ([(a, i), (b, j)], loc) in &self.equations {
             let (a, mut b) = (nodes(a, loc)?, nodes(b, loc)?);

@@ -8,6 +8,7 @@
 
 use crate::constitutive::ConstitutiveLaw;
 use crate::contact::shell::ShellSelfContact;
+use crate::contact::{Contact, Surface};
 use crate::data::{GlobalData, names};
 use crate::dynamics::LoadHistory;
 use crate::elements::pore_water::{PoreWater, PoreWaterParameters, PoreWaterPlugin, idle_dofs};
@@ -451,6 +452,25 @@ impl Step {
     }
 }
 
+/// Contact of two surfaces by the mortar method, see [`Contact`]. Only in a
+/// [`StepProcedure::Static`] step.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContactPair {
+    /// `(element, face)`; the faces are numbered as in Abaqus, from 1 on, see
+    /// [`face_nodes`](crate::contact::mortar::face_nodes).
+    pub slave: Vec<(u32, usize)>,
+    pub master: Vec<(u32, usize)>,
+    /// Coefficient of friction.
+    pub friction: f64,
+    /// [`Contact::creep`], 0 for Coulomb's law.
+    pub creep: f64,
+    /// Parts of the surfaces further apart never touch. `None` for the largest prescribed
+    /// displacement and a twentieth of the size of the model.
+    pub reach: Option<f64>,
+    /// [`Contact::small_sliding`]
+    pub small_sliding: bool,
+}
+
 /// Contact of a shell on one NURBS surface with itself, see [`ShellSelfContact`]. Only with
 /// [`StepProcedure::Riks`].
 #[derive(Clone, Debug, PartialEq)]
@@ -571,6 +591,7 @@ pub struct Model {
     /// Void ratio at the start, the same everywhere, for the porosity of [`Water`].
     pub void_ratio: Option<f64>,
     pub contact: Option<ShellContact>,
+    pub contact_pair: Option<ContactPair>,
     pub step: Option<Step>,
     /// Things the reader accepted but that behave differently from the
     /// program the file was written for. Show them to the user.
@@ -602,6 +623,9 @@ pub struct Analysis {
     /// From [`Model::contact`], for
     /// [`LoadPath::interaction`](crate::statics::LoadPath::interaction).
     pub contact: Option<ShellSelfContact>,
+    /// From [`Model::contact_pair`], in place of [`Statics`](crate::statics::Statics). Create a
+    /// [`GpuAssembler`](crate::gpu::GpuAssembler) after `build`, which adds its fields.
+    pub contact_pair: Option<Contact<'static>>,
     /// Node in `data` of each model node; `None` if no element uses it.
     pub node_map: Vec<Option<u32>>,
     /// Element in `data` of each model element.
@@ -1508,6 +1532,13 @@ impl Model {
             });
         }
         let contact = self.shell_contact(&surfaces)?;
+        let contact_pair = match &self.contact_pair {
+            Some(pair) => Some(self.pair(pair, &mut data, &prescribed, &elem_map)?),
+            None => None,
+        };
+        if contact_pair.as_ref().is_some_and(|c| c.nodes().is_empty()) {
+            warnings.push("the contact surfaces do not face each other at the start".into());
+        }
         Ok(Analysis {
             data,
             plugins,
@@ -1518,6 +1549,7 @@ impl Model {
             geostatic,
             load_curves,
             contact,
+            contact_pair,
             node_map,
             elem_map,
             mass,
@@ -1613,6 +1645,29 @@ impl Model {
         } else if procedure == Some(StepProcedure::Consolidation) {
             return err("*SOILS needs elements with pore pressure, such as CPE8P".into());
         }
+        if let Some(pair) = &self.contact_pair {
+            if procedure != Some(StepProcedure::Static) || self.geostatic.is_some() {
+                return err("*CONTACT PAIR needs one *STATIC step".into());
+            }
+            if self.pore_pressure || self.elem_types.iter().any(|t| t.is_shell()) {
+                return err("*CONTACT PAIR is for solids without pore pressure".into());
+            }
+            if !self.ties.is_empty() {
+                return err("*CONTACT PAIR cannot be combined with *EQUATION".into());
+            }
+            if self.is_unsymmetric() || self.materials.values().any(|m| m.user.is_some()) {
+                return err(
+                    "*CONTACT PAIR is not supported for soils, porous metals and user materials"
+                        .into(),
+                );
+            }
+            let valid = |v: f64| v >= 0.0 && v.is_finite();
+            if !(valid(pair.friction) && valid(pair.creep) && valid(pair.reach.unwrap_or(0.0))) {
+                return err(
+                    "friction, elastic slip and reach of a contact are not negative".into(),
+                );
+            }
+        }
         if let Some(step) = &self.step {
             let timed = !step.load_curves.is_empty() || !step.time_points.is_empty();
             if timed && (dynamic || step.procedure == StepProcedure::Riks) {
@@ -1686,6 +1741,46 @@ impl Model {
                 "compressible water needs the void ratio (*INITIAL CONDITIONS, TYPE=RATIO)".into(),
             ),
         }
+    }
+
+    fn pair(
+        &self,
+        pair: &ContactPair,
+        data: &mut GlobalData,
+        prescribed: &[(usize, f64)],
+        elem_map: &[u32],
+    ) -> Result<Contact<'static>> {
+        let surface = |faces: &[(u32, usize)]| {
+            let faces: Vec<_> = (faces.iter())
+                .map(|&(e, face)| (elem_map[e as usize] as usize, face))
+                .collect();
+            Surface::from_faces(data, &faces)
+        };
+        let (slave, master) = (surface(&pair.slave)?, surface(&pair.master)?);
+        let reach = pair.reach.unwrap_or_else(|| {
+            let (x, dim) = (&data.coords().data, data.dim);
+            let size = (0..dim).map(|c| {
+                let along = x.iter().skip(c).step_by(dim);
+                let ends = along.fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
+                (ends.1 - ends.0).powi(2)
+            });
+            let moved = self
+                .constraints
+                .iter()
+                .fold(0.0f64, |m, c| m.max(c.2.abs()));
+            moved + 0.05 * size.sum::<f64>().sqrt()
+        });
+        let mut contact = Contact::new_apart(data, &slave, &master, prescribed, reach)?;
+        if pair.friction > 0.0 {
+            contact = contact.friction(pair.friction).creep(pair.creep);
+        }
+        if pair.small_sliding {
+            contact = contact.small_sliding();
+        }
+        if self.elem_types.iter().any(|t| t.is_axisymmetric()) {
+            contact = contact.axisymmetric(data)?;
+        }
+        Ok(contact)
     }
 
     fn shell_contact(&self, surfaces: &[NurbsPart]) -> Result<Option<ShellSelfContact>> {

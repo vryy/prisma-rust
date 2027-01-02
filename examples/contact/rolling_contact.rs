@@ -392,6 +392,9 @@ impl Row {
 }
 
 fn main() -> Result<()> {
+    hertz::export::unsupported(
+        "temperatures that change with plastic flow, friction and conduction",
+    )?;
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

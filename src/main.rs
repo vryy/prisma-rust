@@ -18,9 +18,11 @@ mod amg_pcg;
 mod riks;
 
 use amg_pcg::Solver;
+use prisma::contact::{Contact, ContactOptions, ContactStats};
 use prisma::elements::pore_water::{begin_step, interpolate_pressure};
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{UserLibrary, umat};
+use prisma::model::ElementType;
 use prisma::newton::Criterion;
 use prisma::nurbs::NurbsPart;
 use prisma::statics::{Statics, StaticsOptions};
@@ -421,6 +423,34 @@ impl<'c> Assembler<'c> {
     }
 }
 
+/// What the table says about an increment.
+struct Increment {
+    iterations: usize,
+    linear_iterations: usize,
+    line_search: bool,
+    discarded: usize,
+    steps: Vec<f64>,
+}
+
+/// Newton's method starts from the last increment `continued`, its displacement and the part of it
+/// that the new one is, and if that fails from the last state.
+fn solve_contact(
+    contact: &mut Contact,
+    (data, plugins, bc): (&mut GlobalData, &PluginManager, &[(usize, f64)]),
+    continued: Option<(f64, &[f64])>,
+    options: &ContactOptions,
+) -> Result<ContactStats> {
+    if let Some((part, du)) = continued {
+        let u = &data.field(names::DISPLACEMENT)?.data;
+        let guess: Vec<f64> = u.iter().zip(du).map(|(u, d)| u + part * d).collect();
+        let result = contact.solve_from(&guess, data, plugins, bc, options);
+        if result.is_ok() {
+            return result;
+        }
+    }
+    contact.solve(data, plugins, bc, options)
+}
+
 /// What [`write_static_frame`] needs in every increment.
 struct Frame<'a> {
     plugins: &'a PluginManager,
@@ -494,6 +524,7 @@ fn run(args: &Args) -> Result<()> {
         node_map,
         load_curves,
         contact,
+        contact_pair,
         mass,
         warnings,
         ..
@@ -729,6 +760,19 @@ fn run(args: &Args) -> Result<()> {
     if args.gpu_solve && (device.is_none() || unsymmetric) {
         println!("warning : --gpu-solve needs a GPU and a symmetric K; solving on the CPU");
     }
+    let direct = (model.step.as_ref()).is_some_and(|s| s.procedure == StepProcedure::Riks);
+    if args.gpu_solve && direct {
+        println!("warning : --gpu-solve has no effect with RIKS, whose direct solver is on the CPU");
+    }
+    let mut contact_pair = contact_pair.map(|c| c.gpu(gpu.as_ref().zip(asm.gpu())));
+    let contact_options = ContactOptions {
+        tol,
+        // with friction convergence is linear
+        max_iter: 200,
+        ..Default::default()
+    };
+    let mut contact_stats = ContactStats::default(); // sums
+    let mut contact_setups = 0;
     let mut solver = match unsymmetric {
         // nearly singular where the soil fails
         true if model.pore_pressure => Solver::gmres(true, prescribed.len()).complete(),
@@ -887,6 +931,12 @@ fn run(args: &Args) -> Result<()> {
     }
     let mut size = full;
     let mut path_reactions = None;
+    // The number of corrections decides how long the next step is, so the tolerance has to be that
+    // of the examples for the same points on the path. Round-off allows it for these shells.
+    let path_tol = match model.elem_types.first() {
+        Some(ElementType::Shell) if tol <= 1e-7 => 1e-8,
+        _ => tol,
+    };
     if let Some(step) = riks {
         path_reactions = Some(riks::follow(
             &mut data,
@@ -894,7 +944,7 @@ fn run(args: &Args) -> Result<()> {
             &prescribed,
             &ties,
             contact,
-            (&asm, tol),
+            (&asm, path_tol),
             step,
             |factor, reactions, data| {
                 let time = factor * period;
@@ -938,7 +988,7 @@ fn run(args: &Args) -> Result<()> {
                     begin_step(&mut data, asm.gpu(), time)?;
                 }
                 // not with water, whose pressure changes at once with the time step
-                let guess = plastic && !model.pore_pressure;
+                let guess = plastic && !model.pore_pressure && contact_pair.is_none();
                 if let (true, Some((s, du))) = (guess, &last) {
                     // the same material goes on yielding
                     let u = &mut data.field_mut(names::DISPLACEMENT)?.data;
@@ -968,11 +1018,41 @@ fn run(args: &Args) -> Result<()> {
                 let mut linear = |k: &CsrMatrix, d: &GlobalData, rhs: &[f64], du: &mut [f64]| {
                     solver.solve(k, d, rhs, du)
                 };
-                let result = Statics::new(&mut data, &plugins, &bc)
-                    .ties(&ties)
-                    .gpu(asm.gpu())
-                    .linear_solver(&mut linear)
-                    .solve(&options);
+                let result = match &mut contact_pair {
+                    Some(contact) => solve_contact(
+                        contact,
+                        (&mut data, &plugins, &bc),
+                        last.as_ref().map(|(s, du)| (size / s, &du[..])),
+                        &contact_options,
+                    )
+                    .map(|s| {
+                        contact_stats.iterations += s.iterations;
+                        contact_stats.linear_iterations += s.linear_iterations;
+                        contact_stats.setup_seconds += s.setup_seconds;
+                        contact_stats.solve_seconds += s.solve_seconds;
+                        contact_setups += s.iterations;
+                        (contact_stats.active, contact_stats.stick) = (s.active, s.stick);
+                        Increment {
+                            iterations: s.iterations,
+                            linear_iterations: s.linear_iterations,
+                            line_search: s.line_search,
+                            discarded: s.discarded,
+                            steps: s.steps,
+                        }
+                    }),
+                    None => Statics::new(&mut data, &plugins, &bc)
+                        .ties(&ties)
+                        .gpu(asm.gpu())
+                        .linear_solver(&mut linear)
+                        .solve(&options)
+                        .map(|s| Increment {
+                            iterations: s.newton.iterations,
+                            linear_iterations: s.newton.linear_iterations,
+                            line_search: s.line_search,
+                            discarded: s.discarded,
+                            steps: s.newton.steps,
+                        }),
+                };
                 match result {
                     Ok(stats) => {
                         if let Some(csv) = &mut reaction_csv {
@@ -1021,12 +1101,12 @@ fn run(args: &Args) -> Result<()> {
             if let Some(series) = &mut vtk {
                 write_static_frame(&mut data, &frame, None, series, done * period)?;
             }
-            newton += stats.newton.iterations;
-            linear += stats.newton.linear_iterations;
+            newton += stats.iterations;
+            linear += stats.linear_iterations;
             if stats.line_search {
                 searches += 1;
                 discarded += stats.discarded;
-                shortest = stats.newton.steps.iter().copied().fold(shortest, f64::min);
+                shortest = stats.steps.iter().copied().fold(shortest, f64::min);
             }
         }
         let increment = format!("{i}/{increments}");
@@ -1110,7 +1190,25 @@ fn run(args: &Args) -> Result<()> {
             println!("warning : {why}; the UMAT went on on the CPU");
         }
     }
-    if riks.is_none() {
+    if let Some(contact) = &contact_pair {
+        let (f, s) = (contact.force(), &contact_stats);
+        let force: Vec<String> = f[..dim].iter().map(|f| format!("{f:.6e}")).collect();
+        println!(
+            "contact : {} slave nodes touch, {} of them stick; force on the master {}",
+            s.active,
+            s.stick,
+            force.join(" ")
+        );
+        println!(
+            "\nlinear solver: SA-AMG-PCG, {contact_setups} systems and AMG setups with the contact \
+             eliminated, {:.2} s; {} iterations, {:.2} s. The last hierarchy:",
+            s.setup_seconds, s.linear_iterations, s.solve_seconds
+        );
+        contact.hierarchy().lines().for_each(|l| println!("  {l}"));
+        for report in contact.memory_reports() {
+            println!("\n{report}");
+        }
+    } else if riks.is_none() {
         solver.print_summary();
     }
     solver.print_memory(&data, asm.gpu());

@@ -37,7 +37,7 @@
 //!     jointed plane framework with finite deflections, (1964)
 //!
 //! Run: `cargo run --release --example snap_through -- [--cells <n>] [--rise <in>]
-//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>] [--e <file>]`
 //!
 //! `--cells` is the number of elements per bar.
 //!
@@ -49,6 +49,9 @@
 //!
 //! Writes `output/snap_through/path.csv`, with the load and the deflection of the crown,
 //! and `path.vtk`, or with `--vtk` a file for every step. `--out` sets another folder.
+//!
+//! `--e <file>` only exports the problem as an Abaqus input file, which `prisma --i <file>` runs
+//! with `*STATIC, RIKS`.
 
 #[path = "common/path.rs"]
 mod path;
@@ -134,7 +137,7 @@ fn main() -> Result<()> {
     };
     println!("frame     : rise {rise} in, load in lb, deflection in in");
     let dofs = [("down", load, -1.0), ("sideways", data.dof(crown, 0), 1.0)];
-    follow(
+    let points = follow(
         "snap_through",
         &args,
         &mut data,
@@ -144,6 +147,9 @@ fn main() -> Result<()> {
         &dofs,
         &opts,
     )?;
+    if points.is_empty() {
+        return Ok(()); // only exported
+    }
     if let Some((_, [a, b])) = BEAM.iter().find(|b| (b.0 - rise).abs() < 1e-9) {
         println!(
             "\nbeam theory: limit loads {} and {}, at deflections of {} and {}",

@@ -78,6 +78,46 @@ fn facets(dim: usize, nodes: usize) -> Option<&'static [&'static [usize]]> {
     }
 }
 
+/// Nodes of a face of an element, which Abaqus calls `S1`, `S2`, ...; `None` if there is no such
+/// face. In 2-D the faces are the edges.
+pub fn face_nodes(dim: usize, nodes: usize, face: usize) -> Option<Vec<usize>> {
+    // corners of the faces, and the edges with a node in the middle, in their order
+    type Table = &'static [&'static [usize]];
+    const TRIANGLE: Table = &[&[0, 1], &[1, 2], &[2, 0]];
+    const TETRAHEDRON: Table = &[&[0, 1, 2], &[0, 3, 1], &[1, 3, 2], &[2, 3, 0]];
+    let (corners, faces, middles): (usize, Table, Table) = match (dim, nodes) {
+        (2, 3) => (3, TRIANGLE, &[]),
+        (2, 6) => (3, TRIANGLE, TRIANGLE),
+        (2, 4) => (4, &[&[0, 1], &[1, 2], &[2, 3], &[3, 0]], &[]),
+        (3, 4) => (4, TETRAHEDRON, &[]),
+        (3, 10) => (
+            4,
+            TETRAHEDRON,
+            &[&[0, 1], &[1, 2], &[2, 0], &[0, 3], &[1, 3], &[2, 3]],
+        ),
+        (3, 8) => (
+            8,
+            &[
+                &[0, 1, 2, 3],
+                &[4, 7, 6, 5],
+                &[0, 4, 5, 1],
+                &[1, 5, 6, 2],
+                &[2, 6, 7, 3],
+                &[3, 7, 4, 0],
+            ],
+            &[],
+        ),
+        _ => return None,
+    };
+    let mut on = faces.get(face.checked_sub(1)?)?.to_vec();
+    for (i, edge) in middles.iter().enumerate() {
+        if edge.iter().all(|a| on[..].contains(a)) {
+            on.push(corners + i);
+        }
+    }
+    Some(on)
+}
+
 /// Whether a kernel of the element is that of a [modified](crate::elements::Solid::modified)
 /// T6 or T10.
 fn is_modified(data: &GlobalData, e: usize) -> bool {
@@ -150,6 +190,76 @@ impl Surface {
             nodes_per_facet,
             facets: list.concat(),
         })
+    }
+
+    /// The facets of some faces, `(element, face)`. Faces are numbered as in Abaqus, from 1 on,
+    /// see [`face_nodes`].
+    pub fn from_faces(data: &GlobalData, faces: &[(usize, usize)]) -> Result<Self> {
+        let mut list: Vec<Vec<u32>> = Vec::new();
+        for &(e, face) in faces {
+            let nodes = data.element_nodes(e);
+            let (Some(table), Some(on)) = (
+                facets(data.dim, nodes.len()),
+                face_nodes(data.dim, nodes.len(), face),
+            ) else {
+                return Err(Error::Mesh(format!(
+                    "contact: element {e} with {} nodes has no face {face}; T3, Q4, T4, H8 and \
+                     modified T6 and T10 elements are supported",
+                    nodes.len()
+                )));
+            };
+            if matches!((data.dim, nodes.len()), (2, 6) | (3, 10)) && !is_modified(data, e) {
+                return Err(Error::Mesh(format!(
+                    "contact needs modified T6 and T10 elements, element {e} is not"
+                )));
+            }
+            let on_face = table.iter().filter(|f| f.iter().all(|a| on.contains(a)));
+            list.extend(on_face.map(|f| f.iter().map(|&a| nodes[a]).collect()));
+        }
+        list.sort_unstable();
+        list.dedup();
+        let nodes_per_facet = list.first().map_or(data.dim, Vec::len);
+        if list.is_empty() {
+            return Err(Error::Mesh("the contact surface has no facets".into()));
+        }
+        if list.iter().any(|f| f.len() != nodes_per_facet) {
+            return Err(Error::Mesh(
+                "a contact surface must have facets of one kind".into(),
+            ));
+        }
+        Ok(Self {
+            nodes_per_facet,
+            facets: list.concat(),
+        })
+    }
+
+    /// The reverse of [`from_faces`](Self::from_faces): the faces of `elems` that the surface
+    /// consists of.
+    pub fn faces(&self, data: &GlobalData, elems: Range<usize>) -> Vec<(usize, usize)> {
+        let mut known: HashMap<u32, Vec<&[u32]>> = HashMap::new();
+        for f in self.facets.chunks(self.nodes_per_facet) {
+            known.entry(f[0]).or_default().push(f);
+        }
+        let mut faces = Vec::new();
+        for e in elems {
+            let nodes = data.element_nodes(e);
+            let Some(table) = facets(data.dim, nodes.len()) else {
+                continue;
+            };
+            for face in 1.. {
+                let Some(on) = face_nodes(data.dim, nodes.len(), face) else {
+                    break;
+                };
+                let mut on_face = table.iter().filter(|f| f.iter().all(|a| on.contains(a)));
+                if on_face.all(|f| {
+                    let f: Vec<u32> = f.iter().map(|&a| nodes[a]).collect();
+                    known.get(&f[0]).is_some_and(|k| k.contains(&&f[..]))
+                }) {
+                    faces.push((e, face));
+                }
+            }
+        }
+        faces
     }
 
     pub fn num_facets(&self) -> usize {

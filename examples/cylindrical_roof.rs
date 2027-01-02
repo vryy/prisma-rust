@@ -39,7 +39,7 @@
 //!     shells, (2004)
 //!
 //! Run: `cargo run --release --example cylindrical_roof -- [--cells <n>]
-//! [--shape <name>] [--thickness <mm>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//! [--shape <name>] [--thickness <mm>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>] [--e <file>]`
 //!
 //! `--cells` is the number of elements per edge.
 //!
@@ -49,6 +49,10 @@
 //!
 //! Writes `output/cylindrical_roof/path.csv`, with the load and the deflection of the centre,
 //! and `path.vtk`, or with `--vtk` a file for every step. `--out` sets another folder.
+//!
+//! `--e <file>` only exports the problem as an Abaqus input file, which `prisma --i <file>` runs
+//! with `*STATIC, RIKS`.
+//! `--shape t3` has none, as input files have no shells with three nodes.
 
 #[path = "common/path.rs"]
 mod path;

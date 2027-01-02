@@ -93,6 +93,8 @@
 //! without one, or with `--cpu`, the
 //! CPU does both, with another solver.
 
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/mesh_args.rs"]
@@ -952,6 +954,7 @@ fn print_memory(ns: &NavierStokes) {
 }
 
 fn main() -> Result<()> {
+    export::unsupported("the flow of a fluid; the program solves only solids and shells")?;
     let a = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

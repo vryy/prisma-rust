@@ -24,6 +24,7 @@ fn round_trip(model: &Model) -> String {
     assert_eq!(m.node_sets, model.node_sets);
     assert_eq!(m.elem_sets, model.elem_sets);
     assert_eq!(m.sections, model.sections);
+    assert_eq!(m.contact_pair, model.contact_pair);
     assert_eq!(m.constraints.len(), model.constraints.len());
     for (a, b) in m.constraints.iter().zip(&model.constraints) {
         assert!((a.0, a.1) == (b.0, b.1) && close(a.2, b.2), "{a:?} {b:?}");
@@ -466,4 +467,117 @@ fn ends_of_the_increments() {
             .all(|(a, b)| (a - b).abs() < 1e-12)
             && ends.len() == 4
     );
+}
+
+/// Two blocks of 1 x 1, one on the other, that share no nodes. `{pair}` stands before the step.
+fn blocks(pair: &str, step: &str) -> String {
+    format!(
+        "*NODE\n1, 0., 0.\n2, 1., 0.\n3, 1., 1.\n4, 0., 1.\n\
+         5, 0., 1.\n6, 1., 1.\n7, 1., 2.\n8, 0., 2.\n\
+         *ELEMENT, TYPE=CPE4, ELSET=LOW\n1, 1, 2, 3, 4\n*ELEMENT, TYPE=CPE4, ELSET=HIGH\n2, 5, 6, 7, 8\n\
+         *MATERIAL, NAME=M\n*ELASTIC\n1000., 0.\n\
+         *SOLID SECTION, ELSET=LOW, MATERIAL=M\n*SOLID SECTION, ELSET=HIGH, MATERIAL=M\n\
+         *BOUNDARY\n1, 1, 2\n2, 2\n5, 1\n8, 1\n\
+         *SURFACE, NAME=BELOW, TYPE=ELEMENT\nLOW, S3\n*SURFACE, NAME=ABOVE\n2, S1\n{pair}{step}*END STEP\n"
+    )
+}
+const PAIR: &str = "*SURFACE INTERACTION, NAME=DRY\n*FRICTION, ELASTIC SLIP=1e-3\n0.3\n\
+                    *CONTACT PAIR, INTERACTION=DRY, TYPE=SURFACE TO SURFACE, REACH=0.5\nBELOW, ABOVE\n";
+
+#[test]
+fn contact_pair() {
+    let step = "*STEP\n*STATIC\n*BOUNDARY\n7, 2, 2, -0.02\n8, 2, 2, -0.02\n";
+    let model = parse(&blocks(PAIR, step)).unwrap();
+    let pair = model.contact_pair.as_ref().unwrap();
+    assert_eq!(
+        (&pair.slave[..], &pair.master[..]),
+        (&[(0, 3)][..], &[(1, 1)][..])
+    );
+    assert_eq!(
+        (pair.friction, pair.creep, pair.reach),
+        (0.3, 1e-3, Some(0.5))
+    );
+    assert!(!pair.small_sliding);
+    round_trip(&model);
+
+    // without the options that have a default
+    let plain = PAIR
+        .replace(
+            "*FRICTION, ELASTIC SLIP=1e-3\n0.3\n",
+            "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=HARD\n",
+        )
+        .replace(", TYPE=SURFACE TO SURFACE, REACH=0.5", ", SMALL SLIDING");
+    let plain = parse(&blocks(&plain, step)).unwrap();
+    let pair = plain.contact_pair.as_ref().unwrap();
+    assert!(pair.small_sliding && pair.reach.is_none() && pair.friction == 0.0);
+    round_trip(&plain);
+
+    // both blocks take half of the way: p = E * 0.01
+    for model in [model, plain] {
+        let mut a = model.build().unwrap();
+        let mut contact = a.contact_pair.take().unwrap();
+        let options = prisma::contact::ContactOptions::default();
+        let (data, bc) = (&mut a.data, &a.prescribed);
+        contact.solve(data, &a.plugins, bc, &options).unwrap();
+        assert!(contact.pressure().iter().all(|p| (p - 10.0).abs() < 1e-8));
+        assert!((contact.force()[1].abs() - 10.0).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn contact_that_is_not_supported_is_an_error() {
+    let step = "*STEP\n*STATIC\n";
+    for (pair, step, part) in [
+        (
+            PAIR.replace("BELOW,", "X,"),
+            step,
+            "surface 'X' is not defined",
+        ),
+        (
+            PAIR.replace("=DRY, TYPE", "=X, TYPE"),
+            step,
+            "interaction 'X' is not defined",
+        ),
+        (
+            PAIR.replace("SURFACE TO", "NODE TO"),
+            step,
+            "only SURFACE TO SURFACE",
+        ),
+        (PAIR.replace("0.3", "-0.3"), step, "must not be negative"),
+        (PAIR.replace("=0.5", "=0."), step, "REACH"),
+        (
+            format!("{PAIR}*CONTACT PAIR, INTERACTION=DRY\nBELOW, ABOVE\n"),
+            step,
+            "only one pair",
+        ),
+        (
+            "*FRICTION\n0.3\n".into(),
+            step,
+            "must follow *SURFACE INTERACTION",
+        ),
+        (
+            "*SURFACE, NAME=Z\n1, SPOS\n".into(),
+            step,
+            "a face such as S1",
+        ),
+        (
+            format!("*SURFACE, NAME=Z\n1, S5\n{}", PAIR.replace("BELOW,", "Z,")),
+            step,
+            "no face 5",
+        ),
+        (
+            PAIR.into(),
+            "*STEP\n*STATIC, RIKS\n0.1, 1., 0., 1., 1.\n",
+            "needs one *STATIC step",
+        ),
+        (
+            PAIR.into(),
+            "*STEP\n*DYNAMIC\n0.1, 1.\n",
+            "needs one *STATIC step",
+        ),
+    ] {
+        let model = parse(&blocks(&pair, step)).and_then(|m| m.build().map(|_| ()));
+        let e = model.expect_err(part).to_string();
+        assert!(e.contains(part), "{part}: {e}");
+    }
 }

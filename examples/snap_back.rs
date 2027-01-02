@@ -34,7 +34,7 @@
 //!     nonlinear FE analysis, (1986)
 //!
 //! Run: `cargo run --release --example snap_back -- [--cells <n>]
-//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>]`
+//! [--shape <name>] [--rows <n>] [--step <first load>] [--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>] [--e <file>]`
 //!
 //! `--cells` is the number of elements per bar, a multiple of 5.
 //!
@@ -47,6 +47,9 @@
 //!
 //! Writes `output/snap_back/path.csv`, with the load and the displacement of its point,
 //! and `path.vtk`, or with `--vtk` a file for every step. `--out` sets another folder.
+//!
+//! `--e <file>` only exports the problem as an Abaqus input file, which `prisma --i <file>` runs
+//! with `*STATIC, RIKS`.
 
 #[path = "common/path.rs"]
 mod path;
@@ -146,6 +149,9 @@ fn main() -> Result<()> {
         &opts,
     )?;
 
+    if points.is_empty() {
+        return Ok(()); // only exported
+    }
     // the points where the displacement turns back, to compare with the beam
     println!(
         "\nbeam theory: limit loads {} and {}",

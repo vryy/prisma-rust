@@ -17,7 +17,11 @@
 //! Run: `cargo run --release --example frictional_contact -- [--refinement <n>] [--dim 3]
 //! [--small-strain | --updated-lagrangian | --total-lagrangian]
 //! [--shape t3|t6m|q4|q4i|h8|t4|t10m] [--shape-die <shape>] [--shape-slab <shape>] [--friction <mu>] [--press <mm>] [--ratio <Q / mu P> | --slide <mm>]
-//! [--steps <pressing> <sliding>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//! [--steps <pressing> <sliding>] [--cycle] [--swap] [--no-line-search] [--out <folder>] [--e <file>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//!
+//! `--e <file>` only exports the problem as an Abaqus input file, which `prisma --i <file>` runs
+//! with `*CONTACT PAIR`. With the force of `--ratio` the bodies are pressed together
+//! first, as the force of pressing is a result.
 //!
 //! `--matrix-free` applies element tangents without assembling global stiffness.
 //! With `--matrix-free`, contact transformations and Jacobi PCG run on the host
@@ -100,7 +104,7 @@ mod mesh_args;
 mod precision;
 use hertz::{
     Element, Hertz, MAX_PRESS, PerBody, SIZE, Steps, body, choose_shapes, close_gap, deformed,
-    distance, explain_newton, face, line, parse_shape, print_newton, reach, warn_if_large,
+    distance, explain_newton, export, face, line, parse_shape, print_newton, reach, warn_if_large,
 };
 
 const STEEL: [f64; 2] = [210_000.0, 0.3];
@@ -181,6 +185,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--swap" => a.swap = true,
             "--no-line-search" => a.line_search = false,
             "--out" => a.out = value()?.into(),
+            "--e" => _ = value()?, // read by `export::file`
             "--gpu-solve" => a.gpu_solve = true,
             "--matrix-free" => a.matrix_free = true,
             "--cpu" => a.cpu = true,
@@ -316,7 +321,21 @@ fn write_step(
         .map_err(|e| Error::Input(e.to_string()))
 }
 
+/// Pushing sideways: parts of the full force or distance, and the way there: 0 for the first time,
+/// then 1 for back and 2 for forth again.
+fn way(args: &Args) -> Vec<(f64, usize)> {
+    let steps = args.steps[1] as i64;
+    let at = |i: i64| i as f64 / steps as f64;
+    let mut path: Vec<(f64, usize)> = (1..=steps).map(|i| (at(i), 0)).collect();
+    if args.cycle {
+        path.extend((-steps..steps).rev().map(|i| (at(i), 1)));
+        path.extend((1 - steps..=steps).map(|i| (at(i), 2)));
+    }
+    path
+}
+
 fn main() -> Result<()> {
+    let export = hertz::export::file()?;
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);
@@ -353,6 +372,7 @@ fn main() -> Result<()> {
 
     // The block is clamped at the bottom, and the top of the upper body stays level.
     let flat = Surface::boundary(&data, block, |x| x[x.len() - 1].abs() < 1e-9)?;
+    let first_round = punch.start;
     let curved = Surface::boundary(&data, punch.clone(), |x| {
         (x[x.len() - 1] - face(x)).abs() < 1e-9
     })?;
@@ -387,6 +407,48 @@ fn main() -> Result<()> {
         Contact::new(&mut data, slave, master, &fixed, reach(args.press))?.friction(args.friction);
     close_gap(&mut data, &contact, first as usize)?;
 
+    let depth = args.press.unwrap_or(if d == 2 { 0.03 } else { 0.05 });
+    let path = way(&args);
+    let to_file = |data: &GlobalData, full: f64, file: &str| {
+        let mut m = hertz::two_bodies(data, args.shapes, first_round, args.strain, [STEEL; 2]);
+        m.title = "A round body is pressed onto a block and pushed sideways (mm, N, MPa)\n\
+                   Written by the example frictional_contact with --e"
+            .into();
+        let [pressing, _] = args.steps;
+        let count = pressing + path.len();
+        let ends: Vec<f64> = (1..=count).map(|i| i as f64).collect();
+        m.step = Some(export::step(&ends, !args.strain.is_small()));
+        export::supports(&mut m, data, &fixed[..supports]);
+        let top: Vec<u32> = areas.iter().map(|a| a.0).collect();
+        let down = [(pressing as f64, -depth)];
+        export::drive(&mut m, "DOWN", top.clone(), d - 1, &down);
+        // only where the way turns round, as it is linear in between
+        let mut table = vec![(pressing as f64, 0.0)];
+        for (i, &(share, leg)) in path.iter().enumerate() {
+            if path.get(i + 1).is_none_or(|next| next.1 != leg) {
+                table.push(((pressing + i + 1) as f64, share));
+            }
+        }
+        match args.slide {
+            Some(slide) => {
+                table.iter_mut().for_each(|t| t.1 *= slide);
+                export::drive(&mut m, "SIDEWAYS", top, 0, &table);
+            }
+            None => {
+                table.iter_mut().for_each(|t| t.1 *= full);
+                let part = if d == 2 { 1.0 } else { 0.5 };
+                let share = |&(n, a): &(u32, f64)| (n, 0, part * a / area);
+                let shares: Vec<_> = areas.iter().map(share).collect();
+                export::load(&mut m, "SIDEWAYS", &shares, &table);
+            }
+        }
+        m.contact_pair = Some(export::contact(data, slave, master, args.friction));
+        export::write(&m, file)
+    };
+    if let (Some(file), Some(_)) = (&export, args.slide) {
+        return to_file(&data, 0.0, file);
+    }
+
     let (ctx, precision) = hertz::device(args.cpu, args.gpu_solve, precision::Default::F64)?;
     let asm = hertz::assembler(ctx.as_ref(), &data, &plugins, precision, args.matrix_free)?;
     let (mut contact, solver) = hertz::solver(
@@ -419,7 +481,9 @@ fn main() -> Result<()> {
     );
 
     let dir = &args.out;
-    std::fs::create_dir_all(dir).map_err(io_error)?;
+    if export.is_none() {
+        std::fs::create_dir_all(dir).map_err(io_error)?;
+    }
     let opts = ContactOptions {
         tol: match precision {
             Precision::F64 => 1e-8,
@@ -444,9 +508,8 @@ fn main() -> Result<()> {
     };
 
     // Press the bodies together
-    let depth = args.press.unwrap_or(if d == 2 { 0.03 } else { 0.05 });
-    let [press_steps, slide_steps] = args.steps;
-    let all = press_steps + slide_steps * if args.cycle { 5 } else { 1 };
+    let press_steps = args.steps[0];
+    let all = press_steps + path.len();
     // The model is one half of the sphere.
     let part = if d == 2 { 1.0 } else { 0.5 };
     let unit = if d == 2 { "N/mm" } else { "N" };
@@ -460,16 +523,17 @@ fn main() -> Result<()> {
     );
     for step in 1..=press_steps {
         let down = -depth * step as f64 / press_steps as f64;
-        fixed[supports..sideways]
-            .iter_mut()
-            .for_each(|f| f.1 = down);
-        let result = contact.solve(&mut data, &plugins, &fixed, &opts);
+        let mut bc = fixed.clone();
+        (bc[supports..sideways].iter_mut()).for_each(|f| f.1 = down);
+        let result = contact.solve(&mut data, &plugins, &bc, &opts);
         let title = format!("Step {step} of {all}: press down to {:.5} mm", -down);
         print_newton(&title, contact.log(), &result);
         let stats = result?;
         add(&stats);
         print_state(&data, &contact, stats.slip, sign);
-        write_step(&mut data, &plugins, asm.as_ref(), dir, step)?;
+        if export.is_none() {
+            write_step(&mut data, &plugins, asm.as_ref(), dir, step)?;
+        }
         let force = contact.force()[d - 1].abs() / part;
         let largest = contact.pressure().iter().fold(0.0f64, |m, p| m.max(*p));
         presses.push(format!(
@@ -499,16 +563,10 @@ fn main() -> Result<()> {
 
     warn_if_large(hertz.radius(pressed));
 
-    // Push sideways: parts of the full force or distance, and the way there: 0 for the
-    // first time, then 1 for back and 2 for forth again
-    let steps = slide_steps as i64;
-    let at = |i: i64| i as f64 / steps as f64;
-    let mut path: Vec<(f64, usize)> = (1..=steps).map(|i| (at(i), 0)).collect();
-    if args.cycle {
-        path.extend((-steps..steps).rev().map(|i| (at(i), 1)));
-        path.extend((1 - steps..=steps).map(|i| (at(i), 2)));
-    }
     let full = args.ratio.unwrap_or(0.8) * args.friction * pressed;
+    if let Some(file) = &export {
+        return to_file(&data, full, file);
+    }
     let mut csv = std::fs::File::create(dir.join("traction.csv")).map_err(io_error)?;
     writeln!(
         csv,
@@ -535,15 +593,17 @@ fn main() -> Result<()> {
         if leg != way {
             (from, way) = (actual, leg);
         }
+        let mut bc = fixed.clone();
+        (bc[supports..sideways].iter_mut()).for_each(|f| f.1 = -depth);
         if let Some(slide) = args.slide {
-            (fixed[sideways..].iter_mut()).for_each(|f| f.1 = slide * share);
+            (bc[sideways..].iter_mut()).for_each(|f| f.1 = slide * share);
         } else {
             let load = data.field_mut(names::EXTERNAL_FORCE)?;
             for &(node, a) in &areas {
                 load.set(node as usize, 0, share * full * part * a / area);
             }
         }
-        let result = contact.solve(&mut data, &plugins, &fixed, &opts);
+        let result = contact.solve(&mut data, &plugins, &bc, &opts);
         let title = match args.slide {
             Some(slide) => format!("Step {step} of {all}: slide to {:.5} mm", slide * share),
             None => format!(

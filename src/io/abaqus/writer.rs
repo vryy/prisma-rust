@@ -62,6 +62,7 @@ pub fn to_text(model: &Model) -> Result<String> {
         w.amplitude(n, a)?;
     }
     w.contact()?;
+    w.contact_pair()?;
     w.times()?;
     w.void_ratio()?;
     w.initial_stress()?;
@@ -400,6 +401,38 @@ impl Writer<'_> {
             );
             self.line(numbers([failure, critical]));
         }
+        Ok(())
+    }
+
+    fn contact_pair(&mut self) -> Result<()> {
+        let Some(c) = &self.model.contact_pair else {
+            return Ok(());
+        };
+        for (n, faces) in [("SLAVE", &c.slave), ("MASTER", &c.master)] {
+            self.line(format!("*SURFACE, NAME={n}, TYPE=ELEMENT"));
+            for &(e, face) in faces {
+                self.line(format!("{}, S{face}", self.elem(e)));
+            }
+        }
+        self.line("*SURFACE INTERACTION, NAME=CONTACT");
+        if c.friction > 0.0 {
+            let slip = match c.creep {
+                0.0 => String::new(),
+                v => format!(", ELASTIC SLIP={}", number(v)),
+            };
+            self.line(format!("*FRICTION{slip}\n{}", number(c.friction)));
+        }
+        let mut more = String::new();
+        if c.small_sliding {
+            more += ", SMALL SLIDING";
+        }
+        if let Some(reach) = c.reach {
+            self.line("** REACH is an extension of Prisma: surfaces further apart never touch");
+            more += &format!(", REACH={}", number(reach));
+        }
+        self.line(format!(
+            "*CONTACT PAIR, INTERACTION=CONTACT, TYPE=SURFACE TO SURFACE{more}\nSLAVE, MASTER"
+        ));
         Ok(())
     }
 
