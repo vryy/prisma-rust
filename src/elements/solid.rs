@@ -1789,7 +1789,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
     /// `g` holds the gradients `dN_a/dX`, `hoop` the out-of-plane part, `vol` the
     /// volume of the point, and `state_old` the committed history of the whole
     /// element. The updated
-    /// history is appended to `state`. Returns the stress.
+    /// history is appended to `state`. Returns stress and strain.
     #[allow(clippy::too_many_arguments)]
     fn add_point(
         &self,
@@ -1805,7 +1805,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
         state: &mut Vec<f64>,
         nonlocal: Option<&mut Nonlocal>,
         out: &mut ElementOutput,
-    ) -> [f64; 6] {
+    ) -> ([f64; 6], [f64; 6]) {
         let terms = self.kin.terms();
         let (ns, nen, nd) = (self.num_state(), g.len(), g.len() * dim);
 
@@ -1908,7 +1908,7 @@ const MAX_THICKNESS_ITER: u32 = {MAX_THICKNESS_ITER}u;{}",
                 }
             }
         }
-        mp.stress
+        (mp.stress, kp.strain)
     }
 }
 
@@ -2169,6 +2169,8 @@ impl Hourglass {
 /// [module docs](self).
 #[derive(Clone)]
 pub struct Solid {
+    pub(crate) output_stress: bool,
+    pub(crate) output_strain: bool,
     name: String,
     /// End of the name: `<law>` or `<kinematics>_<law>`.
     suffix: String,
@@ -2273,6 +2275,8 @@ impl Solid {
     ) -> Result<Self> {
         let mut e = Self {
             name: String::new(),
+            output_stress: false,
+            output_strain: false,
             suffix,
             shape,
             form: Formulation::new(kin, law)?,
@@ -2561,6 +2565,21 @@ impl Solid {
             .map(|p| [0, 1, 2].map(|c| if c < dim { at(p, c) } else { 0.0 }))
             .collect()
     }
+    /// Natural coordinates in the same order as integration_points and history.
+    pub fn local_integration_points(&self) -> impl Iterator<Item = [f64; 3]> + '_ {
+        self.points.iter().map(|p| p.xi)
+    }
+    /// Names of stored history components, in point-major storage order.
+    pub fn history_names(&self) -> Vec<String> {
+        let first = self.form.kin.num_state();
+        let mut names: Vec<_> = (1..=self.form.num_state())
+            .map(|i| format!("SDV{i}"))
+            .collect();
+        for (name, i) in self.form.law.averages() {
+            names[first + i] = name.to_ascii_uppercase();
+        }
+        names
+    }
     /// Shape functions of the nodes at each of the [`integration_points`](Self::integration_points).
     pub(crate) fn shape_values(&self) -> Vec<Vec<f64>> {
         self.points.iter().map(|p| p.n.clone()).collect()
@@ -2586,6 +2605,18 @@ impl ElementKernel for Solid {
     fn fields(&self) -> Vec<FieldSpec> {
         let mut f = self.form.fields();
         f.push(FieldSpec::element("stress", 6));
+        if self.output_stress {
+            f.push(FieldSpec::element(
+                format!("{}_ip_stress", self.name),
+                6 * self.points.len(),
+            ));
+        }
+        if self.output_strain {
+            f.push(FieldSpec::element(
+                format!("{}_ip_strain", self.name),
+                6 * self.points.len(),
+            ));
+        }
         f.extend((self.tables().into_iter()).map(|(name, v)| FieldSpec::global(name, v.len())));
         if self.shape.dim() == 2 && !self.is_axisymmetric() {
             f.push(FieldSpec::element("thickness", 1).with_default(1.0));
@@ -2883,7 +2914,15 @@ impl CpuElementKernel for Solid {
                 ),
                 false => Vec::new(),
             };
-            for (q, (stress, vol)) in averaged.iter().enumerate() {
+            let mut point_stress = Vec::new();
+            let mut point_strain = Vec::new();
+            for (q, (stress, strain, vol)) in averaged.iter().enumerate() {
+                if self.output_stress {
+                    point_stress.extend_from_slice(stress);
+                }
+                if self.output_strain {
+                    point_strain.extend_from_slice(strain);
+                }
                 for c in 0..6 {
                     sig[c] += vol * stress[c];
                 }
@@ -2915,7 +2954,7 @@ impl CpuElementKernel for Solid {
                 if self.hourglass.is_some() && mean.is_none() {
                     reduced.push(g.clone());
                 }
-                let stress = self.form.add_point(
+                let (stress, strain) = self.form.add_point(
                     &self.name,
                     data,
                     (e, q),
@@ -2929,6 +2968,12 @@ impl CpuElementKernel for Solid {
                     nonlocal.as_mut(),
                     out,
                 );
+                if self.output_stress {
+                    point_stress.extend_from_slice(&stress);
+                }
+                if self.output_strain {
+                    point_strain.extend_from_slice(&strain);
+                }
                 for c in 0..6 {
                     sig[c] += vol * stress[c];
                 }
@@ -2972,6 +3017,14 @@ impl CpuElementKernel for Solid {
             spread_dofs(nen, dim, data.ndof_per_node, out);
             if let Some(n) = &nonlocal {
                 n.finish(dim, out);
+            }
+            if self.output_stress {
+                out.field_writes
+                    .push((format!("{}_ip_stress", self.name), point_stress));
+            }
+            if self.output_strain {
+                out.field_writes
+                    .push((format!("{}_ip_strain", self.name), point_strain));
             }
             let stress = sig.map(|s| s / volume).to_vec();
             out.field_writes.push(("stress".into(), stress));
@@ -3192,7 +3245,7 @@ impl Solid {
     }
 
     /// Force, stiffness, stress and history of element `e` with the nodes `x`, `u`. Returns
-    /// the stress of every integration point and its volume.
+    /// the stress, strain and volume of every integration point.
     #[allow(clippy::too_many_arguments)]
     fn add_mean_dilatation(
         &self,
@@ -3204,7 +3257,7 @@ impl Solid {
         state_old: &[f64],
         state: &mut Vec<f64>,
         out: &mut ElementOutput,
-    ) -> Vec<([f64; 6], f64)> {
+    ) -> Vec<([f64; 6], [f64; 6], f64)> {
         let (dim, nen) = (self.shape.dim(), x.len());
         let (nd, ns) = (nen * dim, self.form.num_state());
         // the kinematics of finite strain are those with a geometric stiffness
@@ -3311,7 +3364,7 @@ impl Solid {
                     }
                 }
             }
-            stresses.push((mp.stress, pt.vol));
+            stresses.push((mp.stress, kp.strain, pt.vol));
             pressures.push(p);
         }
 
@@ -3388,6 +3441,18 @@ impl Solid {
         let naug = if modes { na + nd + 1 } else { 1 };
         let averages = self.device_averages();
         let (mut add_averages, mut store_averages) = (String::new(), String::new());
+        if self.output_stress && !product {
+            add_averages += &format!(
+                "for (var c = 0u; c < 6u; c++) {{ {}_ip_stress_set(e, 6u*q+c, mp.stress[c]); }}\n",
+                self.name
+            );
+        }
+        if self.output_strain && !product {
+            add_averages += &format!(
+                "for (var c = 0u; c < 6u; c++) {{ {}_ip_strain_set(e, 6u*q+c, kp.strain[c]); }}\n",
+                self.name
+            );
+        }
         for (i, (name, var)) in averages.iter().enumerate() {
             add_averages += &format!("                avg[{i}] += dvol * mp.state[{var}];\n");
             store_averages += &format!("    {name}_set(e, 0u, avg[{i}] / volume);\n");

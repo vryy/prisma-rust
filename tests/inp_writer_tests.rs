@@ -23,6 +23,8 @@ fn round_trip(model: &Model) -> String {
     assert_eq!(m.elem_labels, model.elem_labels);
     assert_eq!(m.node_sets, model.node_sets);
     assert_eq!(m.elem_sets, model.elem_sets);
+    assert_eq!(m.point_output, model.point_output);
+    assert_eq!(m.node_output, model.node_output);
     assert_eq!(m.sections, model.sections);
     assert_eq!(m.constraints.len(), model.constraints.len());
     for (a, b) in m.constraints.iter().zip(&model.constraints) {
@@ -148,6 +150,7 @@ fn materials_sets_and_loads() {
         *BOUNDARY\n12, 1, 1, 0.123456789\n\"Two nodes\", 2, 2, -1e-3\n\
         *CLOAD\n8, 2, -12.5\n3, 1, 1e-9\n\
         *DLOAD\nLEFT, GRAV, 9.81, 1., 2., 0.\n\
+        *EL PRINT, ELSET=\"right side\"\nS, MISES\n\
         *NODE PRINT, NSET=\"Two nodes\", TOTALS=YES\nRF\n*END STEP\n";
     let text = round_trip(&parse(deck).unwrap());
     // sets are used where they fit

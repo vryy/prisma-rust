@@ -19,6 +19,7 @@ mod amg_pcg;
 use amg_pcg::Solver;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{UserLibrary, umat};
+use prisma::model::NodeComponent;
 use prisma::newton::Criterion;
 use prisma::nurbs::NurbsPart;
 use prisma::statics::{Statics, StaticsOptions};
@@ -32,6 +33,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "\
 Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
+              [--el-print <selector>[:<vars>]] [--node-print <selector>[:<vars>]]
               [--cpu] [--gpu-solve] [--umat-parallel] [--umat-cpu]
               [--umat-verbose]
 
@@ -52,10 +54,22 @@ Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
       --cpu            assemble on the CPU even if there is a GPU
       --gpu-solve      solve the linear systems on the GPU too, not for an
                        unsymmetric stiffness
+      --node-print <selector>[:<vars>]
+                       write static nodal results to <name>.node.csv
+                       (default ALL, e.g. TIP:U3 or ROOT:RF). Repeat to add
+                       sets or variables to the deck requests.
+      --el-print <selector>[:<vars>]
+                       write static solid integration points to <name>.ip.csv
+                       (default ALL, e.g. BEAM:S11,E11,MISES). Repeat to add
+                       sets or variables to the deck requests.
       --vtk            write every converged increment as a VTK series, like
                        Abaqus field output with FREQUENCY=1
   -h, --help           show this help
   -V, --version        show the version
+
+Print selectors accept a set name, deck labels (11,22 or 1-3), or zero-based
+indices in input order (@0 or @0,2-4). Examples: --node-print 11,22:U3
+and --el-print @0:MISES. Ranges include both ends.
 
 -i and -o mean the same as --i and --o.
 
@@ -73,6 +87,8 @@ struct Args {
     gpu_solve: bool,
     cpu: bool,
     vtk: bool,
+    el_print: Vec<String>,
+    node_print: Vec<String>,
 }
 
 /// `Ok(None)`: help or version was printed.
@@ -81,6 +97,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
     let (mut cpu, mut vtk) = (false, false);
     let (mut umat_parallel, mut umat_cpu, mut gpu_solve) = (false, false, false);
     let mut umat_verbose = false;
+    let mut el_print = Vec::new();
+    let mut node_print = Vec::new();
     let mut args = args;
     while let Some(a) = args.next() {
         let a = a.to_string_lossy().into_owned();
@@ -88,6 +106,24 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             "--i" | "-i" | "--input" => &mut input,
             "--o" | "-o" | "--output" => &mut output,
             "--umat" => &mut umat,
+            "--el-print" | "--node-print" => {
+                let value = args
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .filter(|v| !v.starts_with('-') && !v.trim().is_empty())
+                    .ok_or_else(|| format!("{a} needs a value"))?;
+                if let Some((set, vars)) = value.split_once(':')
+                    && (set.trim().is_empty() || vars.trim().is_empty())
+                {
+                    return Err(format!("{a} expects SELECTOR or SELECTOR:VARIABLES"));
+                }
+                if a == "--node-print" {
+                    node_print.push(value);
+                } else {
+                    el_print.push(value);
+                }
+                continue;
+            }
             "--cpu" => {
                 cpu = true;
                 continue;
@@ -152,6 +188,8 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
         gpu_solve,
         cpu,
         vtk,
+        el_print,
+        node_print,
     }))
 }
 
@@ -258,6 +296,141 @@ impl ReactionCsv {
             .flush()
             .map_err(|e| Error::Input(format!("cannot write {}: {e}", self.path.display())))
     }
+}
+
+/// Open on the first accepted increment so a failed solve leaves no empty file.
+struct NodeCsv {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    needs_reactions: bool,
+}
+
+impl NodeCsv {
+    fn write(
+        &mut self,
+        time: f64,
+        model: &Model,
+        node_map: &[Option<u32>],
+        data: &GlobalData,
+        reactions: Option<&[f64]>,
+        prescribed: &[bool],
+    ) -> Result<()> {
+        let path = &self.path;
+        let error = |e| Error::Input(format!("cannot write {}: {e}", path.display()));
+        if self.writer.is_none() {
+            let mut writer = BufWriter::new(File::create(path).map_err(error)?);
+            writeln!(writer, "time,nset,node,variable,value,x,y,z").map_err(error)?;
+            self.writer = Some(writer);
+        }
+        let writer = self.writer.as_mut().unwrap();
+        let displacement = data.field(names::DISPLACEMENT)?;
+        for (set, vars) in &model.node_output {
+            let escaped = csv_field(set);
+            for &input in &model.node_sets[set] {
+                let input = input as usize;
+                let Some(node) = node_map[input] else {
+                    continue;
+                };
+                let label = model.node_labels[input];
+                let [x, y, z] = model.coords[input];
+                for &var in vars {
+                    let dof = data.dof(node as usize, var.dof());
+                    let value = match var {
+                        NodeComponent::Displacement(_) => displacement.data[dof],
+                        NodeComponent::Reaction(_) if prescribed[dof] => {
+                            reactions.expect("requested reactions")[dof]
+                        }
+                        NodeComponent::Reaction(_) => 0.0,
+                    };
+                    writeln!(writer, "{time},{escaped},{label},{var},{value},{x},{y},{z}")
+                        .map_err(error)?;
+                }
+            }
+        }
+        writer.flush().map_err(error)
+    }
+}
+
+fn write_points(
+    writer: &mut BufWriter<File>,
+    model: &Model,
+    elem_map: &[u32],
+    solids: &std::collections::BTreeMap<String, elements::Solid>,
+    data: &GlobalData,
+    time: f64,
+    path: &Path,
+) -> Result<()> {
+    const STRAINS: [&str; 6] = ["E11", "E22", "E33", "E12", "E23", "E13"];
+    const COMPONENTS: [&str; 6] = ["S11", "S22", "S33", "S12", "S23", "S13"];
+    let error = |e| Error::Input(format!("cannot write {}: {e}", path.display()));
+    for (set, vars) in &model.point_output {
+        let escaped = csv_field(set);
+        let requested = |name: &str| vars.iter().any(|v| v == "ALL" || v == name);
+        let strains = vars.iter().any(|v| v == "ALL" || v.starts_with('E'));
+        for &input in &model.elem_sets[set] {
+            let label = model.elem_labels[input as usize];
+            let e = elem_map[input as usize] as usize;
+            let block = data
+                .blocks
+                .iter()
+                .find(|b| b.elems.contains(&e))
+                .ok_or_else(|| Error::Input(format!("missing element block for {label}")))?;
+            let kernel = &block.kernels[0];
+            let solid = &solids[kernel];
+            let global = solid.integration_points(data, e);
+            let stress = data.field(&format!("{kernel}_ip_stress"))?.entity(e);
+            let strain = if strains {
+                Some(data.field(&format!("{kernel}_ip_strain"))?.entity(e))
+            } else {
+                None
+            };
+            let names = solid.history_names();
+            let history = if requested("SDV") && !names.is_empty() {
+                Some(data.field(&format!("{kernel}_state"))?.entity(e))
+            } else {
+                None
+            };
+            for (q, ([x, y, z], [xi, eta, zeta])) in global
+                .into_iter()
+                .zip(solid.local_integration_points())
+                .enumerate()
+            {
+                let s = &stress[6 * q..6 * q + 6];
+                let mut output = |name: &str, value: f64| {
+                    writeln!(
+                        writer,
+                        "{time},{escaped},{label},{},{name},{value},{x},{y},{z},{xi},{eta},{zeta}",
+                        q + 1
+                    )
+                    .map_err(error)
+                };
+                for (i, name) in COMPONENTS.iter().enumerate() {
+                    if requested("S") || requested(name) {
+                        output(name, s[i])?;
+                    }
+                }
+                if let Some(strain) = strain {
+                    for (i, name) in STRAINS.iter().enumerate() {
+                        if requested("E") || requested(name) {
+                            output(name, strain[6 * q + i])?;
+                        }
+                    }
+                }
+                if let Some(history) = history {
+                    for (i, name) in names.iter().enumerate() {
+                        output(name, history[q * names.len() + i])?;
+                    }
+                }
+                if requested("MISES") {
+                    let normal =
+                        (s[0] - s[1]).powi(2) + (s[1] - s[2]).powi(2) + (s[2] - s[0]).powi(2);
+                    let shear = s[3..].iter().map(|v| v * v).sum::<f64>();
+                    output("MISES", (0.5 * normal + 3.0 * shear).sqrt())?;
+                }
+            }
+        }
+    }
+    writer.flush().map_err(error)
 }
 
 fn csv_field(value: &str) -> String {
@@ -444,8 +617,83 @@ fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |m, x| m.max(x.abs()))
 }
 
+/// Make numeric selectors available to the same output path as named sets.
+/// Indices refer to the parsed input, before unused nodes are removed or elements regrouped.
+fn select_output_members(
+    selector: &str,
+    kind: &str,
+    labels: &[u32],
+    sets: &mut std::collections::BTreeMap<String, Vec<u32>>,
+) -> Result<()> {
+    let selector = selector.trim();
+    let indices = selector.strip_prefix('@');
+    let list = indices.unwrap_or(selector);
+    if sets.contains_key(selector)
+        || (indices.is_none()
+            && !list
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, ',' | '-')))
+    {
+        return Ok(());
+    }
+
+    let invalid = || Error::Input(format!("invalid {kind} selector '{selector}'"));
+    let number = |s: &str| s.trim().parse::<u32>().map_err(|_| invalid());
+    let mut requested = std::collections::BTreeSet::new();
+    for item in list.split(',') {
+        let (start, end) = item.split_once('-').unwrap_or((item, item));
+        let (start, end) = (number(start)?, number(end)?);
+        if start > end {
+            return Err(invalid());
+        }
+        if indices.is_some() && end as usize >= labels.len() {
+            return Err(Error::Input(format!(
+                "{kind} index {end} out of bounds ({} {kind}s)",
+                labels.len()
+            )));
+        }
+        // Reject impossible ranges before expanding them.
+        if (end - start) as usize >= labels.len() {
+            return Err(Error::Input(format!(
+                "{kind} range '{item}' exceeds the number of {kind}s"
+            )));
+        }
+        requested.extend(start..=end);
+    }
+
+    let members = if indices.is_some() {
+        requested.into_iter().collect()
+    } else {
+        let mut members = Vec::with_capacity(requested.len());
+        for (i, label) in labels.iter().enumerate() {
+            if requested.remove(label) {
+                members.push(i as u32);
+                if requested.is_empty() {
+                    break;
+                }
+            }
+        }
+        if let Some(label) = requested.first() {
+            return Err(Error::Input(format!("{kind} label {label} is not defined")));
+        }
+        members
+    };
+    sets.insert(selector.to_owned(), members);
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<()> {
     let mut model = io::abaqus::read(&args.input)?;
+    for request in &args.node_print {
+        let (set, vars) = request.split_once(':').unwrap_or((request, "ALL"));
+        select_output_members(set, "node", &model.node_labels, &mut model.node_sets)?;
+        io::abaqus::request_node_output(&mut model, set, vars)?;
+    }
+    for request in &args.el_print {
+        let (set, vars) = request.split_once(':').unwrap_or((request, "ALL"));
+        select_output_members(set, "element", &model.elem_labels, &mut model.elem_sets)?;
+        io::abaqus::request_element_output(&mut model, set, vars)?;
+    }
     if let Some(path) = &args.umat {
         if model.materials.values().all(|m| m.user.is_none()) {
             let file = args.input.display();
@@ -468,6 +716,8 @@ fn run(args: &Args) -> Result<()> {
         ties,
         surfaces,
         geostatic,
+        elem_map,
+        point_solids,
         node_map,
         mass,
         warnings,
@@ -516,6 +766,38 @@ fn run(args: &Args) -> Result<()> {
         let csv = ReactionCsv::new(path.clone(), &reaction_force_sets, data.ndof_per_node)?;
         println!("reaction CSV: {}", path.display());
         Some(csv)
+    };
+    let mut node_csv = if model.node_output.is_empty() {
+        None
+    } else {
+        let path = args.output.with_extension("node.csv");
+        check_writable(&path).map_err(|e| cannot_write(&path, e))?;
+        let needs_reactions = model
+            .node_output
+            .values()
+            .flatten()
+            .any(|v| matches!(v, NodeComponent::Reaction(_)));
+        println!("node CSV: {}", path.display());
+        Some(NodeCsv {
+            path,
+            writer: None,
+            needs_reactions,
+        })
+    };
+    let point_path = args.output.with_extension("ip.csv");
+    let mut point_csv = if model.point_output.is_empty() {
+        None
+    } else {
+        check_writable(&point_path).map_err(|e| cannot_write(&point_path, e))?;
+        let mut writer =
+            BufWriter::new(File::create(&point_path).map_err(|e| cannot_write(&point_path, e))?);
+        writeln!(
+            writer,
+            "time,elset,element,ip,variable,value,x,y,z,xi,eta,zeta"
+        )
+        .map_err(|e| cannot_write(&point_path, e))?;
+        println!("integration point CSV: {}", point_path.display());
+        Some(writer)
     };
     let mut vtk = if args.vtk {
         let series = VtkSeries::new(&args.output);
@@ -887,11 +1169,24 @@ fn run(args: &Args) -> Result<()> {
                     .solve(&options);
                 match result {
                     Ok(stats) => {
+                        let residual = (reaction_csv.is_some()
+                            || node_csv.as_ref().is_some_and(|csv| csv.needs_reactions))
+                        .then(|| asm.residual(&mut data, &plugins))
+                        .transpose()?;
+                        if let Some(csv) = &mut node_csv {
+                            csv.write(
+                                t * period,
+                                &model,
+                                &node_map,
+                                &data,
+                                residual.as_deref(),
+                                &prescribed_dofs,
+                            )?;
+                        }
                         if let Some(csv) = &mut reaction_csv {
-                            let residual = asm.residual(&mut data, &plugins)?;
                             csv.row(
                                 t * period,
-                                &residual,
+                                residual.as_deref().expect("requested totals"),
                                 &prescribed_dofs,
                                 &reaction_force_sets,
                                 ndof,
@@ -940,6 +1235,45 @@ fn run(args: &Args) -> Result<()> {
                     &surfaces,
                     series,
                     done * period,
+                )?;
+            }
+            if let Some(writer) = &mut point_csv {
+                // Assemble at the accepted displacement before committing history.
+                if vtk.is_none() {
+                    match &asm {
+                        Assembler::Cpu => {
+                            cpu::assemble(&mut data, &plugins)?;
+                        }
+                        Assembler::Gpu(gpu) => {
+                            gpu.assemble_state(&mut data, &plugins)?;
+                        }
+                    }
+                }
+                if let Some(gpu) = asm.gpu() {
+                    let fields: Vec<_> = data
+                        .fields
+                        .iter()
+                        .filter(|(_, f)| !f.spec.host_only)
+                        .map(|(_, f)| &f.spec.name)
+                        .filter(|n| {
+                            n.ends_with("_ip_stress")
+                                || n.ends_with("_ip_strain")
+                                || n.ends_with("_state")
+                        })
+                        .cloned()
+                        .collect();
+                    for field in fields {
+                        gpu.download_field(&mut data, &field)?;
+                    }
+                }
+                write_points(
+                    writer,
+                    &model,
+                    &elem_map,
+                    &point_solids,
+                    &data,
+                    done * period,
+                    &point_path,
                 )?;
             }
             newton += stats.newton.iterations;

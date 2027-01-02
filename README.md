@@ -1754,6 +1754,68 @@ cargo run --release -- --i necking.inp --o necking --vtk
 
 * **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --e`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
 * **Increments** have the initial size given on `*STATIC`. Without `DIRECT`, one that does not converge is halved, up to eight times in a row and down to the minimum size given there. With `DIRECT`, the increment size remains fixed and a failed increment is an error.
+* **Selecting nodes and elements by number.** Both `--node-print` and `--el-print` accept a set name, original deck labels, or zero-based indices in input order. Prefix the whole list with `@` for indices. Indices are counted before unused nodes are removed or elements are regrouped by section. Ranges include both ends.
+
+  ```bash
+  # Node labels 11 and 22, and element labels 1 through 3
+  prisma --i job.inp --node-print 11,22:U3 --el-print 1-3:S11,MISES
+
+  # First and third nodes, and the first element (all available point results)
+  prisma --i job.inp --node-print @0,2:RF --el-print @0
+  ```
+
+  Each numeric selection appears in the CSV's `nset` or `elset` column. The `node` and `element` columns always contain deck labels. Repeated numbers within one selection are included once. All requested numbers must exist. Named sets and requests in the deck continue to work alongside these selections.
+
+* **Nodal results.** Add a request inside the static step for an existing node set. This example writes the third displacement component at each tip node and all reaction forces at the support.
+
+  ```text
+  *NODE PRINT, NSET=TIP
+  U3
+  *NODE PRINT, NSET=ROOT
+  RF
+  ```
+
+  The equivalent CLI options are `--node-print TIP:U3 --node-print ROOT:RF`. Use `--node-print ROOT` or the deck variable `ALL` for all available components. Requests merge with the deck, so the existing `U` request in `examples/decks/cantilever.inp` still includes all tip displacements.
+
+  ```bash
+  cargo run --release -- --i examples/decks/cantilever.inp --o beam --node-print ROOT:RF --el-print BEAM:S11
+  ```
+
+  This writes `beam.node.csv` alongside `beam.ip.csv`. The nodal columns are `time,nset,node,variable,value,x,y,z`. Each accepted static increment contributes one row per requested component per active node, with the original deck label and undeformed coordinates. Nodes omitted from the analysis are skipped.
+
+  Choose `U` for displacements and `RF` for reaction forces. Shells with rotational degrees of freedom also support `UR` for rotations and `RM` for reaction moments. Append a component number to select an axis, for example `U1, U2, RF2` in 2D. Unconstrained degrees of freedom have zero reaction. Use `TOTALS=YES` with `RF` for the separate summed output.
+
+* **Integration points.** To probe element 1 in `examples/decks/cantilever.inp`, define the set before `*STEP` and place the print request inside the static step before `*END STEP`.
+
+  ```text
+  *ELSET, ELSET=PROBE
+  1
+  ```
+
+  ```text
+  *EL PRINT, ELSET=PROBE, POSITION=INTEGRATION POINTS
+  ALL
+  ```
+
+  To use an existing element set without editing the deck, pass `--el-print SET` for `ALL` or `--el-print SET:VARIABLES` for a comma-separated selection. Repeat the option to add sets or variables. Requests merge with the deck and duplicate quantities appear once.
+
+  ```bash
+  cargo run --release -- --i examples/decks/cantilever.inp --o beam --el-print BEAM
+  cargo run --release -- --i examples/decks/cantilever.inp --o selected --el-print BEAM:S11,E11,MISES
+  ```
+
+  With `--o beam`, Prisma writes one row per quantity per point at every accepted static increment to `beam.ip.csv`, even without `--vtk`. A set can contain multiple elements.
+
+  ```csv
+  time,elset,element,ip,variable,value,x,y,z,xi,eta,zeta
+  ```
+
+  `element` is the parent element's original deck label. `ip` starts at 1 in Prisma quadrature order. The global coordinates `x,y,z` use the undeformed mesh. The local coordinates `xi,eta,zeta` are natural coordinates in the parent element. Unused dimensions are zero.
+
+  `ALL` includes all six stress components (`S`), all six strain components (`E`), von Mises stress (`MISES`) and all stored point history (`SDV`). History uses material output names such as `EQUIVALENT_PLASTIC_STRAIN` where available and one-based storage names such as `SDV1` otherwise. A material without history adds no history rows. Strains use engineering shear and the solver's strain measure (infinitesimal for small displacement, Euler–Almansi for updated Lagrangian). All values precede element averaging.
+
+  To select quantities, replace `ALL` with a comma-separated list such as `S11, E11, MISES`. Both tensors support suffixes `11, 22, 33, 12, 23, 13`.
+
 * **Forces.** With prescribed displacements other than zero, every increment prints the sum of the reaction forces there. The result has them as the field `reaction_force`. `*NODE PRINT, NSET=SUPPORT, TOTALS=YES` followed by `RF` writes the summed reaction components at every static increment to a sibling `.csv` file, using the `--o` output name.
 * **Linear solver:** SA-AMG-PCG, or GMRES with an incomplete LU for `*MOHR COULOMB`, `*HARDENING SOIL` and `*POROUS METAL PLASTICITY`, whose stiffness is unsymmetric, and for `*USER MATERIAL` with `UNSYMM`. Its summary and the memory footprint are printed at the end.
 
@@ -1786,6 +1848,8 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*BOUNDARY` | displacements, rotations of shells, `ENCASTRE`, `XSYMM`, ..., `OP`, `AMPLITUDE` | `Analysis::prescribed` |
 | `*AMPLITUDE` | `DEFINITION=TABULAR` or `PERIODIC` in step time, for `*BOUNDARY` in a `*STATIC` step; not with `*EQUATION`. Two periodic ones turn a node about an axis, see `examples/decks/umat_neo_hooke.inp` | `Analysis::amplitudes` |
 | `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides; `DIRECT` keeps the increment size fixed | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
+| `*EL PRINT` | `ELSET`, optional `POSITION=INTEGRATION POINTS` | solid stress, strain, history and coordinates in `<output>.ip.csv` at each accepted static increment |
+| `*NODE PRINT` | `NSET`, optional `TOTALS=NO`, data lines with `ALL`, `U`, `RF`, `UR`, `RM` or components | individual static nodal results in `<output>.node.csv` |
 | `*NODE PRINT` | `NSET`, `TOTALS=YES`, data line `RF` | summed reaction force components in `<output>.csv`, once per accepted static increment |
 | `*STEP`, `*DYNAMIC` | `AMPLITUDE=STEP` (the loads act at once) or `AMPLITUDE=RAMP` (they grow over the step, the default with a warning). One implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time as second and the largest increment as fourth value, as in Abaqus: `, 0.1, , 1e-5` | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density; not after `*GEOSTATIC` |
 | `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |

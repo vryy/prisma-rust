@@ -47,9 +47,9 @@
 //! | `*CLOAD` | forces, and moments on shells, `OP` |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
-//! Output requests do not affect the solution and are ignored, except
-//! `*NODE PRINT, NSET=..., TOTALS=YES` with `RF`, which writes summed reactions
-//! to the CLI's CSV output. The deck must be flat: `*PART`, `*INSTANCE` and
+//! The CLI writes CSV results for `*EL PRINT` (solid integration points) and
+//! `*NODE PRINT` (individual nodes, or summed reactions with `TOTALS=YES`).
+//! Other output requests are ignored. The deck must be flat: `*PART`, `*INSTANCE` and
 //! `*ASSEMBLY` are not supported.
 //!
 //! The executable's `--vtk` option writes all supported fields at every converged increment,
@@ -215,6 +215,109 @@ pub fn parse(text: &str) -> Result<Model> {
     Parser::default().run(Reader::from_text(text))
 }
 
+/// Merge individual *NODE PRINT results into a parsed model.
+pub fn request_node_output(model: &mut Model, set: &str, variables: &str) -> Result<()> {
+    let set = name(set.trim());
+    validate_node_set(model, &set)?;
+    let mut vars = model.node_output.get(&set).cloned().unwrap_or_default();
+    for field in variables.split(',') {
+        add_node_variable(&mut vars, model.elem_types.first(), field.trim())
+            .map_err(Error::Input)?;
+    }
+    model.node_output.insert(set, vars);
+    Ok(())
+}
+
+fn validate_node_set(model: &Model, set: &str) -> Result<()> {
+    if !model.node_sets.contains_key(set) {
+        return Err(Error::Input(format!(
+            "*NODE PRINT node set '{set}' is not defined"
+        )));
+    }
+    if model
+        .step
+        .as_ref()
+        .is_some_and(|s| s.procedure != StepProcedure::Static)
+    {
+        return Err(Error::Input("*NODE PRINT requires *STATIC".into()));
+    }
+    Ok(())
+}
+
+fn add_node_variable(
+    vars: &mut Vec<crate::model::NodeComponent>,
+    ty: Option<&ElementType>,
+    field: &str,
+) -> std::result::Result<(), String> {
+    use crate::model::NodeComponent::{Displacement, Reaction};
+    let var = name(field);
+    let ndof = ty.map_or(3, |t| t.dofs_per_node());
+    let mut matched = false;
+    for component in (0..ndof).flat_map(|i| [Displacement(i), Reaction(i)]) {
+        if var == "ALL" || var == component.group() || var == component.to_string() {
+            matched = true;
+            if !vars.contains(&component) {
+                vars.push(component);
+            }
+        }
+    }
+    if !matched {
+        return Err(format!(
+            "unsupported *NODE PRINT variable '{var}' for this model"
+        ));
+    }
+    vars.sort_unstable();
+    Ok(())
+}
+
+/// Merge a comma-separated list of *EL PRINT variables into a parsed model.
+pub fn request_element_output(model: &mut Model, set: &str, variables: &str) -> Result<()> {
+    let set = name(set.trim());
+    validate_point_set(model, &set)?;
+    let mut vars = model.point_output.get(&set).cloned().unwrap_or_default();
+    for field in variables.split(',') {
+        add_point_variable(&mut vars, field.trim()).map_err(Error::Input)?;
+    }
+    model.point_output.insert(set, vars);
+    Ok(())
+}
+
+fn add_point_variable(vars: &mut Vec<String>, field: &str) -> std::result::Result<(), String> {
+    let var = name(field);
+    const VARIABLES: &[&str] = &[
+        "ALL", "SDV", "MISES", "S", "S11", "S22", "S33", "S12", "S23", "S13", "E", "E11", "E22",
+        "E33", "E12", "E23", "E13",
+    ];
+    if !VARIABLES.contains(&var.as_str()) {
+        return Err(format!("unsupported *EL PRINT variable '{var}'"));
+    }
+    if !vars.contains(&var) {
+        vars.push(var);
+    }
+    Ok(())
+}
+
+fn validate_point_set(model: &Model, set: &str) -> Result<()> {
+    let Some(elements) = model.elem_sets.get(set) else {
+        return Err(Error::Input(format!(
+            "*EL PRINT element set '{set}' is not defined"
+        )));
+    };
+    if elements
+        .iter()
+        .any(|&e| model.elem_types[e as usize].is_shell())
+        || model
+            .step
+            .as_ref()
+            .is_some_and(|s| s.procedure != StepProcedure::Static)
+    {
+        return Err(Error::Input(
+            "*EL PRINT requires solid elements and *STATIC".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Output requests: accepted and ignored.
 const OUTPUT: &[&str] = &[
     "PREPRINT",
@@ -223,7 +326,6 @@ const OUTPUT: &[&str] = &[
     "NODE OUTPUT",
     "ELEMENT OUTPUT",
     "ENERGY OUTPUT",
-    "EL PRINT",
     "ENERGY PRINT",
     "NODE FILE",
     "EL FILE",
@@ -490,9 +592,8 @@ impl Parser {
             | "DEPVAR"
             | "INITIAL CONDITIONS"
             | "DENSITY" => Some(false),
-            "STATIC" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "NODE PRINT" | "END STEP" => {
-                Some(true)
-            }
+            "STATIC" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "EL PRINT" | "NODE PRINT"
+            | "END STEP" => Some(true),
             _ => None,
         };
         match (step_option, self.open_step.is_some()) {
@@ -546,6 +647,28 @@ impl Parser {
             "DYNAMIC" => self.dynamic(b),
             "CLOAD" => self.cload(b),
             "DLOAD" => self.dload(b),
+            "EL PRINT" => {
+                b.allow(&["ELSET", "POSITION"])?;
+                if self.in_geostatic
+                    || b.get("POSITION")?
+                        .is_some_and(|p| p != "INTEGRATION POINTS")
+                {
+                    return b.err("*EL PRINT requires static integration point output");
+                }
+                let set = b.require("ELSET")?;
+                let vars = self.model.point_output.entry(set).or_default();
+                if b.data.is_empty() {
+                    return b.err("*EL PRINT needs a variable");
+                }
+                for line in &b.data {
+                    for field in line.fields(usize::MAX)? {
+                        if let Err(message) = add_point_variable(vars, field) {
+                            return line.loc.err(message);
+                        }
+                    }
+                }
+                Ok(())
+            }
             "NODE PRINT" => self.node_print(b),
             "END STEP" => {
                 b.allow(&[])?;
@@ -1547,14 +1670,31 @@ impl Parser {
     }
 
     fn node_print(&mut self, b: &Block) -> Result<()> {
-        if b.get("TOTALS")?.as_deref() != Some("YES") {
-            return Ok(());
-        }
         b.allow(&["NSET", "TOTALS"])?;
         if self.in_geostatic {
-            return b.err("*NODE PRINT RF totals are only supported in the static step");
+            return b.err("*NODE PRINT requires the static step");
         }
         let set = b.require("NSET")?;
+        match b.get("TOTALS")?.as_deref() {
+            None | Some("NO") => {
+                if b.data.is_empty() {
+                    return b.err("*NODE PRINT needs a variable");
+                }
+                let vars = self.model.node_output.entry(set).or_default();
+                for line in &b.data {
+                    for field in line.fields(usize::MAX)? {
+                        if let Err(message) =
+                            add_node_variable(vars, self.model.elem_types.first(), field)
+                        {
+                            return line.loc.err(message);
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            Some("YES") => {}
+            _ => return b.err("*NODE PRINT expects TOTALS=YES or NO"),
+        }
         let line = b.one_line()?;
         let fields = line.fields(1)?;
         if name(fields[0]) != "RF" {
@@ -1894,12 +2034,18 @@ impl Parser {
             self.warn("*CLOAD: some nodes are loaded more than once; the forces are added");
         }
         self.model.node_sets = node_sets;
+        for set in self.model.node_output.keys() {
+            validate_node_set(&self.model, set)?;
+        }
         self.model.reaction_force_sets = self
             .reaction_force_sets
             .into_iter()
             .map(|(set, _)| set)
             .collect();
         self.model.elem_sets = elem_sets;
+        for set in self.model.point_output.keys() {
+            validate_point_set(&self.model, set)?;
+        }
         Ok(self.model)
     }
 }
