@@ -563,6 +563,14 @@ impl Writer<'_> {
         if !same {
             self.loads(&s.point_loads, &s.gravity, op)?;
         }
+        for (set, vars) in &model.node_output {
+            let fields = vars.iter().map(ToString::to_string).collect::<Vec<_>>();
+            self.line(format!(
+                "*NODE PRINT, NSET={}\n{}",
+                name(set)?,
+                fields.join(", ")
+            ));
+        }
         for (set, vars) in &model.point_output {
             self.line(format!(
                 "*EL PRINT, ELSET={}, POSITION=INTEGRATION POINTS\n{}",

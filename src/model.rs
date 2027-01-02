@@ -384,6 +384,37 @@ pub struct InitialStress {
     pub stress: StressField,
 }
 
+/// A single nodal output component, indexed by zero-based local degree of freedom.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum NodeComponent {
+    Displacement(usize),
+    Reaction(usize),
+}
+
+impl NodeComponent {
+    pub fn dof(self) -> usize {
+        match self {
+            Self::Displacement(i) | Self::Reaction(i) => i,
+        }
+    }
+
+    /// Abaqus variable group, including shell rotations and moments.
+    pub fn group(self) -> &'static str {
+        match self {
+            Self::Displacement(i) if i < 3 => "U",
+            Self::Displacement(_) => "UR",
+            Self::Reaction(i) if i < 3 => "RF",
+            Self::Reaction(_) => "RM",
+        }
+    }
+}
+
+impl std::fmt::Display for NodeComponent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.group(), self.dof() % 3 + 1)
+    }
+}
+
 /// An analysis as described by an input file.
 #[derive(Clone, Debug, Default)]
 pub struct Model {
@@ -400,6 +431,8 @@ pub struct Model {
     pub node_sets: BTreeMap<String, Vec<u32>>,
     /// Node sets whose total reaction force is requested by `*NODE PRINT, TOTALS=YES`.
     pub reaction_force_sets: Vec<String>,
+    /// Individual nodal results requested by node set.
+    pub node_output: BTreeMap<String, Vec<NodeComponent>>,
     /// Solid integration-point output, keyed by element set.
     pub point_output: BTreeMap<String, Vec<String>>,
     /// Sorted element indices.

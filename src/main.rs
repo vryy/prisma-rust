@@ -19,6 +19,7 @@ mod amg_pcg;
 use amg_pcg::Solver;
 use prisma::gpu::{GpuAssembler, GpuContext, Precision};
 use prisma::materials::{UserLibrary, umat};
+use prisma::model::NodeComponent;
 use prisma::newton::Criterion;
 use prisma::nurbs::NurbsPart;
 use prisma::statics::{Statics, StaticsOptions};
@@ -32,7 +33,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "\
 Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
-              [--el-print <set>[:<vars>]]
+              [--el-print <set>[:<vars>]] [--node-print <set>[:<vars>]]
               [--cpu] [--gpu-solve] [--umat-parallel] [--umat-cpu]
               [--umat-verbose]
 
@@ -53,6 +54,10 @@ Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
       --cpu            assemble on the CPU even if there is a GPU
       --gpu-solve      solve the linear systems on the GPU too, not for an
                        unsymmetric stiffness
+      --node-print <set>[:<vars>]
+                       write static nodal results to <name>.node.csv
+                       (default ALL, e.g. TIP:U3 or ROOT:RF). Repeat to add
+                       sets or variables to the deck requests.
       --el-print <set>[:<vars>]
                        write static solid integration points to <name>.ip.csv
                        (default ALL, e.g. BEAM:S11,E11,MISES). Repeat to add
@@ -79,6 +84,7 @@ struct Args {
     cpu: bool,
     vtk: bool,
     el_print: Vec<String>,
+    node_print: Vec<String>,
 }
 
 /// `Ok(None)`: help or version was printed.
@@ -88,6 +94,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
     let (mut umat_parallel, mut umat_cpu, mut gpu_solve) = (false, false, false);
     let mut umat_verbose = false;
     let mut el_print = Vec::new();
+    let mut node_print = Vec::new();
     let mut args = args;
     while let Some(a) = args.next() {
         let a = a.to_string_lossy().into_owned();
@@ -95,18 +102,22 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             "--i" | "-i" | "--input" => &mut input,
             "--o" | "-o" | "--output" => &mut output,
             "--umat" => &mut umat,
-            "--el-print" => {
+            "--el-print" | "--node-print" => {
                 let value = args
                     .next()
                     .and_then(|v| v.into_string().ok())
                     .filter(|v| !v.starts_with('-') && !v.trim().is_empty())
-                    .ok_or("--el-print needs a value")?;
+                    .ok_or_else(|| format!("{a} needs a value"))?;
                 if let Some((set, vars)) = value.split_once(':')
                     && (set.trim().is_empty() || vars.trim().is_empty())
                 {
-                    return Err("--el-print expects SET or SET:S11,E11,MISES".into());
+                    return Err(format!("{a} expects SET or SET:VARIABLES"));
                 }
-                el_print.push(value);
+                if a == "--node-print" {
+                    node_print.push(value);
+                } else {
+                    el_print.push(value);
+                }
                 continue;
             }
             "--cpu" => {
@@ -174,6 +185,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
         cpu,
         vtk,
         el_print,
+        node_print,
     }))
 }
 
@@ -279,6 +291,59 @@ impl ReactionCsv {
         self.writer
             .flush()
             .map_err(|e| Error::Input(format!("cannot write {}: {e}", self.path.display())))
+    }
+}
+
+/// Open on the first accepted increment so a failed solve leaves no empty file.
+struct NodeCsv {
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    needs_reactions: bool,
+}
+
+impl NodeCsv {
+    fn write(
+        &mut self,
+        time: f64,
+        model: &Model,
+        node_map: &[Option<u32>],
+        data: &GlobalData,
+        reactions: Option<&[f64]>,
+        prescribed: &[bool],
+    ) -> Result<()> {
+        let path = &self.path;
+        let error = |e| Error::Input(format!("cannot write {}: {e}", path.display()));
+        if self.writer.is_none() {
+            let mut writer = BufWriter::new(File::create(path).map_err(error)?);
+            writeln!(writer, "time,nset,node,variable,value,x,y,z").map_err(error)?;
+            self.writer = Some(writer);
+        }
+        let writer = self.writer.as_mut().unwrap();
+        let displacement = data.field(names::DISPLACEMENT)?;
+        for (set, vars) in &model.node_output {
+            let escaped = csv_field(set);
+            for &input in &model.node_sets[set] {
+                let input = input as usize;
+                let Some(node) = node_map[input] else {
+                    continue;
+                };
+                let label = model.node_labels[input];
+                let [x, y, z] = model.coords[input];
+                for &var in vars {
+                    let dof = data.dof(node as usize, var.dof());
+                    let value = match var {
+                        NodeComponent::Displacement(_) => displacement.data[dof],
+                        NodeComponent::Reaction(_) if prescribed[dof] => {
+                            reactions.expect("requested reactions")[dof]
+                        }
+                        NodeComponent::Reaction(_) => 0.0,
+                    };
+                    writeln!(writer, "{time},{escaped},{label},{var},{value},{x},{y},{z}")
+                        .map_err(error)?;
+                }
+            }
+        }
+        writer.flush().map_err(error)
     }
 }
 
@@ -550,6 +615,10 @@ fn max_abs(v: &[f64]) -> f64 {
 
 fn run(args: &Args) -> Result<()> {
     let mut model = io::abaqus::read(&args.input)?;
+    for request in &args.node_print {
+        let (set, vars) = request.split_once(':').unwrap_or((request, "ALL"));
+        io::abaqus::request_node_output(&mut model, set, vars)?;
+    }
     for request in &args.el_print {
         let (set, vars) = request.split_once(':').unwrap_or((request, "ALL"));
         io::abaqus::request_element_output(&mut model, set, vars)?;
@@ -626,6 +695,23 @@ fn run(args: &Args) -> Result<()> {
         let csv = ReactionCsv::new(path.clone(), &reaction_force_sets, data.ndof_per_node)?;
         println!("reaction CSV: {}", path.display());
         Some(csv)
+    };
+    let mut node_csv = if model.node_output.is_empty() {
+        None
+    } else {
+        let path = args.output.with_extension("node.csv");
+        check_writable(&path).map_err(|e| cannot_write(&path, e))?;
+        let needs_reactions = model
+            .node_output
+            .values()
+            .flatten()
+            .any(|v| matches!(v, NodeComponent::Reaction(_)));
+        println!("node CSV: {}", path.display());
+        Some(NodeCsv {
+            path,
+            writer: None,
+            needs_reactions,
+        })
     };
     let point_path = args.output.with_extension("ip.csv");
     let mut point_csv = if model.point_output.is_empty() {
@@ -1012,11 +1098,24 @@ fn run(args: &Args) -> Result<()> {
                     .solve(&options);
                 match result {
                     Ok(stats) => {
+                        let residual = (reaction_csv.is_some()
+                            || node_csv.as_ref().is_some_and(|csv| csv.needs_reactions))
+                        .then(|| asm.residual(&mut data, &plugins))
+                        .transpose()?;
+                        if let Some(csv) = &mut node_csv {
+                            csv.write(
+                                t * period,
+                                &model,
+                                &node_map,
+                                &data,
+                                residual.as_deref(),
+                                &prescribed_dofs,
+                            )?;
+                        }
                         if let Some(csv) = &mut reaction_csv {
-                            let residual = asm.residual(&mut data, &plugins)?;
                             csv.row(
                                 t * period,
-                                &residual,
+                                residual.as_deref().expect("requested totals"),
                                 &prescribed_dofs,
                                 &reaction_force_sets,
                                 ndof,

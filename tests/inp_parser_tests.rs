@@ -1221,3 +1221,22 @@ fn element_print_validates_set_position_and_variables() {
         &["integration point"],
     );
 }
+
+#[test]
+fn node_print_merges_components_and_validates_the_step() {
+    let deck = |lines: &str| format!("*NSET, NSET=END\n1,2\n*STEP\n*STATIC\n{lines}\n*END STEP\n");
+    let model = cube(&deck(
+        "*NODE PRINT, NSET=END\nU2,RF3\n*NODE PRINT, NSET=END\nU\nRF3",
+    ));
+    let vars: Vec<_> = model.node_output["END"]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(vars, ["U1", "U2", "U3", "RF3"]);
+    cube_fails(&deck("*NODE PRINT, NSET=END\nU4"), &["U4"]);
+    cube_fails(&deck("*NODE PRINT, NSET=BAD\nALL"), &["BAD"]);
+    cube_fails(
+        &deck("*NODE PRINT, NSET=END\nU").replace("*STATIC", "*DYNAMIC"),
+        &["*STATIC"],
+    );
+}

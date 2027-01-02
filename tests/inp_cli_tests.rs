@@ -72,7 +72,7 @@ fn max_u(stdout: &str) -> f64 {
 fn output_name() {
     let dir = folder("output_name");
     succeeds(&dir, &["--i", DECK, "--cpu"]);
-    assert!(files(&dir).is_empty());
+    assert_eq!(files(&dir), ["cantilever.node.csv"]);
     for args in [
         &["--i", DECK, "--vtk", "--cpu"][..], // named after the input
         &["--o", "xxx", "--i", DECK, "--vtk", "--cpu"],
@@ -86,20 +86,28 @@ fn output_name() {
         succeeds(&dir, args);
     }
     let mut expected = [
+        "cantilever.node.csv",
         "cantilever.vtk.series",
         "cantilever_000.vtk",
+        "new/cantilever.node.csv",
         "new/cantilever.vtk.series",
         "new/cantilever_000.vtk",
+        "new/sub/z.node.csv",
         "new/sub/z.vtk.series",
         "new/sub/z_000.vtk",
+        "other/cantilever.node.csv",
         "other/cantilever.vtk.series",
         "other/cantilever_000.vtk",
+        "run.1.node.csv",
         "run.1.vtk.series",
         "run.1_000.vtk",
+        "short.node.csv",
         "short.vtk.series",
         "short_000.vtk",
+        "xxx.node.csv",
         "xxx.vtk.series",
         "xxx_000.vtk",
+        "y.node.csv",
         "y.vtk.series",
         "y_000.vtk",
     ];
@@ -219,12 +227,23 @@ fn nonlinear_deck_runs_in_increments() {
         1,
         "fixed increment 1 of 1",
     );
+    // Adaptive cuts accepted some substeps before the failure. The fixed
+    // step accepted none, so it did not create a nodal file.
+    let partial = std::fs::read_to_string(dir.join("b.node.csv")).unwrap();
+    let times: Vec<f64> = partial
+        .lines()
+        .skip(1)
+        .map(|line| line.split(',').next().unwrap().parse().unwrap())
+        .collect();
+    assert!(!times.is_empty() && times.iter().all(|&t| t > 0. && t < 1.));
     assert_eq!(
         files(&dir),
         [
             "a.inp",
             "b.inp",
+            "b.node.csv",
             "c.inp",
+            "xxx.node.csv",
             "xxx.vtk.series",
             "xxx_000.vtk",
             "xxx_001.vtk",
@@ -839,4 +858,100 @@ fn el_print_option_matches_and_extends_deck_requests() {
     fails(&dir, &["--i", DECK, "--el-print"], 2, "needs a value");
     fails(&dir, &["--i", DECK, "--el-print", "UNKNOWN"], 1, "UNKNOWN");
     fails(&dir, &["--i", DECK, "--el-print", "BEAM:BAD"], 1, "BAD");
+}
+
+#[test]
+fn node_print_matches_cli_and_totals() {
+    let dir = folder("node_output");
+    let base = std::fs::read_to_string(DECK)
+        .unwrap()
+        .replace("1.0, 1.0\n*CLOAD", "0.5, 1.0\n*CLOAD")
+        .replace("*DLOAD\nBEAM, GRAV, 9.81, 0.0, 0.0, -1.0\n", "")
+        .replace(
+            "*NODE PRINT, NSET=TIP\nU",
+            "*NODE PRINT, NSET=ROOT, TOTALS=YES\nRF",
+        );
+    let deck = base.replace(
+        "*END STEP",
+        "*NODE PRINT, NSET=TIP\nU3, RF3\n*NODE PRINT, NSET=ROOT, TOTALS=NO\nALL\n*END STEP",
+    );
+    std::fs::write(dir.join("deck.inp"), deck).unwrap();
+    std::fs::write(dir.join("cli.inp"), base).unwrap();
+    succeeds(
+        &dir,
+        &["--cpu", "--i", "deck.inp", "--node-print", "TIP:U3"],
+    );
+    succeeds(
+        &dir,
+        &[
+            "--cpu",
+            "--i",
+            "cli.inp",
+            "--node-print",
+            "tip:u3,rf3",
+            "--node-print",
+            "ROOT",
+        ],
+    );
+    let csv = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+    let nodes = csv("deck.node.csv");
+    assert_eq!(nodes, csv("cli.node.csv"));
+    assert_eq!(
+        nodes.lines().next(),
+        Some("time,nset,node,variable,value,x,y,z")
+    );
+    let rows: Vec<_> = nodes
+        .lines()
+        .skip(1)
+        .map(|row| row.split(',').collect::<Vec<_>>())
+        .collect();
+    assert_eq!(rows.len(), 2 * 9 * (6 + 2));
+    for (i, total) in csv("deck.csv").lines().skip(1).enumerate() {
+        let t = (i + 1) as f64 / 2.;
+        let mut sum = 0.;
+        let mut tip = false;
+        for row in rows.iter().filter(|r| r[0].parse::<f64>().unwrap() == t) {
+            let value = row[4].parse::<f64>().unwrap();
+            match (row[1], row[3]) {
+                ("ROOT", "RF3") => sum += value,
+                ("ROOT", "U1" | "U2" | "U3") | ("TIP", "RF3") => assert_eq!(value, 0.),
+                ("TIP", "U3") if row[2] == "11" => {
+                    assert_eq!(&row[5..], &["10", "0", "0"]);
+                    assert!(value < 0.);
+                    tip = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(tip);
+        assert!((sum - 9000. * t).abs() < 1e-6);
+        assert!(
+            (sum - total
+                .split(',')
+                .next_back()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap())
+            .abs()
+                < 1e-8
+        );
+    }
+    fails(
+        &dir,
+        &["--i", "cli.inp", "--node-print"],
+        2,
+        "needs a value",
+    );
+    fails(
+        &dir,
+        &["--i", "cli.inp", "--node-print", "MISSING"],
+        1,
+        "MISSING",
+    );
+    fails(
+        &dir,
+        &["--i", "cli.inp", "--node-print", "TIP:UR1"],
+        1,
+        "UR1",
+    );
 }

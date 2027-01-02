@@ -1754,6 +1754,25 @@ cargo run --release -- --i necking.inp --o necking --vtk
 
 * **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --e`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
 * **Increments** have the initial size given on `*STATIC`. Without `DIRECT`, one that does not converge is halved, up to eight times in a row and down to the minimum size given there. With `DIRECT`, the increment size remains fixed and a failed increment is an error.
+* **Nodal results.** Add a request inside the static step for an existing node set. This example writes the third displacement component at each tip node and all reaction forces at the support.
+
+  ```text
+  *NODE PRINT, NSET=TIP
+  U3
+  *NODE PRINT, NSET=ROOT
+  RF
+  ```
+
+  The equivalent CLI options are `--node-print TIP:U3 --node-print ROOT:RF`. Use `--node-print ROOT` or the deck variable `ALL` for all available components. Requests merge with the deck, so the existing `U` request in `examples/decks/cantilever.inp` still includes all tip displacements.
+
+  ```bash
+  cargo run --release -- --i examples/decks/cantilever.inp --o beam --node-print ROOT:RF --el-print BEAM:S11
+  ```
+
+  This writes `beam.node.csv` alongside `beam.ip.csv`. The nodal columns are `time,nset,node,variable,value,x,y,z`. Each accepted static increment contributes one row per requested component per active node, with the original deck label and undeformed coordinates. Nodes omitted from the analysis are skipped.
+
+  Choose `U` for displacements and `RF` for reaction forces. Shells with rotational degrees of freedom also support `UR` for rotations and `RM` for reaction moments. Append a component number to select an axis, for example `U1, U2, RF2` in 2D. Unconstrained degrees of freedom have zero reaction. Use `TOTALS=YES` with `RF` for the separate summed output.
+
 * **Integration points.** To probe element 1 in `examples/decks/cantilever.inp`, define the set before `*STEP` and place the print request inside the static step before `*END STEP`.
 
   ```text
@@ -1818,6 +1837,7 @@ A subset of Abaqus/Standard is read, with Abaqus' rules for case, quoting, comme
 | `*AMPLITUDE` | `DEFINITION=TABULAR` or `PERIODIC` in step time, for `*BOUNDARY` in a `*STATIC` step; not with `*EQUATION`. Two periodic ones turn a node about an axis, see `examples/decks/umat_neo_hooke.inp` | `Analysis::amplitudes` |
 | `*STEP`, `*STATIC` | one static step, and one with `*GEOSTATIC` before it; `UNSYMM` is accepted, the material decides; `DIRECT` keeps the increment size fixed | `NLGEOM=NO`: small strain; `NLGEOM` or `NLGEOM=YES`: `UpdatedLagrangian` |
 | `*EL PRINT` | `ELSET`, optional `POSITION=INTEGRATION POINTS` | solid stress, strain, history and coordinates in `<output>.ip.csv` at each accepted static increment |
+| `*NODE PRINT` | `NSET`, optional `TOTALS=NO`, data lines with `ALL`, `U`, `RF`, `UR`, `RM` or components | individual static nodal results in `<output>.node.csv` |
 | `*NODE PRINT` | `NSET`, `TOTALS=YES`, data line `RF` | summed reaction force components in `<output>.csv`, once per accepted static increment |
 | `*STEP`, `*DYNAMIC` | `AMPLITUDE=STEP` (the loads act at once) or `AMPLITUDE=RAMP` (they grow over the step, the default with a warning). One implicit step; its data line is initial increment, total time, minimum and maximum increments. `*DYNAMIC, EXPLICIT` takes the total time as second and the largest increment as fourth value, as in Abaqus: `, 0.1, , 1e-5` | adaptive Newmark average-acceleration or explicit central difference with stability-limited steps; requires positive material density; not after `*GEOSTATIC` |
 | `*CLOAD`, `*DLOAD` with `GRAV` | `OP` | consistent nodal forces in `external_force` |

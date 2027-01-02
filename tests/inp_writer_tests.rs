@@ -24,6 +24,7 @@ fn round_trip(model: &Model) -> String {
     assert_eq!(m.node_sets, model.node_sets);
     assert_eq!(m.elem_sets, model.elem_sets);
     assert_eq!(m.point_output, model.point_output);
+    assert_eq!(m.node_output, model.node_output);
     assert_eq!(m.sections, model.sections);
     assert_eq!(m.constraints.len(), model.constraints.len());
     for (a, b) in m.constraints.iter().zip(&model.constraints) {
