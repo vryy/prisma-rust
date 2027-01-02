@@ -53,5 +53,13 @@ path = "examples/contact/rolling_contact.rs"
 name = "self_contact"
 path = "examples/contact/self_contact.rs"
 
+[[example]]
+name = "l_panel_crack"
+path = "examples/fracture/embedded_crack/l_panel_crack.rs"
+
+[[example]]
+name = "beam_crack"
+path = "examples/fracture/embedded_crack/beam_crack.rs"
+
 [dev-dependencies]
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }

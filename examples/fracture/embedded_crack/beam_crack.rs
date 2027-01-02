@@ -82,13 +82,13 @@
 //! and `beam_*.vtk` for ParaView. To see the crack, use *Threshold* on
 //! `crack_max_opening`, or *Warp By Vector* with `displacement`.
 
-#[path = "common/crack.rs"]
+#[path = "../../common/crack.rs"]
 mod crack;
-#[path = "common/host.rs"]
+#[path = "../../common/host.rs"]
 mod host;
-#[path = "common/mesh_args.rs"]
+#[path = "../../common/mesh_args.rs"]
 mod mesh_args;
-#[path = "common/precision.rs"]
+#[path = "../../common/precision.rs"]
 mod precision;
 
 use crack::{Problem, largest_opening, print_memory, print_search, print_solver};
