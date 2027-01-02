@@ -361,11 +361,12 @@ fn assembler_makes_room_for_the_solver() {
     let (a, s) = (assembler.memory_report(), solver(&ctx).unwrap());
     let a = a.total(prisma::memory::MemSpace::Device);
     assert!(s.device_bytes() < a);
-    // for the transfers, which are in portions of at most 64 MiB
-    let transfers = 2 * k.values.len() * 4;
+    // for the transfers, 0.5 MiB that wgpu takes for itself, and what the assembler keeps.
+    // Well above the least that is enough, which depends on the driver.
+    let extra = k.values.len() * 4;
     let limited = |bytes: usize| GpuContext::with_memory_limit(bytes as u64).unwrap();
     let both = assembler.device_bytes() + s.device_bytes();
-    let small = a.max(s.device_bytes()) + transfers / 4;
+    let small = a.max(s.device_bytes()) + extra;
     assert!(small < both);
     let ctx = limited(small);
     let (results, freed, kept) = run(&ctx).unwrap();

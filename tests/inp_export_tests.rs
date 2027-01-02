@@ -2,6 +2,9 @@
 //! the program `prisma` with the exported input file, and both must give the same results in
 //! every node and element.
 
+mod common;
+
+use common::TestFolder;
 use prisma::gpu::GpuContext;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,6 +89,8 @@ struct Runs {
     exported: PathBuf,
     /// What the program printed.
     log: String,
+    /// Removed with this.
+    _folder: TestFolder,
 }
 
 /// Run the example with `options`, whose result is `file`, then export the same problem and run
@@ -107,11 +112,7 @@ fn same_as(
 ) -> Runs {
     let program = examples().join(format!("{example}{}", std::env::consts::EXE_SUFFIX));
     let name = format!("{example} {options}").replace([' ', '.'], "_");
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("export")
-        .join(name);
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = TestFolder::new(&format!("export/{name}"));
 
     let options: Vec<&str> = options.split(' ').collect();
     let export: Vec<&str> = export.split(' ').collect();
@@ -159,6 +160,7 @@ fn same_as(
         native,
         exported,
         log,
+        _folder: folder,
     }
 }
 
@@ -345,8 +347,7 @@ fn strip_footing_gpu_solve() {
         return;
     };
     let program = examples().join(format!("strip_footing{}", std::env::consts::EXE_SUFFIX));
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("gpu_solve");
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = TestFolder::new("gpu_solve");
     let wet = "--cells 2 --settlement 10 --steps 5 --dilatancy 0 --permeability 1e-15";
     for options in ["--cells 2 --settlement 30 --steps 10", wet] {
         let options: Vec<&str> = options.split(' ').collect();
@@ -394,9 +395,9 @@ fn shells_finite_strain() {
         ("--cells 4 --kirchhoff-love", "shell_kirchhoff_love.vtk"),
     ] {
         let options = format!("{base} {theory} --load 20");
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let folder = TestFolder::new("shell_load");
         let args: Vec<&str> = options.split(' ').chain(["--out", "shell_load"]).collect();
-        let log = run(&examples().join("shell"), folder, &args);
+        let log = run(&examples().join("shell"), &folder, &args);
         let table = log.lines().skip_while(|l| !l.starts_with("step "));
         let last = table.take_while(|l| !l.is_empty()).last().unwrap();
         let load = last.split_whitespace().nth(1).unwrap();
@@ -488,9 +489,7 @@ fn triaxial_path() {
 /// A file holds one test, so two of them become two files.
 #[test]
 fn both_soil_tests_are_two_files() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/both");
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = TestFolder::new("export/both");
     run(&examples().join("triaxial"), &folder, &["--e", "soil.inp"]);
     let mut files: Vec<_> = (std::fs::read_dir(&folder).unwrap())
         .map(|f| f.unwrap().file_name().into_string().unwrap())
@@ -598,9 +597,7 @@ fn consolidation() {
 #[test]
 fn solver_bench() {
     let _guard = TEST_LOCK.lock().unwrap();
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/bench");
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = TestFolder::new("export/bench");
     for shape in ["h8", "t10", "w6", "q8"] {
         let args = ["--shape", shape, "--cells", "6", "2", "2", "--e", "a.inp"];
         run(&examples().join("solver_bench"), &folder, &args);
@@ -700,10 +697,7 @@ fn exported_files_on_the_gpu() {
         ("snap_through", "--cells 10", &CONTACT[..2]),
         ("consolidation", "--cells 5 --steps 6", &SOIL[..]),
     ] {
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/gpu");
-        let folder = folder.join(example);
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = TestFolder::new(&format!("export/gpu/{example}"));
         let args = options.split(' ').chain(["--cpu", "--e", "a.inp"]);
         let args: Vec<&str> = args.collect();
         run(&examples().join(example), &folder, &args);
@@ -772,10 +766,7 @@ fn every_example_exports_its_problem() {
         assert!(names.iter().any(|n| n == name), "no example {name}");
     }
     for name in names {
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/all");
-        let folder = folder.join(&name);
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = TestFolder::new(&format!("export/all/{name}"));
         let export = |args: &[&str]| {
             let program = examples().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
             let mut command = Command::new(program);
@@ -827,9 +818,7 @@ fn every_example_exports_its_problem() {
 #[test]
 fn what_cannot_be_exported_is_an_error() {
     let _guard = TEST_LOCK.lock().unwrap();
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("export/errors");
-    let _ = std::fs::remove_dir_all(&folder);
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = TestFolder::new("export/errors");
     std::fs::write(folder.join("strain.csv"), "100, 0\nstrain, 5, 3\n").unwrap();
     for (example, options, part) in [
         ("upsetting", "--e a.inp", "--isothermal"),

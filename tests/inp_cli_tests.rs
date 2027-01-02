@@ -1,19 +1,17 @@
 //! The `prisma` program: arguments, result file, exit codes.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use common::TestFolder;
+use std::path::Path;
 use std::process::{Command, Output};
 
 const DECK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/decks/cantilever.inp");
 const DYNAMICS_DECK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/decks/dynamics.inp");
 
 /// Empty folder for one test.
-fn folder(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("cli")
-        .join(name);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn folder(name: &str) -> TestFolder {
+    TestFolder::new(&format!("cli/{name}"))
 }
 
 fn prisma(dir: &Path, args: &[&str]) -> Output {
@@ -53,6 +51,8 @@ fn files(dir: &Path) -> Vec<String> {
     out
 }
 
+/// Writing VTK files is slow, so pass `--vtk` only to runs whose files are checked, with few
+/// increments.
 fn latest_vtk(dir: &Path, prefix: &str) -> String {
     let name = files(dir)
         .into_iter()
@@ -122,11 +122,11 @@ fn output_name() {
 fn cpu_and_default_device_agree() {
     let dir = folder("devices");
     // CalculiX: tip deflection 3.94373e-3
-    let cpu = succeeds(&dir, &["--i", DECK, "--o", "cpu", "--vtk", "--cpu"]);
+    let cpu = succeeds(&dir, &["--i", DECK, "--o", "cpu", "--cpu"]);
     assert!(cpu.contains("CPU [F64]"), "{cpu}");
     assert!((max_u(&cpu) / 3.94373e-3 - 1.0).abs() < 1e-5);
     // the GPU if there is one; f32 only has a few digits
-    let default = succeeds(&dir, &["--i", DECK, "--o", "default", "--vtk"]);
+    let default = succeeds(&dir, &["--i", DECK, "--o", "default"]);
     assert!(
         (max_u(&default) / max_u(&cpu) - 1.0).abs() < 1e-3,
         "{default}"
@@ -173,7 +173,7 @@ fn node_print_reaction_totals_write_csv() {
 fn falls_back_to_the_cpu_without_a_gpu() {
     let dir = folder("no_gpu");
     let o = Command::new(env!("CARGO_BIN_EXE_prisma"))
-        .args(["--i", DECK, "--o", "a", "--vtk"])
+        .args(["--i", DECK, "--o", "a"])
         .env("WGPU_ADAPTER_NAME", "no such adapter")
         .env("WGPU_BACKEND", "noop") // not available
         .current_dir(&dir)
@@ -281,7 +281,7 @@ fn dynamic_decks_run_in_the_cli() {
         .replace("*DYNAMIC\n", "*DYNAMIC, EXPLICIT\n")
         .replace("0.0001, 0.001, 0.000001, 0.0002", ", 0.001");
     std::fs::write(dir.join("explicit.inp"), explicit_deck).unwrap();
-    let explicit = succeeds(&dir, &["--i", "explicit.inp", "--o", "explicit", "--vtk"]);
+    let explicit = succeeds(&dir, &["--i", "explicit.inp", "--o", "explicit"]);
     assert!(explicit.contains("solver summary"), "{explicit}");
     assert!(explicit.contains("accepted time steps"), "{explicit}");
     assert!(explicit.contains("memory footprint"), "{explicit}");
@@ -447,6 +447,7 @@ fn plastic_deck_keeps_its_history() {
             assert!((mises(&out) / expected - 1.0).abs() < 1e-3, "{name}: {out}");
             assert!(out.contains("max equivalent plastic strain"), "{out}");
             let vtk = latest_vtk(&dir, "a");
+            assert!(!vtk.contains("porosity"));
             // the history in the file is that of the last increment too
             let state = vtk.split("h8r_").nth(2).unwrap().lines().nth(1).unwrap();
             assert!(
@@ -469,24 +470,16 @@ fn strip_footing() {
         let line = solve_rows(out).last().expect(out);
         line.last().unwrap().parse().unwrap()
     };
-    for args in [
-        &["--i", "a.inp", "--vtk", "--cpu"][..],
-        &["--i", "a.inp", "--vtk"],
-    ] {
+    for args in [&["--i", "a.inp", "--cpu"][..], &["--i", "a.inp"]] {
         let out = succeeds(&dir, args);
         assert!(out.contains(" 60/60 "), "{out}");
         assert!((force(&out) / -153.11 - 1.0).abs() < 1e-3, "{out}");
     }
-    let vtk = latest_vtk(&dir, "a");
-    assert!(vtk.contains("reaction_force"));
 
     // the example with --updated-lagrangian
     let finite = deck.replace("NLGEOM=NO", "NLGEOM=YES");
     std::fs::write(dir.join("d.inp"), finite).unwrap();
-    for args in [
-        &["--i", "d.inp", "--vtk", "--cpu"][..],
-        &["--i", "d.inp", "--vtk"],
-    ] {
+    for args in [&["--i", "d.inp", "--cpu"][..], &["--i", "d.inp"]] {
         let out = succeeds(&dir, args);
         assert!((force(&out) / -158.69 - 1.0).abs() < 1e-3, "{out}");
     }
@@ -536,10 +529,7 @@ fn necking() {
         ),
     ] {
         std::fs::write(dir.join("a.inp"), deck).unwrap();
-        for args in [
-            &["--i", "a.inp", "--vtk", "--cpu"][..],
-            &["--i", "a.inp", "--vtk"],
-        ] {
+        for args in [&["--i", "a.inp", "--cpu"][..], &["--i", "a.inp"]] {
             let out = succeeds(&dir, args);
             for (increment, expected) in expected {
                 let f = force(&out, increment);
@@ -555,9 +545,16 @@ fn necking() {
             }
             assert_eq!(out.contains("max porosity"), deck == gtn, "{out}");
         }
-        let vtk = latest_vtk(&dir, "a");
-        assert_eq!(vtk.contains("porosity"), deck == gtn);
     }
+    // the porosity is in the result: the first two increments are enough to see that
+    let step = "0.01428571428571, 1.0, 1.428571428571e-5, 0.01428571428571";
+    assert!(gtn.contains(step) && gtn.contains("END, 2, 2, 4.9"));
+    let short = gtn
+        .replace(step, "0.5, 1.0")
+        .replace("END, 2, 2, 4.9", "END, 2, 2, 0.14");
+    std::fs::write(dir.join("c.inp"), short).unwrap();
+    succeeds(&dir, &["--i", "c.inp", "--vtk"]);
+    assert!(latest_vtk(&dir, "c").contains("porosity"));
     // voids without hardening curve
     let i = gtn.find("** yield stress").unwrap();
     let j = gtn.find("** q1").unwrap();
@@ -596,7 +593,11 @@ fn strip_footing_on_hardening_soil() {
         assert!(!out.contains("balanced in"), "{out}");
         assert!((footing_force(&out) / -72.4115 - 1.0).abs() < 1e-3, "{out}");
         let vtk = latest_vtk(&dir, "a");
-        for field in ["plastic_shear_strain", "preconsolidation_pressure"] {
+        for field in [
+            "plastic_shear_strain",
+            "preconsolidation_pressure",
+            "reaction_force",
+        ] {
             assert!(vtk.contains(field), "{field}");
         }
     }
@@ -667,8 +668,8 @@ fn shells() {
     let linear = linear.replace("*STATIC\n0.05, 1.", "*STATIC\n1., 1.");
     std::fs::write(dir.join("hemisphere.inp"), linear).unwrap();
 
-    for device in [&["--cpu"][..], &[]] {
-        let run = |name: &str| succeeds(&dir, &[&["--i", name, "--vtk"], device].concat());
+    for device in [&["--cpu"][..], &["--vtk"]] {
+        let run = |name: &str| succeeds(&dir, &[&["--i", name], device].concat());
         let u = max_u(&run("roof.inp"));
         assert!((u / 0.299159 - 1.0).abs() < 1e-4, "{u}");
         let u = max_u(&run("hemisphere.inp"));
