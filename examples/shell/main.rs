@@ -133,7 +133,10 @@ fn write_deck(
 
 fn main() -> Result<()> {
     let opts = Options::from_args()?;
-    let path = output::folder("shell")?.join(opts.theory.file());
+    let path = match opts.export {
+        Some(_) => std::path::PathBuf::new(), // not used, and no folder is made for it
+        None => output::folder("shell")?.join(opts.theory.file()),
+    };
     let solve = |model| match opts.nonlinear() {
         true => nonlinear::run(&opts, model),
         false => run(&opts, model),

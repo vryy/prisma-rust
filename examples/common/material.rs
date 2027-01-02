@@ -151,6 +151,51 @@ impl Material {
         }
     }
 
+    /// The same for an input file. `speed` is whether the time means something.
+    pub fn for_export(
+        &self,
+        strain: Strain,
+        speed: bool,
+    ) -> std::result::Result<prisma::model::Material, String> {
+        use prisma::model::{Law as ModelLaw, Plasticity};
+        let (young, poisson) = (self.get("E"), self.get("nu"));
+        let elastic = ModelLaw::Elastic { young, poisson };
+        let (law, plasticity) = match self.law {
+            Law::Linear if !strain.is_small() => (ModelLaw::NeoHooke { young, poisson }, None),
+            Law::Linear => (elastic, None),
+            Law::Mises => {
+                // the curve is constant beyond its last point
+                let (first, far) = (self.get("yield"), 1000.0);
+                let curve = match self.get("H") {
+                    0.0 => vec![(first, 0.0)],
+                    h => vec![(first, 0.0), (first + h * far, far)],
+                };
+                (elastic, Some(Plasticity::Mises(curve)))
+            }
+            Law::JohnsonCook if self.has_temperature() => {
+                return Err("input files have no temperature; leave out Tmelt and beta".into());
+            }
+            Law::JohnsonCook => {
+                let law = JohnsonCookParameters {
+                    a: self.get("A"),
+                    b: self.get("B"),
+                    n: self.get("n"),
+                    c: if speed { self.get("C") } else { 0.0 },
+                    rate0: self.get("rate0"),
+                    m: self.get("m"),
+                    reference_temperature: 0.0,
+                    melting_temperature: 0.0,
+                };
+                (elastic, Some(Plasticity::JohnsonCook(law)))
+            }
+        };
+        Ok(prisma::model::Material {
+            law: Some(law),
+            plasticity,
+            ..Default::default()
+        })
+    }
+
     /// Set the fields of `elems`, after `PluginManager::setup`.
     pub fn apply(&self, data: &mut GlobalData, elems: Range<usize>) -> Result<()> {
         let mut fields = vec![("youngs_modulus", "E"), ("poisson_ratio", "nu")];

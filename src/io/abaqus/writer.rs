@@ -4,7 +4,7 @@ use super::shell::KIRCHHOFF_LOVE;
 use super::{TYPES, element_type};
 use crate::dynamics::LoadHistory;
 use crate::error::{Error, Result};
-use crate::materials::{GtnParameters, JohnsonCookParameters};
+use crate::materials::{CasmFlow, GtnParameters, JohnsonCookParameters};
 use crate::model::{
     Amplitude, ElementType, Geostatic, Gravity, Law, Material, Model, Plasticity, Step,
     StepProcedure, StressField,
@@ -61,6 +61,10 @@ pub fn to_text(model: &Model) -> Result<String> {
     for (n, a) in &model.amplitudes {
         w.amplitude(n, a)?;
     }
+    w.contact()?;
+    w.contact_pair()?;
+    w.times()?;
+    w.void_ratio()?;
     w.initial_stress()?;
     let (fixed, moved): (Vec<_>, Vec<_>) = model.constraints.iter().partition(|c| c.2 == 0.0);
     // dofs that only the step holds belong there
@@ -207,7 +211,11 @@ impl Writer<'_> {
                 }
             }
             let nlgeom = m.step.as_ref().is_some_and(|s| s.nlgeom);
-            let mut keyword = format!("*ELEMENT, TYPE={}", type_name(block[0], nlgeom)?);
+            let mut ty = type_name(block[0], nlgeom)?;
+            if m.pore_pressure {
+                ty = pore_type(&ty)?;
+            }
+            let mut keyword = format!("*ELEMENT, TYPE={ty}");
             let is_set = |s: &&String| m.elem_sets[*s].iter().copied().eq(elems.clone());
             if let Some(s) = m.elem_sets.keys().find(is_set) {
                 keyword += &format!(", ELSET={}", name(s)?);
@@ -276,6 +284,22 @@ impl Writer<'_> {
                 self.line("** C10, D1\n*HYPERELASTIC, NEO HOOKE");
                 self.line(numbers([mu / 2.0, 2.0 / k]));
             }
+            Some(Law::CamClay { clay: c, ocr }) => {
+                self.line("** an extension of Prisma: M, lambda, kappa, e0, nu");
+                self.line(format!("*MODIFIED CAM CLAY, OCR={}", number(ocr)));
+                self.line(numbers([c.m, c.lambda, c.kappa, c.void_ratio, c.poisson]));
+            }
+            Some(Law::Casm { soil: s, ocr }) => {
+                let (flow, value) = match s.flow {
+                    CasmFlow::K0(k0) => ("K0", Some(k0)),
+                    CasmFlow::General(m) => ("GENERAL", Some(m)),
+                    CasmFlow::Rowe => ("ROWE", None),
+                };
+                self.line("** an extension of Prisma: M, lambda, kappa, e0, nu, n, r, K0 or m of the flow rule");
+                self.line(format!("*CASM, OCR={}, FLOW={flow}", number(ocr)));
+                let v = numbers([s.m, s.lambda, s.kappa, s.void_ratio, s.poisson, s.n, s.r]);
+                self.line(value.map_or(v.clone(), |x| format!("{v}, {}", number(x))));
+            }
             Some(Law::HardeningSoil { soil: s, ocr }) => {
                 self.line("** c, phi, psi, E50, Eoed, Eur, nu_ur, m\n** pref, K0, Rf");
                 self.line(format!("*HARDENING SOIL, OCR={}", number(ocr)));
@@ -321,6 +345,18 @@ impl Writer<'_> {
         }
         if let Some(rho) = m.density {
             self.line(format!("*DENSITY\n{},", number(rho)));
+        }
+        if let Some(w) = &m.water {
+            self.line("** hydraulic conductivity");
+            self.line(format!(
+                "*PERMEABILITY, SPECIFIC={}\n{},",
+                number(w.unit_weight),
+                number(w.permeability)
+            ));
+            if w.bulk_modulus.is_finite() {
+                self.line("** of the grains (blank: rigid), of the water\n*POROUS BULK MODULI");
+                self.line(format!(", {}", number(w.bulk_modulus)));
+            }
         }
         Ok(())
     }
@@ -368,6 +404,93 @@ impl Writer<'_> {
         Ok(())
     }
 
+    fn contact_pair(&mut self) -> Result<()> {
+        let Some(c) = &self.model.contact_pair else {
+            return Ok(());
+        };
+        for (n, faces) in [("SLAVE", &c.slave), ("MASTER", &c.master)] {
+            self.line(format!("*SURFACE, NAME={n}, TYPE=ELEMENT"));
+            for &(e, face) in faces {
+                self.line(format!("{}, S{face}", self.elem(e)));
+            }
+        }
+        self.line("*SURFACE INTERACTION, NAME=CONTACT");
+        if c.friction > 0.0 {
+            let slip = match c.creep {
+                0.0 => String::new(),
+                v => format!(", ELASTIC SLIP={}", number(v)),
+            };
+            self.line(format!("*FRICTION{slip}\n{}", number(c.friction)));
+        }
+        let mut more = String::new();
+        if c.small_sliding {
+            more += ", SMALL SLIDING";
+        }
+        if let Some(reach) = c.reach {
+            self.line("** REACH is an extension of Prisma: surfaces further apart never touch");
+            more += &format!(", REACH={}", number(reach));
+        }
+        self.line(format!(
+            "*CONTACT PAIR, INTERACTION=CONTACT, TYPE=SURFACE TO SURFACE{more}\nSLAVE, MASTER"
+        ));
+        Ok(())
+    }
+
+    fn contact(&mut self) -> Result<()> {
+        let Some(c) = &self.model.contact else {
+            return Ok(());
+        };
+        let axes = "XYZ".chars().zip(c.mirrored).filter(|a| a.1).map(|a| a.0);
+        let mirror = match axes.collect::<String>() {
+            a if a.is_empty() => a,
+            a => format!(", MIRROR={a}"),
+        };
+        self.line(
+            "** an extension of Prisma: rigid plates, by node, normal and the side of the shell",
+        );
+        self.line(format!(
+            "*SHELL SELF CONTACT, STIFFNESS={}{mirror}",
+            number(c.stiffness)
+        ));
+        for &((n, axis), positive) in &c.plates {
+            let side = if positive { "POSITIVE" } else { "NEGATIVE" };
+            self.line(format!("{}, {}, {side}", self.node(n), axis + 1));
+        }
+        Ok(())
+    }
+    /// Time points.
+    fn times(&mut self) -> Result<()> {
+        let Some(s) = &self.model.step else {
+            return Ok(());
+        };
+        if !s.time_points.is_empty() {
+            self.line(format!(
+                "** ends of the increments\n*TIME POINTS, NAME={INCREMENTS}"
+            ));
+            for t in s.time_points.chunks(8) {
+                let t: Vec<_> = t.iter().map(|&t| number(t)).collect();
+                self.line(t.join(", "));
+            }
+        }
+        Ok(())
+    }
+    fn void_ratio(&mut self) -> Result<()> {
+        let Some(e) = self.model.void_ratio else {
+            return Ok(());
+        };
+        self.line("*INITIAL CONDITIONS, TYPE=RATIO");
+        let all = self.model.coords.len();
+        let set = self.model.node_sets.iter().find(|s| s.1.len() == all);
+        let targets = match set {
+            Some((s, _)) => vec![name(s)?],
+            None => self.model.node_labels.iter().map(u32::to_string).collect(),
+        };
+        for t in targets {
+            self.line(format!("{t}, {}", number(e)));
+        }
+        Ok(())
+    }
+
     fn initial_stress(&mut self) -> Result<()> {
         for s in &self.model.initial_stress {
             let v = match s.stress {
@@ -401,7 +524,7 @@ impl Writer<'_> {
         let n = name(n)?;
         let pairs = match a {
             Amplitude::Tabular(points) => {
-                self.line(format!("*AMPLITUDE, NAME={n}"));
+                self.line(format!("** time, factor\n*AMPLITUDE, NAME={n}"));
                 points
             }
             Amplitude::Periodic {
@@ -453,8 +576,13 @@ impl Writer<'_> {
                 0.0 => String::new(),
                 v => format!(", {}", number(v)),
             };
+            // the pressure of the water
+            let dof = match self.model.pore_pressure && c == self.dim() {
+                true => 8,
+                false => c + 1,
+            };
             for t in &group {
-                self.line(format!("{t}, {0}, {0}{value}", c + 1));
+                self.line(format!("{t}, {dof}, {dof}{value}"));
             }
             if let Some((set, _)) = set {
                 targets.push(set.clone());
@@ -519,7 +647,11 @@ impl Writer<'_> {
             true => ", UNSYMM=YES",
             false => "",
         };
-        format!(", NLGEOM={nlgeom}, INC=10000{unsymmetric}")
+        let inc = self.model.step.as_ref().and_then(|s| s.max_increments);
+        format!(
+            ", NLGEOM={nlgeom}, INC={}{unsymmetric}",
+            inc.unwrap_or(10000)
+        )
     }
 
     /// `later` are zero displacements that begin with this step.
@@ -541,6 +673,9 @@ impl Writer<'_> {
         self.line(match s.procedure {
             StepProcedure::Static if s.fixed_increments => format!("*STATIC, DIRECT\n{times}"),
             StepProcedure::Static => format!("*STATIC\n{times}"),
+            StepProcedure::Consolidation => format!("*SOILS, CONSOLIDATION\n{times}"),
+            // ends when all of the load acts
+            StepProcedure::Riks => format!("*STATIC, RIKS\n{times}, 1.0"),
             StepProcedure::DynamicImplicit => format!("*DYNAMIC\n{times}"),
             // the program chooses the other increments
             StepProcedure::DynamicExplicit if i.max < i.period => {
@@ -563,14 +698,40 @@ impl Writer<'_> {
         if !same {
             self.loads(&s.point_loads, &s.gravity, op)?;
         }
+        for curve in &s.load_curves {
+            // Abaqus wants the same `OP` everywhere
+            let op = if same { "" } else { op };
+            self.line(format!("*CLOAD{op}, AMPLITUDE={}", name(&curve.amplitude)?));
+            for &(n, c, f) in &curve.loads {
+                self.line(format!("{}, {}, {}", self.node(n), c + 1, number(f)));
+            }
+        }
         let mut reaction_sets: BTreeSet<String> =
             self.model.reaction_force_sets.iter().cloned().collect();
         reaction_sets.extend(moved);
         for set in reaction_sets {
             self.line(format!("*NODE PRINT, NSET={}, TOTALS=YES\nRF", name(&set)?));
         }
-        self.line("*OUTPUT, FIELD, VARIABLE=PRESELECT\n*END STEP");
+        let points = match s.time_points.is_empty() {
+            true => String::new(),
+            false => format!(", TIME POINTS={INCREMENTS}"),
+        };
+        self.line(format!(
+            "*OUTPUT, FIELD, VARIABLE=PRESELECT{points}\n*END STEP"
+        ));
         Ok(())
+    }
+}
+
+/// Name of the time points that end the increments.
+const INCREMENTS: &str = "INCREMENTS";
+
+/// The type with pore pressure.
+fn pore_type(ty: &str) -> Result<String> {
+    let name = format!("{ty}P");
+    match super::without_pressure(&name) {
+        Some(_) => Ok(name),
+        None => err(format!("Abaqus has no element {name}")),
     }
 }
 

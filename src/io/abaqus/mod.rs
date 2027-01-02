@@ -38,13 +38,24 @@
 //! | `*HARDENING SOIL` | an extension, see [below](#hardening-soil) |
 //! | `*USER MATERIAL` | `CONSTANTS`, `UNSYMM`, `TYPE=MECHANICAL`; a UMAT, see [below](#user-material) |
 //! | `*DEPVAR` | number of state variables; further lines, with names, are ignored |
+//! | `*MODIFIED CAM CLAY`, `*CASM` | an extension, see [below](#clay-and-sand) |
+//! | `*PERMEABILITY` | `SPECIFIC`; one value, isotropic, for elements with pore pressure, see [below](#water-in-the-pores) |
+//! | `*POROUS BULK MODULI` | of the water, after `*PERMEABILITY`; the grains are rigid (blank) |
+//! | `*SURFACE` | `NAME`, `TYPE=ELEMENT`: elements or sets and a face `S1`, `S2`, ... |
+//! | `*SURFACE INTERACTION`, `*FRICTION`, `*SURFACE BEHAVIOR` | `NAME`; the coefficient of friction and `ELASTIC SLIP`; hard contact |
+//! | `*CONTACT PAIR` | one, `INTERACTION`, `TYPE=SURFACE TO SURFACE`, `SMALL SLIDING`, `REACH`: slave, master, see [below](#contact-of-two-surfaces) |
+//! | `*SHELL SELF CONTACT` | an extension, see [below](#arc-length-method-and-contact-of-shells) |
+//! | `*TIME POINTS` | `NAME`, times in the step, see `*OUTPUT` |
 //! | `*DENSITY` | one temperature |
-//! | `*AMPLITUDE` | `NAME`, `DEFINITION=TABULAR` (default) or `PERIODIC`, `TIME=STEP TIME`, `VALUE=RELATIVE`; for `*BOUNDARY` in a static step |
-//! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP`, `AMPLITUDE` |
-//! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for hardening soil and user materials |
+//! | `*AMPLITUDE` | `NAME`, `DEFINITION=TABULAR` (default) or `PERIODIC`, `TIME=STEP TIME`, `VALUE=RELATIVE`; for `*BOUNDARY` and `*CLOAD` in `*STATIC` and `*SOILS` |
+//! | `*BOUNDARY` | displacements, rotations of shells and the named types (`ENCASTRE`, `XSYMM`, ...), `OP`, `AMPLITUDE`; degree of freedom 8, the pore pressure, only as zero |
+//! | `*INITIAL CONDITIONS` | `TYPE=STRESS`, also with `GEOSTATIC`; for soils and user materials only; `TYPE=RATIO`, the same void ratio for all nodes |
 //! | `*GEOSTATIC` | the procedure of a first step, before that with `*STATIC`: its loads act in full from the start and hold the initial stress |
 //! | `*STEP`, `*STATIC`, `*DYNAMIC`, `*END STEP` | one step, `NAME`, `NLGEOM[=YES\|NO]`, `INC`, `UNSYMM`; `*STATIC, DIRECT` keeps the increment size fixed; `*DYNAMIC` is implicit by default or explicit with `EXPLICIT`; implicit accepts initial, period, min and max increments, explicit accepts `, period, , max increment` |
-//! | `*CLOAD` | forces, and moments on shells, `OP` |
+//! | `*STATIC, RIKS` | the arc-length method, see [below](#arc-length-method-and-contact-of-shells) |
+//! | `*SOILS, CONSOLIDATION` | with the data line of `*STATIC`, see [below](#water-in-the-pores) |
+//! | `*CLOAD` | forces, and moments on shells, `OP`; `AMPLITUDE` in static steps |
+//! | `*OUTPUT` | with `TIME POINTS` increments end at these times; otherwise ignored |
 //! | `*DLOAD` | `GRAV`, `OP` |
 //!
 //! Output requests do not affect the solution and are ignored, except
@@ -64,6 +75,7 @@
 //! | plane stress | `CPS3`, `CPS4`, `CPS4I`, `CPS6`, `CPS6M`, `CPS8`, `CPS8R`, `CPS9`, `CPS9R`, `CPS15` |
 //! | Reissner-Mindlin shells | `S4`, `S4R`, see [`shell`] |
 //! | Kirchhoff-Love shells | `*NURBS SURFACE, TYPE=KIRCHHOFF-LOVE` in place of `*ELEMENT`, see [`shell`] |
+//! | with pore pressure | `C3D10P`, `C3D15P`, `C3D20P`, `C3D20RP`, `C3D27P`, `C3D27RP`, `CPE6P`, `CPE8P`, `CPE8RP`, `CPE9P`, `CPE9RP` and the same with `CAX` |
 //! | axisymmetric | `CAX3`, `CAX4`, `CAX4I`, `CAX6`, `CAX6M`, `CAX8`, `CAX8R`, `CAX9`, `CAX9R`, `CAX15` |
 //!
 //! Abaqus has no 2-D solid elements with 9 nodes. `CPE9`, `CPS9`, `CAX9` and
@@ -174,6 +186,84 @@
 //! what it gets. As in Abaqus, `UNSYMM` says that its tangent is unsymmetric; without it the
 //! symmetric part is used.
 //!
+//! # Clay and sand
+//!
+//! [`ModifiedCamClay`](crate::materials::ModifiedCamClay) and [`Casm`](crate::materials::Casm)
+//! are extensions, too, for small strain. They take the place of `*ELASTIC` and always need an
+//! initial stress:
+//!
+//! ```text
+//! *MODIFIED CAM CLAY, OCR=1.
+//! M, lambda, kappa, e0, nu
+//! *CASM, OCR=1., FLOW=K0
+//! M, lambda, kappa, e0, nu, n, r, K0
+//! ```
+//!
+//! `OCR` is the size of the yield surface over that through the initial stress. `nu` is 0.3 by
+//! default. `FLOW` is the flow rule of CASM: `K0` (the default, by default for `1 - sin(phi)`),
+//! `GENERAL` with its coefficient `m` as the last value, or `ROWE` without one.
+//!
+//! # Water in the pores
+//!
+//! Elements with a `P` at the end have water in their pores
+//! ([`PoreWater`](crate::elements::pore_water)): either all elements of a model or none, in small
+//! strain. Degree of freedom 8 is its pressure in excess of that at the start. Nodes that are no
+//! corners of an element have none; constraints of it there are ignored.
+//!
+//! * `*SOILS, CONSOLIDATION`: water flows during the time of the step.
+//! * `*STATIC`: no time passes for the water, so it cannot move. The soil is undrained but where
+//!   the pressure is prescribed.
+//! * `*PERMEABILITY, SPECIFIC=` is the unit weight of the water. It is required, also for
+//!   `*STATIC`, where it has no effect.
+//!
+//! # Contact of two surfaces
+//!
+//! ```text
+//! *SURFACE, NAME=LOWER, TYPE=ELEMENT
+//! TOP_ROW, S3
+//! *SURFACE, NAME=UPPER, TYPE=ELEMENT
+//! 101, S1
+//! 102, S1
+//! *SURFACE INTERACTION, NAME=DRY
+//! *FRICTION
+//! 0.3
+//! *CONTACT PAIR, INTERACTION=DRY, TYPE=SURFACE TO SURFACE
+//! LOWER, UPPER
+//! ```
+//!
+//! One pair, slave and master, in a `*STATIC` step, by the mortar method
+//! ([`contact`](crate::contact)) instead of Abaqus' formulation. Both surfaces may belong to the
+//! same body if they share no nodes. The elements are `CPE3`, `CPE4`, `CPE6M`, the same with
+//! `CPS` and `CAX`, `C3D4`, `C3D8` and `C3D10M`, also with `I`, `R`, `BBAR` and `FBAR`.
+//!
+//! * `ELASTIC SLIP` on `*FRICTION` is a length over which the friction builds up
+//!   ([`Contact::creep`](crate::contact::Contact::creep)); without it nodes stick completely.
+//! * `REACH` on `*CONTACT PAIR` is an extension: parts of the surfaces further apart never touch.
+//!   The default is the largest prescribed displacement and a twentieth of the size of the model.
+//!   Two sides of a thin body need less than its thickness.
+//!
+//! # Arc-length method and contact of shells
+//!
+//! ```text
+//! *SHELL SELF CONTACT, STIFFNESS=7000., MIRROR=XY
+//! 1, 3, POSITIVE
+//! 46, 3, NEGATIVE
+//! *STEP, NLGEOM=YES, INC=400
+//! *STATIC, RIKS
+//! 0.007, 1., 7e-7, 0.014, 1.
+//! ```
+//!
+//! `*STATIC, RIKS` lets loads and prescribed displacements grow by a common factor, which may also
+//! fall ([`LoadPath`](crate::statics::LoadPath)). The data line has the first step and the period,
+//! whose ratio is the change of the factor in the first step, the shortest and the longest step, and the
+//! factor at the end, which must be 1. The last step goes a little beyond it. `INC` steps, 100 by default,
+//! end the path earlier.
+//!
+//! `*SHELL SELF CONTACT` is an extension for a shell on one NURBS surface, only with `RIKS`
+//! ([`ShellSelfContact`](crate::contact::shell::ShellSelfContact)). `STIFFNESS` is a pressure per
+//! overlap. `MIRROR` has the normals of the planes of symmetry through the origin. Each data line is a
+//! rigid plate: the node that holds it, the direction of its normal, and the side of the shell.
+//!
 //! # Conventions
 //!
 //! * Keywords, parameters and names are case-insensitive; names are stored in
@@ -194,12 +284,13 @@ use crate::dynamics::LoadHistory;
 use crate::elements::{Integration, Shape, StressState};
 use crate::error::{Error, Result};
 use crate::materials::{
-    GtnParameters, HardeningSoilParameters, JohnsonCookParameters, MohrCoulombParameters,
-    UserMaterial,
+    CasmFlow, CasmParameters, GtnParameters, HardeningSoilParameters, JohnsonCookParameters,
+    ModifiedCamClayParameters, MohrCoulombParameters, UserMaterial,
 };
 use crate::model::{
-    Amplitude, ElementType, Geostatic, Gravity, Increments, InitialStress, Law, Material, Model,
-    Plasticity, Section, Step, StepProcedure, StressField,
+    Amplitude, ContactPair, ElementType, Geostatic, Gravity, Increments, InitialStress, Law,
+    LoadCurve, Material, Model, Plasticity, Section, ShellContact, Step, StepProcedure,
+    StressField, Water,
 };
 use reader::{Block, Line, Loc, Reader, name};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -313,6 +404,31 @@ fn element_type(ty: &str) -> Option<(ElementType, Option<&'static str>)> {
     Some((element, difference))
 }
 
+/// The type without the `P` of elements with pore pressure, which have to be quadratic solids.
+fn without_pressure(ty: &str) -> Option<&str> {
+    let dry = ty.strip_suffix('P')?;
+    let known = matches!(
+        dry,
+        "C3D10"
+            | "C3D15"
+            | "C3D20"
+            | "C3D20R"
+            | "C3D27"
+            | "C3D27R"
+            | "CPE6"
+            | "CPE8"
+            | "CPE8R"
+            | "CPE9"
+            | "CPE9R"
+            | "CAX6"
+            | "CAX8"
+            | "CAX8R"
+            | "CAX9"
+            | "CAX9R"
+    );
+    known.then_some(dry)
+}
+
 /// A set as written: labels, and where it was first defined.
 struct LabelSet {
     labels: Vec<u32>,
@@ -348,6 +464,8 @@ struct Loads {
     /// `OP=NEW` on `*CLOAD` and `*DLOAD`.
     new_points: bool,
     new_gravity: bool,
+    /// Those with an amplitude, and its name.
+    curves: Vec<(String, Target, usize, f64, Loc)>,
 }
 
 /// `(node, component)` to force, and acceleration of elements, of one step.
@@ -385,6 +503,19 @@ struct Parser {
     loads: [Loads; 2],
     initial_stress: Vec<(Target, StressField, Loc)>,
     reaction_force_sets: Vec<(String, Loc)>,
+    void_ratio: Vec<(Target, f64, Loc)>,
+    time_points: BTreeMap<String, Vec<f64>>,
+    /// Plates with their node, for [`Model::contact`].
+    plates: Vec<(Target, usize, bool, Loc)>,
+    surfaces: BTreeMap<String, Vec<(Target, usize, Loc)>>,
+    /// `*SURFACE INTERACTION`, with the coefficient of friction and the elastic slip.
+    interactions: BTreeMap<String, (f64, f64)>,
+    /// That which `*FRICTION` belongs to.
+    interaction: Option<String>,
+    /// Names of the slave and the master, for [`Model::contact_pair`].
+    pair: Option<([String; 2], Loc)>,
+    /// `INC` of the step.
+    max_increments: Option<usize>,
     /// `*STEP` that has not ended yet.
     open_step: Option<Loc>,
     has_procedure: bool,
@@ -443,6 +574,9 @@ impl Parser {
 
     fn block(&mut self, b: &Block) -> Result<()> {
         let kw = b.keyword.as_str();
+        if kw == "OUTPUT" && b.has("TIME POINTS") && self.open_step.is_some() {
+            return self.use_time_points(b);
+        }
         if OUTPUT.contains(&kw) {
             return Ok(());
         }
@@ -460,6 +594,10 @@ impl Parser {
                 | "HARDENING SOIL"
                 | "USER MATERIAL"
                 | "DEPVAR"
+                | "MODIFIED CAM CLAY"
+                | "CASM"
+                | "PERMEABILITY"
+                | "POROUS BULK MODULI"
                 | "DENSITY"
         ) {
             self.material = None;
@@ -488,11 +626,21 @@ impl Parser {
             | "HARDENING SOIL"
             | "USER MATERIAL"
             | "DEPVAR"
+            | "MODIFIED CAM CLAY"
+            | "CASM"
+            | "PERMEABILITY"
+            | "POROUS BULK MODULI"
+            | "SURFACE"
+            | "SURFACE INTERACTION"
+            | "SURFACE BEHAVIOR"
+            | "FRICTION"
+            | "CONTACT PAIR"
+            | "SHELL SELF CONTACT"
+            | "TIME POINTS"
             | "INITIAL CONDITIONS"
             | "DENSITY" => Some(false),
-            "STATIC" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "NODE PRINT" | "END STEP" => {
-                Some(true)
-            }
+            "STATIC" | "SOILS" | "DYNAMIC" | "GEOSTATIC" | "CLOAD" | "DLOAD" | "NODE PRINT"
+            | "END STEP" => Some(true),
             _ => None,
         };
         match (step_option, self.open_step.is_some()) {
@@ -537,11 +685,28 @@ impl Parser {
             "HARDENING SOIL" => self.hardening_soil(b),
             "USER MATERIAL" => self.user_material(b),
             "DEPVAR" => self.depvar(b),
+            "MODIFIED CAM CLAY" => self.cam_clay(b),
+            "CASM" => self.casm(b),
+            "PERMEABILITY" => self.permeability(b),
+            "POROUS BULK MODULI" => self.bulk_moduli(b),
+            "SURFACE" => self.surface(b),
+            "SURFACE INTERACTION" => self.surface_interaction(b),
+            "SURFACE BEHAVIOR" => match b.get("PRESSURE-OVERCLOSURE")?.as_deref() {
+                None | Some("HARD") => b.no_data(),
+                Some(v) => b.err(format!(
+                    "PRESSURE-OVERCLOSURE={v} is not supported, only HARD"
+                )),
+            },
+            "FRICTION" => self.friction(b),
+            "CONTACT PAIR" => self.contact_pair(b),
+            "SHELL SELF CONTACT" => self.shell_contact(b),
+            "TIME POINTS" => self.new_time_points(b),
             "DENSITY" => self.density(b),
             "INITIAL CONDITIONS" => self.initial_conditions(b),
             "BOUNDARY" => self.boundary(b),
             "STEP" => self.step(b),
             "STATIC" => self.static_(b),
+            "SOILS" => self.soils(b),
             "GEOSTATIC" => self.geostatic(b),
             "DYNAMIC" => self.dynamic(b),
             "CLOAD" => self.cload(b),
@@ -610,12 +775,18 @@ impl Parser {
     fn element(&mut self, b: &Block) -> Result<()> {
         b.allow(&["TYPE", "ELSET", "BBAR", "FBAR"])?;
         let ty = b.require("TYPE")?;
-        let Some((mut elem_type, mut difference)) = element_type(&ty) else {
+        let dry = without_pressure(&ty);
+        if !self.model.elem_types.is_empty() && self.model.pore_pressure != dry.is_some() {
+            return b.err("either all elements have pore pressure or none");
+        }
+        self.model.pore_pressure = dry.is_some();
+        let Some((mut elem_type, mut difference)) = element_type(dry.unwrap_or(&ty)) else {
             return b.err(format!(
                 "element type {ty} is not supported, only C3D4, C3D5, C3D6, C3D8, C3D8I, C3D8R, C3D10, \
                  C3D10M, C3D15, C3D20, C3D20R, C3D27, C3D27R and, in plane strain (CPE), plane stress (CPS) and \
                  axisymmetry (CAX), 3, 4, 4I, 6, 6M, 8, 8R, 9, 9R and 15, e.g. CPS8R, and the shells S4 \
-                 and S4R. Kirchhoff-Love shells are given by *NURBS SURFACE, TYPE=KIRCHHOFF-LOVE"
+                 and S4R. Quadratic elements but those in plane stress also with pore pressure, \
+                 e.g. CAX8RP. Kirchhoff-Love shells are given by *NURBS SURFACE, TYPE=KIRCHHOFF-LOVE"
             ));
         };
         let given: Vec<_> = ["BBAR", "FBAR"].into_iter().filter(|p| b.has(p)).collect();
@@ -1175,8 +1346,20 @@ impl Parser {
     fn initial_conditions(&mut self, b: &Block) -> Result<()> {
         b.allow(&["TYPE", "GEOSTATIC"])?;
         let ty = b.require("TYPE")?;
+        if ty == "RATIO" {
+            b.allow(&["TYPE"])?;
+            for l in &b.data {
+                let f = l.fields(2)?;
+                let e = l.real(&f, 1, 0.0)?;
+                if e <= 0.0 {
+                    return l.loc.err("the void ratio must be positive");
+                }
+                (self.void_ratio).push((target(l, f[0])?, e, l.loc.clone()));
+            }
+            return Ok(());
+        }
         if ty != "STRESS" {
-            return b.err(format!("TYPE={ty} is not supported, only STRESS"));
+            return b.err(format!("TYPE={ty} is not supported, only STRESS and RATIO"));
         }
         if b.data.is_empty() {
             return b.err("the data line is missing");
@@ -1205,6 +1388,309 @@ impl Parser {
             };
             (self.initial_stress).push((target(l, f[0])?, stress, l.loc.clone()));
         }
+        Ok(())
+    }
+
+    fn ocr(&self, b: &Block) -> Result<f64> {
+        match b.raw("OCR")? {
+            None => Ok(1.0),
+            Some(s) => match s.parse::<f64>() {
+                Ok(v) if v >= 1.0 && v.is_finite() => Ok(v),
+                _ => b.err(format!("OCR={s} must be a number, at least 1")),
+            },
+        }
+    }
+
+    fn cam_clay(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["OCR"])?;
+        let l = b.one_line()?;
+        let f = l.fields(5)?;
+        let [m, lambda, kappa, e0] = [0, 1, 2, 3].map(|i| l.real(&f, i, 0.0));
+        let usual = ModifiedCamClayParameters::new(m?, lambda?, kappa?, e0?);
+        let clay = ModifiedCamClayParameters {
+            poisson: l.real(&f, 4, usual.poisson)?,
+            ..usual
+        };
+        let ocr = self.ocr(b)?;
+        self.warn(
+            "*MODIFIED CAM CLAY is an extension of Prisma. Abaqus has *CLAY PLASTICITY with \
+             *POROUS ELASTIC instead, with other parameters",
+        );
+        self.set_law(b, Law::CamClay { clay, ocr })
+    }
+
+    fn casm(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["OCR", "FLOW"])?;
+        let l = b.one_line()?;
+        let f = l.fields(8)?;
+        let [m, lambda, kappa, e0] = [0, 1, 2, 3].map(|i| l.real(&f, i, 0.0));
+        let [n, r] = [5, 6].map(|i| l.real(&f, i, 0.0));
+        let usual = CasmParameters::new(m?, lambda?, kappa?, e0?, n?, r?);
+        let given = f.get(7).is_some_and(|s| !s.is_empty());
+        let value = l.real(&f, 7, 0.0)?;
+        let flow = match (b.get("FLOW")?.as_deref(), given) {
+            (None | Some("K0"), false) => usual.flow,
+            (None | Some("K0"), true) => CasmFlow::K0(value),
+            (Some("GENERAL"), true) => CasmFlow::General(value),
+            (Some("ROWE"), false) => CasmFlow::Rowe,
+            (Some("GENERAL"), false) => {
+                return l
+                    .loc
+                    .err("FLOW=GENERAL needs the coefficient m as the last value");
+            }
+            (Some("ROWE"), true) => return l.loc.err("FLOW=ROWE has no coefficient"),
+            (Some(v), _) => {
+                return b.err(format!(
+                    "FLOW={v} is not supported, only K0, GENERAL and ROWE"
+                ));
+            }
+        };
+        let soil = CasmParameters {
+            poisson: l.real(&f, 4, usual.poisson)?,
+            flow,
+            ..usual
+        };
+        if let Err(e) = soil.flow_coefficient() {
+            return l.loc.err(e);
+        }
+        let ocr = self.ocr(b)?;
+        self.warn("*CASM is an extension of Prisma. Abaqus and CalculiX do not read this file");
+        self.set_law(b, Law::Casm { soil, ocr })
+    }
+
+    fn permeability(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["SPECIFIC"])?;
+        let unit_weight = match b.raw("SPECIFIC")?.map(str::parse::<f64>) {
+            None => 1.0,
+            Some(Ok(v)) if v > 0.0 && v.is_finite() => v,
+            Some(_) => return b.err("SPECIFIC, the unit weight of the water, must be positive"),
+        };
+        let l = b.one_line()?;
+        // a second value would be a void ratio, for a permeability that depends on it
+        let permeability = l.real(&l.fields(1)?, 0, 0.0)?;
+        if permeability <= 0.0 {
+            return l.loc.err("the permeability must be positive");
+        }
+        let water = Water {
+            permeability,
+            unit_weight,
+            bulk_modulus: f64::INFINITY,
+        };
+        if self.current_material(b)?.water.replace(water).is_some() {
+            return b.err("the material already has a permeability");
+        }
+        Ok(())
+    }
+
+    fn bulk_moduli(&mut self, b: &Block) -> Result<()> {
+        b.allow(&[])?;
+        let l = b.one_line()?;
+        let f = l.fields(2)?;
+        if !f[0].is_empty() {
+            return l
+                .loc
+                .err("compressible grains are not supported, leave the first value blank");
+        }
+        let modulus = l.real(&f, 1, 0.0)?;
+        if modulus <= 0.0 {
+            return l.loc.err("the bulk modulus of the water must be positive");
+        }
+        let Some(water) = &mut self.current_material(b)?.water else {
+            return b.err("must follow *PERMEABILITY");
+        };
+        water.bulk_modulus = modulus;
+        Ok(())
+    }
+
+    fn surface(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NAME", "TYPE"])?;
+        if let Some(ty) = b.get("TYPE")?
+            && ty != "ELEMENT"
+        {
+            return b.err(format!("TYPE={ty} is not supported, only ELEMENT"));
+        }
+        let mut faces = Vec::new();
+        for l in &b.data {
+            let f = l.fields(2)?;
+            let face = name(f.get(1).unwrap_or(&""));
+            let number = face.strip_prefix('S').and_then(|n| n.parse().ok());
+            let Some(number) = number.filter(|n| (1..=6).contains(n)) else {
+                return l
+                    .loc
+                    .err("needs an element or a set, and a face such as S1");
+            };
+            faces.push((target(l, f[0])?, number, l.loc.clone()));
+        }
+        let n = b.require("NAME")?;
+        match self.surfaces.insert(n.clone(), faces) {
+            None => Ok(()),
+            Some(_) => b.err(format!("surface '{n}' is defined twice")),
+        }
+    }
+
+    fn surface_interaction(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NAME"])?;
+        // a second value is the thickness out of plane, which is that of the elements here
+        if let [l, ..] = &b.data[..] {
+            b.one_line()?;
+            l.fields(1)?;
+        }
+        let n = b.require("NAME")?;
+        self.interaction = Some(n.clone());
+        match self.interactions.insert(n.clone(), (0.0, 0.0)) {
+            None => Ok(()),
+            Some(_) => b.err(format!("interaction '{n}' is defined twice")),
+        }
+    }
+
+    fn friction(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["ELASTIC SLIP"])?;
+        let l = b.one_line()?;
+        let mu = l.real(&l.fields(1)?, 0, 0.0)?;
+        let slip = match b.raw("ELASTIC SLIP")?.map(str::parse::<f64>) {
+            None => 0.0,
+            Some(Ok(v)) if v > 0.0 && v.is_finite() => v,
+            Some(_) => return b.err("ELASTIC SLIP must be a positive length"),
+        };
+        if mu < 0.0 {
+            return l
+                .loc
+                .err("the coefficient of friction must not be negative");
+        }
+        let Some(n) = &self.interaction else {
+            return b.err("must follow *SURFACE INTERACTION");
+        };
+        self.interactions.insert(n.clone(), (mu, slip));
+        Ok(())
+    }
+
+    fn contact_pair(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["INTERACTION", "TYPE", "SMALL SLIDING", "REACH"])?;
+        if let Some(ty) = b.get("TYPE")?
+            && ty != "SURFACE TO SURFACE"
+        {
+            return b.err(format!(
+                "TYPE={ty} is not supported, only SURFACE TO SURFACE"
+            ));
+        }
+        let reach = match b.raw("REACH")?.map(str::parse::<f64>) {
+            None => None,
+            Some(Ok(v)) if v > 0.0 && v.is_finite() => Some(v),
+            Some(_) => return b.err("REACH must be a positive length"),
+        };
+        let l = b.one_line()?;
+        let f = l.fields(2)?;
+        let surfaces = [name(f[0]), name(f.get(1).unwrap_or(&""))];
+        if let Some(n) = surfaces.iter().find(|n| !self.surfaces.contains_key(*n)) {
+            return l.loc.err(format!("surface '{n}' is not defined"));
+        }
+        let n = b.require("INTERACTION")?;
+        let Some(&(friction, creep)) = self.interactions.get(&n) else {
+            return b.err(format!("interaction '{n}' is not defined"));
+        };
+        let pair = ContactPair {
+            friction,
+            creep,
+            reach,
+            small_sliding: b.has("SMALL SLIDING"),
+            ..Default::default()
+        };
+        if self.model.contact_pair.replace(pair).is_some() {
+            return b.err("only one pair of surfaces is supported");
+        }
+        self.pair = Some((surfaces, l.loc.clone()));
+        self.warn(
+            "*CONTACT PAIR: Prisma uses the mortar method. Pressure and friction at single nodes \
+             differ from those of Abaqus",
+        );
+        Ok(())
+    }
+
+    fn shell_contact(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["STIFFNESS", "MIRROR"])?;
+        let stiffness = match b.require("STIFFNESS")?.parse::<f64>() {
+            Ok(v) if v > 0.0 && v.is_finite() => v,
+            _ => return b.err("STIFFNESS must be a positive number"),
+        };
+        let mut mirrored = [false; 3];
+        for c in b.get("MIRROR")?.unwrap_or_default().chars() {
+            match "XYZ".find(c) {
+                Some(i) => mirrored[i] = true,
+                None => return b.err("MIRROR takes the normals of planes of symmetry, e.g. XY"),
+            }
+        }
+        for l in &b.data {
+            let f = l.fields(3)?;
+            let axis = l.label(f.get(1).unwrap_or(&""))? as usize;
+            let positive = match name(f.get(2).unwrap_or(&"")).as_str() {
+                "POSITIVE" => true,
+                "NEGATIVE" => false,
+                _ => {
+                    return l
+                        .loc
+                        .err("needs a node, a direction 1-3, and POSITIVE or NEGATIVE");
+                }
+            };
+            if !(1..=3).contains(&axis) {
+                return l
+                    .loc
+                    .err("the normal of a plate is one of the directions 1 to 3");
+            }
+            (self.plates).push((target(l, f[0])?, axis - 1, positive, l.loc.clone()));
+        }
+        let contact = ShellContact {
+            stiffness,
+            mirrored,
+            plates: Vec::new(),
+        };
+        if self.model.contact.replace(contact).is_some() {
+            return b.err("the contact is defined twice");
+        }
+        self.warn(
+            "*SHELL SELF CONTACT is an extension of Prisma. Abaqus and CalculiX do not read this \
+             file",
+        );
+        Ok(())
+    }
+
+    fn new_time_points(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["NAME"])?;
+        let mut times: Vec<f64> = Vec::new();
+        for l in &b.data {
+            for (i, s) in l.fields(8)?.iter().enumerate() {
+                if s.is_empty() {
+                    continue;
+                }
+                let t = l.real(&l.fields(8)?, i, 0.0)?;
+                if t < 0.0 || times.last().is_some_and(|last| t <= *last) {
+                    return l.loc.err("the times must increase");
+                }
+                times.push(t);
+            }
+        }
+        if times.is_empty() {
+            return b.err("the data lines are missing");
+        }
+        let n = b.require("NAME")?;
+        match self.time_points.insert(n.clone(), times) {
+            None => Ok(()),
+            Some(_) => b.err(format!("time points '{n}' are defined twice")),
+        }
+    }
+
+    /// Output at certain times makes increments end there, which changes the solution.
+    fn use_time_points(&mut self, b: &Block) -> Result<()> {
+        if b.get("TIME MARKS")?.is_some_and(|v| v == "NO") {
+            return Ok(());
+        }
+        let n = b.require("TIME POINTS")?;
+        let Some(times) = self.time_points.get(&n) else {
+            return b.err(format!("time points '{n}' are not defined"));
+        };
+        let step = self.model.step.as_mut().expect("inside a step");
+        step.time_points.extend(times);
+        step.time_points.sort_by(f64::total_cmp);
+        step.time_points.dedup();
         Ok(())
     }
 
@@ -1338,7 +1824,8 @@ impl Parser {
                         None | Some(&"") => first,
                         Some(s) => l.label(s)?,
                     };
-                    if first > last || last > 6 {
+                    let pressure = (first, last) == (8, 8);
+                    if !pressure && (first > last || last > 6) {
                         return l
                             .loc
                             .err(format!("bad range of degrees of freedom {first}-{last}"));
@@ -1395,6 +1882,11 @@ impl Parser {
             Some(v) => return b.err(format!("AMPLITUDE={v} is not supported")),
         };
         // data lines are a subtitle
+        self.max_increments = match b.get("INC")?.map(|v| v.parse()) {
+            None => Some(100), // the default of Abaqus
+            Some(Ok(n)) if n > 0 => Some(n),
+            Some(_) => return b.err("INC must be a positive number"),
+        };
         self.model.step = Some(Step {
             name: b.get("NAME")?.unwrap_or_else(|| "STEP-1".into()),
             procedure: StepProcedure::Static,
@@ -1409,24 +1901,59 @@ impl Parser {
             load_history,
             point_loads: Vec::new(),
             gravity: Vec::new(),
+            ..Default::default()
         });
         self.open_step = Some(b.loc.clone());
         Ok(())
     }
 
+    fn soils(&mut self, b: &Block) -> Result<()> {
+        b.allow(&["CONSOLIDATION"])?;
+        if !b.has("CONSOLIDATION") {
+            return b.err("only *SOILS, CONSOLIDATION is supported");
+        }
+        self.static_increments(b, StepProcedure::Consolidation)
+    }
+
     fn static_(&mut self, b: &Block) -> Result<()> {
-        b.allow(&["DIRECT"])?;
+        b.allow(&["DIRECT", "RIKS"])?;
+        if b.has("DIRECT") && b.has("RIKS") {
+            return b.err("DIRECT and RIKS together are not supported");
+        }
+        match b.has("RIKS") {
+            false => self.static_increments(b, StepProcedure::Static),
+            true => {
+                self.static_increments(b, StepProcedure::Riks)?;
+                let step = self.model.step.as_mut().expect("inside a step");
+                step.max_increments = self.max_increments;
+                Ok(())
+            }
+        }
+    }
+
+    fn static_increments(&mut self, b: &Block, procedure: StepProcedure) -> Result<()> {
         if std::mem::replace(&mut self.has_procedure, true) || self.in_geostatic {
             return b.err("the step already has a procedure");
         }
         let step = self.model.step.as_mut().expect("inside a step");
-        step.procedure = StepProcedure::Static;
+        step.procedure = procedure;
         step.fixed_increments = b.has("DIRECT");
+        let riks = procedure == StepProcedure::Riks;
+        if riks && b.data.is_empty() {
+            return b.err("the data line is missing");
+        }
         if b.data.is_empty() {
             return Ok(());
         }
         let l = b.one_line()?;
-        let f = l.fields(4)?;
+        // the fifth value of Riks is the load factor at the end
+        let f = l.fields(if riks { 5 } else { 4 })?;
+        if riks && l.real(&f, 4, 0.0)? != 1.0 {
+            return l.loc.err(
+                "the fifth value, the load proportionality factor at the end, must be 1: the \
+                 loads of the step are the largest ones",
+            );
+        }
         // zero means default
         let get = |i, default| match l.real(&f, i, 0.0) {
             Ok(0.0) => Ok(default),
@@ -1573,8 +2100,17 @@ impl Parser {
     }
 
     fn cload(&mut self, b: &Block) -> Result<()> {
-        b.allow(&["OP"])?;
+        b.allow(&["OP", "AMPLITUDE"])?;
         let step = self.step_index();
+        let amplitude = b.get("AMPLITUDE")?;
+        if let Some(a) = &amplitude {
+            if self.in_geostatic {
+                return b.err("AMPLITUDE is not supported in a step with *GEOSTATIC");
+            }
+            if !self.model.amplitudes.contains_key(a) {
+                return b.err(format!("AMPLITUDE={a} is not defined"));
+            }
+        }
         self.loads[step].new_points |= op_is_new(b)?;
         for l in &b.data {
             let f = l.fields(3)?;
@@ -1584,9 +2120,11 @@ impl Parser {
                 return l.loc.err(format!("bad degree of freedom {dof}"));
             }
             let value = l.real(&f, 2, 0.0)?;
-            self.loads[step]
-                .points
-                .push((target, dof - 1, value, l.loc.clone()));
+            let (loads, loc) = (&mut self.loads[step], l.loc.clone());
+            match &amplitude {
+                None => loads.points.push((target, dof - 1, value, loc)),
+                Some(a) => (loads.curves).push((a.clone(), target, dof - 1, value, loc)),
+            }
         }
         Ok(())
     }
@@ -1630,13 +2168,44 @@ impl Parser {
     /// loads. Where they would clamp or tilt a NURBS shell, they are an error.
     fn check_rotations(&mut self) -> Result<()> {
         let types = &self.model.elem_types;
+        // degree of freedom 8, the pressure of the water, is the one after the displacements
+        let dim = types.first().map_or(3, |t| t.dim());
+        for c in &mut self.constraints {
+            let pressure = c.comps == [7];
+            if !self.model.pore_pressure {
+                if pressure {
+                    return c.loc.err(
+                        "degree of freedom 8 is the pore pressure, which only elements such as \
+                         CPE8P have",
+                    );
+                }
+                continue;
+            }
+            if c.named.is_none() && !pressure && c.comps.iter().any(|&i| i >= dim) {
+                return c
+                    .loc
+                    .err("elements with pore pressure have displacements and degree of freedom 8");
+            }
+            match pressure {
+                true if c.value != 0.0 => {
+                    return c.loc.err("only a pore pressure of zero can be prescribed");
+                }
+                true => c.comps = vec![dim],
+                false => c.comps.retain(|&i| i < dim),
+            }
+        }
         if types.contains(&ElementType::Shell) {
             return Ok(());
         }
-        for (_, comp, _, loc) in self.loads.iter().flat_map(|l| &l.points) {
-            if *comp > 2 {
+        let curves = (self.loads.iter().flat_map(|l| &l.curves)).map(|c| (c.2, &c.4));
+        let points = (self.loads.iter().flat_map(|l| &l.points)).map(|p| (p.1, &p.3));
+        for (comp, loc) in points.chain(curves) {
+            if comp > 2 {
                 return loc.err(format!("solids have no degree of freedom {}", comp + 1));
             }
+        }
+        if self.model.pore_pressure {
+            return Ok(()); // done above
         }
         let nurbs = types.iter().any(|t| t.is_shell());
         let mut ignored = false;
@@ -1762,13 +2331,14 @@ impl Parser {
             }
         }
         if let Some((_, loc)) = self.reaction_force_sets.first()
-            && self
-                .model
-                .step
-                .as_ref()
-                .is_some_and(|s| s.procedure != StepProcedure::Static)
+            && self.model.step.as_ref().is_some_and(|s| {
+                matches!(
+                    s.procedure,
+                    StepProcedure::DynamicImplicit | StepProcedure::DynamicExplicit
+                )
+            })
         {
-            return loc.err("*NODE PRINT RF totals are only supported for *STATIC");
+            return loc.err("*NODE PRINT RF totals are only supported for *STATIC and *SOILS");
         }
         for (s, loc) in self.model.sections.iter().zip(&self.section_locs) {
             if !elem_sets.contains_key(&s.elem_set) {
@@ -1783,6 +2353,39 @@ impl Parser {
         for (t, w, loc) in &self.nurbs_weights {
             let weights = nodes(t, loc)?.into_iter().map(|n| (n, *w));
             self.model.nurbs_weights.extend(weights);
+        }
+        let mut ratios = Vec::new();
+        for (t, e, loc) in &self.void_ratio {
+            let covered = nodes(t, loc)?.len();
+            ratios.push((covered, *e, loc));
+        }
+        if let Some(&(_, e, _)) = ratios.first() {
+            let all = ratios.iter().map(|r| r.0).sum::<usize>() >= self.model.coords.len();
+            if let Some(r) = ratios.iter().find(|r| r.1 != e || !all) {
+                return r.2.err("the void ratio must be the same for all nodes");
+            }
+            self.model.void_ratio = Some(e);
+        }
+        if let Some(contact) = &mut self.model.contact {
+            for (t, axis, positive, loc) in &self.plates {
+                let [node] = nodes(t, loc)?[..] else {
+                    return loc.err("a plate is held by one node");
+                };
+                contact.plates.push(((node, *axis), *positive));
+            }
+        }
+        if let (Some(pair), Some((names, loc))) = (&mut self.model.contact_pair, &self.pair) {
+            let mut faces = [Vec::new(), Vec::new()];
+            for (name, faces) in names.iter().zip(&mut faces) {
+                for (t, face, loc) in &self.surfaces[name] {
+                    let elems = resolve("element", t, &self.elem_index, &elem_sets, loc)?;
+                    faces.extend(elems.into_iter().map(|e| (e, *face)));
+                }
+                if faces.is_empty() {
+                    return loc.err(format!("surface '{name}' has no elements"));
+                }
+            }
+            [pair.slave, pair.master] = faces;
         }
         for ([(a, i), (b, j)], loc) in &self.equations {
             let (a, mut b) = (nodes(a, loc)?, nodes(b, loc)?);
@@ -1852,6 +2455,32 @@ impl Parser {
                 points.clear();
             }
             points.extend(own);
+            // those with an amplitude replace the others
+            let mut curves: BTreeMap<&String, PointLoads> = BTreeMap::new();
+            let mut taken = HashSet::new();
+            for (amplitude, t, comp, value, loc) in &loads.curves {
+                for n in nodes(t, loc)? {
+                    if loads.points.iter().any(|p| {
+                        p.1 == *comp && { matches!(nodes(&p.0, &p.3), Ok(v) if v.contains(&n)) }
+                    }) || !taken.insert((n, *comp))
+                    {
+                        return loc.err(format!(
+                            "node {} already has a load in this direction",
+                            self.model.node_labels[n as usize]
+                        ));
+                    }
+                    points.remove(&(n, *comp));
+                    let curve = curves.entry(amplitude).or_default();
+                    curve.insert((n, *comp), *value);
+                }
+            }
+            if let Some(step) = &mut self.model.step {
+                let curve = |(name, loads): (&String, PointLoads)| LoadCurve {
+                    amplitude: name.clone(),
+                    loads: loads.into_iter().map(|((n, c), f)| (n, c, f)).collect(),
+                };
+                step.load_curves.extend(curves.into_iter().map(curve));
+            }
 
             let mut own = Vec::new();
             for (t, acceleration, loc) in &loads.gravity {

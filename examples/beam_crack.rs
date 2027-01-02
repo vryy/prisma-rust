@@ -84,6 +84,8 @@
 
 #[path = "common/crack.rs"]
 mod crack;
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/mesh_args.rs"]
@@ -462,6 +464,7 @@ fn rotate(data: &mut GlobalData, sides: &Sides, limit: f64) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    export::unsupported("elements with embedded cracks, which open while it runs")?;
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

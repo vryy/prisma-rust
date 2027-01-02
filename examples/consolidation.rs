@@ -37,6 +37,7 @@
 //! | `--steps <n>` | time steps, each longer than the last by the same factor | 60 |
 //! | `--shape <name>` | `q8`, `q9`, `t6`, `h20`, `h27`, `t10`; append `r` for reduced integration (not `t6`) | `q8r` |
 //! | `--out <folder>` | for all results | `output/consolidation` |
+//! | `--e <file>` | only export the problem as an input file for `prisma --i <file>` | |
 //! | `--f32`, `--f64`, `--cpu` | assemble on the GPU in this precision, or on the CPU in f64 | GPU, f64 if it can |
 //!
 //! The first step is `h^2 / (6 cv)` with the cell height `h`: shorter ones make the pressure
@@ -71,6 +72,8 @@
 
 #[path = "common/amg_pcg.rs"]
 mod amg_pcg;
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/mesh_args.rs"]
@@ -83,10 +86,11 @@ mod series;
 use amg_pcg::Solver;
 use prisma::elements::pore_water::{begin_step, idle_dofs, interpolate_pressure, pressure_dof};
 use prisma::elements::{
-    PoreWater, PoreWaterParameters, PoreWaterPlugin, Shape, Solid, SolidPlugin,
+    Integration, PoreWater, PoreWaterParameters, PoreWaterPlugin, Shape, Solid, SolidPlugin,
 };
 use prisma::gpu::{GpuAssembler, Precision};
 use prisma::materials::LinearElastic;
+use prisma::model::{Amplitude, Law, LoadCurve, Material, Step, StepProcedure, Water};
 use prisma::newton::Criterion;
 use prisma::statics::{Statics, StaticsOptions};
 use prisma::*;
@@ -98,7 +102,7 @@ use std::time::Instant;
 const WATER: f64 = 9.81;
 const DAY: f64 = 86400.0;
 
-const OPTIONS: [&str; 11] = [
+const OPTIONS: [&str; 12] = [
     "--height",
     "--load",
     "--young",
@@ -107,6 +111,7 @@ const OPTIONS: [&str; 11] = [
     "--bulk-modulus",
     "--porosity",
     "--out",
+    "--e",
     "--time-factor",
     "--steps",
     "--shape",
@@ -206,6 +211,7 @@ fn growth(first: f64, total: f64, n: i32) -> f64 {
 
 fn main() -> Result<()> {
     let n = cells()?;
+    let export = export::file()?;
     let (height, load) = (option("--height", 5.0)?, option("--load", 100.0)?);
     let (young, poisson) = (option("--young", 5000.0)?, option("--poisson", 0.3)?);
     let permeability = option("--permeability", 1e-9)?;
@@ -223,6 +229,7 @@ fn main() -> Result<()> {
         return Err(Error::Input("needs --poisson below 0.5".into()));
     }
     let element = element()?;
+    let reduced = text("--shape").is_none_or(|s| s.to_lowercase().ends_with('r'));
 
     // model: a column, one cell wide
     let shape = element.shape();
@@ -277,6 +284,64 @@ fn main() -> Result<()> {
         data.field_mut(names::EXTERNAL_FORCE)?.data[d] = forces[d];
     }
 
+    let eoed = young * (1.0 - poisson) / ((1.0 + poisson) * (1.0 - 2.0 * poisson));
+    let cv = permeability / WATER / (1.0 / eoed + storage);
+    let unit = height * height / cv; // time for T = 1
+    let first = (h * h / (6.0 * cv)).min(end * unit / f64::from(steps));
+    let factor = growth(first, end * unit, steps);
+    if let Some(file) = export {
+        let integration = match reduced {
+            true => Integration::Reduced,
+            false => Integration::Full,
+        };
+        let material = Material {
+            law: Some(Law::Elastic { young, poisson }),
+            water: Some(Water {
+                permeability,
+                unit_weight: WATER,
+                bulk_modulus: option("--bulk-modulus", f64::INFINITY)?,
+            }),
+            ..Default::default()
+        };
+        let body = export::Body {
+            name: "CLAY",
+            elems: 0..data.num_elements(),
+            element: export::solid_type(shape, integration),
+            material,
+        };
+        let mut m = export::bodies(&data, vec![body]);
+        m.title = "Consolidation of a layer of clay (m, kN, s, kPa)\n\
+                   Written by the example consolidation with --e"
+            .into();
+        m.pore_pressure = true;
+        if storage > 0.0 {
+            let porosity = option("--porosity", 0.4)?;
+            m.void_ratio = Some(porosity / (1.0 - porosity));
+        }
+        let own = idle_dofs(&data); // the reader finds them itself
+        bc.retain(|b| !own.contains(b));
+        export::supports(&mut m, &data, &bc);
+        let (mut ends, mut t, mut dt) = (Vec::new(), 0.0, first);
+        for _ in 0..steps {
+            t += dt;
+            dt *= factor;
+            ends.push(t);
+        }
+        // in full from the start
+        m.amplitudes
+            .insert("ONCE".into(), Amplitude::Tabular(vec![(0.0, 1.0)]));
+        let loads = top.iter().map(|&i| (i as u32, up, forces[data.dof(i, up)]));
+        m.step = Some(Step {
+            procedure: StepProcedure::Consolidation,
+            load_curves: vec![LoadCurve {
+                amplitude: "ONCE".into(),
+                loads: loads.collect(),
+            }],
+            ..export::step(&ends, false)
+        });
+        return export::write(&m, &file);
+    }
+
     // device
     let (ctx, precision) = precision::device(flag("--cpu"), precision::Default::F64)?;
     let asm = (ctx.as_ref())
@@ -291,19 +356,14 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
-    let eoed = young * (1.0 - poisson) / ((1.0 + poisson) * (1.0 - 2.0 * poisson));
-    let cv = permeability / WATER / (1.0 / eoed + storage);
     let p0 = load / (1.0 + storage * eoed);
     // settlement at once, if the water is compressible, and at the end
     let (s0, s1) = ((load - p0) * height / eoed, load * height / eoed);
-    let unit = height * height / cv; // time for T = 1
     // exact pressure in kPa and settlement in m at the depth z in m
     let exact_at = |z: f64, t: f64| {
         let (p, left) = terzaghi(z / height, t / unit);
         (p0 * p, (load * (height - z) - p0 * height * left) / eoed)
     };
-    let first = (h * h / (6.0 * cv)).min(end * unit / f64::from(steps));
-    let factor = growth(first, end * unit, steps);
 
     println!(
         "device    : {} [{precision:?}]",

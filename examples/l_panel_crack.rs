@@ -139,6 +139,8 @@
 
 #[path = "common/crack.rs"]
 mod crack;
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/mesh_args.rs"]
@@ -600,6 +602,7 @@ fn energies(data: &GlobalData, path: &Path, energy: f64) -> Result<(f64, f64)> {
 }
 
 fn main() -> Result<()> {
+    export::unsupported("elements with embedded cracks, which open while it runs")?;
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);

@@ -715,6 +715,7 @@ impl Deck<'_> {
                 load_history: None,
                 point_loads: loads.point_loads,
                 gravity: loads.gravity,
+                ..Default::default()
             }),
             geostatic,
             ..m

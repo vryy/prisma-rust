@@ -8,9 +8,12 @@
 //! The GPU solves in f32 and, if it can, in f64. `--f32` or `--f64` is for only one of them,
 //! in which K is then also assembled.
 //!
-//! Run: `cargo run --release --example solver_bench -- [--cells <nx> <ny> <nz>] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--matrix-free] [--f32 | --f64] [--shape h8] [--out <folder>]`
+//! Run: `cargo run --release --example solver_bench -- [--cells <nx> <ny> <nz>] [--rtol 1e-8] [--reps 3] [--skip-jacobi] [--matrix-free] [--f32 | --f64] [--shape h8] [--out <folder>] [--e <file>]`
 //!
 //! Writes the table as `solver_bench.csv` to `output/solver_bench` or the folder of `--out`.
+//!
+//! `--e <file>` only exports the cantilever as an Abaqus input file, which `prisma --i <file>` runs.
+//! This needs no GPU.
 //!
 //! `--matrix-free` adds the solution without `K`, in the precision in which K is assembled: f64 if
 //! the device supports it.
@@ -24,6 +27,8 @@
 //! f64 round-off floor (about 1e-10 on these beams); GPU solves then report
 //! `converged = false` at that floor.
 
+#[path = "common/export.rs"]
+mod export;
 #[path = "common/host.rs"]
 mod host;
 #[path = "common/mesh_args.rs"]
@@ -34,12 +39,13 @@ mod output;
 mod precision;
 
 use prisma::amg::{Amg, AmgOptions};
-use prisma::elements::{Shape, SolidPlugin};
+use prisma::elements::{Integration, Shape, SolidPlugin};
 use prisma::gpu::{
     FreePreconditioner, GpuAssembler, GpuContext, GpuMatrixFree, GpuPcg, GpuPreconditioner,
     Precision,
 };
 use prisma::materials::LinearElastic;
+use prisma::model::{Law, Material, Step};
 use prisma::*;
 use std::time::Instant;
 
@@ -75,7 +81,36 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// The cantilever for an input file.
+fn model(shape: Shape, data: &GlobalData, bc: &[(usize, f64)]) -> Result<Model> {
+    let body = export::Body {
+        name: "BEAM",
+        elems: 0..data.num_elements(),
+        element: export::solid_type(shape, Integration::Full),
+        material: Material {
+            law: Some(Law::Elastic {
+                young: 210e9,
+                poisson: 0.3,
+            }),
+            ..Default::default()
+        },
+    };
+    let mut m = export::bodies(data, vec![body]);
+    m.title = "Steel cantilever, the same load at every node (m, N)\n\
+               Written by the example solver_bench with --e"
+        .into();
+    export::supports(&mut m, data, bc);
+    let (c, loads) = (data.dim - 1, data.field(names::EXTERNAL_FORCE)?);
+    let loads = (0..data.num_nodes()).map(|n| (n as u32, c, loads.get(n, c)));
+    m.step = Some(Step {
+        point_loads: loads.collect(),
+        ..export::step(&[1.0], false)
+    });
+    Ok(m)
+}
+
 fn main() -> Result<()> {
+    let export = export::file()?;
     let (mut rtol, mut reps, mut skip_jacobi, mut matrix_free) = (1e-8, 3, false, false);
     let mut only = None; // --f32 or --f64
     let (mut name, mut sizes) = ("h8".to_string(), Vec::new());
@@ -95,7 +130,8 @@ fn main() -> Result<()> {
             }
             "--matrix-free" => matrix_free = true,
             "--shape" => name = args.next().unwrap_or_default().to_lowercase(),
-            "--out" => _ = args.next(), // read by `output::folder`
+            // read by `output::folder` and `export::file`
+            "--out" | "--e" => _ = args.next(),
             _ => {
                 let message = mesh_args::unknown(&arg, "--cells <nx> <ny> <nz>");
                 return Err(Error::Input(message));
@@ -106,7 +142,6 @@ fn main() -> Result<()> {
         let names = Shape::ALL.map(|s| s.name()).join(", ");
         return Err(Error::Input(format!("--shape needs one of {names}")));
     };
-    let file = output::folder("solver_bench")?.join("solver_bench.csv");
     let dim = shape.dim();
     let (nx, ny, nz) = match sizes[..] {
         [nx, ny, nz] => (nx, ny, nz),
@@ -130,6 +165,14 @@ fn main() -> Result<()> {
     for n in 0..data.num_nodes() {
         data.field_mut(names::EXTERNAL_FORCE)?.entity_mut(n)[dim - 1] = -w;
     }
+    let bc: Vec<(usize, f64)> = (0..data.num_nodes())
+        .filter(|&n| data.coords().get(n, 0) < 1e-12)
+        .flat_map(|n| (0..dim).map(move |c| (dim * n + c, 0.0)))
+        .collect();
+    if let Some(file) = export {
+        return export::write(&model(shape, &data, &bc)?, &file);
+    }
+    let file = output::folder("solver_bench")?.join("solver_bench.csv");
     let ctx = GpuContext::new()?;
     let asm_prec = only.unwrap_or(match ctx.supports_f64() {
         true => Precision::F64,
@@ -140,10 +183,6 @@ fn main() -> Result<()> {
     let mut k = asm.download_stiffness()?;
     let mut rhs: Vec<f64> = asm.download_residual()?.iter().map(|r| -r).collect();
     drop(asm);
-    let bc: Vec<(usize, f64)> = (0..data.num_nodes())
-        .filter(|&n| data.coords().get(n, 0) < 1e-12)
-        .flat_map(|n| (0..dim).map(move |c| (dim * n + c, 0.0)))
-        .collect();
     solver::apply_dirichlet(&mut k, &mut rhs, &bc);
     let n = k.nrows();
     println!("device : {}  (f64: {})", ctx.describe(), ctx.supports_f64());

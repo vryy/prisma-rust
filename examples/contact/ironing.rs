@@ -35,7 +35,10 @@
 //! [--friction <mu>]
 //! [--press <distance>] [--slide <distance>] [--steps <pressing> <sliding>]
 //! [--speed <speed>] [--shape <element>] [--shape-die <element>] [--shape-slab <element>]
-//! [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//! [--out <folder>] [--e <file>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//!
+//! `--e <file>` only exports the problem as an Abaqus input file, which `prisma --i <file>` runs
+//! with `*CONTACT PAIR`. Input files have no temperature, so no `Tmelt`.
 //!
 //! `--matrix-free` applies element tangents without assembling global stiffness.
 //! With `--matrix-free`, contact transformations and Jacobi PCG run on the host
@@ -159,9 +162,10 @@
 //! * `forces.csv`: the table at the end, with the forces over the way of the die.
 
 use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
-use prisma::elements::{Shape, Solid, SolidPlugin};
+use prisma::elements::{Integration, Shape, Solid, SolidPlugin};
 use prisma::gpu::GpuAssembler;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
+use prisma::model::ElementType;
 use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
 use prisma::*;
@@ -176,7 +180,7 @@ mod host;
 mod mesh_args;
 #[path = "../common/precision.rs"]
 mod precision;
-use hertz::{PerBody, explain_newton, print_newton};
+use hertz::{PerBody, explain_newton, export, print_newton};
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
 use lagrangian::Strain;
@@ -284,6 +288,16 @@ impl Element {
     fn is_incompatible(self) -> bool {
         matches!(self, Self::H8Incompatible | Self::Q4Incompatible)
     }
+    fn element_type(self) -> ElementType {
+        let integration = match self {
+            Self::H8Reduced => Integration::Reduced,
+            Self::T6Modified | Self::T10Modified => Integration::Modified,
+            Self::H8MeanDilatation | Self::Q4MeanDilatation => Integration::MeanDilatation,
+            _ if self.is_incompatible() => Integration::Incompatible,
+            _ => Integration::Full,
+        };
+        export::solid_type(self.shape(), integration)
+    }
     fn build(self, material: &Material, strain: Strain) -> Result<Solid> {
         let solid = material.element(self.shape(), strain)?;
         match self {
@@ -373,6 +387,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             flag if Strain::MEAN_DILATATION_FLAGS.contains(&flag) => {}
             "--speed" => a.speed = number(value()?)?,
             "--out" => a.out = value()?.into(),
+            "--e" => _ = value()?, // read by `export::file`
             "--gpu-solve" => a.gpu_solve = true,
             "--matrix-free" => a.matrix_free = true,
             "--cpu" => a.cpu = true,
@@ -524,6 +539,7 @@ fn write_step(
 }
 
 fn main() -> Result<()> {
+    let export = hertz::export::file()?;
     let parsed = parse_args().and_then(|a| Element::choose(&a).map(|e| (a, e)));
     let (args, [slab_element, die_element]) = parsed.unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -626,6 +642,52 @@ fn main() -> Result<()> {
     let mut contact = Contact::new(&mut data, &flat, &curved, &fixed, reach)?;
     if mu > 0.0 {
         contact = contact.friction(mu);
+    }
+
+    if let Some(file) = export {
+        let body = |name, elems, element: Element, material: &Material| {
+            let material = material.for_export(args.strain, args.speed > 0.0);
+            Ok(export::Body {
+                name,
+                elems,
+                element: element.element_type(),
+                material: material.map_err(|e| Error::Input(format!("--e: {e}")))?,
+            })
+        };
+        let [slab, die] = bodies.clone();
+        let list = vec![
+            body("SLAB", slab, slab_element, &args.slab)?,
+            body("DIE", die, die_element, &args.die)?,
+        ];
+        let mut m = export::bodies(&data, list);
+        m.title = "Ironing: a die is pressed into a slab and slides along it\n\
+                   Written by the example ironing with --e"
+            .into();
+        export::supports(&mut m, &data, &fixed[..supports]);
+        // how long each step takes matters only for the strain rate
+        let [pressing, sliding] = args.steps;
+        let duration = |way: f64, n: usize| match args.speed > 0.0 {
+            true => way / args.speed / n as f64,
+            false => 1.0,
+        };
+        let (short, long) = (
+            duration(args.press, pressing),
+            duration(args.slide, sliding),
+        );
+        let pressed = pressing as f64 * short;
+        let first = (1..=pressing).map(|i| i as f64 * short);
+        let ends = first.chain((1..=sliding).map(|i| pressed + i as f64 * long));
+        let ends: Vec<f64> = ends.collect();
+        m.step = Some(export::step(&ends, !args.strain.is_small()));
+        let top: Vec<u32> = top.iter().map(|&n| n as u32).collect();
+        let (down, along) = (
+            [(pressed, -args.press)],
+            [(pressed, 0.0), (ends[ends.len() - 1], args.slide)],
+        );
+        export::drive(&mut m, "DOWN", top.clone(), up, &down);
+        export::drive(&mut m, "ALONG", top, 0, &along);
+        m.contact_pair = Some(export::contact(&data, &flat, &curved, mu));
+        return export::write(&m, &file);
     }
 
     let (ctx, precision) = hertz::device(args.cpu, args.gpu_solve, precision::Default::F64OrCpu)?;

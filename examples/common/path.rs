@@ -1,6 +1,8 @@
 //! What the arc-length examples share: command line, assembly on the GPU or the CPU,
 //! and the output of a path.
 
+#[path = "export.rs"]
+mod export;
 #[path = "host.rs"]
 mod host;
 #[path = "lagrangian.rs"]
@@ -14,15 +16,16 @@ mod precision;
 
 use lagrangian::Strain;
 use prisma::arc_length::{ArcLengthOptions, PathStep};
-use prisma::elements::{Shape, Shell, Solid};
+use prisma::elements::{Integration, Shape, Shell, Solid};
 use prisma::gpu::GpuAssembler;
 use prisma::materials::StVenantKirchhoff;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
+use prisma::model::{ElementType, Increments, Law, Material, Step, StepProcedure};
 use prisma::statics::{self, LoadPath, PathSolver};
 use prisma::*;
 use std::io::Write;
 
-/// `[--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>] [--shape <name>] [--name <value>]... [--cells <n>]`
+/// `[--total-lagrangian | --updated-lagrangian] [--f32 | --f64] [--cpu] [--minres] [--vtk] [--out <folder>] [--e <file>] [--shape <name>] [--name <value>]... [--cells <n>]`
 pub struct Args {
     /// 0 if not given.
     pub cells: usize,
@@ -66,6 +69,9 @@ impl Args {
             eprintln!("error: {message}");
             std::process::exit(2)
         };
+        if let Err(e) = export::file() {
+            wrong(&e.to_string());
+        }
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
             let ok = match a.as_str() {
@@ -85,7 +91,8 @@ impl Args {
                     s.cells = mesh_args::count(&a, &mut args).unwrap_or_else(|e| wrong(&e));
                     true
                 }
-                "--out" => args.next().is_some(), // read by `output::folder`
+                // read by `output::folder` and `export::file`
+                "--out" | "--e" => args.next().is_some(),
                 "--shape" => {
                     let name = args.next().unwrap_or_default().to_lowercase();
                     let names: Vec<&str> = shapes.iter().map(|s| s.name()).collect();
@@ -147,10 +154,86 @@ pub struct Point {
     pub u: Vec<f64>,
 }
 
+/// The problem of [`follow`] for an input file.
+fn model(
+    name: &str,
+    args: &Args,
+    data: &GlobalData,
+    fixed: &[(usize, f64)],
+    opts: &ArcLengthOptions,
+) -> Result<Model> {
+    let (shape, shell) = (args.shape, data.ndof_per_node == 6);
+    let element = match (shell, shape) {
+        (true, Shape::Q4) => ElementType::Shell,
+        (true, _) => {
+            let message = "--e needs --shape q4; input files have no shells with three nodes";
+            return Err(Error::Input(message.into()));
+        }
+        (false, _) => export::solid_type(shape, Integration::Full),
+    };
+    let element = match data.dim {
+        2 => export::plane_stress(element),
+        _ => element,
+    };
+    let value = |name: &str| data.field(name).map(|f| f.data[0]);
+    let law = Law::Elastic {
+        young: value("youngs_modulus")?,
+        poisson: value("poisson_ratio")?,
+    };
+    let body = export::Body {
+        name: "BODY",
+        elems: 0..data.num_elements(),
+        element,
+        material: Material {
+            law: Some(law),
+            ..Default::default()
+        },
+    };
+    let mut m = export::bodies(data, vec![body]);
+    m.title = format!(
+        "{name}: a load followed with the arc-length method\n\
+         Written by the example {name} with --e"
+    );
+    if shell || data.dim == 2 {
+        m.sections[0].thickness = value("thickness")?;
+    }
+    if shell {
+        let directors = data.field("director")?;
+        for e in 0..data.num_elements() {
+            let normals = directors.entity(e).chunks(3);
+            for (&n, d) in data.element_nodes(e).iter().zip(normals) {
+                m.normals.insert(n, [d[0], d[1], d[2]]);
+            }
+        }
+    }
+    export::supports(&mut m, data, fixed);
+    let ndof = data.ndof_per_node;
+    let loads = data.field(names::EXTERNAL_FORCE)?.data.iter().enumerate();
+    let point_loads = (loads.filter(|l| *l.1 != 0.0))
+        .map(|(d, &f)| ((d / ndof) as u32, d % ndof, f))
+        .collect();
+    let first = opts.first_load;
+    m.step = Some(Step {
+        procedure: StepProcedure::Riks,
+        nlgeom: true,
+        increments: Increments {
+            initial: first,
+            period: 1.0,
+            min: opts.min_step * first,
+            max: opts.max_step * first,
+        },
+        point_loads,
+        max_increments: Some(10_000), // 100 would be the default
+        ..Default::default()
+    });
+    Ok(m)
+}
+
 /// Follow the path until the load factor is 1. The load is `λ unit`. Displacements in
 /// the output are those of `dofs`, with a name and a sign. Prints a table and the limit
 /// points, and writes `path.csv`, `path.vtk` for the last point, and with `--vtk` a file for
-/// every point, to `output/<name>` or the folder of `--out`.
+/// every point, to `output/<name>` or the folder of `--out`. With `--e <file>` it only exports the
+/// problem and returns no points.
 #[allow(clippy::too_many_arguments)] // only the examples call it
 pub fn follow(
     name: &str,
@@ -163,6 +246,10 @@ pub fn follow(
     opts: &ArcLengthOptions,
 ) -> Result<Vec<Point>> {
     let io_error = |e: std::io::Error| Error::Input(format!("cannot write the result: {e}"));
+    if let Some(file) = export::file()? {
+        export::write(&model(name, args, data, fixed, opts)?, &file)?;
+        return Ok(Vec::new());
+    }
     let folder = output::folder(name)?;
     let mut csv = std::fs::File::create(folder.join("path.csv")).map_err(io_error)?;
     let header: Vec<&str> = dofs.iter().map(|d| d.0).collect();

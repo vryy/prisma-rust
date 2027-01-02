@@ -683,3 +683,60 @@ fn shells() {
         assert!(vtk.contains(part), "{part}");
     }
 }
+
+/// A layer of elastic soil that is loaded at once and drained at the top, against Terzaghi's
+/// solution. `*AMPLITUDE`, `*SOILS`, `*PERMEABILITY` and pore pressure without another program.
+#[test]
+fn consolidation_of_a_layer() {
+    let dir = folder("consolidation");
+    let n = 10; // elements over the height of 1 m
+    let mut nodes = String::new();
+    let mut elements = String::new();
+    // rows of three and two nodes
+    for j in 0..=2 * n {
+        let y = j as f64 / (2 * n) as f64;
+        for i in (0..3).filter(|i| j % 2 == 0 || i % 2 == 0) {
+            nodes += &format!("{}, {:?}, {y:?}\n", 10 * j + i + 1, 0.05 * i as f64);
+        }
+    }
+    for e in 0..n {
+        let a = 20 * e + 1;
+        let c = [a, a + 2, a + 22, a + 20, a + 1, a + 12, a + 21, a + 10];
+        elements += &format!("{}, {}\n", e + 1, c.map(|n| n.to_string()).join(", "));
+    }
+    // E, nu, k / gamma = 1e-3, so that c_v = 1e-3 E_oed; the load is 1 kPa on 0.1 m
+    let (young, poisson) = (1000.0, 0.25);
+    let oedometric = young * (1.0 - poisson) / ((1.0 + poisson) * (1.0 - 2.0 * poisson));
+    let top = 20 * n + 1;
+    for factor in [0.05, 0.3] {
+        let time = factor / (1e-3 * oedometric);
+        let deck = format!(
+            "*NODE\n{nodes}*ELEMENT, TYPE=CPE8P, ELSET=SOIL\n{elements}\
+             *NSET, NSET=LEFT, GENERATE\n1, {top}, 10\n*NSET, NSET=RIGHT, GENERATE\n3, {0}, 10\n\
+             *NSET, NSET=TOP, GENERATE\n{top}, {0}\n\
+             *SOLID SECTION, ELSET=SOIL, MATERIAL=M\n*MATERIAL, NAME=M\n\
+             *ELASTIC\n{young:?}, {poisson:?}\n*PERMEABILITY, SPECIFIC=10.\n0.01,\n\
+             *AMPLITUDE, NAME=ONCE\n0., 1.\n\
+             *BOUNDARY\nLEFT, 1\nRIGHT, 1\n1, 2\n2, 2\n3, 2\nTOP, 8\n\
+             *STEP\n*SOILS, CONSOLIDATION\n{1:?}, {time:?}\n*CLOAD, AMPLITUDE=ONCE\n\
+             {top}, 2, {2:?}\n{3}, 2, {4:?}\n{0}, 2, {2:?}\n*END STEP\n",
+            top + 2,
+            time / 100.0,
+            -0.1 / 6.0,
+            top + 1,
+            -0.4 / 6.0,
+        );
+        std::fs::write(dir.join("layer.inp"), deck).unwrap();
+        let out = succeeds(&dir, &["--i", "layer.inp", "--o", "layer", "--cpu"]);
+        let settlement = max_u(&out) * oedometric;
+        let series = (0..200).map(|m| {
+            let m = std::f64::consts::PI * (m as f64 + 0.5);
+            2.0 / (m * m) * (-m * m * factor).exp()
+        });
+        let exact = 1.0 - series.sum::<f64>();
+        assert!(
+            (settlement / exact - 1.0).abs() < 0.02,
+            "{settlement} {exact}"
+        );
+    }
+}

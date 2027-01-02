@@ -16,7 +16,10 @@
 //!
 //! Run: `cargo run --release --example hertz_contact -- [--refinement <n>] [--dim 3]
 //! [--small-strain | --updated-lagrangian | --total-lagrangian]
-//! [--shape t3|t6m|q4|q4i|h8|t4|t10m] [--shape-die <shape>] [--shape-slab <shape>] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//! [--shape t3|t6m|q4|q4i|h8|t4|t10m] [--shape-die <shape>] [--shape-slab <shape>] [--radius <mm> | --press <mm>] [--steps <n>] [--swap] [--no-line-search] [--out <folder>] [--e <file>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//!
+//! `--e <file>` only exports the problem as an Abaqus input file, which `prisma --i <file>` runs
+//! with `*CONTACT PAIR`.
 //!
 //! `--matrix-free` applies element tangents without assembling global stiffness.
 //! With `--matrix-free`, contact transformations and Jacobi PCG run on the host
@@ -80,7 +83,7 @@ mod mesh_args;
 mod precision;
 use hertz::{
     Element, Hertz, MAX_PRESS, PerBody, SIZE, Steps, body, choose_shapes, close_gap, deformed,
-    distance, explain_newton, face, line, parse_shape, print_newton, reach, warn_if_large,
+    distance, explain_newton, export, face, line, parse_shape, print_newton, reach, warn_if_large,
 };
 
 /// Young's modulus and Poisson's ratio of the block and of the round body.
@@ -145,6 +148,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--swap" => a.swap = true,
             "--no-line-search" => a.line_search = false,
             "--out" => a.out = value()?.into(),
+            "--e" => _ = value()?, // read by `export::file`
             "--gpu-solve" => a.gpu_solve = true,
             "--matrix-free" => a.matrix_free = true,
             "--cpu" => a.cpu = true,
@@ -178,6 +182,7 @@ fn edge(data: &GlobalData, contact: &Contact) -> [f64; 2] {
 }
 
 fn main() -> Result<()> {
+    let export = hertz::export::file()?;
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);
@@ -228,6 +233,7 @@ fn main() -> Result<()> {
 
     // Contact, before the assembler is created, because it adds fields
     let flat = Surface::boundary(&data, block, |x| x[x.len() - 1].abs() < 1e-9)?;
+    let first_round = punch.start;
     let curved = Surface::boundary(&data, punch.clone(), |x| {
         (x[x.len() - 1] - face(x)).abs() < 1e-9
     })?;
@@ -239,6 +245,36 @@ fn main() -> Result<()> {
     let contact = Contact::new(&mut data, slave, master, &fixed, reach(args.press))?;
     close_gap(&mut data, &contact, first as usize)?;
 
+    // The model is one half of the cylinder or a quarter of the sphere.
+    let part = if d == 2 { 0.5 } else { 0.25 };
+    let hertz = Hertz::new(d, [LOWER, UPPER]);
+    let radius = args.radius.unwrap_or(if d == 2 { 1.0 } else { 2.0 });
+    let target = hertz.force(radius);
+    let areas = top.nodal_areas(&data);
+    let area: f64 = areas.iter().map(|a| a.1).sum();
+    if let Some(file) = export {
+        let mut m = hertz::two_bodies(&data, args.shapes, first_round, args.strain, [LOWER, UPPER]);
+        m.title = "Hertz contact of a round body of steel on a block of aluminium (mm, N, MPa)\n\
+                   Written by the example hertz_contact with --e"
+            .into();
+        export::supports(&mut m, &data, &fixed);
+        m.contact_pair = Some(export::contact(&data, slave, master, 0.0));
+        let ends: Vec<f64> = (1..=args.steps).map(|i| i as f64).collect();
+        let mut step = export::step(&ends, !args.strain.is_small());
+        match args.press {
+            Some(press) => {
+                let top = areas.iter().map(|a| a.0).collect();
+                export::prescribe(&mut m, "TOP", top, d - 1, -press);
+            }
+            None => {
+                let load = |&(n, a): &(u32, f64)| (n, d - 1, -target * part * a / area);
+                step.point_loads = areas.iter().map(load).collect();
+            }
+        }
+        m.step = Some(step);
+        return export::write(&m, &file);
+    }
+
     let (ctx, precision) = hertz::device(args.cpu, args.gpu_solve, precision::Default::F64)?;
     let asm = hertz::assembler(ctx.as_ref(), &data, &plugins, precision, args.matrix_free)?;
     let (mut contact, solver) = hertz::solver(
@@ -247,10 +283,6 @@ fn main() -> Result<()> {
         args.matrix_free,
         args.gpu_solve,
     );
-
-    // The model is one half of the cylinder or a quarter of the sphere.
-    let part = if d == 2 { 0.5 } else { 0.25 };
-    let hertz = Hertz::new(d, [LOWER, UPPER]);
 
     match &ctx {
         Some(ctx) => println!("device    : {}, {precision:?}", ctx.describe()),
@@ -273,8 +305,6 @@ fn main() -> Result<()> {
         if args.swap { "block" } else { "round body" },
     );
     let unit = if d == 2 { "N/mm" } else { "N" };
-    let radius = args.radius.unwrap_or(if d == 2 { 1.0 } else { 2.0 });
-    let target = hertz.force(radius);
     match args.press {
         Some(p) => println!("pressed   : by {p} mm at the top"),
         None => {
@@ -295,8 +325,6 @@ fn main() -> Result<()> {
         },
         ..Default::default()
     };
-    let areas = top.nodal_areas(&data);
-    let area: f64 = areas.iter().map(|a| a.1).sum();
     let mut sum = ContactStats::default();
     let mut newton = Steps::default();
     let mut full = 0.0; // force at the end

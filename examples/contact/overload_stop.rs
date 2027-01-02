@@ -47,7 +47,10 @@
 //!
 //! Run: `cargo run --release --example overload_stop -- [--refinement <n>]
 //! [--shape q4i|q4|t3|t6m] [--updated-lagrangian | --total-lagrangian | --small-strain] [--friction <mu>]
-//! [--force <N/mm>] [--steps <n>] [--swap] [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//! [--force <N/mm>] [--steps <n>] [--swap] [--out <folder>] [--e <file>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//!
+//! `--e <file>` only exports the problem as an Abaqus input file, which `prisma --i <file>` runs
+//! with `*CONTACT PAIR`.
 //!
 //! `--matrix-free` applies element tangents without assembling global stiffness.
 //! With `--matrix-free`, contact transformations and Jacobi PCG run on the host
@@ -76,6 +79,7 @@ use prisma::contact::{Contact, ContactOptions, ContactStats, Surface};
 use prisma::elements::SolidPlugin;
 use prisma::gpu::GpuAssembler;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
+use prisma::model::{ContactPair, Step};
 use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
 use prisma::*;
@@ -91,7 +95,7 @@ mod host;
 mod mesh_args;
 #[path = "../common/precision.rs"]
 mod precision;
-use hertz::{explain_newton, print_newton};
+use hertz::{explain_newton, export, print_newton};
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
 use lagrangian::Strain;
@@ -167,6 +171,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             "--swap" => a.swap = true,
             flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--out" => a.out = value()?.into(),
+            "--e" => _ = value()?, // read by `export::file`
             "--gpu-solve" => a.gpu_solve = true,
             "--matrix-free" => a.matrix_free = true,
             "--cpu" => a.cpu = true,
@@ -196,6 +201,12 @@ struct Beam {
 }
 
 impl Beam {
+    fn new() -> Self {
+        Self {
+            stiffness: YOUNG / (1.0 - POISSON * POISSON) * ARM.powi(3) / 12.0,
+            extra: 0.0,
+        }
+    }
     fn deflection(&self, force: f64) -> f64 {
         let (a, l) = (LOAD + self.extra, LENGTH + self.extra);
         force * a * a * (3.0 * l - a) / (6.0 * self.stiffness)
@@ -337,6 +348,7 @@ fn write_step(
 }
 
 fn main() -> Result<()> {
+    let export = hertz::export::file()?;
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);
@@ -395,6 +407,40 @@ fn main() -> Result<()> {
         contact = contact.friction(args.friction);
     }
 
+    let beam = Beam::new();
+    // a load far below contact, to find the flexibility of the root
+    let small = (0.25 * beam.limits()[0]).min(args.force);
+    if let Some(file) = export {
+        let body = export::Body {
+            name: "BLOCK",
+            elems: 0..data.num_elements(),
+            element: args.element.element_type(),
+            material: hertz::elastic(args.strain, [YOUNG, POISSON]),
+        };
+        let mut m = export::bodies(&data, vec![body]);
+        m.title = "A bending arm touches the block that it belongs to (mm, N, MPa)\n\
+                   Written by the example overload_stop with --e"
+            .into();
+        export::supports(&mut m, &data, &fixed);
+        let most = args.steps as f64;
+        // the force of the small load comes first
+        let first = most * small / args.force;
+        let mut ends: Vec<f64> = (1..=args.steps).map(|i| i as f64).collect();
+        if first < 1.0 {
+            ends.insert(0, first);
+        }
+        let share = |&(n, a): &(u32, f64)| (n, 1, -args.force * a / width);
+        m.step = Some(Step {
+            point_loads: load.iter().map(share).collect(),
+            ..export::step(&ends, !args.strain.is_small())
+        });
+        m.contact_pair = Some(ContactPair {
+            reach: Some(2.0 * SLOT),
+            ..export::contact(&data, slave, master, args.friction)
+        });
+        return export::write(&m, &file);
+    }
+
     let (ctx, precision) = hertz::device(args.cpu, args.gpu_solve, precision::Default::F64OrCpu)?;
     let asm = hertz::assembler(ctx.as_ref(), &data, &plugins, precision, args.matrix_free)?;
     let (mut contact, solver) = hertz::solver(
@@ -437,13 +483,8 @@ fn main() -> Result<()> {
         line_search: LineSearch::WhenNeeded,
         ..Default::default()
     };
-    let mut beam = Beam {
-        stiffness: YOUNG / (1.0 - POISSON * POISSON) * ARM.powi(3) / 12.0,
-        extra: 0.0,
-    };
+    let mut beam = beam;
     let rigid = beam.limits()[0];
-    // a load far below contact, to find the flexibility of the root
-    let small = (0.25 * rigid).min(args.force);
     let mut rows: Vec<Row> = Vec::new();
     let (mut at, mut cuts) = (0.0, 0);
     explain_newton();

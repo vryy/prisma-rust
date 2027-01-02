@@ -1319,7 +1319,7 @@ fn hardening_soil_needs_a_consistent_deck() {
     build_fails(&soil_deck(SOIL, "", FIRST), "needs an initial stress");
     build_fails(
         &soil_deck("*ELASTIC\n1e4, 0.3", INITIAL, FIRST),
-        "only hardening soil",
+        "only soils",
     );
     let steep = INITIAL.replace("0.4264235636489539", "0.1");
     build_fails(&soil_deck(SOIL, &steep, FIRST), "exceeds the strength");

@@ -764,7 +764,7 @@ fn boundary_errors() {
     let b = |s: &str| format!("*BOUNDARY\n{s}\n");
     cube_fails(&b("1, 1, 1, 0.1"), &["inside a *STEP"]);
     cube_fails(&b("1, 3, 1"), &["3-1"]);
-    cube_fails(&b("1, 8"), &["8-8"]);
+    cube_fails(&b("1, 8"), &["degree of freedom 8"]);
     cube_fails(&b("1, FIXED"), &["FIXED"]);
     cube_fails(&b("1, ENCASTRE, 1"), &["no further values"]);
     cube_fails(&b("99, 1"), &["<input>:13:", "node 99"]);
@@ -826,7 +826,7 @@ fn step_and_static() {
     fails("*STEP\n*END STEP\n", &["no analysis procedure"]);
     fails("*STEP\n*STEP\n", &["no *END STEP"]);
     fails("*STEP, PERTURBATION\n", &["PERTURBATION"]);
-    fails("*STEP\n*STATIC, RIKS\n", &["RIKS"]);
+    fails("*STEP\n*STATIC, RIKS\n", &["data line"]);
     fails("*STEP\n*STATIC\n2., 1.\n", &["longer than the step"]);
     fails("*STEP\n*STATIC\n-1.\n", &["negative"]);
     let one = "*STEP\n*STATIC\n*END STEP\n";

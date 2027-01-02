@@ -73,7 +73,10 @@
 //! Run: `cargo run --release --example self_contact -- [--refinement <n>]
 //! [--shape q4i|q4|t3|t6m] [--updated-lagrangian | --total-lagrangian] [--friction <mu>] [--creep <mm>] [--unwind]
 //! [--turns <n>] [--length <mm>] [--steps <n>] [--swap]
-//! [--line-search <when>] [--log] [--out <folder>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//! [--line-search <when>] [--log] [--out <folder>] [--e <file>] [--f32 | --f64] [--cpu | --gpu-solve] [--matrix-free]`
+//!
+//! `--e <file>` only exports the problem as an Abaqus input file, which `prisma --i <file>` runs
+//! with `*CONTACT PAIR`.
 //!
 //! `--matrix-free` applies element tangents without assembling global stiffness.
 //! With `--matrix-free`, contact transformations and Jacobi PCG run on the host
@@ -118,6 +121,7 @@ use prisma::contact::{Contact, ContactOptions, ContactStats, Status, Surface};
 use prisma::elements::SolidPlugin;
 use prisma::gpu::GpuAssembler;
 use prisma::memory::{MemSpace, fmt_bytes, process_rss};
+use prisma::model::ContactPair;
 use prisma::plugins::VonMisesPlugin;
 use prisma::statics::LineSearch;
 use prisma::*;
@@ -133,7 +137,7 @@ mod host;
 mod mesh_args;
 #[path = "../common/precision.rs"]
 mod precision;
-use hertz::{explain_newton, print_newton};
+use hertz::{explain_newton, export, print_newton};
 #[path = "../common/lagrangian.rs"]
 mod lagrangian;
 use lagrangian::Strain;
@@ -239,6 +243,7 @@ fn parse_args() -> std::result::Result<Args, String> {
             }
             flag if Strain::FLAGS.contains(&flag) => {} // read above
             "--out" => a.out = value()?.into(),
+            "--e" => _ = value()?, // read by `export::file`
             "--gpu-solve" => a.gpu_solve = true,
             "--matrix-free" => a.matrix_free = true,
             "--cpu" => a.cpu = true,
@@ -509,6 +514,7 @@ fn write_step(
 }
 
 fn main() -> Result<()> {
+    let export = hertz::export::file()?;
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}");
         std::process::exit(2);
@@ -568,6 +574,47 @@ fn main() -> Result<()> {
         contact = contact.friction(args.friction).creep(args.creep);
     }
 
+    let steps = (args.steps).unwrap_or((36.0 * args.turns).ceil() as usize);
+    let flexibility = beam.flexibility(beam.length);
+    let largest = args.turns * TAU / flexibility;
+    let all = if args.unwind { 2 * steps } else { steps };
+    // how far the tip is wound after a step, there and back
+    let wound = |step: usize| largest * step.min(2 * steps - step) as f64 / steps as f64;
+    if let Some(file) = export {
+        let body = export::Body {
+            name: "BEAM",
+            elems: 0..data.num_elements(),
+            element: args.element.element_type(),
+            material: hertz::elastic(args.strain, [YOUNG, 0.3]),
+        };
+        let mut m = export::bodies(&data, vec![body]);
+        m.title = "A tapered beam rolls up into a spiral (mm, N, MPa)\n\
+                   Written by the example self_contact with --e"
+            .into();
+        export::supports(&mut m, &data, &fixed[..grip]);
+        let ends: Vec<f64> = (1..=all).map(|i| i as f64).collect();
+        m.step = Some(export::step(&ends, true));
+        for (j, &n) in tip.iter().enumerate() {
+            let y = data.coords().get(n, 1);
+            for i in 0..2 {
+                let at = |step: usize| {
+                    let (middle, angle) = (beam.tip(wound(step)), wound(step) * flexibility);
+                    middle[i] + rotate([0.0, y], angle)[i] - data.coords().get(n, i)
+                };
+                let table: Vec<(f64, f64)> = (1..=all).map(|k| (k as f64, at(k))).collect();
+                let name = format!("TIP{}_{}", j + 1, i + 1);
+                export::drive(&mut m, &name, vec![n as u32], i, &table);
+            }
+        }
+        let creep = if args.friction > 0.0 { args.creep } else { 0.0 };
+        m.contact_pair = Some(ContactPair {
+            reach: Some(REACH),
+            creep,
+            ..export::contact(&data, slave, master, args.friction)
+        });
+        return export::write(&m, &file);
+    }
+
     let (ctx, precision) = hertz::device(args.cpu, args.gpu_solve, precision::Default::F64OrCpu)?;
     let asm = hertz::assembler(ctx.as_ref(), &data, &plugins, precision, args.matrix_free)?;
     let (mut contact, solver) = hertz::solver(
@@ -621,9 +668,6 @@ fn main() -> Result<()> {
         line_search,
         ..Default::default()
     };
-    let steps = (args.steps).unwrap_or((36.0 * args.turns).ceil() as usize);
-    let flexibility = beam.flexibility(beam.length);
-    let largest = args.turns * TAU / flexibility;
     let straight = data.coords().data.clone();
     let mut state = sections.take_apart(&straight);
     // Change of each number of `state` for a unit of moment, at first that of the theory
@@ -662,11 +706,9 @@ fn main() -> Result<()> {
     // `failed`: Newton iterations of steps that were cut into halves
     let (mut at, mut failed) = (0.0, 0);
     let mut fullest = None;
-    let all = if args.unwind { 2 * steps } else { steps };
     for step in 1..=all {
         let start = at;
-        // there and back
-        let goal = largest * step.min(2 * steps - step) as f64 / steps as f64;
+        let goal = wound(step);
         // parts of the step that are done, and to be done next
         let (mut done, mut part) = (0.0, 1.0);
         let (mut total, mut halved) = (ContactStats::default(), 0);
