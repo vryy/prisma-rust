@@ -33,6 +33,7 @@ use std::sync::Arc;
 const USAGE: &str = "\
 Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
               [--cpu] [--gpu-solve] [--umat-parallel] [--umat-cpu]
+              [--umat-verbose]
 
   --i, --input <file>  Abaqus input file to run
   --o, --output <name> VTK series base name (`<name>_000.vtk` and
@@ -43,6 +44,8 @@ Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
                        compiler in FC, or a library (.so, .dylib, .dll)
       --umat-parallel  call the UMAT from several threads at once; it must
                        not change SAVE variables or COMMON blocks
+      --umat-verbose   print the checks for the NVIDIA GPU, the commands and
+                       messages of nvfortran, and keep the generated files
       --umat-cpu       keep the UMAT on the CPU. Otherwise it runs on an NVIDIA
                        GPU if nvfortran and the GPU pass a test, and it can be
                        compiled for it
@@ -66,6 +69,7 @@ struct Args {
     umat: Option<PathBuf>,
     umat_parallel: bool,
     umat_cpu: bool,
+    umat_verbose: bool,
     gpu_solve: bool,
     cpu: bool,
     vtk: bool,
@@ -76,6 +80,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
     let (mut input, mut output, mut umat) = (None, None, None);
     let (mut cpu, mut vtk) = (false, false);
     let (mut umat_parallel, mut umat_cpu, mut gpu_solve) = (false, false, false);
+    let mut umat_verbose = false;
     let mut args = args;
     while let Some(a) = args.next() {
         let a = a.to_string_lossy().into_owned();
@@ -89,6 +94,10 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             }
             "--umat-parallel" => {
                 umat_parallel = true;
+                continue;
+            }
+            "--umat-verbose" => {
+                umat_verbose = true;
                 continue;
             }
             "--umat-cpu" => {
@@ -122,7 +131,11 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             _ => return Err(format!("{a} needs a value")),
         }
     }
-    for (given, name) in [(umat_parallel, "parallel"), (umat_cpu, "cpu")] {
+    for (given, name) in [
+        (umat_parallel, "parallel"),
+        (umat_cpu, "cpu"),
+        (umat_verbose, "verbose"),
+    ] {
         if given && umat.is_none() {
             return Err(format!("--umat-{name} needs --umat"));
         }
@@ -135,6 +148,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
         umat,
         umat_parallel,
         umat_cpu,
+        umat_verbose,
         gpu_solve,
         cpu,
         vtk,
@@ -638,7 +652,12 @@ fn run(args: &Args) -> Result<()> {
     if let Some(library) = &model.user_library {
         // everything is checked before the analysis
         let why = match (&gpu, args.umat_cpu) {
-            (Some(_), false) => library.use_nvidia().err(),
+            (Some(_), false) => {
+                let materials: Vec<_> = (model.materials.iter())
+                    .filter_map(|(name, m)| Some((name.as_str(), m.user.as_ref()?)))
+                    .collect();
+                (library.use_nvidia(data.dim, &materials, args.umat_verbose)).err()
+            }
             _ => None,
         };
         let path = library.path().display();
@@ -999,7 +1018,11 @@ fn run(args: &Args) -> Result<()> {
         println!("umat    : {seconds:.2} s, with sending stress and tangent to the assembler");
         if library.nvidia_calls() > 0 {
             let calls = library.nvidia_calls();
-            println!("umat    : {calls} calls on the NVIDIA GPU");
+            let (seconds, batches) = library.nvidia_time();
+            println!(
+                "umat    : {calls} calls on the NVIDIA GPU, started {batches} times, {seconds:.2} s \
+                 with the transfer"
+            );
         }
         if let Some(why) = library.nvidia_failure() {
             println!("warning : {why}; the UMAT went on on the CPU");

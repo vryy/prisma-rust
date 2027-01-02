@@ -200,6 +200,18 @@ fn reasons_to_stay_on_the_cpu() {
             ("A", ""),
             "cannot compile it for the GPU",
         ),
+        // an error that ends the process, which must not be that of the analysis
+        (
+            source(
+                "abort.f",
+                &text.replace(
+                    "      EMOD = PROPS(1)\n",
+                    "#ifdef _OPENACC\n      CALL ABORT()\n#endif\n      EMOD = PROPS(1)\n",
+                ),
+            ),
+            ("A", ""),
+            "the test of the subroutine on the GPU with material STEEL failed",
+        ),
     ] {
         let (out, forces) = run("reasons", &deck, &path, &[], &[env]).unwrap();
         assert!(out.contains(part), "{part}: {out}");
@@ -316,4 +328,40 @@ end function lame
         "{out}"
     );
     close("free", &gpu, &cpu);
+}
+
+#[test]
+fn verbose_output() {
+    if !available() {
+        return;
+    }
+    let umat = file("examples/umat/mises.f");
+    let (out, _) = run("verbose", &mises(), &umat, &["--umat-verbose"], &[]).unwrap();
+    let mut rest = out.as_str();
+    for part in [
+        "nvidia  : compiler: ",
+        "nvidia  : files in ",
+        "the test of the GPU: passed",
+        "source: no variables kept",
+        "-acc=gpu -gpu=nordc",
+        "| umat: 1, Generating acc routine seq",
+        "the test of the subroutine on the GPU with material STEEL: passed",
+        ON_GPU,
+    ] {
+        let at = rest.find(part).unwrap_or_else(|| panic!("{part}: {out}"));
+        rest = &rest[at..];
+    }
+    // the files are kept
+    let folder = out
+        .split("files in ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    assert!(Path::new(folder).join("umat_gpu.f").is_file());
+    std::fs::remove_dir_all(folder).unwrap();
+    // and nothing of this without the option
+    let (out, _) = run("verbose", &mises(), &umat, &[], &[]).unwrap();
+    assert!(!out.contains("nvidia  :"), "{out}");
 }

@@ -3,11 +3,12 @@
 //! Everything that can be known is checked before the analysis, see [`Nvidia::new`]. What
 //! fails is a reason to stay on the CPU and not an error.
 
+use super::UserMaterial;
 use super::library::{ABA_PARAM, Call, Folder, UTILITIES, load, pad_name};
 use std::collections::BTreeSet;
 use std::ffi::{OsString, c_char, c_int};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// `prisma_umat_batch` in `fortran/acc/batch.f90`.
@@ -40,11 +41,11 @@ type BatchFn = unsafe extern "C" fn(
     pnewdt: *mut f64,
 ) -> c_int;
 
-const STOP: &str = include_str!("fortran/acc/stop.f90");
 const BATCH: &str = include_str!("fortran/acc/batch.f90");
 const PROBE: &str = include_str!("fortran/acc/probe.f90");
-/// How long the test of the GPU may take.
-const PROBE_TIME: Duration = Duration::from_secs(60);
+const TRY: &str = include_str!("fortran/acc/try.f90");
+/// How long a test may take.
+const TEST_TIME: Duration = Duration::from_secs(60);
 
 /// A UMAT that runs on the GPU for many points at once.
 pub(super) struct Nvidia {
@@ -59,51 +60,61 @@ type Checked<T> = std::result::Result<T, String>;
 impl Nvidia {
     /// Checks, in this order, that there is an `nvfortran`, that a small program made with it
     /// computes on a GPU, that the subroutine keeps nothing between calls and writes no output,
-    /// and that it compiles for the GPU. The error is the reason why it cannot be used.
-    pub fn new(source: &Path, fixed: bool) -> Checked<Self> {
+    /// that it compiles for the GPU, and that it runs there with the constants of each
+    /// material, in a process of its own. The error is the reason why it cannot be used.
+    ///
+    /// `verbose` prints every step and what the compiler says, and keeps the files.
+    pub fn new(
+        source: &Path,
+        fixed: bool,
+        dim: usize,
+        materials: &[(&str, &UserMaterial)],
+        verbose: bool,
+    ) -> Checked<Self> {
+        let log = Log(verbose);
         if !cfg!(target_os = "linux") {
             return Err("nvfortran is only supported on Linux".into());
         }
-        let compiler = find_compiler()?;
-        let folder = Folder::new().map_err(|e| e.to_string())?;
-        probe(&compiler, &folder)?;
+        let compiler = find_compiler(log)?;
+        let mut folder = Folder::new().map_err(|e| e.to_string())?;
+        folder.keep = verbose;
+        log.line(format!("files in {}", folder.path.display()));
+        probe(&compiler, &folder, log)?;
         let text =
             std::fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
         let text = String::from_utf8_lossy(&text);
         let parent = source.parent().unwrap_or(Path::new("."));
         check_source(&text, fixed, parent, 0)?;
+        log.line("source: no variables kept between calls, no files");
 
         let write = |name: &str, text: &str| folder.write(name, text).map_err(|e| e.to_string());
         write("ABA_PARAM.INC", ABA_PARAM)?;
         write("aba_param.inc", ABA_PARAM)?;
         // all in one file, since code for the GPU in a shared library is not linked
         let input = if fixed { "umat_gpu.f" } else { "umat_gpu.f90" };
-        write(input, &combine(&text, fixed))?;
+        write(input, &combine(&text, fixed)?)?;
         let form: &[&str] = match fixed {
             true => &["-Mfixed", "-Mextend"],
             false => &["-Mfree"],
         };
         let mut include = OsString::from("-I");
         include.push(parent);
-        let output = (Command::new(&compiler).current_dir(&folder.0))
+        let mut command = Command::new(&compiler);
+        (command.current_dir(&folder.path))
             .args(["-O2", "-fPIC", "-shared", "-acc=gpu", "-gpu=nordc"])
             .args(["-Mrecursive", "-Mpreprocess"])
+            .args(verbose.then_some("-Minfo=accel"))
             .args(form)
             .arg("-I.")
             .arg(include)
-            .args(["-o", "umat_gpu.so", input])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("cannot run {}: {e}", compiler.display()))?;
-        if !output.status.success() {
-            return Err(format!(
-                "nvfortran cannot compile it for the GPU:\n{}",
-                first_lines(&[&output.stdout, &output.stderr], 12)
-            ));
+            .args(["-o", "umat_gpu.so", input]);
+        compile(command, "nvfortran cannot compile it for the GPU", 12, log)?;
+        for (name, material) in materials {
+            try_material(&folder, dim, name, material, log)?;
         }
         let in_file = |e: libloading::Error| format!("cannot load it for the GPU: {e}");
         // SAFETY: the same code as for the CPU, which the caller trusts.
-        let library = unsafe { load(&folder.0.join("umat_gpu.so")) }.map_err(in_file)?;
+        let library = unsafe { load(&folder.path.join("umat_gpu.so")) }.map_err(in_file)?;
         // SAFETY: the function is that of `batch.f90`.
         let batch = *unsafe { library.get::<BatchFn>(b"prisma_umat_batch\0") }.map_err(in_file)?;
         Ok(Self {
@@ -198,7 +209,7 @@ impl Nvidia {
 }
 
 /// `nvfortran`, or the one in the environment variable `NVFORTRAN`.
-fn find_compiler() -> Checked<PathBuf> {
+fn find_compiler(log: Log) -> Checked<PathBuf> {
     let name = std::env::var_os("NVFORTRAN").filter(|s| !s.is_empty());
     let mut name = PathBuf::from(name.unwrap_or_else(|| "nvfortran".into()));
     // it is run in another folder; a bare name is searched for in PATH
@@ -207,36 +218,72 @@ fn find_compiler() -> Checked<PathBuf> {
     }
     match Command::new(&name).arg("--version").output() {
         Err(_) => Err(format!("{} was not found", name.display())),
-        Ok(o) if String::from_utf8_lossy(&o.stdout).contains("nvfortran") => Ok(name),
+        Ok(o) if String::from_utf8_lossy(&o.stdout).contains("nvfortran") => {
+            let version = first_lines(&[&o.stdout], 1);
+            log.line(format!("compiler: {}, {version}", name.display()));
+            Ok(name)
+        }
         Ok(_) => Err(format!("{} is not nvfortran", name.display())),
     }
 }
 
-/// A program of its own tests the GPU, as an error of the NVIDIA runtime ends the process.
-fn probe(compiler: &Path, folder: &Folder) -> Checked<()> {
-    folder
-        .write("probe.f90", PROBE)
-        .map_err(|e| e.to_string())?;
-    let output = (Command::new(compiler).current_dir(&folder.0))
-        .args(["-acc=gpu", "-Mpreprocess", "-o", "probe", "probe.f90"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", compiler.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "nvfortran cannot compile a test program:\n{}",
-            first_lines(&[&output.stdout, &output.stderr], 6)
-        ));
+/// Prints the steps if asked for.
+#[derive(Clone, Copy)]
+struct Log(bool);
+
+impl Log {
+    fn line(self, text: impl std::fmt::Display) {
+        if self.0 {
+            println!("nvidia  : {text}");
+        }
     }
-    let run = || -> std::io::Result<Option<std::process::Output>> {
-        let mut child = Command::new(folder.0.join("probe"))
+    /// What a program printed.
+    fn output(self, o: &Output) {
+        if self.0 {
+            for l in first_lines(&[&o.stdout, &o.stderr], usize::MAX).lines() {
+                println!("          | {l}");
+            }
+        }
+    }
+    fn command(self, c: &Command) {
+        let words = std::iter::once(c.get_program()).chain(c.get_args());
+        let words: Vec<_> = words.map(|w| w.to_string_lossy()).collect();
+        self.line(format!("$ {}", words.join(" ")));
+    }
+}
+
+/// Run a compiler. `failure` begins the error, with so many lines of its output.
+fn compile(mut command: Command, failure: &str, lines: usize, log: Log) -> Checked<()> {
+    log.command(&command);
+    let start = Instant::now();
+    let program = command.get_program().to_string_lossy().into_owned();
+    let o = (command.stdin(Stdio::null()).output())
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    log.output(&o);
+    if !o.status.success() {
+        let text = first_lines(&[&o.stdout, &o.stderr], lines);
+        return Err(format!("{failure}:\n{text}"));
+    }
+    log.line(format!("done in {:.1} s", start.elapsed().as_secs_f64()));
+    Ok(())
+}
+
+/// Run one of the test programs, which prints `ok`. `what` is its name in the error.
+fn run_test(folder: &Folder, program: &str, what: &str, log: Log) -> Checked<()> {
+    let run = || -> std::io::Result<Option<Output>> {
+        let mut command = Command::new(folder.path.join(program));
+        if log.0 {
+            // the runtime reports every kernel that it starts
+            command.env("NVCOMPILER_ACC_NOTIFY", "1");
+        }
+        let mut child = (command.current_dir(&folder.path))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
         let start = Instant::now();
         while child.try_wait()?.is_none() {
-            if start.elapsed() > PROBE_TIME {
+            if start.elapsed() > TEST_TIME {
                 child.kill()?;
                 child.wait()?;
                 return Ok(None);
@@ -245,15 +292,66 @@ fn probe(compiler: &Path, folder: &Folder) -> Checked<()> {
         }
         child.wait_with_output().map(Some)
     };
-    match run() {
-        Err(e) => Err(format!("cannot run the test of the GPU: {e}")),
-        Ok(None) => Err("the test of the GPU does not end".into()),
-        Ok(Some(o)) if o.status.success() && o.stdout.starts_with(b"ok") => Ok(()),
-        Ok(Some(o)) => Err(format!(
-            "the test of the GPU failed: {}",
-            first_lines(&[&o.stdout, &o.stderr], 3)
+    let output = match run() {
+        Err(e) => return Err(format!("cannot run {what}: {e}")),
+        Ok(None) => return Err(format!("{what} does not end")),
+        Ok(Some(o)) => o,
+    };
+    log.output(&output);
+    let printed = String::from_utf8_lossy(&output.stdout);
+    match output.status.success() && printed.lines().any(|l| l == "ok") {
+        true => {
+            log.line(format!("{what}: passed"));
+            Ok(())
+        }
+        false => Err(format!(
+            "{what} failed: {}",
+            match first_lines(&[&output.stdout, &output.stderr], 6) {
+                s if s.is_empty() => output.status.to_string(),
+                s => s,
+            }
         )),
     }
+}
+
+/// A program of its own tests the GPU, as an error of the NVIDIA runtime ends the process.
+fn probe(compiler: &Path, folder: &Folder, log: Log) -> Checked<()> {
+    (folder.write("probe.f90", PROBE)).map_err(|e| e.to_string())?;
+    let mut command = Command::new(compiler);
+    (command.current_dir(&folder.path))
+        .args(["-acc=gpu", "-Mpreprocess"])
+        .args(["-o", "probe", "probe.f90"]);
+    compile(command, "nvfortran cannot compile a test program", 6, log)?;
+    run_test(folder, "probe", "the test of the GPU", log)
+}
+
+/// Run the library for the GPU once with the constants of a material.
+fn try_material(
+    folder: &Folder,
+    dim: usize,
+    name: &str,
+    material: &UserMaterial,
+    log: Log,
+) -> Checked<()> {
+    let write = |name: &str, text: &str| folder.write(name, text).map_err(|e| e.to_string());
+    if !folder.path.join("try").exists() {
+        write("try.f90", TRY)?;
+        // not with nvfortran: the library must work in a program that knows nothing of it
+        let mut command = Command::new(super::library::compiler());
+        (command.current_dir(&folder.path)).args(["-o", "try", "try.f90", "-ldl"]);
+        compile(command, "cannot compile the test of the subroutine", 6, log)?;
+    }
+    let constants = &material.constants;
+    let mut input = format!(
+        "{dim} {} {}\n{}\n",
+        material.num_state,
+        constants.len(),
+        String::from_utf8_lossy(&pad_name(&name.to_ascii_uppercase()))
+    );
+    constants.iter().for_each(|c| input += &format!("{c:e}\n"));
+    write("input.txt", &input)?;
+    let what = format!("the test of the subroutine on the GPU with material {name}");
+    run_test(folder, "try", &what, log)
 }
 
 fn first_lines(texts: &[&[u8]], n: usize) -> String {
@@ -470,12 +568,12 @@ fn closes_with_assignment(s: &str) -> bool {
 
 /// The source for the GPU: the user's file with a directive in every subprogram, the utility
 /// routines that it needs and does not have, and the loop over the points.
-fn combine(text: &str, fixed: bool) -> String {
-    let mut all = own(STOP, fixed);
-    let user = statements(text, fixed);
+fn combine(text: &str, fixed: bool) -> Checked<String> {
+    let text = replace_exits(text, fixed)?;
+    let user = statements(&text, fixed);
     let defined: BTreeSet<&str> = user.iter().filter_map(|s| subprogram(&s.text)).collect();
     let used: BTreeSet<&str> = user.iter().flat_map(|s| words(&s.text)).collect();
-    all += &with_directives(text, fixed);
+    let mut all = with_directives(&text, fixed);
     let mut needed: BTreeSet<&str> = used.difference(&defined).copied().collect();
     // what the routines call themselves
     for (name, calls) in [
@@ -488,8 +586,8 @@ fn combine(text: &str, fixed: bool) -> String {
         }
     }
     let acc = [
-        ("xit", include_str!("fortran/acc/xit.f90")),
-        ("stdb_abqerr", include_str!("fortran/acc/stdb_abqerr.f90")),
+        ("prisma_xit", include_str!("fortran/acc/xit.f90")),
+        ("prisma_err", include_str!("fortran/acc/err.f90")),
     ];
     let on_device = ["sinv", "tensor", "sprind", "sprinc", "rotsig"];
     let others = UTILITIES.iter().filter(|(n, _)| on_device.contains(n));
@@ -498,7 +596,69 @@ fn combine(text: &str, fixed: bool) -> String {
             all += &own(&with_directives(text, false), fixed);
         }
     }
-    all + &own(BATCH, fixed)
+    Ok(all + &own(BATCH, fixed))
+}
+
+/// Replace the calls of `XIT` and `STDB_ABQERR` in UMAT by routines that set a mark in `RPL`,
+/// its seventh argument. Other subprograms do not have it, and there the calls are refused.
+fn replace_exits(text: &str, fixed: bool) -> Checked<String> {
+    let all = statements(text, fixed);
+    let defined: BTreeSet<&str> = all.iter().filter_map(|s| subprogram(&s.text)).collect();
+    let routines: Vec<(&str, &str)> = [("xit", "prisma_xit"), ("stdb_abqerr", "prisma_err")]
+        .into_iter()
+        .filter(|(name, _)| !defined.contains(name))
+        .collect();
+    let (mut inside, mut rpl) = (String::new(), String::new());
+    let mut change = BTreeSet::new(); // lines
+    for s in &all {
+        if let Some(name) = subprogram(&s.text) {
+            inside = name.to_string();
+            if name == "umat" {
+                let arguments = s.text.split_once('(').map_or("", |a| a.1);
+                rpl = arguments.split(',').nth(6).unwrap_or("").trim().to_string();
+            }
+        }
+        for (name, _) in &routines {
+            let w: Vec<&str> = words(&s.text).collect();
+            if w.windows(2).any(|w| w[0] == "call" && w[1] == *name) {
+                if inside != "umat" || rpl.is_empty() {
+                    let (line, name) = (s.lines.start + 1, name.to_ascii_uppercase());
+                    return Err(format!(
+                        "it calls {name} in {inside} (line {line}); on the GPU only UMAT itself can"
+                    ));
+                }
+                change.extend(s.lines.clone());
+            }
+        }
+    }
+    let mut out = String::new();
+    for (i, line) in text.lines().enumerate() {
+        let mut line = line.to_string();
+        for (name, new) in &routines {
+            if !change.contains(&i) {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            let word = |at: usize| {
+                let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                let before = lower[..at].trim_end();
+                before.ends_with("call") && !lower[at + name.len()..].starts_with(part)
+            };
+            let Some((at, _)) = lower.match_indices(name).find(|(at, _)| word(*at)) else {
+                continue;
+            };
+            let rest = line[at + name.len()..].trim_start();
+            let rest = match rest.strip_prefix('(').map(str::trim_start) {
+                None => format!(") {rest}"),
+                Some(r) if r.starts_with(')') => r.to_string(),
+                Some(r) => format!(",{r}"),
+            };
+            line = format!("{}{new}({rpl}{rest}", &line[..at]);
+        }
+        out += line.trim_end();
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// `!$acc routine seq` after the head of every subprogram and its `USE` statements.
@@ -593,6 +753,42 @@ mod tests {
             "{out}"
         );
         assert_eq!(out.matches("!$acc").count(), 2);
+    }
+
+    #[test]
+    fn marks_exits() {
+        let head = "      SUBROUTINE UMAT(A,B,C,D,E,F,\n     1 HEAT,G)\n";
+        let text = format!(
+            "{head}      IF (A.GT.0) CALL XIT\n      CALL XIT()\nC     CALL XIT\n      \
+             CALL STDB_ABQERR(-3,'x',I,\n     1 R,C)\n      END\n"
+        );
+        let out = replace_exits(&text, true).unwrap();
+        for part in [
+            "IF (A.GT.0) CALL prisma_xit(heat)",
+            "      CALL prisma_xit(heat)\n",
+            "C     CALL XIT\n",
+            "CALL prisma_err(heat,-3,'x',I,\n     1 R,C)",
+        ] {
+            assert!(out.contains(part), "{part}: {out}");
+        }
+        // its own routine of that name stays
+        let own = format!("{text}      SUBROUTINE XIT\n      END\n");
+        assert!(replace_exits(&own, true).unwrap().contains("CALL XIT()"));
+        let other = format!("{head}      END\n      SUBROUTINE G\n      CALL XIT\n      END\n");
+        let e = replace_exits(&other, true).unwrap_err();
+        assert!(e.contains("XIT in g (line 5)"), "{e}");
+    }
+
+    /// Global variables of a library that is loaded at run time are not on the device.
+    #[test]
+    fn has_no_global_variables() {
+        for text in [
+            include_str!("../../../examples/umat/mises.f"),
+            include_str!("../../../examples/umat/neo_hooke.f"),
+        ] {
+            let all = combine(text, true).unwrap().to_ascii_lowercase();
+            assert!(!all.contains("declare") && !all.contains("module"), "{all}");
+        }
     }
 
     #[test]

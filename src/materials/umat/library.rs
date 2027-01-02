@@ -1,12 +1,13 @@
 //! Compiles and loads a user subroutine UMAT.
 
+use super::UserMaterial;
 use super::nvidia::Nvidia;
 use crate::error::{Error, Result};
 use rayon::prelude::*;
 use std::ffi::{OsString, c_char, c_int};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// `SUBROUTINE UMAT(STRESS, STATEV, ...)`. Fortran passes everything by reference, and the
@@ -159,6 +160,8 @@ pub struct UserLibrary {
     /// The same subroutine on the GPU, until it gives other results.
     nvidia: Mutex<Option<Nvidia>>,
     on_nvidia: AtomicUsize,
+    nvidia_batches: AtomicUsize,
+    nvidia_nanoseconds: AtomicU64,
     nvidia_failed: OnceLock<String>,
     // dropped in this order: a library must be closed before its file is deleted
     _library: libloading::Library,
@@ -176,7 +179,11 @@ fn err<T>(m: impl std::fmt::Display) -> Result<T> {
 }
 
 /// A temporary folder, deleted at the end.
-pub(super) struct Folder(pub PathBuf);
+pub(super) struct Folder {
+    pub path: PathBuf,
+    /// Do not delete it.
+    pub keep: bool,
+}
 
 impl Folder {
     pub fn new() -> Result<Self> {
@@ -190,19 +197,21 @@ impl Folder {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700); // code is loaded from it
         match builder.create(&path) {
-            Ok(()) => Ok(Self(path)),
+            Ok(()) => Ok(Self { path, keep: false }),
             Err(e) => err(format!("cannot create {}: {e}", path.display())),
         }
     }
     pub fn write(&self, name: &str, text: &str) -> Result<()> {
-        let path = self.0.join(name);
+        let path = self.path.join(name);
         std::fs::write(&path, text)
             .or_else(|e| err(format!("cannot write {}: {e}", path.display())))
     }
 }
 impl Drop for Folder {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -224,12 +233,16 @@ fn run(command: &mut Command, what: &str) -> Result<()> {
     }
 }
 
+/// `gfortran`, or the compiler in the environment variable `FC`.
+pub(super) fn compiler() -> OsString {
+    let fc = std::env::var_os("FC").filter(|s| !s.is_empty());
+    fc.unwrap_or_else(|| "gfortran".into())
+}
+
 /// Compile a Fortran file into a shared library in `folder`.
 fn compile(source: &Path, fixed_form: bool, folder: &Folder) -> Result<PathBuf> {
-    let fc = std::env::var_os("FC")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "gfortran".into());
-    let dir = &folder.0;
+    let fc = compiler();
+    let dir = &folder.path;
     // the name depends on the writer of the UMAT, and file names can be case-sensitive
     folder.write("ABA_PARAM.INC", ABA_PARAM)?;
     folder.write("aba_param.inc", ABA_PARAM)?;
@@ -361,6 +374,8 @@ impl UserLibrary {
             refused: AtomicUsize::new(0),
             nvidia: Mutex::new(None),
             on_nvidia: AtomicUsize::new(0),
+            nvidia_batches: AtomicUsize::new(0),
+            nvidia_nanoseconds: AtomicU64::new(0),
             nvidia_failed: OnceLock::new(),
             _library: library,
             _folder: folder,
@@ -382,19 +397,28 @@ impl UserLibrary {
     /// * a small test program made with it computes on a GPU,
     /// * the subroutine was given as Fortran. It has no `COMMON`, `SAVE` or `DATA`, and no input
     ///   or output, since the points are evaluated at the same time,
-    /// * it compiles for the GPU.
+    /// * it compiles for the GPU,
+    /// * it runs there with the constants of these materials, in a process of its own.
+    ///
+    /// `dim` is that of the model. `verbose` prints every step and what the compiler says, and
+    /// keeps the files that were made.
     ///
     /// Otherwise the error is the reason, and the subroutine stays on the CPU. Also later a few
     /// points of every call are compared with the CPU, which takes over if they differ, see
     /// [`nvidia_failure`](Self::nvidia_failure). The GPU is the first one, or that in the
     /// variable `ACC_DEVICE_NUM` of OpenACC.
-    pub fn use_nvidia(&self) -> std::result::Result<(), String> {
+    pub fn use_nvidia(
+        &self,
+        dim: usize,
+        materials: &[(&str, &UserMaterial)],
+        verbose: bool,
+    ) -> std::result::Result<(), String> {
         let fixed = match self.fixed_form {
             Some(fixed) => fixed,
             None => return Err("a compiled library has no source for the GPU".into()),
         };
         let source = self.path.canonicalize().map_err(|e| e.to_string())?;
-        *self.nvidia() = Some(Nvidia::new(&source, fixed)?);
+        *self.nvidia() = Some(Nvidia::new(&source, fixed, dim, materials, verbose)?);
         Ok(())
     }
     fn nvidia(&self) -> std::sync::MutexGuard<'_, Option<Nvidia>> {
@@ -407,6 +431,11 @@ impl UserLibrary {
     /// Calls that ran there.
     pub fn nvidia_calls(&self) -> usize {
         self.on_nvidia.load(Relaxed)
+    }
+    /// Seconds spent in them, with the transfer, and how often they were started.
+    pub fn nvidia_time(&self) -> (f64, usize) {
+        let nanoseconds = self.nvidia_nanoseconds.load(Relaxed);
+        (nanoseconds as f64 * 1e-9, self.nvidia_batches.load(Relaxed))
     }
     /// Why the CPU has taken over during the analysis.
     pub fn nvidia_failure(&self) -> Option<&str> {
@@ -428,7 +457,12 @@ impl UserLibrary {
                 .map(|i| (i, calls[i].clone()))
                 .collect();
             let start: Vec<Call> = calls.iter().map(|c| (**c).clone()).collect();
-            if let Some(accepted) = gpu.call(calls) {
+            let clock = std::time::Instant::now();
+            let result = gpu.call(calls);
+            let nanoseconds = clock.elapsed().as_nanos() as u64;
+            self.nvidia_nanoseconds.fetch_add(nanoseconds, Relaxed);
+            self.nvidia_batches.fetch_add(1, Relaxed);
+            if let Some(accepted) = result {
                 let refused = self.refused();
                 let different = compared.iter_mut().find_map(|(i, c)| {
                     let same = self.call(c) == accepted[*i];

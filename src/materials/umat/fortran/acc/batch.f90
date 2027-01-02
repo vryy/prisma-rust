@@ -3,7 +3,6 @@ function prisma_umat_batch(n, ndi, nshr, ntens, nstatv, nprops, nv, np, &
     stress, statev, ddsdde, energy, stran, dstran, time, dtime, name, props, &
     coords, rot, celent, noel, npt, jstep, kinc, pnewdt) bind(c)
   use iso_c_binding
-  use prisma_umat_stop
   implicit none
   ! nv and np are nstatv and nprops, but at least 1
   integer(c_int), value :: n, ndi, nshr, ntens, nstatv, nprops, nv, np, kinc
@@ -15,6 +14,7 @@ function prisma_umat_batch(n, ndi, nshr, ntens, nstatv, nprops, nv, np, &
   character(kind=c_char) :: name(80)
   integer(c_int) :: noel(n), npt(n), jstep(4), prisma_umat_batch
   character(len=80) :: cmname
+  integer :: halted
   integer :: i, j, k, kdi, kshr, ktens, kstatv, kprops, layer, kspt, kkinc, js(4)
   real(8) :: rpl, drpldt, dt, temp, dtemp, t(2), predef(1), dpred(1)
   real(8) :: ddsddt(6), drplde(6)
@@ -23,9 +23,8 @@ function prisma_umat_batch(n, ndi, nshr, ntens, nstatv, nprops, nv, np, &
   do i = 1, 80
     cmname(i:i) = name(i)
   end do
-  stopped = 0
-!$acc update device(stopped)
-!$acc parallel loop gang vector &
+  halted = 0
+!$acc parallel loop gang vector reduction(max:halted) &
 !$acc& copy(stress, statev, energy) copyout(ddsdde, pnewdt) &
 !$acc& copyin(stran, dstran, time, props, coords, rot, celent) &
 !$acc& copyin(noel, npt, jstep, cmname) &
@@ -70,7 +69,8 @@ function prisma_umat_batch(n, ndi, nshr, ntens, nstatv, nprops, nv, np, &
       ktens, kstatv, props, kprops, coords(1, i), rot(1, 1, 1, i), pnewdt(i), &
       celent(i), rot(1, 1, 2, i), rot(1, 1, 3, i), noel(i), npt(i), layer, &
       kspt, js, kkinc)
+    ! the mark of prisma_xit
+    if (rpl == 1.2345d300) halted = 1
   end do
-!$acc update self(stopped)
-  prisma_umat_batch = stopped
+  prisma_umat_batch = halted
 end function prisma_umat_batch
