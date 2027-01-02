@@ -1,6 +1,6 @@
 //! Smoothers. All are symmetric, so the V-cycle is a valid PCG preconditioner.
 
-use super::sparse::{CsrRef, dot};
+use super::sparse::{Rows, dot};
 use crate::error::Result;
 use rayon::prelude::*;
 
@@ -31,7 +31,7 @@ impl Default for Smoother {
 pub fn smooth(
     kind: Smoother,
     sweeps: usize,
-    a: CsrRef<'_>,
+    a: impl Rows,
     dinv: &[f64],
     lmax: f64,
     b: &[f64],
@@ -64,8 +64,8 @@ pub fn smooth(
                 if x_is_zero {
                     x.iter_mut().for_each(|v| *v = 0.0);
                 }
-                gs_sweep(a, dinv, b, x, 0..a.nrows);
-                gs_sweep(a, dinv, b, x, (0..a.nrows).rev());
+                gs_sweep(a, dinv, b, x, 0..a.nrows());
+                gs_sweep(a, dinv, b, x, (0..a.nrows()).rev());
             }
         }
         x_is_zero = false;
@@ -73,7 +73,7 @@ pub fn smooth(
 }
 
 fn gs_sweep(
-    a: CsrRef<'_>,
+    a: impl Rows,
     dinv: &[f64],
     b: &[f64],
     x: &mut [f64],
@@ -83,7 +83,7 @@ fn gs_sweep(
         let (c, v) = a.row(i);
         let mut s = b[i];
         for k in 0..c.len() {
-            s -= v[k] * x[c[k] as usize];
+            s -= v[k].into() * x[c[k] as usize];
         }
         x[i] += s * dinv[i];
     }
@@ -92,7 +92,7 @@ fn gs_sweep(
 /// Jacobi-preconditioned Chebyshev iteration (as in Ifpack2 / hypre).
 #[allow(clippy::too_many_arguments)]
 fn chebyshev(
-    a: CsrRef<'_>,
+    a: impl Rows,
     dinv: &[f64],
     lmax_est: f64,
     ratio: f64,
@@ -151,7 +151,7 @@ pub fn chebyshev_coefficients(lmax_est: f64, ratio: f64, degree: usize) -> (f64,
 
 /// Largest eigenvalue of D⁻¹A (A SPD), by Lanczos on D^{-1/2} A D^{-1/2}.
 /// `steps` Lanczos steps; the Ritz value is a lower bound, callers add a margin.
-pub fn lambda_max_dinv_a(a: CsrRef<'_>, dinv: &[f64], steps: usize) -> f64 {
+pub fn lambda_max_dinv_a(a: impl Rows, dinv: &[f64], steps: usize) -> f64 {
     let product = |x: &[f64], y: &mut [f64]| {
         a.spmv(x, y);
         Ok(())

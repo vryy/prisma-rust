@@ -2,8 +2,8 @@
 //!
 //! [`CsrRef`] is a borrowed view with the same layout as [`CsrMatrix`]
 //! (`u32` row pointers and column indices, `f64` values), so the global
-//! stiffness is used in place, never copied. [`SpMat`] owns the coarse-level
-//! operators. SpMV, SpGEMM and the vector kernels are parallelised with rayon.
+//! stiffness is used in place, never copied. [`SpMat`] owns its arrays. The
+//! hierarchy itself is in [`CompactMat`](super::compact::CompactMat). SpMV, SpGEMM and the vector kernels are parallelised with rayon.
 
 use crate::sparsity::CsrMatrix;
 use rayon::prelude::*;
@@ -42,7 +42,89 @@ impl<'a> From<&'a SpMat> for CsrRef<'a> {
     }
 }
 
-/// Owned CSR matrix (coarse operators, prolongators).
+/// A sparse matrix by rows: [`CsrRef`] or a reference to a
+/// [`CompactMat`](super::compact::CompactMat).
+pub trait Rows: Copy + Sync {
+    type V: Copy + Into<f64> + Sync;
+    fn nrows(&self) -> usize;
+    fn ncols(&self) -> usize;
+    /// First value of each row, and the number of all values
+    fn ptr(&self) -> &[u32];
+    /// Column indices and values of a row
+    fn row(&self, i: usize) -> (&[u32], &[Self::V]);
+
+    fn nnz(&self) -> usize {
+        self.ptr()[self.nrows()] as usize
+    }
+
+    /// Diagonal (zero where not stored).
+    fn diagonal(&self) -> Vec<f64> {
+        (0..self.nrows())
+            .into_par_iter()
+            .map(|i| {
+                let (c, v) = self.row(i);
+                c.iter()
+                    .zip(v)
+                    .find(|(j, _)| **j as usize == i)
+                    .map_or(0.0, |(_, &v)| v.into())
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn row_dot(&self, i: usize, x: &[f64]) -> f64 {
+        let (c, v) = self.row(i);
+        let mut s = 0.0;
+        for k in 0..c.len() {
+            s += v[k].into() * x[c[k] as usize];
+        }
+        s
+    }
+
+    /// `y = A x`
+    fn spmv(&self, x: &[f64], y: &mut [f64]) {
+        debug_assert_eq!(x.len(), self.ncols());
+        y.par_iter_mut()
+            .with_min_len(256)
+            .enumerate()
+            .for_each(|(i, yi)| *yi = self.row_dot(i, x));
+    }
+
+    /// `y += A x`
+    fn spmv_add(&self, x: &[f64], y: &mut [f64]) {
+        y.par_iter_mut()
+            .with_min_len(256)
+            .enumerate()
+            .for_each(|(i, yi)| *yi += self.row_dot(i, x));
+    }
+
+    /// `r = b − A x`
+    fn residual(&self, b: &[f64], x: &[f64], r: &mut [f64]) {
+        r.par_iter_mut()
+            .with_min_len(256)
+            .enumerate()
+            .for_each(|(i, ri)| *ri = b[i] - self.row_dot(i, x));
+    }
+}
+
+impl Rows for CsrRef<'_> {
+    type V = f64;
+    fn nrows(&self) -> usize {
+        self.nrows
+    }
+    fn ncols(&self) -> usize {
+        self.ncols
+    }
+    fn ptr(&self) -> &[u32] {
+        self.ptr
+    }
+    #[inline]
+    fn row(&self, i: usize) -> (&[u32], &[f64]) {
+        CsrRef::row(self, i)
+    }
+}
+
+/// Owned CSR matrix.
 #[derive(Clone, Debug, Default)]
 pub struct SpMat {
     pub nrows: usize,
@@ -84,51 +166,22 @@ impl<'a> CsrRef<'a> {
 
     /// Diagonal (zero where not stored).
     pub fn diagonal(&self) -> Vec<f64> {
-        (0..self.nrows)
-            .into_par_iter()
-            .map(|i| {
-                let (c, v) = self.row(i);
-                c.iter()
-                    .zip(v)
-                    .find(|(j, _)| **j as usize == i)
-                    .map_or(0.0, |(_, &v)| v)
-            })
-            .collect()
-    }
-
-    #[inline]
-    fn row_dot(&self, i: usize, x: &[f64]) -> f64 {
-        let (c, v) = self.row(i);
-        let mut s = 0.0;
-        for k in 0..c.len() {
-            s += v[k] * x[c[k] as usize];
-        }
-        s
+        Rows::diagonal(self)
     }
 
     /// `y = A x`
     pub fn spmv(&self, x: &[f64], y: &mut [f64]) {
-        debug_assert_eq!(x.len(), self.ncols);
-        y.par_iter_mut()
-            .with_min_len(256)
-            .enumerate()
-            .for_each(|(i, yi)| *yi = self.row_dot(i, x));
+        Rows::spmv(self, x, y)
     }
 
     /// `y += A x`
     pub fn spmv_add(&self, x: &[f64], y: &mut [f64]) {
-        y.par_iter_mut()
-            .with_min_len(256)
-            .enumerate()
-            .for_each(|(i, yi)| *yi += self.row_dot(i, x));
+        Rows::spmv_add(self, x, y)
     }
 
     /// `r = b − A x`
     pub fn residual(&self, b: &[f64], x: &[f64], r: &mut [f64]) {
-        r.par_iter_mut()
-            .with_min_len(256)
-            .enumerate()
-            .for_each(|(i, ri)| *ri = b[i] - self.row_dot(i, x));
+        Rows::residual(self, b, x, r)
     }
 
     /// `Aᵀ` (counting sort; rows of the result have sorted column indices).

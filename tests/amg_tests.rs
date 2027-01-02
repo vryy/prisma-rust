@@ -131,6 +131,89 @@ fn sparse_kernels_match_dense() {
     }
 }
 
+/// The products of the setup against those of plain CSR matrices, also if dofs were
+/// eliminated, so that blocks differ in size.
+#[test]
+fn compact_products_match_csr() {
+    use prisma::amg::{CompactMat, Rows, aggregate, compact};
+    let (data, k, rhs, bc) = cantilever(14, 4, 4, 0.2);
+    let n = k.nrows();
+    let fixed = |d: usize| bc.iter().any(|b| b.0 == d) || d % 7 == 3;
+    let free: Vec<usize> = (0..n).filter(|&d| !fixed(d)).collect();
+    let all: Vec<usize> = (0..n).collect();
+    let (k, _) = constrained(k, rhs, &bc);
+    for dofs in [all, free] {
+        let mut a = SpMat {
+            nrows: dofs.len(),
+            ncols: dofs.len(),
+            ptr: vec![0],
+            ..Default::default()
+        };
+        for &d in &dofs {
+            let (columns, values) = CsrRef::from(&k).row(d);
+            for (&j, &v) in columns.iter().zip(values) {
+                // rows of one node with different columns
+                if let Ok(j) = dofs.binary_search(&(j as usize))
+                    && (v != 0.0 || d % 2 == 0)
+                {
+                    a.idx.push(j as u32);
+                    a.val.push(v);
+                }
+            }
+            a.ptr.push(a.idx.len() as u32);
+        }
+        let a = a.view();
+        let blocks = DofBlocks::from_dof_nodes(&dofs.iter().map(|d| d / 3).collect::<Vec<_>>());
+        let ns = NearNullspace::rigid_body_modes(&data.coords().data, 3).restrict(&dofs);
+        let (ptr, idx, w) = aggregate::strength_graph(a, &blocks, 0.0);
+        let (agg, count) = aggregate::standard_aggregation(&ptr, &idx, &w);
+        let (pt, _, coarse) =
+            aggregate::tentative_prolongator(&blocks, &agg, count, &ns.data, ns.k);
+        let dinv: Vec<f64> = a.diagonal().iter().map(|d| 1.0 / d).collect();
+
+        let compact_a = CompactMat::<f64>::from_rows(a, &blocks);
+        assert_eq!(compact_a.to_dense(), a.to_dense());
+        let tentative = CompactMat::from_rows(pt.view(), &blocks);
+        let p = compact::smoothed_prolongator(a, &tentative, 0.6, &dinv, &blocks);
+        let exact = a.matmul(pt.view());
+        let exact = (pt.view()).add_scaled(1.0, exact.view(), -0.6, Some(&dinv));
+        let exact = exact.view().to_dense();
+        assert!(max_abs_diff(&p.to_dense(), &exact) < 1e-6 * max_abs(&exact));
+
+        let r = compact::transpose(&p, &blocks, &coarse);
+        let (pd, rd, nc) = (p.to_dense(), r.to_dense(), pt.ncols);
+        assert!((0..pd.len()).all(|s| pd[s] == rd[s % nc * dofs.len() + s / nc]));
+
+        // with the rounded P, so the difference is round-off in f64
+        let mut full = SpMat {
+            nrows: dofs.len(),
+            ncols: nc,
+            ptr: vec![0],
+            ..Default::default()
+        };
+        let rows = &p;
+        for i in 0..dofs.len() {
+            let (columns, values) = rows.row(i);
+            full.idx.extend(columns);
+            full.val.extend(values.iter().map(|&v| f64::from(v)));
+            full.ptr.push(full.idx.len() as u32);
+        }
+        let exact = a.matmul(full.view());
+        let exact = full.view().transpose().view().matmul(exact.view());
+        let exact = exact.view().to_dense();
+        for compact in [false, true] {
+            let mut laps = 0;
+            let mut lap = |_| laps += 1;
+            let ac = match compact {
+                false => compact::galerkin(a, &p, &r, &blocks, &coarse, &mut lap),
+                true => compact::galerkin(&compact_a, &p, &r, &blocks, &coarse, &mut lap),
+            };
+            assert!(laps > 2, "in portions");
+            assert!(max_abs_diff(&ac.to_dense(), &exact) < 1e-13 * max_abs(&exact));
+        }
+    }
+}
+
 #[test]
 fn rigid_body_modes_are_in_kernel_of_k() {
     let (data, k, _, _) = cantilever(6, 3, 4, 0.25);

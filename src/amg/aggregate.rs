@@ -1,6 +1,6 @@
 //! Strength of connection, aggregation and the tentative prolongator.
 
-use super::sparse::{CsrRef, SpMat};
+use super::sparse::{Rows, SpMat};
 use rayon::prelude::*;
 
 const UNAGG: u32 = u32::MAX;
@@ -64,7 +64,7 @@ impl DofBlocks {
 /// ‖A_IJ‖_F ≥ θ·sqrt(‖A_II‖_F ‖A_JJ‖_F) and ‖A_IJ‖_F > 0.
 /// Returns CSR adjacency (self excluded) and the edge weights ‖A_IJ‖²/(‖A_II‖‖A_JJ‖).
 pub fn strength_graph(
-    a: CsrRef<'_>,
+    a: impl Rows,
     blocks: &DofBlocks,
     theta: f64,
 ) -> (Vec<usize>, Vec<u32>, Vec<f64>) {
@@ -91,7 +91,8 @@ pub fn strength_graph(
                             acc[nj] = 0.0;
                             cols.push(nj as u32);
                         }
-                        acc[nj] += v[k] * v[k];
+                        let v: f64 = v[k].into();
+                        acc[nj] += v * v;
                     }
                 }
                 cols.sort_unstable();

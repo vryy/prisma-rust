@@ -38,7 +38,7 @@ Groups (default: all):
 
 Options:
   --quick           small meshes only, one to two minutes
-  --large           adds a mesh of 256,000 Hex8 (4.3 GiB of memory without GPU)
+  --large           adds a mesh of 256,000 Hex8 (2.5 GiB of memory without GPU)
   --mem 6gb         run only one mesh, the largest whose GPU memory stays below
                     this (gb, mb: powers of 1000; gib, mib: powers of 1024)
   --check           only tell whether the memory of the host is enough, by the
@@ -331,14 +331,15 @@ fn device_memory(small: &GlobalData, cells: [usize; 3], group: &str, p: Precisio
 }
 
 /// Host memory in bytes that a group needs for a beam of Hex8. Measured per
-/// element on up to 144,000 Hex8, and rounded up.
+/// element on up to 200,000 Hex8, and rounded up. With a GPU measured before the AMG setup
+/// was changed to need less, so these are on the safe side.
 fn host_memory(cells: [usize; 3], group: &str, with_gpu: bool) -> u64 {
     let per_element = match (group, with_gpu) {
         ("assembly" | "stress", false) => 13_000,
         ("assembly" | "stress", true) => 18_000,
-        ("solver", false) => 16_000,
+        ("solver", false) => 10_000,
         ("solver", true) => 24_000,
-        (_, false) => 25_000,
+        (_, false) => 18_000,
         (_, true) => 33_000,
     };
     let program = if with_gpu { 256 << 20 } else { 16 << 20 };
