@@ -166,7 +166,12 @@ fn product_is_that_of_the_matrix() {
 
                     let free = GpuAssembler::matrix_free(&ctx, &data, &plugins, precision).unwrap();
                     free.assemble();
-                    assert_eq!(free.download_residual().unwrap(), r, "{name}");
+                    // another shader, so Metal may round differently
+                    let error = difference(&free.download_residual().unwrap(), &r);
+                    assert!(
+                        error < 0.1 * tol,
+                        "R of {law} {name} {precision:?}: {error:e}"
+                    );
                     assert!(free.download_stiffness().is_err());
                     let pre = FreePreconditioner::Jacobi;
                     let op = GpuMatrixFree::new(&ctx, &free, &data, &plugins, pre).unwrap();
