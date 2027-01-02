@@ -853,7 +853,6 @@ impl<'c> GpuAssembler<'c> {
     }
 
     fn evaluate_on_host(&self, data: &mut GlobalData, plugins: &PluginManager) -> Result<bool> {
-        use rayon::prelude::*;
         let mut finite = true;
         for block in data.blocks.clone() {
             for name in &block.kernels {
@@ -865,12 +864,7 @@ impl<'c> GpuAssembler<'c> {
                 for first in block.elems.clone().step_by(HOST_CHUNK) {
                     let count = HOST_CHUNK.min(block.elems.end - first);
                     let mut values = vec![0.0; count * slot.ncomp];
-                    let model = &*data;
-                    let run = |(i, v): (usize, &mut [f64])| host.evaluate(model, first + i, v);
-                    let writes: Vec<_> = match host.parallel() {
-                        true => (values.par_chunks_mut(slot.ncomp).enumerate().map(run)).collect(),
-                        false => (values.chunks_mut(slot.ncomp).enumerate().map(run)).collect(),
-                    };
+                    let writes = host.evaluate_all(data, first..first + count, &mut values);
                     for (i, writes) in writes.into_iter().enumerate() {
                         for (name, v) in writes {
                             let field = data.field_mut(&name)?;

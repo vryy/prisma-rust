@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "\
 Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
-              [--cpu] [--gpu-solve] [--umat-parallel]
+              [--cpu] [--gpu-solve] [--umat-parallel] [--umat-cpu]
 
   --i, --input <file>  Abaqus input file to run
   --o, --output <name> VTK series base name (`<name>_000.vtk` and
@@ -43,6 +43,9 @@ Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
                        compiler in FC, or a library (.so, .dylib, .dll)
       --umat-parallel  call the UMAT from several threads at once; it must
                        not change SAVE variables or COMMON blocks
+      --umat-cpu       keep the UMAT on the CPU. Otherwise it runs on an NVIDIA
+                       GPU if nvfortran and the GPU pass a test, and it can be
+                       compiled for it
       --cpu            assemble on the CPU even if there is a GPU
       --gpu-solve      solve the linear systems on the GPU too, not for an
                        unsymmetric stiffness
@@ -62,6 +65,7 @@ struct Args {
     output: PathBuf,
     umat: Option<PathBuf>,
     umat_parallel: bool,
+    umat_cpu: bool,
     gpu_solve: bool,
     cpu: bool,
     vtk: bool,
@@ -71,7 +75,7 @@ struct Args {
 fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Option<Args>, String> {
     let (mut input, mut output, mut umat) = (None, None, None);
     let (mut cpu, mut vtk) = (false, false);
-    let (mut umat_parallel, mut gpu_solve) = (false, false);
+    let (mut umat_parallel, mut umat_cpu, mut gpu_solve) = (false, false, false);
     let mut args = args;
     while let Some(a) = args.next() {
         let a = a.to_string_lossy().into_owned();
@@ -85,6 +89,10 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             }
             "--umat-parallel" => {
                 umat_parallel = true;
+                continue;
+            }
+            "--umat-cpu" => {
+                umat_cpu = true;
                 continue;
             }
             "--gpu-solve" => {
@@ -114,8 +122,10 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
             _ => return Err(format!("{a} needs a value")),
         }
     }
-    if umat_parallel && umat.is_none() {
-        return Err("--umat-parallel needs --umat".into());
+    for (given, name) in [(umat_parallel, "parallel"), (umat_cpu, "cpu")] {
+        if given && umat.is_none() {
+            return Err(format!("--umat-{name} needs --umat"));
+        }
     }
     let input = input.ok_or("no input file, use --i <file.inp>")?;
     let output = output_path(&input, output);
@@ -124,6 +134,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
         output,
         umat,
         umat_parallel,
+        umat_cpu,
         gpu_solve,
         cpu,
         vtk,
@@ -601,14 +612,6 @@ fn run(args: &Args) -> Result<()> {
         return Ok(());
     }
 
-    if let Some(library) = &model.user_library {
-        let threads = match library.is_parallel() {
-            true => rayon::current_num_threads(),
-            false => 1,
-        };
-        let path = library.path().display();
-        println!("umat    : {path}; evaluated on the CPU, {threads} thread(s)");
-    }
     let mut kernels = data.blocks.iter().flat_map(|b| &b.kernels);
     let host_only = kernels.any(|k| {
         let kernel = plugins.kernel(k);
@@ -631,6 +634,26 @@ fn run(args: &Args) -> Result<()> {
     if shells && gpu.as_ref().is_some_and(|c| !c.supports_f64()) {
         println!("warning : the GPU has no f64, which thin shells need; using the CPU");
         gpu = None;
+    }
+    if let Some(library) = &model.user_library {
+        // everything is checked before the analysis
+        let why = match (&gpu, args.umat_cpu) {
+            (Some(_), false) => library.use_nvidia().err(),
+            _ => None,
+        };
+        let path = library.path().display();
+        if library.is_on_nvidia() {
+            println!("umat    : {path}; on the NVIDIA GPU, compiled with nvfortran");
+        } else {
+            let threads = match library.is_parallel() {
+                true => rayon::current_num_threads(),
+                false => 1,
+            };
+            println!("umat    : {path}; on the CPU, {threads} thread(s)");
+        }
+        if let Some(why) = why {
+            println!("umat    : not on an NVIDIA GPU: {why}");
+        }
     }
     let (asm, tol): (_, f64) = match &gpu {
         None => {
@@ -971,9 +994,16 @@ fn run(args: &Args) -> Result<()> {
     if let Some(series) = &vtk {
         series.print();
     }
-    if let (Some(asm), true) = (asm.gpu(), model.user_library.is_some()) {
+    if let (Some(asm), Some(library)) = (asm.gpu(), &model.user_library) {
         let seconds = asm.host_seconds();
-        println!("umat    : {seconds:.2} s on the CPU, with sending stress and tangent to the GPU");
+        println!("umat    : {seconds:.2} s, with sending stress and tangent to the assembler");
+        if library.nvidia_calls() > 0 {
+            let calls = library.nvidia_calls();
+            println!("umat    : {calls} calls on the NVIDIA GPU");
+        }
+        if let Some(why) = library.nvidia_failure() {
+            println!("warning : {why}; the UMAT went on on the CPU");
+        }
     }
     solver.print_summary();
     solver.print_memory(&data, asm.gpu());

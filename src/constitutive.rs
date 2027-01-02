@@ -125,6 +125,14 @@ pub struct HostLaw {
 /// Host (f64) implementation of a constitutive law.
 pub trait CpuConstitutiveLaw: Send + Sync {
     fn evaluate(&self, data: &GlobalData, mp: &mut MaterialPoint);
+    /// Whether [`evaluate_batch`](Self::evaluate_batch) is faster than one call for each point.
+    fn batches(&self) -> bool {
+        false
+    }
+    /// [`evaluate`](Self::evaluate) for many points.
+    fn evaluate_batch(&self, data: &GlobalData, points: &mut [MaterialPoint]) {
+        points.iter_mut().for_each(|mp| self.evaluate(data, mp));
+    }
     /// The same for a [nonlocal](ConstitutiveLaw::nonlocal) law.
     fn evaluate_nonlocal(
         &self,

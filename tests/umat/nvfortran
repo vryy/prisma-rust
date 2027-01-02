@@ -1,0 +1,21 @@
+#!/bin/sh
+# Stands in for nvfortran in the tests: gfortran with OpenACC on the host. It takes the options
+# that this crate passes and no others, so that a typing error is found.
+n=$#
+while [ "$n" -gt 0 ]; do
+  a=$1; shift; n=$((n - 1))
+  case "$a" in
+    --version) echo "nvfortran 0.0-0 (stand-in with gfortran)"; exit 0 ;;
+    -acc=gpu) set -- "$@" -fopenacc -foffload=disable -DPRISMA_ACC_HOST ;;
+    -gpu=nordc) ;;
+    -Mrecursive) set -- "$@" -frecursive -std=legacy ;;
+    -Mpreprocess) set -- "$@" -cpp ;;
+    -Mfixed) set -- "$@" -ffixed-form ;;
+    -Mextend) set -- "$@" -ffixed-line-length-132 ;;
+    -Mfree) set -- "$@" -ffree-form ;;
+    -O2 | -fPIC | -shared | -I* | -o | *.f | *.f90 | *.so | probe) set -- "$@" "$a" ;;
+    *) echo "nvfortran: unknown option $a" >&2; exit 1 ;;
+  esac
+done
+[ -n "$PRISMA_TEST_NO_GPU" ] && set -- "$@" -UPRISMA_ACC_HOST
+exec gfortran "$@"
