@@ -1212,15 +1212,15 @@ impl<'c> GpuPcg<'c> {
                 let h = amg.hierarchy();
                 let o = h.options;
                 let largest = h.levels.first().map_or(h.coarse, |l| l.a).nrows();
-                if largest != finest.map_or(n, |f| f.coarse.nrows) {
+                if largest != finest.map_or(n, |f| (&f.tentative).ncols()) {
                     return Err(Error::Gpu(
                         "AMG hierarchy was built for a different matrix size".into(),
                     ));
                 }
                 let mut levels = Vec::new();
                 if let Some(f) = finest {
-                    let p = bld.matrix(f.tentative.view(), "P0, not smoothed");
-                    let rm = bld.matrix(f.restriction.view(), "R0, not smoothed");
+                    let p = bld.matrix(&f.tentative, "P0, not smoothed");
+                    let rm = bld.matrix(&f.restriction, "R0, not smoothed");
                     let dinv = bld.values(&f.dinv, "D0⁻¹", format!("{n} values"));
                     let pre = bld.smoother(o.smoother, o.pre_sweeps, f.lmax, 0)?;
                     let omega = (f.omega != 0.0).then(|| {

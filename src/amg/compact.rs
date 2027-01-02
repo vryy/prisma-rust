@@ -58,7 +58,7 @@ impl<V: Value> Rows for &CompactMat<V> {
 }
 
 /// Distinct columns of a block.
-struct Columns {
+pub(super) struct Columns {
     block: u32,
     mark: Vec<u32>,
     list: Vec<u32>,
@@ -67,7 +67,7 @@ struct Columns {
 }
 
 impl Columns {
-    fn add(&mut self, columns: &[u32]) {
+    pub(super) fn add(&mut self, columns: &[u32]) {
         for &j in columns {
             if self.mark[j as usize] != self.block {
                 self.mark[j as usize] = self.block;
@@ -81,7 +81,7 @@ impl<V: Value> CompactMat<V> {
     /// The rows `ptr[g]..ptr[g + 1]` are block `g`. `columns(g, c)` adds the columns of the
     /// block to `c`, repeated ones too; `fill(g, i, sum)` adds the values of row `i` to
     /// `sum`, which has one entry per column and is zero in the columns of the block.
-    fn build(
+    pub(super) fn build(
         ptr: &[usize],
         ncols: usize,
         columns: impl Fn(usize, &mut Columns) + Sync,
@@ -186,6 +186,11 @@ impl<V: Value> CompactMat<V> {
             |g, c| (blocks.ptr[g]..blocks.ptr[g + 1]).for_each(|i| c.add(a.row(i).0)),
             |_, i, sum| add_row(a, i, 1.0, sum),
         )
+    }
+
+    /// Values of row `i`
+    pub(super) fn row_mut(&mut self, i: usize) -> &mut [V] {
+        &mut self.val[self.ptr[i] as usize..self.ptr[i + 1] as usize]
     }
 
     pub fn memory_bytes(&self) -> usize {

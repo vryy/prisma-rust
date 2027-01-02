@@ -1,7 +1,7 @@
 //! Solution without the stiffness matrix against that with it.
 
 use prisma::amg::matrix_free::{Batch, FinestLevel};
-use prisma::amg::{Amg, AmgOptions, CsrRef};
+use prisma::amg::{Amg, AmgOptions, CompactMat, CsrRef, Rows, SpMat};
 use prisma::elements::{Integration, Shape, Solid, SolidPlugin};
 use prisma::gpu::{FreePreconditioner, GpuAssembler, GpuContext, GpuMatrixFree, Precision};
 use prisma::kernel::ElementOutput;
@@ -213,6 +213,22 @@ fn beam(element: Solid, n: [usize; 3]) -> (GlobalData, PluginManager, Vec<usize>
     (data, plugins, clamped, end)
 }
 
+fn prolongator(p: &CompactMat) -> SpMat {
+    let mut out = SpMat {
+        nrows: p.nrows(),
+        ncols: p.ncols(),
+        ptr: vec![0],
+        ..Default::default()
+    };
+    for i in 0..p.nrows() {
+        let (columns, values) = p.row(i);
+        out.idx.extend(columns);
+        out.val.extend(values.iter().map(|&v| f64::from(v)));
+        out.ptr.push(out.idx.len() as u32);
+    }
+    out
+}
+
 /// The setup from the element matrices of the CPU gives the exact coarse matrix.
 #[test]
 fn coarse_matrix_is_the_galerkin_product() {
@@ -256,20 +272,22 @@ fn coarse_matrix_is_the_galerkin_product() {
                 bc.iter().for_each(|b| y[b.0] = x[b.0]);
                 Ok(())
             };
-            let level =
+            let (level, next) =
                 FinestLevel::new(&data, &fixed, &opts, &mut elements, &mut product).unwrap();
             // P = (I - w D^-1 K) P_t with the matrix
             let a = CsrRef::from(&k);
-            let pt = level.tentative.view();
+            let pt = prolongator(&level.tentative);
+            let pt = pt.view();
             let kp = a.matmul(pt);
             let p = pt.add_scaled(1.0, kp.view(), -level.omega, Some(&level.dinv));
             let exact = (p.view().transpose().view()).matmul(a.matmul(p.view()).view());
             let x: Vec<f64> = (0..pt.ncols).map(rnd).collect();
             let (mut y, mut z) = (vec![0.0; x.len()], vec![0.0; x.len()]);
-            level.coarse.view().spmv(&x, &mut y);
+            (&next.matrix).spmv(&x, &mut y);
             exact.view().spmv(&x, &mut z);
             assert!(pt.ncols > 20);
-            assert!(difference(&y, &z) < 1e-12, "{}", difference(&y, &z));
+            // P is rounded to f32
+            assert!(difference(&y, &z) < 1e-6, "{}", difference(&y, &z));
             assert_eq!(level.omega != 0.0, smooth_prolongator);
         }
     }

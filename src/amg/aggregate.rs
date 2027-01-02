@@ -140,6 +140,15 @@ pub fn strength_graph(
 /// Standard three-phase aggregation (Vaněk, Mandel & Brezina 1996).
 /// Returns node→aggregate (UNAGG for isolated nodes) and the number of aggregates.
 pub fn standard_aggregation(ptr: &[usize], idx: &[u32], w: &[f64]) -> (Vec<u32>, usize) {
+    aggregation(ptr, idx, |_, k| w[k])
+}
+
+/// As [`standard_aggregation`], where `w(i, k)` is the weight of edge `k` from node `i`.
+pub(super) fn aggregation(
+    ptr: &[usize],
+    idx: &[u32],
+    w: impl Fn(usize, usize) -> f64,
+) -> (Vec<u32>, usize) {
     let n = ptr.len() - 1;
     let mut agg = vec![UNAGG; n];
     let mut nagg = 0u32;
@@ -166,8 +175,8 @@ pub fn standard_aggregation(ptr: &[usize], idx: &[u32], w: &[f64]) -> (Vec<u32>,
         let mut best = (UNAGG, -1.0);
         for k in ptr[i]..ptr[i + 1] {
             let a = phase1[idx[k] as usize];
-            if a != UNAGG && w[k] > best.1 {
-                best = (a, w[k]);
+            if a != UNAGG && w(i, k) > best.1 {
+                best = (a, w(i, k));
             }
         }
         agg[i] = best.0;

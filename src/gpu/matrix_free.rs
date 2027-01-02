@@ -429,24 +429,18 @@ impl<'a> GpuMatrixFree<'a> {
             }
             FreePreconditioner::Multigrid(opts) => {
                 let mut elements = |f: &mut dyn FnMut(Batch)| self.element_matrices(f);
-                let finest = FinestLevel::new(data, &fixed, opts, &mut elements, &mut product)?;
-                let amg = Amg::new(
-                    finest.coarse.view(),
-                    &finest.coarse_blocks,
-                    &finest.coarse_nullspace,
-                    opts,
-                )?;
-                let bytes = finest.memory_bytes();
-                host.add("P0, R0, D0⁻¹, A1", MemSpace::Host, bytes, "");
-                let what = "P and the graph, during the setup";
+                let (finest, next) =
+                    FinestLevel::new(data, &fixed, opts, &mut elements, &mut product)?;
+                let amg = Amg::owning(next.matrix, &next.blocks, &next.nullspace, opts)?;
+                let (bytes, below) = (finest.memory_bytes(), amg.memory_bytes());
+                host.add("P0, R0, D0⁻¹", MemSpace::Host, bytes, "P0, R0 in f32");
+                host.add("A1 and below", MemSpace::Host, below, "matrices in f32");
                 host.add(
                     "transient: multigrid",
                     MemSpace::Host,
-                    finest.transient_bytes,
-                    what,
+                    finest.setup_bytes.saturating_sub(bytes + below),
+                    "more during the setup: P, A1 in f64, element matrices",
                 );
-                let bytes = amg.memory_bytes();
-                host.add("levels below", MemSpace::Host, bytes, "without A1");
                 let report = report(&finest, &amg, data);
                 (GpuPcg::free(self.ctx, self, Ok((&finest, &amg)))?, report)
             }

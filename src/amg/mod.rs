@@ -190,6 +190,60 @@ struct Modes {
     k: usize,
 }
 
+/// Check the input of the setup, and zero the near-nullspace on decoupled rows, which only
+/// have a diagonal entry left.
+fn first_modes(a: impl Rows, blocks: &DofBlocks, ns: &NearNullspace) -> Result<Modes> {
+    let n = a.nrows();
+    let err = |m: String| Err(Error::Solver(format!("AMG: {m}")));
+    if a.ncols() != n {
+        return err(format!("matrix is {n}×{}, must be square", a.ncols()));
+    }
+    if blocks.ndofs() != n {
+        let covered = blocks.ndofs();
+        return err(format!(
+            "dof blocks cover {covered} dofs, matrix has {n}"
+        ));
+    }
+    if ns.ndofs() != n {
+        let rows = ns.ndofs();
+        return err(format!("near-nullspace has {rows} rows, matrix has {n}"));
+    }
+    let diagonal = a.diagonal();
+    if let Some(row) = diagonal.iter().position(|d| d.is_nan() || *d <= 0.0) {
+        let d = diagonal[row];
+        return err(format!("matrix is not SPD: diagonal[{row}] = {d:e}"));
+    }
+    drop(diagonal);
+    let mut b = ns.data.clone();
+    b.par_chunks_mut(ns.k.max(1)).enumerate().for_each(|(i, b)| {
+        let (c, v) = a.row(i);
+        let mut entries = c.iter().zip(v);
+        if entries.all(|(&j, &x)| j as usize == i || x.into() == 0.0) {
+            b.fill(0.0);
+        }
+    });
+    Ok(Modes {
+        blocks: blocks.clone(),
+        b,
+        k: ns.k,
+    })
+}
+
+/// The matrix of a level during the setup, in `f64` until the next one is there.
+enum SetupMat<'a> {
+    Borrowed(CsrRef<'a>),
+    Owned(CompactMat<f64>),
+}
+
+impl<'a> SetupMat<'a> {
+    fn finished(self) -> LevelMat<'a> {
+        match self {
+            SetupMat::Borrowed(a) => LevelMat::Fine(a),
+            SetupMat::Owned(a) => LevelMat::Coarse(a.rounded()),
+        }
+    }
+}
+
 /// What [`coarsen`] adds to the hierarchy.
 struct Coarsened {
     p: CompactMat,
@@ -361,71 +415,38 @@ impl<'a> Amg<'a> {
     ) -> Result<Self> {
         let a: CsrRef<'a> = a.into();
         let t0 = Instant::now();
-        let n = a.nrows;
-        let err = |m: String| Err(Error::Solver(format!("AMG: {m}")));
-        if a.ncols != n {
-            return err(format!("matrix is {}×{}, must be square", a.nrows, a.ncols));
-        }
-        if blocks.ndofs() != n {
-            return err(format!(
-                "dof blocks cover {} dofs, matrix has {n}",
-                blocks.ndofs()
-            ));
-        }
-        if ns.ndofs() != n {
-            return err(format!(
-                "near-nullspace has {} rows, matrix has {n}",
-                ns.ndofs()
-            ));
-        }
+        let modes = first_modes(a, blocks, ns)?;
+        Ok(Self::setup(SetupMat::Borrowed(a), modes, opts, t0))
+    }
 
-        // Zero the near-nullspace on decoupled rows (only a diagonal entry left).
-        let k = ns.k;
-        let mut bns = ns.data.clone();
-        let decoupled: Vec<bool> = (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let (c, v) = a.row(i);
-                c.iter().zip(v).all(|(&j, &x)| j as usize == i || x == 0.0)
-            })
-            .collect();
-        for i in (0..n).filter(|&i| decoupled[i]) {
-            bns[i * k..(i + 1) * k].fill(0.0);
-        }
+    /// As [`new`](Self::new), for a matrix that is kept in `f32` after the setup.
+    pub fn owning(
+        a: CompactMat<f64>,
+        blocks: &DofBlocks,
+        ns: &NearNullspace,
+        opts: &AmgOptions,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        let modes = first_modes(&a, blocks, ns)?;
+        Ok(Self::setup(SetupMat::Owned(a), modes, opts, t0))
+    }
 
-        let diagonal = a.diagonal();
-        let bad = |d: &f64| d.is_nan() || *d <= 0.0;
-        if let Some(row) = diagonal.iter().position(bad) {
-            let d = diagonal[row];
-            return err(format!("matrix is not SPD: diagonal[{row}] = {d:e}"));
-        }
-        drop((diagonal, decoupled));
-
+    fn setup(mut last: SetupMat<'a>, mut modes: Modes, opts: &AmgOptions, t0: Instant) -> Self {
         let mut laps = Laps {
             times: Vec::new(),
             last: Instant::now(),
         };
         let mut levels: Vec<Level<'a>> = Vec::new();
         let mut info = Vec::new();
-        let mut modes = Modes {
-            blocks: blocks.clone(),
-            b: bns,
-            k,
-        };
-        // the coarsest matrix so far, in f64 until the next one is there
-        let mut last: Option<CompactMat<f64>> = None;
         loop {
             let next = match &last {
-                None => coarsen(a, &modes, opts, &mut info, &mut laps),
-                Some(a) => coarsen(a, &modes, opts, &mut info, &mut laps),
+                SetupMat::Borrowed(a) => coarsen(*a, &modes, opts, &mut info, &mut laps),
+                SetupMat::Owned(a) => coarsen(a, &modes, opts, &mut info, &mut laps),
             };
             let Some(next) = next else { break };
-            let a = match last.replace(next.coarse) {
-                None => LevelMat::Fine(a),
-                Some(a) => LevelMat::Coarse(a.rounded()),
-            };
+            let a = std::mem::replace(&mut last, SetupMat::Owned(next.coarse));
             levels.push(Level {
-                a,
+                a: a.finished(),
                 p: next.p,
                 r: next.r,
                 dinv: next.dinv,
@@ -437,14 +458,17 @@ impl<'a> Amg<'a> {
         // Coarsest level, factorised from the values in f64.
         let nc = info[levels.len()].rows;
         let factor = (nc <= opts.max_direct).then(|| {
-            let dense = (last.as_ref()).map_or_else(|| a.to_dense(), |a| a.to_dense());
+            let dense = match &last {
+                SetupMat::Borrowed(a) => a.to_dense(),
+                SetupMat::Owned(a) => a.to_dense(),
+            };
             let mut f = DenseLdl::new(dense, nc);
             if opts.indefinite {
                 f.make_definite();
             }
             f
         });
-        let coarse_a = last.map_or(LevelMat::Fine(a), |a| LevelMat::Coarse(a.rounded()));
+        let coarse_a = last.finished();
         let coarse = match factor {
             Some(f) => Coarse::Direct(f),
             None => {
@@ -455,7 +479,7 @@ impl<'a> Amg<'a> {
         laps.lap("coarse solver");
 
         let mk = || info.iter().map(|l| vec![0.0; l.rows]).collect::<Vec<_>>();
-        Ok(Amg {
+        Amg {
             levels,
             coarse_a,
             coarse,
@@ -467,7 +491,7 @@ impl<'a> Amg<'a> {
             r: mk(),
             d: mk(),
             info,
-        })
+        }
     }
 
     /// Read-only view of the levels, for uploading the hierarchy to a device.
