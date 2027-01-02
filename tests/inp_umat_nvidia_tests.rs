@@ -139,7 +139,8 @@ fn same_results_as_the_cpu() {
     for (name, deck, umat) in cases {
         let umat = file(umat);
         let (out, cpu) = run(name, &deck, &umat, &["--umat-cpu"], &[]).unwrap();
-        assert!(!out.contains("NVIDIA"), "{name}: {out}");
+        // not just "NVIDIA", which can be in the name of the device
+        assert!(!out.contains("on the NVIDIA GPU"), "{name}: {out}");
         let (out, gpu) = run(name, &deck, &umat, &[], &[]).unwrap();
         assert!(out.contains(ON_GPU), "{name}: {out}");
         assert!(out.contains("calls on the NVIDIA GPU"), "{name}: {out}");
