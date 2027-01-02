@@ -54,7 +54,7 @@ use super::{
 };
 use crate::amg::matrix_free::FinestLevel;
 use crate::amg::smoother::chebyshev_coefficients;
-use crate::amg::{Amg, COARSE_RELAX, CoarseSolve, CsrRef, Smoother};
+use crate::amg::{Amg, COARSE_RELAX, CoarseSolve, CsrRef, LevelMat, Rows, Smoother};
 use crate::error::{Error, Result};
 use crate::memory::{MemSpace, MemoryReport};
 use crate::sparsity::CsrMatrix;
@@ -529,12 +529,13 @@ fn shader(free: bool, contact: bool) -> String {
 
 /// Rows and columns of the largest blocks for which all rows of a block row have the same
 /// columns, and these come in aligned groups. `(1, 1)` is plain CSR.
-fn block_size(a: &CsrRef<'_>) -> (usize, usize) {
+fn block_size(a: impl Rows) -> (usize, usize) {
     const SIZES: [usize; 5] = [6, 4, 3, 2, 1];
-    let row = |i: usize| &a.idx[a.ptr[i] as usize..a.ptr[i + 1] as usize];
+    let row = |i: usize| a.row(i).0;
+    let (nrows, ncols) = (a.nrows(), a.ncols());
     let rows = |br: usize| {
-        a.nrows.is_multiple_of(br)
-            && (0..a.nrows / br)
+        nrows.is_multiple_of(br)
+            && (0..nrows / br)
                 .into_par_iter()
                 .all(|n| (1..br).all(|c| row(br * n) == row(br * n + c)))
     };
@@ -544,8 +545,8 @@ fn block_size(a: &CsrRef<'_>) -> (usize, usize) {
                 && g[0].is_multiple_of(bc as u32)
                 && g.iter().zip(g[0]..).all(|(&j, k)| j == k)
         };
-        a.ncols.is_multiple_of(bc)
-            && (0..a.nrows)
+        ncols.is_multiple_of(bc)
+            && (0..nrows)
                 .into_par_iter()
                 .all(|i| row(i).chunks(bc).all(aligned))
     };
@@ -693,8 +694,8 @@ struct DevLevel {
     d: u32,
 }
 
-fn matrix_detail(a: &CsrRef<'_>, br: usize, bc: usize) -> String {
-    let (m, n, nnz) = (a.nrows, a.ncols, a.nnz());
+fn matrix_detail(a: impl Rows, br: usize, bc: usize) -> String {
+    let (m, n, nnz) = (a.nrows(), a.ncols(), a.nnz());
     format!("{m}×{n}, nnz {nnz} in blocks of {br}×{bc}")
 }
 
@@ -716,9 +717,14 @@ struct Builder {
 
 impl Builder {
     /// A matrix of the hierarchy.
-    fn matrix(&mut self, a: CsrRef<'_>, name: &str) -> DevMat {
-        let (br, bc) = block_size(&a);
-        let val = self.values(a.val, name, matrix_detail(&a, br, bc));
+    fn matrix(&mut self, a: impl Rows, name: &str) -> DevMat {
+        let (br, bc) = block_size(a);
+        let val = self.val.len() as u32;
+        for i in 0..a.nrows() {
+            (self.val).extend(a.row(i).1.iter().map(|&v| v.into() as f32));
+        }
+        let detail = matrix_detail(a, br, bc);
+        self.val_items.push((name.to_string(), a.nnz(), detail));
         DevMat {
             val,
             source: Source::Hierarchy,
@@ -726,25 +732,33 @@ impl Builder {
         }
     }
 
+    /// As [`matrix`](Self::matrix), for the matrix of a level.
+    fn level_matrix(&mut self, a: &LevelMat<'_>, name: &str) -> DevMat {
+        match a {
+            LevelMat::Fine(a) => self.matrix(*a, name),
+            LevelMat::Coarse(a) => self.matrix(a, name),
+        }
+    }
+
     /// Everything but the values, as for `K`.
-    fn pattern(&mut self, a: CsrRef<'_>, br: usize, bc: usize) -> DevMat {
+    fn pattern(&mut self, a: impl Rows, br: usize, bc: usize) -> DevMat {
         let ptr = self.idx.len() as u32;
         let size = (br * bc) as u32;
-        (self.idx).extend(a.ptr.iter().step_by(br).map(|&p| p / size));
+        (self.idx).extend(a.ptr().iter().step_by(br).map(|&p| p / size));
         let idx = self.idx.len() as u32;
-        for i in (0..a.nrows).step_by(br) {
+        for i in (0..a.nrows()).step_by(br) {
             let (columns, _) = a.row(i);
             let blocks = columns.iter().step_by(bc).map(|&j| j / bc as u32);
             self.idx.extend(blocks);
         }
         DevMat {
-            n: a.nrows as u32,
+            n: a.nrows() as u32,
             ptr,
             idx,
             val: 0,
             br: br as u32,
             bc: bc as u32,
-            vectorised: a.nnz() as f64 >= VEC_SPMV_MIN_NNZ_PER_ROW * a.nrows.max(1) as f64,
+            vectorised: a.nnz() as f64 >= VEC_SPMV_MIN_NNZ_PER_ROW * a.nrows().max(1) as f64,
             source: Source::K,
         }
     }
@@ -1167,8 +1181,8 @@ impl<'c> GpuPcg<'c> {
         let (kmat, k_detail) = match &system {
             System::Matrix(k, _) => {
                 let k = CsrRef::from(*k);
-                let (br, bc) = block_size(&k);
-                (bld.pattern(k, br, bc), matrix_detail(&k, br, bc))
+                let (br, bc) = block_size(k);
+                (bld.pattern(k, br, bc), matrix_detail(k, br, bc))
             }
             System::Free(..) => {
                 let k = DevMat {
@@ -1197,16 +1211,16 @@ impl<'c> GpuPcg<'c> {
             Pre::Amg(finest, amg) => {
                 let h = amg.hierarchy();
                 let o = h.options;
-                let largest = h.levels.first().map_or(h.coarse.nrows, |l| l.a.nrows);
-                if largest != finest.map_or(n, |f| f.coarse.nrows) {
+                let largest = h.levels.first().map_or(h.coarse, |l| l.a).nrows();
+                if largest != finest.map_or(n, |f| (&f.tentative).ncols()) {
                     return Err(Error::Gpu(
                         "AMG hierarchy was built for a different matrix size".into(),
                     ));
                 }
                 let mut levels = Vec::new();
                 if let Some(f) = finest {
-                    let p = bld.matrix(f.tentative.view(), "P0, not smoothed");
-                    let rm = bld.matrix(f.restriction.view(), "R0, not smoothed");
+                    let p = bld.matrix(&f.tentative, "P0, not smoothed");
+                    let rm = bld.matrix(&f.restriction, "R0, not smoothed");
                     let dinv = bld.values(&f.dinv, "D0⁻¹", format!("{n} values"));
                     let pre = bld.smoother(o.smoother, o.pre_sweeps, f.lmax, 0)?;
                     let omega = (f.omega != 0.0).then(|| {
@@ -1239,7 +1253,7 @@ impl<'c> GpuPcg<'c> {
                     let a = if l == 0 {
                         kmat
                     } else {
-                        bld.matrix(lev.a, &format!("A{l}"))
+                        bld.level_matrix(lev.a, &format!("A{l}"))
                     };
                     let p = bld.matrix(lev.p, &format!("P{l}"));
                     let rm = bld.matrix(lev.r, &format!("R{l}"));
@@ -1253,7 +1267,7 @@ impl<'c> GpuPcg<'c> {
                         sweeps: o.post_sweeps as u32,
                         ..pre
                     };
-                    let ln = lev.a.nrows;
+                    let ln = lev.a.nrows();
                     let (lx, lb) = if l == 0 {
                         (z, r)
                     } else {
@@ -1278,7 +1292,7 @@ impl<'c> GpuPcg<'c> {
                     });
                 }
                 let nl = levels.len();
-                let nc = h.coarse.nrows;
+                let nc = h.coarse.nrows();
                 let cs = amg.coarse_solve();
                 let dense = matches!(cs, CoarseSolve::Inverse(_)) && nc <= MAX_DENSE_COARSE;
                 let ca = if nl == 0 {
@@ -1296,7 +1310,7 @@ impl<'c> GpuPcg<'c> {
                         source: Source::Hierarchy,
                     }
                 } else {
-                    bld.matrix(h.coarse, &format!("A{nl}"))
+                    bld.level_matrix(h.coarse, &format!("A{nl}"))
                 };
                 let (cx, cb) = if nl == 0 {
                     (z, r)
@@ -1328,20 +1342,7 @@ impl<'c> GpuPcg<'c> {
                         // relax with Chebyshev: needs D⁻¹ and λ_max of the coarse matrix
                         let (d, lmax) = match other {
                             CoarseSolve::Relax { dinv, lmax } => (dinv.to_vec(), lmax),
-                            CoarseSolve::Inverse(_) => {
-                                let d: Vec<f64> = h
-                                    .coarse
-                                    .diagonal()
-                                    .iter()
-                                    .map(|&d| if d > 0.0 { 1.0 / d } else { 0.0 })
-                                    .collect();
-                                let l = crate::amg::smoother::lambda_max_dinv_a(
-                                    h.coarse,
-                                    &d,
-                                    o.eig_steps,
-                                );
-                                (d, l)
-                            }
+                            CoarseSolve::Inverse(_) => h.coarse.relaxation(o.eig_steps),
                         };
                         coarse.dinv = bld.values(&d, &format!("D{nl}⁻¹"), format!("{nc} values"));
                         coarse.r = bld.vector(nc);

@@ -6,11 +6,12 @@
 //! [`Amg::new`](super::Amg::new) sets up the levels below. The smoothed prolongator
 //! `P = (I − ω D⁻¹A) P_t` exists only during the setup; the V-cycle applies it as an
 //! operator, with one product with `A` for `P` and one for `Pᵀ`. The method is otherwise that
-//! of [`Amg`](super::Amg).
+//! of [`Amg`](super::Amg), and the storage that of [`CompactMat`].
 
-use super::aggregate::{DofBlocks, standard_aggregation, tentative_prolongator};
+use super::aggregate::{DofBlocks, aggregation, tentative_prolongator};
+use super::compact::{CompactMat, transpose};
 use super::nullspace::NearNullspace;
-use super::sparse::SpMat;
+use super::sparse::Rows;
 use super::{Amg, AmgOptions, smoother};
 use crate::data::GlobalData;
 use crate::error::{Error, Result};
@@ -28,21 +29,24 @@ pub struct Batch<'b> {
 /// The finest level of a hierarchy, without its matrix.
 pub struct FinestLevel {
     /// `P_t` and its transpose
-    pub tentative: SpMat,
-    pub restriction: SpMat,
+    pub tentative: CompactMat,
+    pub restriction: CompactMat,
     /// `1` at fixed dofs, whose rows are those of the unit matrix
     pub dinv: Vec<f64>,
     /// Estimate of `λ_max(D⁻¹A)`
     pub lmax: f64,
     /// Damping of the prolongator smoother; zero for plain aggregation
     pub omega: f64,
-    /// `Pᵀ A P`, with the dof blocks and near-nullspace for [`Amg::new`]
-    pub coarse: SpMat,
-    pub coarse_blocks: DofBlocks,
-    pub coarse_nullspace: NearNullspace,
-    /// Largest memory of the setup that is not kept, on the host
-    pub transient_bytes: usize,
+    /// Largest memory of the setup on the host, with what is kept
+    pub setup_bytes: usize,
     pub setup_seconds: f64,
+}
+
+/// `Pᵀ A P`, with the dof blocks and near-nullspace for [`Amg::owning`].
+pub struct NextLevel {
+    pub matrix: CompactMat<f64>,
+    pub blocks: DofBlocks,
+    pub nullspace: NearNullspace,
 }
 
 /// The sum of the diagonals of the element matrices, with `1` at fixed dofs, inverted.
@@ -72,11 +76,37 @@ pub fn add_diagonal(data: &GlobalData, batch: &Batch, diagonal: &mut [f64]) {
     }
 }
 
-/// Elements whose contributions are computed in parallel, before they are added.
-const CHUNK: usize = 64;
+/// Elements of a task.
+const CHUNK: usize = 16;
 
-/// Coarse dofs of a block, `first..first + size`.
-type Block = (u32, u32);
+/// Call `compute` for each element in parallel, and `add` with the results one after the
+/// other, in the order of the elements. Only a few results per thread exist at a time.
+/// Returns the largest memory of the results, by `size`.
+fn for_elements<T: Send>(
+    batch: &Batch,
+    nd: usize,
+    compute: impl Fn(usize, &[f64]) -> T + Sync,
+    size: impl Fn(&T) -> usize,
+    mut add: impl FnMut(usize, T),
+) -> usize {
+    let at_once = 4 * CHUNK * rayon::current_num_threads();
+    let (mut first, mut largest) = (batch.elems.start, 0);
+    for matrices in batch.matrices.chunks(at_once * nd * nd) {
+        let results: Vec<T> = matrices
+            .par_chunks(nd * nd)
+            .with_min_len(CHUNK)
+            .enumerate()
+            .map(|(e, ke)| compute(first + e, ke))
+            .collect();
+        largest = largest.max(results.iter().map(&size).sum());
+        let count = results.len();
+        for (e, result) in (first..).zip(results) {
+            add(e, result);
+        }
+        first += count;
+    }
+    largest
+}
 
 impl FinestLevel {
     /// `elements(f)` calls `f` with the matrices of all elements, in batches, and is used
@@ -88,7 +118,7 @@ impl FinestLevel {
         opts: &AmgOptions,
         elements: &mut dyn FnMut(&mut dyn FnMut(Batch)) -> Result<()>,
         product: &mut dyn FnMut(&[f64], &mut [f64]) -> Result<()>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, NextLevel)> {
         let clock = Instant::now();
         let (n, nn, ndof) = (data.num_dofs(), data.num_nodes(), data.ndof_per_node);
         let free_node = |i: usize| !fixed[i * ndof..(i + 1) * ndof].iter().all(|&f| f);
@@ -127,34 +157,32 @@ impl FinestLevel {
         let dinv = inverse_diagonal(&diagonal, fixed)?;
         drop(diagonal);
         // as in `strength_graph`, but with the sum of the norms instead of the norm of the sum
-        let strength: Vec<f64> = (0..nn)
-            .into_par_iter()
-            .flat_map_iter(|i| {
-                let row = graph.ptr[i]..graph.ptr[i + 1];
-                let (graph, weights, own) = (&graph, &weights, &own);
-                row.map(move |s| {
-                    let scale = own[i] * own[graph.idx[s] as usize];
-                    f64::from(weights[s]).powi(2) / scale.max(f64::MIN_POSITIVE)
-                })
-            })
-            .collect();
-        drop((weights, own));
+        let strength = |i: usize, s: usize| {
+            let scale = own[i] * own[graph.idx[s] as usize];
+            f64::from(weights[s]).powi(2) / scale.max(f64::MIN_POSITIVE)
+        };
         let theta2 = opts.strength_threshold.powi(2);
         let (aggregates, count) = match theta2 > 0.0 {
-            false => standard_aggregation(&graph.ptr, &graph.idx, &strength),
+            false => aggregation(&graph.ptr, &graph.idx, strength),
             true => {
                 let (mut ptr, mut idx, mut w) = (vec![0], Vec::new(), Vec::new());
                 for i in 0..nn {
-                    for s in (graph.ptr[i]..graph.ptr[i + 1]).filter(|&s| strength[s] >= theta2) {
-                        idx.push(graph.idx[s]);
-                        w.push(strength[s]);
+                    for s in graph.ptr[i]..graph.ptr[i + 1] {
+                        let strength = strength(i, s);
+                        if strength >= theta2 {
+                            idx.push(graph.idx[s]);
+                            w.push(strength as f32);
+                        }
                     }
                     ptr.push(idx.len());
                 }
-                standard_aggregation(&ptr, &idx, &w)
+                aggregation(&ptr, &idx, |_, k| f64::from(w[k]))
             }
         };
-        drop(strength);
+        // the graph while it is built, or with the weights
+        let graph_bytes = graph.idx.len() * 4 + graph.ptr.len() * 8;
+        let mut setup_bytes = graph_bytes + graph.idx.len() * 4 + (2 * n + nn) * 8;
+        drop((weights, own));
 
         // ---- tentative prolongator ----
         let mut ns = Amg::near_nullspace(data);
@@ -166,6 +194,13 @@ impl FinestLevel {
         let (tentative, coarse_ns, coarse_blocks) =
             tentative_prolongator(&nodes, &aggregates, count, &ns.data, k);
         drop((ns, aggregates));
+        let tentative = {
+            let compact = CompactMat::from_rows(tentative.view(), &nodes);
+            let bytes = tentative.memory_bytes() + compact.memory_bytes() + n * 8;
+            setup_bytes = setup_bytes.max(graph_bytes + bytes);
+            drop(tentative);
+            compact
+        };
         let lmax = smoother::lambda_max_of(&mut *product, &dinv, opts.eig_steps)?;
         let omega = match opts.smooth_prolongator {
             true => opts.prolongator_damping / lmax,
@@ -173,127 +208,135 @@ impl FinestLevel {
         };
 
         // ---- second pass: P = P_t - ω D⁻¹ A P_t ----
-        // all dofs of a node have the coarse dofs of the same aggregates
-        let block_of: Vec<Block> = (0..nn)
-            .map(|i| {
-                let (c, _) = tentative.view().row(i * ndof);
-                (c.first().copied().unwrap_or(0), c.len() as u32)
-            })
-            .collect();
-        let columns: Vec<Vec<Block>> = (0..nn)
-            .into_par_iter()
-            .map(|i| {
-                let mut blocks = vec![block_of[i]];
+        // all dofs of a node have the coarse dofs of the same coarse blocks
+        let (pt, nc) = (&tentative, coarse_blocks.ndofs());
+        let columns_of = |i: usize| pt.row(i * ndof).0;
+        let mut p = CompactMat::<f32>::build(
+            &nodes.ptr,
+            nc,
+            |i, c| {
+                c.add(columns_of(i));
                 if omega != 0.0 {
                     let near = &graph.idx[graph.ptr[i]..graph.ptr[i + 1]];
-                    blocks.extend(near.iter().map(|&j| block_of[j as usize]));
+                    near.iter().for_each(|&j| c.add(columns_of(j as usize)));
                 }
-                blocks.retain(|b| b.1 > 0);
-                blocks.sort_unstable();
-                blocks.dedup();
-                blocks
-            })
-            .collect();
-        let graph_bytes = graph.idx.len() * (4 + 8 + 4) + nn * 16;
+            },
+            |_, _, _| {},
+        );
+        setup_bytes = setup_bytes.max(graph_bytes + p.memory_bytes() + pt.memory_bytes() + n * 8);
         drop(graph);
-        let width = |i: usize| columns[i].iter().map(|b| b.1 as usize).sum::<usize>();
-        // first value of each node; its dofs follow each other
-        let mut start = vec![0usize; nn + 1];
-        for i in 0..nn {
-            start[i + 1] = start[i] + ndof * width(i);
-        }
-        let mut p = vec![0.0f64; start[nn]];
-        let position = |i: usize, block: Block| -> usize {
-            let before = columns[i].iter().take_while(|b| **b != block);
-            before.map(|b| b.1 as usize).sum()
-        };
-        let pt = tentative.view();
-        if omega != 0.0 {
-            elements(&mut |batch: Batch| {
-                let nd = data.element_nodes(batch.elems.start).len() * ndof;
-                let size = CHUNK * nd * nd;
-                let first = batch.elems.start;
-                // for each pair of nodes, the block of the product
-                let parts: Vec<Vec<f64>> = (batch.matrices.par_chunks(size).enumerate())
-                    .map(|(c, matrices)| {
-                        let mut out = Vec::new();
-                        for (e, ke) in (first + c * CHUNK..).zip(matrices.chunks(nd * nd)) {
-                            let nodes = data.element_nodes(e);
-                            for (a, &na) in nodes.iter().enumerate() {
-                                for (b, &nb) in nodes.iter().enumerate() {
-                                    let size = block_of[nb as usize].1 as usize;
-                                    for i in 0..ndof {
-                                        let from = out.len();
-                                        out.resize(from + size, 0.0);
-                                        if fixed[na as usize * ndof + i] {
-                                            continue;
-                                        }
-                                        let row = &ke[(a * ndof + i) * nd + b * ndof..][..ndof];
-                                        for (j, &k) in row.iter().enumerate() {
-                                            let (_, v) = pt.row(nb as usize * ndof + j);
-                                            let out = &mut out[from..];
-                                            out.iter_mut().zip(v).for_each(|(o, v)| *o += k * v);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        out
-                    })
-                    .collect();
-                let mut e = first;
-                for part in parts {
-                    let mut values = &part[..];
-                    while !values.is_empty() {
-                        let nodes = data.element_nodes(e);
-                        for &na in nodes {
-                            let na = na as usize;
-                            let w = width(na);
-                            for &nb in nodes {
-                                let block = block_of[nb as usize];
-                                let at = position(na, block);
-                                for i in 0..ndof {
-                                    let (v, rest) = values.split_at(block.1 as usize);
-                                    let to = &mut p[start[na] + i * w + at..];
-                                    to.iter_mut().zip(v).for_each(|(p, v)| *p += v);
-                                    values = rest;
-                                }
-                            }
-                        }
-                        e += 1;
-                    }
-                }
-            })?;
-        }
-        for i in 0..nn {
-            let (w, at) = (width(i), position(i, block_of[i]));
-            for d in 0..ndof {
-                let dof = i * ndof + d;
-                let row = &mut p[start[i] + d * w..start[i] + (d + 1) * w];
-                row.iter_mut().for_each(|p| *p *= -omega * dinv[dof]);
-                if block_of[i].1 > 0 {
-                    let (_, v) = pt.row(dof);
-                    row[at..].iter_mut().zip(v).for_each(|(p, v)| *p += v);
-                }
-            }
-        }
 
-        // ---- third pass: Pᵀ A P ----
-        let block_index = coarse_blocks.dof_to_node();
-        // the coarse blocks that an element couples
-        let coupled = |e: usize| {
-            let nodes = data.element_nodes(e).iter();
-            let mut blocks: Vec<Block> =
-                nodes.flat_map(|&i| &columns[i as usize]).copied().collect();
+        // Blocks of coarse dofs, and the coarse blocks with a column in one of the lists
+        let block_of = coarse_blocks.dof_to_node();
+        let range = |b: u32| coarse_blocks.ptr[b as usize]..coarse_blocks.ptr[b as usize + 1];
+        let add_blocks = |columns: &[u32], blocks: &mut Vec<u32>| {
+            let mut at = 0;
+            while at < columns.len() {
+                let b = block_of[columns[at] as usize];
+                blocks.push(b);
+                at += range(b).len();
+            }
+        };
+        let distinct = |mut blocks: Vec<u32>| {
             blocks.sort_unstable();
             blocks.dedup();
             blocks
         };
-        let mut rows: Vec<Vec<Block>> = vec![Vec::new(); coarse_blocks.nnodes()];
+        // the rows of an element of a matrix, dense, in the columns of `blocks`
+        let dense = |a: &CompactMat, e: usize, blocks: &[u32]| {
+            let nodes = data.element_nodes(e);
+            let m: usize = blocks.iter().map(|&b| range(b).len()).sum();
+            let mut out = vec![0.0; nodes.len() * ndof * m];
+            for (r, out) in out.chunks_mut(m.max(1)).enumerate() {
+                let (columns, values) = a.row(nodes[r / ndof] as usize * ndof + r % ndof);
+                let (mut from, mut to) = (0, 0);
+                for &b in blocks {
+                    let (first, size) = (range(b).start, range(b).len());
+                    if from < columns.len() && columns[from] as usize == first {
+                        let values = &values[from..from + size];
+                        let out = &mut out[to..to + size];
+                        out.iter_mut().zip(values).for_each(|(o, &v)| *o = v.into());
+                        from += size;
+                    }
+                    to += size;
+                }
+            }
+            (out, m)
+        };
+        let find = |columns: &[u32], b: u32| {
+            let first = range(b).start as u32;
+            columns.binary_search(&first).expect("coupled blocks")
+        };
+
+        let mut largest = 0;
+        if omega != 0.0 {
+            elements(&mut |batch: Batch| {
+                let nd = data.element_nodes(batch.elems.start).len() * ndof;
+                let compute = |e: usize, ke: &[f64]| {
+                    let mut blocks = Vec::new();
+                    for &i in data.element_nodes(e) {
+                        add_blocks(columns_of(i as usize), &mut blocks);
+                    }
+                    let blocks = distinct(blocks);
+                    let (pe, m) = dense(pt, e, &blocks);
+                    (blocks, product_of(ke, &pe, nd, m))
+                };
+                let bytes = for_elements(
+                    &batch,
+                    nd,
+                    compute,
+                    |(_, v)| v.len() * 8,
+                    |e, (blocks, values)| {
+                        let m = values.len() / nd;
+                        for (a, &i) in data.element_nodes(e).iter().enumerate() {
+                            let i = i as usize;
+                            if !free_node(i) {
+                                continue;
+                            }
+                            let mut from = 0;
+                            for &b in &blocks {
+                                let (at, size) = (find((&p).row(i * ndof).0, b), range(b).len());
+                                for d in (0..ndof).filter(|d| !fixed[i * ndof + d]) {
+                                    let v = &values[(a * ndof + d) * m + from..][..size];
+                                    let to = &mut p.row_mut(i * ndof + d)[at..at + size];
+                                    for (p, v) in to.iter_mut().zip(v) {
+                                        *p = (f64::from(*p) + v) as f32;
+                                    }
+                                }
+                                from += size;
+                            }
+                        }
+                    },
+                );
+                largest = largest.max(bytes + batch.matrices.len() * 8);
+            })?;
+        }
+        for i in 0..n {
+            let (columns, values) = pt.row(i);
+            let scale = -omega * dinv[i];
+            (p.row_mut(i).iter_mut()).for_each(|p| *p = (f64::from(*p) * scale) as f32);
+            if let Some(first) = columns.first() {
+                let at = (&p).row(i).0.binary_search(first).expect("own columns");
+                let to = &mut p.row_mut(i)[at..at + columns.len()];
+                to.iter_mut().zip(values).for_each(|(p, v)| *p += v);
+            }
+        }
+        setup_bytes = setup_bytes.max(p.memory_bytes() + pt.memory_bytes() + n * 8 + largest);
+
+        // ---- third pass: Pᵀ A P ----
+        // the coarse blocks that an element couples
+        let coupled = |e: usize| {
+            let mut blocks = Vec::new();
+            for &i in data.element_nodes(e) {
+                add_blocks((&p).row(i as usize * ndof).0, &mut blocks);
+            }
+            distinct(blocks)
+        };
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); coarse_blocks.nnodes()];
         for e in 0..data.num_elements() {
             let blocks = coupled(e);
-            for b in &blocks {
-                let row = &mut rows[block_index[b.0 as usize] as usize];
+            for &b in &blocks {
+                let row = &mut rows[b as usize];
                 for c in &blocks {
                     if let Err(at) = row.binary_search(c) {
                         row.insert(at, *c);
@@ -301,105 +344,85 @@ impl FinestLevel {
                 }
             }
         }
-        let mut coarse = SpMat {
-            nrows: tentative.ncols,
-            ncols: tentative.ncols,
-            ptr: vec![0],
-            idx: Vec::new(),
-            val: Vec::new(),
-        };
-        for (r, blocks) in rows.iter().enumerate() {
-            for _ in coarse_blocks.ptr[r]..coarse_blocks.ptr[r + 1] {
-                (coarse.idx).extend(blocks.iter().flat_map(|b| b.0..b.0 + b.1));
-                coarse.ptr.push(coarse.idx.len() as u32);
-            }
-        }
-        coarse.val = vec![0.0; coarse.idx.len()];
+        let mut coarse = CompactMat::<f64>::build(
+            &coarse_blocks.ptr,
+            nc,
+            |g, c| {
+                for &b in &rows[g] {
+                    range(b).for_each(|j| c.add(&[j as u32]));
+                }
+            },
+            |_, _, _| {},
+        );
+        drop(rows);
+        let mut largest = 0;
         elements(&mut |batch: Batch| {
             let nd = data.element_nodes(batch.elems.start).len() * ndof;
-            let first = batch.elems.start;
-            let parts: Vec<Vec<(Vec<Block>, Vec<f64>)>> = (batch.matrices)
-                .par_chunks(CHUNK * nd * nd)
-                .enumerate()
-                .map(|(c, matrices)| {
-                    let elems = (first + c * CHUNK..).zip(matrices.chunks(nd * nd));
-                    elems
-                        .map(|(e, ke)| {
-                            let blocks = coupled(e);
-                            let m = blocks.iter().map(|b| b.1 as usize).sum::<usize>();
-                            // P of the element, dense
-                            let mut pe = vec![0.0; nd * m];
-                            for (a, &na) in data.element_nodes(e).iter().enumerate() {
-                                let na = na as usize;
-                                let (w, mut from) = (width(na), start[na]);
-                                for b in &columns[na] {
-                                    let before = blocks.iter().take_while(|c| *c != b);
-                                    let at = before.map(|b| b.1 as usize).sum::<usize>();
-                                    let size = b.1 as usize;
-                                    for i in 0..ndof {
-                                        let to = (a * ndof + i) * m + at;
-                                        let v = &p[from + i * w..][..size];
-                                        pe[to..to + size].copy_from_slice(v);
-                                    }
-                                    from += size;
-                                }
-                            }
-                            (blocks, triple_product(ke, &pe, nd, m))
-                        })
-                        .collect()
-                })
-                .collect();
-            for (blocks, ae) in parts.iter().flatten() {
-                let m = blocks.iter().map(|b| b.1 as usize).sum::<usize>();
-                let mut i = 0;
-                for r in blocks {
-                    let row = &rows[block_index[r.0 as usize] as usize];
-                    for d in r.0..r.0 + r.1 {
-                        let begin = coarse.ptr[d as usize] as usize;
-                        let mut values = &ae[i * m..(i + 1) * m];
-                        let (mut at, mut slot) = (0, begin);
-                        for c in blocks {
-                            while row[at] != *c {
-                                slot += row[at].1 as usize;
-                                at += 1;
-                            }
-                            let (v, rest) = values.split_at(c.1 as usize);
-                            let to = &mut coarse.val[slot..slot + v.len()];
+            let compute = |e: usize, ke: &[f64]| {
+                let blocks = coupled(e);
+                let (pe, m) = dense(&p, e, &blocks);
+                (blocks, triple_product(ke, &pe, nd, m))
+            };
+            let bytes = for_elements(
+                &batch,
+                nd,
+                compute,
+                |(_, v)| v.len() * 8,
+                |_, (blocks, values)| {
+                    let m: usize = blocks.iter().map(|&b| range(b).len()).sum();
+                    let rows = blocks.iter().flat_map(|&b| range(b));
+                    for (i, row) in rows.zip(values.chunks(m.max(1))) {
+                        let mut from = 0;
+                        for &b in &blocks {
+                            let (at, size) = (find((&coarse).row(i).0, b), range(b).len());
+                            let to = &mut coarse.row_mut(i)[at..at + size];
+                            let v = &row[from..from + size];
                             to.iter_mut().zip(v).for_each(|(a, v)| *a += v);
-                            values = rest;
+                            from += size;
                         }
-                        i += 1;
                     }
-                }
-            }
+                },
+            );
+            largest = largest.max(bytes + batch.matrices.len() * 8);
         })?;
-        let restriction = tentative.view().transpose();
-        let transient_bytes = (p.capacity() * 8)
-            .max(graph_bytes)
-            .saturating_add(columns.iter().map(|c| c.capacity() * 8 + 24).sum());
-        Ok(Self {
+        let kept = pt.memory_bytes() + coarse.memory_bytes() + n * 8;
+        setup_bytes = setup_bytes.max(p.memory_bytes() + kept + largest);
+        drop(p);
+        let restriction = transpose(&tentative, &nodes, &coarse_blocks);
+        let level = Self {
             tentative,
             restriction,
             dinv,
             lmax,
             omega,
-            coarse,
-            coarse_blocks,
-            coarse_nullspace: NearNullspace { k, data: coarse_ns },
-            transient_bytes,
+            setup_bytes,
             setup_seconds: clock.elapsed().as_secs_f64(),
-        })
+        };
+        let next = NextLevel {
+            matrix: coarse,
+            blocks: coarse_blocks,
+            nullspace: NearNullspace { k, data: coarse_ns },
+        };
+        Ok((level, next))
+    }
+
+    /// Of what is kept, on the host.
+    pub fn memory_bytes(&self) -> usize {
+        self.tentative.memory_bytes() + self.restriction.memory_bytes() + self.dinv.capacity() * 8
     }
 }
 
-impl FinestLevel {
-    /// Of what is kept, on the host.
-    pub fn memory_bytes(&self) -> usize {
-        self.tentative.memory_bytes()
-            + self.restriction.memory_bytes()
-            + self.coarse.memory_bytes()
-            + self.dinv.capacity() * 8
+/// `K P` for dense `K`, `nd × nd`, and `P`, `nd × m`, all row-major.
+fn product_of(k: &[f64], p: &[f64], nd: usize, m: usize) -> Vec<f64> {
+    let mut kp = vec![0.0; nd * m];
+    if m > 0 {
+        for (k, out) in k.chunks(nd).zip(kp.chunks_mut(m)) {
+            for (&k, pj) in k.iter().zip(p.chunks(m)) {
+                out.iter_mut().zip(pj).for_each(|(s, p)| *s += k * p);
+            }
+        }
     }
+    kp
 }
 
 /// `Pᵀ K P` for dense `K`, `nd × nd`, and `P`, `nd × m`, all row-major.

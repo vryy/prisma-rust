@@ -1939,7 +1939,7 @@ How the AMG works:
 * **Cycle.** The preconditioner is one symmetric V-cycle with a Jacobi-Chebyshev smoother of degree 2. Damped Jacobi and symmetric Gauss–Seidel are available through `AmgOptions`.
 * **Dirichlet rows.** Rows left by `apply_dirichlet`, with only their unit diagonal, are detected and kept out of coarsening.
 * **Reduced systems.** `Amg::new` also accepts a reduced system with the eliminated dofs removed, given `DofBlocks` and a `NearNullspace`.
-* **Memory.** The fine matrix is borrowed, not copied. `amg.report()` prints the levels, operator complexity and a setup-time breakdown, and `amg.memory_report()` gives a `MemoryReport`.
+* **Memory.** The fine matrix is borrowed, not copied. `P`, `Pᵀ` and the coarse operators are kept in f32, with one list of column indices per node instead of one per dof (`amg::CompactMat`); vectors, the Galerkin products and the coarsest factor are in f64. The setup forms `A P` in eight portions and frees what it no longer needs, so it takes less memory at its peak than `K` itself. `amg.report()` prints the levels, operator complexity and a setup-time breakdown, and `amg.memory_report()` gives a `MemoryReport`.
 * **Reproducibility.** SpMV, SpGEMM and the vector kernels run in parallel. Dot products are reduced over fixed-size chunks, so a solve is bit-identical for any number of threads.
 
 Steel Hex8, clamped at x = 0, CPU with 2 threads. PCG time includes the AMG setup. The cantilever rows come from `examples/cantilever.rs`. The cube rows use the same element, assembled on the host by the standalone harness the module was developed in:
@@ -1951,7 +1951,7 @@ Steel Hex8, clamped at x = 0, CPU with 2 threads. PCG time includes the AMG setu
 | cube 40³, rtol 1e-8 | 201,720 | 356 it, 4.5 s | 17 it, 3.0 s |
 | cube 30³, ν = 0.49, 30 % distortion, rtol 1e-8 | 86,490 | 1884 it, 4.6 s | 53 it, 1.8 s |
 
-AMG iterations stay nearly flat under refinement: 19, 21 and 23 on a beam refined ×4, and 15, 16 and 16 on 3-D Poisson. Jacobi iterations grow like 1/h, so the speed-up grows with the mesh. The hierarchy costs about as much host memory as `K` (operator complexity ≈ 1.17). Setup is about half of the one-shot solve time, so keep the `Amg` across load cases, or across Newton steps while `K` changes little.
+AMG iterations stay nearly flat under refinement: 19, 21 and 23 on a beam refined ×4, and 15, 16 and 16 on 3-D Poisson. Jacobi iterations grow like 1/h, so the speed-up grows with the mesh. The hierarchy costs less than half the host memory of `K` (operator complexity ≈ 1.17). Setup is about half of the one-shot solve time, so keep the `Amg` across load cases, or across Newton steps while `K` changes little.
 
 `AmgOptions` defaults suit elasticity. Raise `strength_threshold` to 0.02–0.1 for strongly anisotropic or stretched meshes. `Smoother::Chebyshev { degree: 1, .. }` is about 20 % cheaper on easy problems but much weaker on hard ones.
 
@@ -2016,7 +2016,7 @@ Statics::new(&mut data, &plugins, &bc).gpu(Some(&asm)).matrix_free(&mut linear).
 Without what is only there for a moment: the readback of `K`, or 16 MiB for a batch of element matrices.
 
 * **Products.** `Solid` applies the tangent at the integration points (`ElementKernel::product_wgsl`). For incompatible modes and kernels of other elements all entries of the element matrix are computed in every product: right, but several times slower.
-* **Multigrid** is the [smoothed aggregation](#linear-solver) above with about the same iterations. The smoothed prolongator to the finest level is applied as an operator, which takes 7 instead of 5 products with `K` per iteration. The matrix of the next level is built from batches of element matrices. All of this is new for every `K`.
+* **Multigrid** is the [smoothed aggregation](#linear-solver) above with about the same iterations. The smoothed prolongator to the finest level is applied as an operator, which takes 7 instead of 5 products with `K` per iteration. The matrix of the next level is built from batches of element matrices. The host keeps `P_t`, its transpose and the coarse matrices in f32; during the setup it also needs the smoothed `P` and the next matrix in f64, which the report lists as `transient: multigrid`. All of this is new for every `K`.
 * **Speed.** Not known on a real GPU. On the CPU a direct product took 1 to 3 times as long as one with an assembled matrix for elastic materials, and about 9 times for von Mises plasticity, because the stress is computed again in every product. Use it if `K` does not fit.
 * **Precision.** f32 has no iterative refinement, so the error of a slender structure can be larger than with `K`. Use f64.
 * **Not covered:** unsymmetric or indefinite `K` (Mohr–Coulomb, GTN, arc-length method), tied dofs, contact, dynamics, pore water, and the CPU.
@@ -2146,7 +2146,7 @@ One table per group, in Markdown, with times in milliseconds. This row shows the
 |---|---|
 | `assembly`, `stress`, `solver`, `analysis` | run only these groups |
 | `--quick` | only the two smallest meshes |
-| `--large` | adds 160×40×40; needs 4.3 GiB of memory on the CPU alone, more with a GPU |
+| `--large` | adds 160×40×40; needs 2.5 GiB of memory on the CPU alone, more with a GPU |
 | `--mem 6gb` | only the largest mesh that fits into this much GPU memory; excludes `--quick` and `--large` |
 | `--check` | only tell whether the host memory is enough |
 | `--ignore-host-memory` | run even if it does not seem enough |
@@ -2276,8 +2276,8 @@ On Android, the `inp_*` tests are left out because they use files of the build m
 | Cantilever under self-weight | tip deflection 0.989 × Euler–Bernoulli (f64) |
 | GPU PCG (`tests/gpu_solver_tests.rs`) | f64 device AMG-PCG matches the host iteration count (±1) and solution (1e-8); f32 + refinement and Jacobi reach 1e-10 true residual; Chebyshev-relaxed coarse level and Jacobi smoother; bit-identical repeat solves; matrices split into several buffers give bit-identical `K` and solutions; so do an assembler and a solver that do not fit into the memory together; too little memory is an error |
 | GPU MINRES (`tests/gpu_solver_tests.rs`, `tests/arc_length_tests.rs`) | system with 11 negative eigenvalues, on which PCG breaks down: AMG and Jacobi, f32 and f64, equal LDLᵀ (1e-6); iterations as on the host in f64; bit-identical repeat solves; whole path of the arch with the limit loads of the direct solver (1e-5) |
-| Matrix-free (`tests/matrix_free_tests.rs`) | products equal those with `K` (1e-15 in f64, 3e-7 in f32) for all integrations and stress states of solids, in small and finite strain and plasticity; coarse matrix equals the Galerkin product with `K` (1e-12); same solution as with `K` (1e-9) with at most 1 more iteration; Newton's method with plasticity and B-bar reaches the same states |
-| SA-AMG (`tests/amg_tests.rs`) | rigid-body modes in ker K; `P_tent B_c = B` with orthonormal columns; symmetric SPD V-cycle for all smoothers; same solution as Jacobi-PCG and as the eliminated system; bit-identical on 1 and 3 threads |
+| Matrix-free (`tests/matrix_free_tests.rs`) | products equal those with `K` (1e-15 in f64, 3e-7 in f32) for all integrations and stress states of solids, in small and finite strain and plasticity; coarse matrix equals the Galerkin product with `K` (1e-6, as `P` is in f32); same solution as with `K` (1e-9) with at most 1 more iteration; Newton's method with plasticity and B-bar reaches the same states |
+| SA-AMG (`tests/amg_tests.rs`) | rigid-body modes in ker K; `P_tent B_c = B` with orthonormal columns; symmetric SPD V-cycle for all smoothers; same solution as Jacobi-PCG and as the eliminated system; bit-identical on 1 and 3 threads; products of the setup equal those of plain CSR matrices; setup needs less memory than K (`tests/amg_memory_tests.rs`) |
 
 ## Memory footprint
 
@@ -2294,14 +2294,14 @@ Every major container reports its own allocation as a `MemoryReport`, which prin
 
 | | f32 device | f64 device |
 |---|---|---|
-| Host total (data + pattern + K + SA-AMG-PCG) | 22.5 MiB | 22.5 MiB |
+| Host total (data + pattern + K + SA-AMG-PCG) | 17.5 MiB | 17.5 MiB |
 | Host total with `--jacobi` | 13.4 MiB | 13.4 MiB |
 | GPU persistent buffers | 4.2 MiB | 7.5 MiB |
 | GPU peak incl. readback staging | 7.2 MiB | 13.5 MiB |
 | GPU per element | 2.6 KiB | 4.8 KiB |
 | GPU solver with `--gpu-solve`, in addition | 3.8 MiB | 4.2 MiB |
 
-`K` dominates device memory. The scatter map has one entry per pair of nodes (`(nen² + nen) × 4 B` = 288 B per Hex8), because the dofs of a node have the same columns. On the host, the downloaded `K` in f64 dominates, followed by the AMG hierarchy (9.1 MiB here, listed per level).
+`K` dominates device memory. The scatter map has one entry per pair of nodes (`(nen² + nen) × 4 B` = 288 B per Hex8), because the dofs of a node have the same columns. On the host, the downloaded `K` in f64 dominates, followed by the AMG hierarchy (4.2 MiB here, listed per level).
 
 ## Current limits and natural next steps
 
