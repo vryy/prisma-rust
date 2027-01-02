@@ -955,3 +955,83 @@ fn node_print_matches_cli_and_totals() {
         "UR1",
     );
 }
+
+#[test]
+fn print_selectors_accept_labels_and_input_indices() {
+    let dir = folder("print_indices");
+    // Make the first node and element labels different from their positions.
+    let deck = "*NODE
+101,0,0
+7,1,0
+9,1,1
+8,0,1
+*ELEMENT,TYPE=CPE3,ELSET=PLATE
+52,101,7,9
+38,101,9,8
+*MATERIAL, NAME=M
+*ELASTIC
+1000.,0.3
+*SOLID SECTION, ELSET=PLATE, MATERIAL=M
+1.
+*BOUNDARY
+101,1,2
+8,1,2
+*STEP
+*STATIC
+1.,1.
+*CLOAD
+9,1,1.
+*END STEP
+";
+    std::fs::write(dir.join("plate.inp"), deck).unwrap();
+    succeeds(
+        &dir,
+        &[
+            "--cpu",
+            "--i",
+            "plate.inp",
+            "--node-print",
+            "@0:RF1",
+            "--node-print",
+            "7-9:U1",
+            "--el-print",
+            "52:MISES",
+            "--el-print",
+            "@1:S11",
+        ],
+    );
+    let nodes = std::fs::read_to_string(dir.join("plate.node.csv")).unwrap();
+    assert_eq!(nodes.lines().count(), 5);
+    for row in ["1,@0,101,RF1,", "1,7-9,7,U1,", "1,7-9,8,U1,", "1,7-9,9,U1,"] {
+        assert!(nodes.contains(row), "{nodes}");
+    }
+    let points = std::fs::read_to_string(dir.join("plate.ip.csv")).unwrap();
+    assert_eq!(points.lines().count(), 3);
+    assert!(points.contains("1,52,52,1,MISES,"));
+    assert!(points.contains("1,@1,38,1,S11,"));
+    succeeds(
+        &dir,
+        &[
+            "--cpu",
+            "--i",
+            "plate.inp",
+            "--node-print",
+            "101,9,9:U2",
+            "--el-print",
+            "@0-1:S22",
+        ],
+    );
+    let nodes = std::fs::read_to_string(dir.join("plate.node.csv")).unwrap();
+    assert_eq!(nodes.lines().count(), 3);
+    assert!(nodes.contains("1,\"101,9,9\",101,U2,"));
+    assert!(nodes.contains("1,\"101,9,9\",9,U2,"));
+    for (flag, value, message) in [
+        ("--node-print", "@4", "node index 4"),
+        ("--node-print", "7,42", "node label 42"),
+        ("--el-print", "@2", "element index 2"),
+        ("--el-print", "1", "element label 1"),
+        ("--el-print", "@1-0", "invalid element selector"),
+    ] {
+        fails(&dir, &["--i", "plate.inp", flag, value], 1, message);
+    }
+}

@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "\
 Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
-              [--el-print <set>[:<vars>]] [--node-print <set>[:<vars>]]
+              [--el-print <selector>[:<vars>]] [--node-print <selector>[:<vars>]]
               [--cpu] [--gpu-solve] [--umat-parallel] [--umat-cpu]
               [--umat-verbose]
 
@@ -54,11 +54,11 @@ Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
       --cpu            assemble on the CPU even if there is a GPU
       --gpu-solve      solve the linear systems on the GPU too, not for an
                        unsymmetric stiffness
-      --node-print <set>[:<vars>]
+      --node-print <selector>[:<vars>]
                        write static nodal results to <name>.node.csv
                        (default ALL, e.g. TIP:U3 or ROOT:RF). Repeat to add
                        sets or variables to the deck requests.
-      --el-print <set>[:<vars>]
+      --el-print <selector>[:<vars>]
                        write static solid integration points to <name>.ip.csv
                        (default ALL, e.g. BEAM:S11,E11,MISES). Repeat to add
                        sets or variables to the deck requests.
@@ -66,6 +66,10 @@ Usage: prisma --i <file.inp> [--o <name>] [--umat <file.f>] [--vtk]
                        Abaqus field output with FREQUENCY=1
   -h, --help           show this help
   -V, --version        show the version
+
+Print selectors accept a set name, deck labels (11,22 or 1-3), or zero-based
+indices in input order (@0 or @0,2-4). Examples: --node-print 11,22:U3
+and --el-print @0:MISES. Ranges include both ends.
 
 -i and -o mean the same as --i and --o.
 
@@ -111,7 +115,7 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> std::result::Result<Optio
                 if let Some((set, vars)) = value.split_once(':')
                     && (set.trim().is_empty() || vars.trim().is_empty())
                 {
-                    return Err(format!("{a} expects SET or SET:VARIABLES"));
+                    return Err(format!("{a} expects SELECTOR or SELECTOR:VARIABLES"));
                 }
                 if a == "--node-print" {
                     node_print.push(value);
@@ -613,14 +617,81 @@ fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0, |m, x| m.max(x.abs()))
 }
 
+/// Make numeric selectors available to the same output path as named sets.
+/// Indices refer to the parsed input, before unused nodes are removed or elements regrouped.
+fn select_output_members(
+    selector: &str,
+    kind: &str,
+    labels: &[u32],
+    sets: &mut std::collections::BTreeMap<String, Vec<u32>>,
+) -> Result<()> {
+    let selector = selector.trim();
+    let indices = selector.strip_prefix('@');
+    let list = indices.unwrap_or(selector);
+    if sets.contains_key(selector)
+        || (indices.is_none()
+            && !list
+                .chars()
+                .all(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, ',' | '-')))
+    {
+        return Ok(());
+    }
+
+    let invalid = || Error::Input(format!("invalid {kind} selector '{selector}'"));
+    let number = |s: &str| s.trim().parse::<u32>().map_err(|_| invalid());
+    let mut requested = std::collections::BTreeSet::new();
+    for item in list.split(',') {
+        let (start, end) = item.split_once('-').unwrap_or((item, item));
+        let (start, end) = (number(start)?, number(end)?);
+        if start > end {
+            return Err(invalid());
+        }
+        if indices.is_some() && end as usize >= labels.len() {
+            return Err(Error::Input(format!(
+                "{kind} index {end} out of bounds ({} {kind}s)",
+                labels.len()
+            )));
+        }
+        // Reject impossible ranges before expanding them.
+        if (end - start) as usize >= labels.len() {
+            return Err(Error::Input(format!(
+                "{kind} range '{item}' exceeds the number of {kind}s"
+            )));
+        }
+        requested.extend(start..=end);
+    }
+
+    let members = if indices.is_some() {
+        requested.into_iter().collect()
+    } else {
+        let mut members = Vec::with_capacity(requested.len());
+        for (i, label) in labels.iter().enumerate() {
+            if requested.remove(label) {
+                members.push(i as u32);
+                if requested.is_empty() {
+                    break;
+                }
+            }
+        }
+        if let Some(label) = requested.first() {
+            return Err(Error::Input(format!("{kind} label {label} is not defined")));
+        }
+        members
+    };
+    sets.insert(selector.to_owned(), members);
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<()> {
     let mut model = io::abaqus::read(&args.input)?;
     for request in &args.node_print {
         let (set, vars) = request.split_once(':').unwrap_or((request, "ALL"));
+        select_output_members(set, "node", &model.node_labels, &mut model.node_sets)?;
         io::abaqus::request_node_output(&mut model, set, vars)?;
     }
     for request in &args.el_print {
         let (set, vars) = request.split_once(':').unwrap_or((request, "ALL"));
+        select_output_members(set, "element", &model.elem_labels, &mut model.elem_sets)?;
         io::abaqus::request_element_output(&mut model, set, vars)?;
     }
     if let Some(path) = &args.umat {

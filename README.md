@@ -1754,6 +1754,18 @@ cargo run --release -- --i necking.inp --o necking --vtk
 
 * **Writer:** `io::abaqus::write` takes any `Model`, for example one with a generated mesh as in `examples/necking.rs --e`. Reading the file gives the same model, with numbers rounded to 13 digits. Models with something that the reader does not know are an error.
 * **Increments** have the initial size given on `*STATIC`. Without `DIRECT`, one that does not converge is halved, up to eight times in a row and down to the minimum size given there. With `DIRECT`, the increment size remains fixed and a failed increment is an error.
+* **Selecting nodes and elements by number.** Both `--node-print` and `--el-print` accept a set name, original deck labels, or zero-based indices in input order. Prefix the whole list with `@` for indices. Indices are counted before unused nodes are removed or elements are regrouped by section. Ranges include both ends.
+
+  ```bash
+  # Node labels 11 and 22, and element labels 1 through 3
+  prisma --i job.inp --node-print 11,22:U3 --el-print 1-3:S11,MISES
+
+  # First and third nodes, and the first element (all available point results)
+  prisma --i job.inp --node-print @0,2:RF --el-print @0
+  ```
+
+  Each numeric selection appears in the CSV's `nset` or `elset` column. The `node` and `element` columns always contain deck labels. Repeated numbers within one selection are included once. All requested numbers must exist. Named sets and requests in the deck continue to work alongside these selections.
+
 * **Nodal results.** Add a request inside the static step for an existing node set. This example writes the third displacement component at each tip node and all reaction forces at the support.
 
   ```text
