@@ -137,13 +137,13 @@
 //! same from the cohesive law, `integral f(k) dk` over the crack surface. SKON has no
 //! potential, so they need not agree exactly.
 
-#[path = "common/crack.rs"]
+#[path = "../../common/crack.rs"]
 mod crack;
-#[path = "common/host.rs"]
+#[path = "../../common/host.rs"]
 mod host;
-#[path = "common/mesh_args.rs"]
+#[path = "../../common/mesh_args.rs"]
 mod mesh_args;
-#[path = "common/precision.rs"]
+#[path = "../../common/precision.rs"]
 mod precision;
 
 use crack::{Problem, largest_opening, print_memory, print_search, print_solver};

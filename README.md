@@ -1457,7 +1457,7 @@ In a T3 or T4 the opening is constant. The parts of a Q4 or H8 can also rotate a
 
 ### Crack tracking
 
-The elements only model a crack that they are given. Where it goes is decided by the caller. `examples/l_panel_crack.rs` has a local tracking algorithm for 2-D, which works for T3 and Q4. It is part of the example, not of the library.
+The elements only model a crack that they are given. Where it goes is decided by the caller. `examples/fracture/embedded_crack/l_panel_crack.rs` has a local tracking algorithm for 2-D, which works for T3 and Q4. It is part of the example, not of the library.
 
 The crack is one continuous line with a straight segment in each element, and starts at a given place. After each equilibrium the crack may enter the next element, and the equilibrium is then computed again at the same load, until it stops:
 
@@ -1475,7 +1475,7 @@ The formulas are in the documentation at the top of the example.
 
 ### Example
 
-`examples/l_panel_crack.rs` simulates the L-shaped concrete panel of Winkler et al. (2001), with the [crack tracking](#crack-tracking) above. Assembly and linear solver (`GpuGmres`) run on the GPU, in f64 or f32, or both on the CPU with `--cpu`. It writes the panel and the crack line, with opening and traction, as two series of VTK files; in ParaView, *Warp By Vector* with `displacement` and a factor of about 50 deforms both. `--shape q4` uses squares instead of triangles. Results with the default material, up to u = 1 mm:
+`examples/fracture/embedded_crack/l_panel_crack.rs` simulates the L-shaped concrete panel of Winkler et al. (2001), with the [crack tracking](#crack-tracking) above. Assembly and linear solver (`GpuGmres`) run on the GPU, in f64 or f32, or both on the CPU with `--cpu`. It writes the panel and the crack line, with opening and traction, as two series of VTK files; in ParaView, *Warp By Vector* with `displacement` and a factor of about 50 deforms both. `--shape q4` uses squares instead of triangles. Results with the default material, up to u = 1 mm:
 
 | | dofs | largest force | force at u = 0.3 mm | work − elastic energy | cohesive law |
 |---|---|---|---|---|---|
@@ -1501,7 +1501,7 @@ Its largest force is 6.92 kN. The path to the left of about x = 140 mm is uncert
 
 ### Cracks without tracking in 3-D
 
-`examples/beam_crack.rs` is a notched concrete beam in three-point bending, 2000 × 200 × 50 mm, with T4. No crack path is computed. Each element decides from the state around it whether it cracks, and turns its crack while the opening is small:
+`examples/fracture/embedded_crack/beam_crack.rs` is a notched concrete beam in three-point bending, 2000 × 200 × 50 mm, with T4. No crack path is computed. Each element decides from the state around it whether it cracks, and turns its crack while the opening is small:
 
 1. **Crack** perpendicular to the largest principal stress, where the traction reaches the strength. The stress is an average over the neighbouring elements: that of a single T4 scatters too much.
 2. **Sides.** `embedded_crack::orient` gives a T4 a crack without a place in it. It divides the nodes so that ∇φ fits the normal best. The first cracked element at a node decides on which side the node is, and all others follow.
